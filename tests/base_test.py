@@ -231,34 +231,100 @@ def test_vector_field_posterior_sample_with_warns():
         )
 
 
+def _trainer_with_scripted_validation(losses, cls=NPE):
+    """A trainer whose validation losses follow `losses`, then repeat the last one."""
+    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
+    theta = prior.sample((200,))
+    x = theta + 0.1 * torch.randn_like(theta)
+
+    inference = cls(prior=prior, show_progress_bars=False)
+    inference.append_simulations(theta, x)
+
+    scripted = iter(losses)
+    inference._validate_epoch = lambda *_a, **_kw: next(scripted, losses[-1])
+    return inference
+
+
+@pytest.mark.parametrize("trainer_cls", (NPE, FMPE))
+@pytest.mark.parametrize("max_num_epochs", (1, 3))
+def test_max_num_epochs_is_the_number_of_epochs_trained(trainer_cls, max_num_epochs):
+    """`train(max_num_epochs=m)` trains exactly m epochs when it does not converge."""
+    inference = _trainer_with_scripted_validation([10.0, 9.0, 8.0], cls=trainer_cls)
+
+    with pytest.warns(UserWarning, match="max_num_epochs"):
+        inference.train(max_num_epochs=max_num_epochs, training_batch_size=50)
+
+    assert inference.summary["epochs_trained"] == [max_num_epochs]
+    assert len(inference.summary["training_loss"]) == max_num_epochs
+
+
+def test_resume_training_counts_max_num_epochs_from_the_first_call():
+    """`max_num_epochs` caps the total, so resuming to 5 after 3 trains 2 more."""
+    inference = _trainer_with_scripted_validation([10.0, 9.0, 8.0, 7.0, 6.0, 5.0])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        inference.train(max_num_epochs=3, training_batch_size=50)
+        inference.train(max_num_epochs=5, resume_training=True)
+
+    assert inference.epoch == 5
+    assert len(inference.summary["training_loss"]) == 5
+
+
+def test_resume_training_keeps_the_patience_of_an_improving_last_epoch():
+    """An improvement on the last epoch of a run resets the patience for its resume.
+
+    Epoch 4 improves, so epochs 5, 6 and 7 are the three fruitless epochs that
+    `stop_after_epochs=3` allows before stopping.
+    """
+    losses = [10.0, 9.0, 9.5, 8.0, 8.5]
+    inference = _trainer_with_scripted_validation(losses)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        inference.train(max_num_epochs=4, stop_after_epochs=3, training_batch_size=50)
+        inference.train(max_num_epochs=20, stop_after_epochs=3, resume_training=True)
+
+    assert inference.epoch == 7
+    assert inference.summary["converged"] == [False, True]
+
+
+@pytest.mark.parametrize(
+    "max_num_epochs", (4, 10), ids=("no-budget-left", "budget-left")
+)
+def test_resume_training_after_convergence_stays_converged(max_num_epochs):
+    """A resumed run whose patience is already used up trains no further epochs."""
+    # Best at epoch 2, so patience 2 runs out on epoch 4.
+    inference = _trainer_with_scripted_validation([10.0, 9.0, 9.5])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        inference.train(max_num_epochs=10, stop_after_epochs=2, training_batch_size=50)
+        inference.train(
+            max_num_epochs=max_num_epochs, stop_after_epochs=2, resume_training=True
+        )
+
+    assert inference.epoch == 4
+    assert inference.summary["converged"] == [True, True]
+    assert not any("max_num_epochs" in str(w.message) for w in caught)
+
+
 @pytest.mark.parametrize(
     "losses",
     (
-        [10.0, 9.0, 8.0, 7.0, 6.0, 5.0],
-        [10.0, 9.0, 8.0, 7.0, 6.0, 6.0],
+        [10.0, 9.0, 8.0, 7.0, 6.0],
+        [10.0, 9.0, 8.0, 7.0, 7.0],
     ),
     ids=("best-is-the-last-epoch", "best-is-an-earlier-epoch"),
 )
 def test_exhausted_epoch_budget_returns_the_best_weights(losses):
     """A run that hits `max_num_epochs` must end on the weights of its best epoch.
 
-    Both shapes matter. The loop condition short-circuits, so `_converged` never
-    scores the final epoch: a run still improving at the budget must not roll back
-    to an earlier, worse checkpoint, and a run that got worse must roll back.
+    Both shapes matter: a run still improving at the budget must not roll back to
+    an earlier, worse checkpoint, and a run that got worse must roll back.
     """
-    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
-    theta = prior.sample((200,))
-    x = theta + 0.1 * torch.randn_like(theta)
-
-    inference = NPE(prior=prior, show_progress_bars=False)
-    inference.append_simulations(theta, x)
-
-    scripted = iter(losses)
-    inference._validate_epoch = lambda *_a, **_kw: next(scripted, losses[-1])
+    inference = _trainer_with_scripted_validation(losses)
     # `stop_after_epochs` is large so the run cannot converge early.
     inference.train(max_num_epochs=5, stop_after_epochs=50, training_batch_size=50)
 
-    assert inference.epoch > 5, "the budget must have run out for this to test anything"
+    assert inference.epoch == 5
     assert inference._best_val_loss == min(losses)
     final = inference._neural_net.state_dict()
     assert all(
@@ -271,22 +337,16 @@ def test_exhausted_epoch_budget_returns_the_best_weights(losses):
     (
         # Flat after the first epoch, so the run converges long before the budget.
         ([1.0], 20, True),
+        # Best at epoch 2, so patience 2 runs out on epoch 4, the last of the budget.
+        ([10.0, 9.0, 9.5], 4, True),
         # Improving every epoch, so only the budget can stop it.
-        ([10.0, 9.0, 8.0, 7.0], 3, False),
+        ([10.0, 9.0, 8.0], 3, False),
     ),
-    ids=("converged", "max-num-epochs-reached"),
+    ids=("converged", "converged-on-the-last-epoch", "max-num-epochs-reached"),
 )
 def test_summary_records_why_training_stopped(losses, max_num_epochs, converged):
     """`summary["converged"]` says whether early stopping or the budget ended a run."""
-    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
-    theta = prior.sample((200,))
-    x = theta + 0.1 * torch.randn_like(theta)
-
-    inference = NPE(prior=prior, show_progress_bars=False)
-    inference.append_simulations(theta, x)
-
-    scripted = iter(losses)
-    inference._validate_epoch = lambda *_a, **_kw: next(scripted, losses[-1])
+    inference = _trainer_with_scripted_validation(losses)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         inference.train(
@@ -300,7 +360,8 @@ def test_summary_records_why_training_stopped(losses, max_num_epochs, converged)
     assert budget_warned is not converged
 
 
-def test_vector_field_converged_resets_between_runs():
+@pytest.mark.parametrize("trainer_cls", (NPE, FMPE))
+def test_best_val_loss_resets_between_runs(trainer_cls):
     """A stale best-val-loss from run one must not leak into run two.
 
     Otherwise run two can converge immediately and restore run one's weights.
@@ -309,12 +370,13 @@ def test_vector_field_converged_resets_between_runs():
     theta = prior.sample((100,))
     x = theta + 0.1 * torch.randn_like(theta)
 
-    inference = FMPE(prior=prior, show_progress_bars=False)
+    inference = trainer_cls(prior=prior, show_progress_bars=False)
     inference.append_simulations(theta, x)
-    inference.train(max_num_epochs=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        inference.train(max_num_epochs=1)
+        # A best that no later epoch can beat.
+        inference._best_val_loss = float("-inf")
+        inference.train(max_num_epochs=1, force_first_round_loss=True)
 
-    stale_best = inference._best_val_loss
-    inference._val_loss = stale_best + 10.0
-    inference._converged(epoch=0, stop_after_epochs=20)
-
-    assert inference._best_val_loss == pytest.approx(stale_best + 10.0)
+    assert inference._best_val_loss > float("-inf")

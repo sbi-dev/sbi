@@ -1109,10 +1109,16 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
                 )
             self.optimizer = Adam(parameters, lr=train_config.learning_rate)
             self.epoch, self._val_loss = 0, float("Inf")
+            self._best_val_loss = float("Inf")
+            self._epochs_since_last_improvement = 0
+            self._best_model_state_dict = None
 
-        while self.epoch <= train_config.max_num_epochs and not self._converged(
-            self.epoch, train_config.stop_after_epochs
-        ):
+        # A resumed run whose patience is already used up has nothing left to train.
+        converged = (
+            train_config.resume_training
+            and self._epochs_since_last_improvement >= train_config.stop_after_epochs
+        )
+        while not converged and self.epoch < train_config.max_num_epochs:
             # Train for a single epoch.
             self._neural_net.train()
             epoch_start_time = time.time()
@@ -1132,17 +1138,13 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
             self.epoch += 1
             self._maybe_show_progress(self._show_progress_bars, self.epoch)
 
-        if self.epoch > train_config.max_num_epochs:
-            # The `and` above short-circuits on the last check, so `_converged` never
-            # saw the final epoch. Score it here before choosing the weights to keep.
-            if self._val_loss < self._best_val_loss:
-                self._best_val_loss = self._val_loss
-                self._best_model_state_dict = deepcopy(self._neural_net.state_dict())
-            elif self._best_model_state_dict is not None:
-                self._neural_net.load_state_dict(self._best_model_state_dict)
+            converged = self._converged(self.epoch, train_config.stop_after_epochs)
 
-        converged = self._report_convergence_at_end(
-            self.epoch, train_config.max_num_epochs
+        if not converged and self._best_model_state_dict is not None:
+            self._neural_net.load_state_dict(self._best_model_state_dict)
+
+        self._report_convergence_at_end(
+            converged, self.epoch, train_config.max_num_epochs
         )
 
         # Update summary.
@@ -1273,7 +1275,7 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
         Checks for improvement in validation performance over previous epochs.
 
         Args:
-            epoch: Current epoch in training.
+            epoch: Number of epochs trained so far, including the one to score.
             stop_after_epochs: How many fruitless epochs to let pass before stopping.
 
         Returns:
@@ -1284,8 +1286,8 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
         assert self._neural_net is not None
         neural_net = self._neural_net
 
-        # (Re)-start the epoch count with the first epoch or any improvement.
-        if epoch == 0 or self._val_loss < self._best_val_loss:
+        # (Re)-start the epoch count with any improvement.
+        if self._val_loss < self._best_val_loss:
             self._best_val_loss = self._val_loss
             self._epochs_since_last_improvement = 0
             self._best_model_state_dict = deepcopy(neural_net.state_dict())
@@ -1294,7 +1296,8 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
 
         # If no validation improvement over many epochs, stop training.
         if self._epochs_since_last_improvement > stop_after_epochs - 1:
-            neural_net.load_state_dict(self._best_model_state_dict)
+            if self._best_model_state_dict is not None:
+                neural_net.load_state_dict(self._best_model_state_dict)
             converged = True
 
         return converged
@@ -1308,19 +1311,17 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
         )
         return TensorBoardTracker(SummaryWriter(logdir))
 
-    def _report_convergence_at_end(self, epoch: int, max_num_epochs: int) -> bool:
+    def _report_convergence_at_end(
+        self, converged: bool, epoch: int, max_num_epochs: int
+    ) -> None:
         """Report why the training loop stopped.
 
         Args:
+            converged: True if validation loss stopped improving, False if the
+                budget ran out.
             epoch: Epoch counter as the training loop left it.
             max_num_epochs: The epoch budget the loop was given.
-
-        Returns:
-            True if validation loss stopped improving, False if the budget ran out.
         """
-        # Not `_converged()`: it advances the counter it reads, so a second call can
-        # flip its own verdict.
-        converged = epoch <= max_num_epochs
         if converged:
             print(
                 "\r",
@@ -1333,7 +1334,6 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
                 "but network has not yet fully converged. Consider increasing it.",
                 stacklevel=_stacklevel_to_caller(),
             )
-        return converged
 
     def _summarize(
         self,
