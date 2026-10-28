@@ -354,7 +354,11 @@ class RestrictionEstimator:
         criterion = nn.CrossEntropyLoss(importance_weights, reduction="none")
 
         epoch, self._val_log_prob = 0, float("-Inf")
-        while epoch <= max_num_epochs and not self._converged(epoch, stop_after_epochs):
+        self._best_val_log_prob = float("-Inf")
+        self._epochs_since_last_improvement = 0
+        self._best_model_state_dict = None
+        converged = False
+        while not converged and epoch < max_num_epochs:
             self._classifier.train()
             for parameters, observations in train_loader:
                 optimizer.zero_grad()
@@ -384,6 +388,11 @@ class RestrictionEstimator:
             self._validation_log_probs.append(self._val_log_prob)
 
             print("Training neural network. Epochs trained: ", epoch, end="\r")
+
+            converged = self._converged(epoch, stop_after_epochs)
+
+        if not converged and self._best_model_state_dict is not None:
+            self._classifier.load_state_dict(self._best_model_state_dict)
 
         return deepcopy(self._classifier)
 
@@ -452,7 +461,7 @@ class RestrictionEstimator:
         Checks for improvement in validation performance over previous epochs.
 
         Args:
-            epoch: Current epoch in training.
+            epoch: Number of epochs trained so far, including the one to score.
             stop_after_epochs: How many fruitless epochs to let pass before stopping.
 
         Returns:
@@ -463,8 +472,8 @@ class RestrictionEstimator:
         assert self._classifier is not None, "Classifier must be trained first."
         posterior_nn = self._classifier
 
-        # (Re)-start the epoch count with the first epoch or any improvement.
-        if epoch == 0 or self._val_log_prob > self._best_val_log_prob:
+        # (Re)-start the epoch count with any improvement.
+        if self._val_log_prob > self._best_val_log_prob:
             self._best_val_log_prob = self._val_log_prob
             self._epochs_since_last_improvement = 0
             self._best_model_state_dict = deepcopy(posterior_nn.state_dict())
@@ -473,7 +482,8 @@ class RestrictionEstimator:
 
         # If no validation improvement over many epochs, stop training.
         if self._epochs_since_last_improvement > stop_after_epochs - 1:
-            posterior_nn.load_state_dict(self._best_model_state_dict)
+            if self._best_model_state_dict is not None:
+                posterior_nn.load_state_dict(self._best_model_state_dict)
             converged = True
 
         return converged

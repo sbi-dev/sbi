@@ -3,6 +3,7 @@
 
 # NOTE: the entire file was drafted by GPT-5 in GH Copilot, then editied by janfb.
 
+from copy import deepcopy
 from typing import Tuple
 
 import pytest
@@ -216,6 +217,31 @@ def test_add_property_with_callable_model(toy_theta_property, posterior_stub) ->
     a.add_property(theta=theta, emergent_property=y, model=builder)
     net = a.train(training_batch_size=16, stop_after_epochs=1, max_num_epochs=2)
     assert isinstance(net, nn.Module)
+
+
+def test_train_runs_max_num_epochs_and_keeps_the_best_weights(
+    toy_theta_property,
+) -> None:
+    """A run that hits `max_num_epochs` trains that many epochs, then its best one."""
+    theta, y = toy_theta_property
+    a = ActiveSubspace(_PosteriorStub(d=3))
+    a.add_property(theta=theta, emergent_property=y, hidden_features=16)
+
+    # Epoch 2 scores best; `snapshots` holds the weights each epoch ended with.
+    scores, snapshots = iter([-2.0, -1.0, -3.0]), []
+    converged = a._converged
+
+    def scripted_converged(epoch, stop_after_epochs):
+        a._val_log_prob = next(scores, -3.0)
+        snapshots.append(deepcopy(a._regression_net.state_dict()))
+        return converged(epoch, stop_after_epochs)
+
+    a._converged = scripted_converged
+    # `stop_after_epochs` is large so the run cannot converge early.
+    net = a.train(training_batch_size=16, stop_after_epochs=50, max_num_epochs=3)
+
+    assert len(snapshots) == 3
+    assert all(torch.equal(net.state_dict()[k], v) for k, v in snapshots[1].items())
 
 
 def test_add_property_invalid_model_raises(toy_theta_property, posterior_stub) -> None:

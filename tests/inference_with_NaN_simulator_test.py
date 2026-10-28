@@ -3,6 +3,7 @@
 
 import logging
 import warnings
+from copy import deepcopy
 
 import pytest
 import torch
@@ -301,6 +302,37 @@ def test_inference_with_restriction_estimator():
 
     # Compute the c2st and assert it is near chance level of 0.5.
     check_c2st(samples, target_samples, alg=f"{NPE_C}")
+
+
+def test_restriction_estimator_runs_max_num_epochs_and_keeps_the_best_weights():
+    """A run that hits `max_num_epochs` trains that many epochs, then its best one."""
+    prior = utils.BoxUniform(-2 * ones(2), 2 * ones(2))
+    theta = prior.sample((200,))
+    x = theta.clone()
+    x[theta[:, 0] > 1.0] = float("nan")
+
+    estimator = RestrictionEstimator(prior=prior)
+    estimator.append_simulations(theta, x)
+
+    # Epoch 2 scores best; `snapshots` holds the weights each epoch ended with.
+    scores, snapshots = iter([-2.0, -1.0, -3.0]), []
+    converged = estimator._converged
+
+    def scripted_converged(epoch, stop_after_epochs):
+        estimator._val_log_prob = next(scores, -3.0)
+        snapshots.append(deepcopy(estimator._classifier.state_dict()))
+        return converged(epoch, stop_after_epochs)
+
+    estimator._converged = scripted_converged
+    # `stop_after_epochs` is large so the run cannot converge early.
+    classifier = estimator.train(
+        training_batch_size=50, stop_after_epochs=50, max_num_epochs=3
+    )
+
+    assert len(snapshots) == 3
+    assert all(
+        torch.equal(classifier.state_dict()[k], v) for k, v in snapshots[1].items()
+    )
 
 
 @pytest.mark.parametrize("prior", ("uniform", "gaussian"))

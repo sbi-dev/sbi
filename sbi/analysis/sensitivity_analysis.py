@@ -301,7 +301,11 @@ class ActiveSubspace:
         criterion = MSELoss()
 
         epoch, self._val_log_prob = 0, float("-Inf")
-        while epoch <= max_num_epochs and not self._converged(epoch, stop_after_epochs):
+        self._best_val_log_prob = float("-Inf")
+        self._epochs_since_last_improvement = 0
+        self._best_model_state_dict = None
+        converged = False
+        while not converged and epoch < max_num_epochs:
             self._regression_net.train()
             for parameters, observations in train_loader:
                 optimizer.zero_grad()
@@ -331,6 +335,11 @@ class ActiveSubspace:
 
             print("\r", "Training neural network. Epochs trained: ", epoch, end="")
 
+            converged = self._converged(epoch, stop_after_epochs)
+
+        if not converged and self._best_model_state_dict is not None:
+            self._regression_net.load_state_dict(self._best_model_state_dict)
+
         return deepcopy(self._regression_net)
 
     def _converged(self, epoch: int, stop_after_epochs: int) -> bool:
@@ -339,7 +348,7 @@ class ActiveSubspace:
         Checks for improvement in validation performance over previous epochs.
 
         Args:
-            epoch: Current epoch in training.
+            epoch: Number of epochs trained so far, including the one to score.
             stop_after_epochs: How many fruitless epochs to let pass before stopping.
         Returns:
             Whether the training has stopped improving, i.e. has converged.
@@ -349,8 +358,8 @@ class ActiveSubspace:
         assert self._regression_net is not None
         posterior_nn = self._regression_net
 
-        # (Re)-start the epoch count with the first epoch or any improvement.
-        if epoch == 0 or self._val_log_prob > self._best_val_log_prob:
+        # (Re)-start the epoch count with any improvement.
+        if self._val_log_prob > self._best_val_log_prob:
             self._best_val_log_prob = self._val_log_prob
             self._epochs_since_last_improvement = 0
             self._best_model_state_dict = deepcopy(posterior_nn.state_dict())
@@ -359,7 +368,8 @@ class ActiveSubspace:
 
         # If no validation improvement over many epochs, stop training.
         if self._epochs_since_last_improvement > stop_after_epochs - 1:
-            posterior_nn.load_state_dict(self._best_model_state_dict)
+            if self._best_model_state_dict is not None:
+                posterior_nn.load_state_dict(self._best_model_state_dict)
             converged = True
 
         return converged
