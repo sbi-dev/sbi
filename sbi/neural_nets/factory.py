@@ -206,7 +206,7 @@ def likelihood_nn(
         Literal["independent", "structured", "transform_to_unconstrained", "none"]
     ] = "independent",
     hidden_features: int = 50,
-    num_transforms: int = 5,
+    num_transforms: Optional[int] = None,
     num_bins: int = 10,
     embedding_net: nn.Module = nn.Identity(),
     num_components: int = 10,
@@ -233,9 +233,9 @@ def likelihood_nn(
             configs additionally accept `transform_to_unconstrained` for this modeled
             variable.
         hidden_features: Number of hidden features.
-        num_transforms: Number of transforms when a flow is used. Only relevant if
-            density estimator is a normalizing flow (i.e. currently either a `maf` or a
-            `nsf`). A non-default value raises if the chosen model does not use it.
+        num_transforms: Number of transforms when a flow is used. Defaults to the
+            chosen model's own default. Setting it raises if the model does not
+            use it.
         num_bins: Number of bins used for spline models. A non-default value raises
             if the chosen model does not use it.
         embedding_net: Optional embedding network for parameters $\theta$.
@@ -292,7 +292,7 @@ def posterior_nn(
     ] = "independent",
     z_score_x: Optional[Literal["independent", "structured", "none"]] = "independent",
     hidden_features: int = 50,
-    num_transforms: int = 5,
+    num_transforms: Optional[int] = None,
     num_bins: int = 10,
     embedding_net: nn.Module = nn.Identity(),
     num_components: int = 10,
@@ -319,9 +319,9 @@ def posterior_nn(
         z_score_x: Whether to z-score simulation outputs $x$ before passing them into
             the network: `none`, `independent`, or `structured`.
         hidden_features: Number of hidden features.
-        num_transforms: Number of transforms when a flow is used. Only relevant if
-            density estimator is a normalizing flow (i.e. currently either a `maf` or a
-            `nsf`). A non-default value raises if the chosen model does not use it.
+        num_transforms: Number of transforms when a flow is used. Defaults to the
+            chosen model's own default. Setting it raises if the model does not
+            use it.
         num_bins: Number of bins used for spline models. A non-default value raises
             if the chosen model does not use it.
         embedding_net: Optional embedding network for simulation outputs $x$. This
@@ -599,7 +599,7 @@ def marginal_nn(
         Literal["independent", "structured", "transform_to_unconstrained", "none"]
     ] = "independent",
     hidden_features: int = 50,
-    num_transforms: int = 5,
+    num_transforms: Optional[int] = None,
     num_bins: int = 10,
     **kwargs: Any,
 ) -> Callable:
@@ -612,7 +612,8 @@ def marginal_nn(
             the network. NCSF models data on $[-\pi, \pi)$, which a z-score
             would move, so for NCSF the default becomes `none`.
         hidden_features: Number of hidden features.
-        num_transforms: Number of transforms when a flow is used.
+        num_transforms: Number of transforms when a flow is used. Defaults to the
+            chosen model's own default.
         num_bins: Number of bins used for the splines in `nsf` and `ncsf`.
         **kwargs: Additional estimator arguments.  Valid keys are the fields of
             the chosen model's marginal config (e.g. `randperm` for `maf`); a key

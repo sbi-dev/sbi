@@ -230,7 +230,9 @@ def test_marginal_nsf_defaults_to_ten_bins(batch_x):
     torch.manual_seed(0)
     zuko_default = build_zuko_unconditional_flow("NSF", batch_x, "independent")
     torch.manual_seed(0)
-    ten_bins = build_zuko_unconditional_flow("NSF", batch_x, "independent", bins=10)
+    ten_bins = build_zuko_unconditional_flow(
+        "NSF", batch_x, "independent", num_transforms=3, bins=10
+    )
 
     assert _differs(_build_seeded(MarginalNSFConfig(), batch_x), zuko_default)
     assert not _differs(_build_seeded(MarginalNSFConfig(), batch_x), ten_bins)
@@ -286,8 +288,8 @@ def test_base_config_is_not_usable_on_its_own():
 def test_repr_shows_only_the_settings_that_differ_from_the_defaults():
     assert repr(MarginalNSFConfig()) == "MarginalNSFConfig()"
     assert (
-        repr(MarginalNSFConfig(bins=20, num_transforms=3))
-        == "MarginalNSFConfig(num_transforms=3, bins=20)"
+        repr(MarginalNSFConfig(bins=20, num_transforms=5))
+        == "MarginalNSFConfig(num_transforms=5, bins=20)"
     )
     assert (
         repr(MarginalMAFConfig(extra_kwargs={"passes": 2}))

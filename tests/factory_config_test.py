@@ -33,8 +33,10 @@ from sbi.neural_nets.factory import (
 from sbi.neural_nets.net_builders.estimator_configs import (
     _CLASSIFIER_CONFIGS,
     _DENSITY_CONFIGS,
+    MarginalNSFConfig,
     MixedConfig,
     NSFConfig,
+    ZukoNSFConfig,
     _mixed_config_from_factory_kwargs,
 )
 from sbi.neural_nets.net_builders.mixed_nets import build_mnle
@@ -144,6 +146,44 @@ def test_num_bins_still_reaches_the_zuko_flows():
 
     assert sum(p.numel() for p in default.parameters()) != sum(
         p.numel() for p in coarse.parameters()
+    )
+
+
+@pytest.mark.parametrize(
+    "factory_fn,batch_input,batch_condition",
+    [(posterior_nn, THETA, X), (likelihood_nn, X, THETA)],
+    ids=["posterior", "likelihood"],
+)
+@pytest.mark.parametrize("num_transforms", [None, 5])
+def test_num_transforms_reaches_zuko_nsf_when_set(
+    factory_fn, batch_input, batch_condition, num_transforms
+):
+    """An explicit 5 must not read as unset: `zuko_nsf` defaults to 3."""
+    estimator = factory_fn("zuko_nsf", num_transforms=num_transforms)(THETA, X)
+    config = (
+        ZukoNSFConfig()
+        if num_transforms is None
+        else ZukoNSFConfig(num_transforms=num_transforms)
+    )
+    expected = config.build(batch_input=batch_input, batch_condition=batch_condition)
+
+    assert sum(p.numel() for p in estimator.parameters()) == sum(
+        p.numel() for p in expected.parameters()
+    )
+
+
+@pytest.mark.parametrize("num_transforms", [None, 5])
+def test_num_transforms_reaches_marginal_nsf_when_set(num_transforms):
+    """An explicit 5 must not read as unset: marginal NSF defaults to 3."""
+    estimator = marginal_nn(ZukoFlowType.NSF, num_transforms=num_transforms)(X)
+    config = (
+        MarginalNSFConfig()
+        if num_transforms is None
+        else MarginalNSFConfig(num_transforms=num_transforms)
+    )
+
+    assert sum(p.numel() for p in estimator.parameters()) == sum(
+        p.numel() for p in config.build(X).parameters()
     )
 
 

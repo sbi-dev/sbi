@@ -398,10 +398,12 @@ class MarginalNSFConfig(MarginalConfigBase):
     """Marginal neural spline flow.
 
     Args:
+        num_transforms: Number of transforms in the flow.
         bins: Number of bins of the spline transforms.
         randperm: Whether features are randomly permuted between transforms.
     """
 
+    num_transforms: int = 3
     bins: int = 10
     randperm: bool = False
 
@@ -689,10 +691,12 @@ class ZukoNSFConfig(_ZukoDensityConfigBase):
     """Conditional neural spline flow.
 
     Args:
+        num_transforms: Number of transforms in the flow.
         num_bins: Number of bins of the spline transforms.
         randperm: Whether features are randomly permuted between transforms.
     """
 
+    num_transforms: int = 3
     num_bins: int = 10
     randperm: bool = False
 
