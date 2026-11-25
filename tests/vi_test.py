@@ -1567,6 +1567,28 @@ def _fast_amortized_posterior():
     return posterior, prior
 
 
+@pytest.mark.parametrize("invalid", [-torch.inf, torch.inf])
+def test_failed_amortized_fit_raises_and_keeps_the_trained_q(monkeypatch, invalid):
+    """A fit whose validation loss is never finite has no weights to keep: it must
+    raise rather than hand back the initial weights as a trained q."""
+    posterior, prior = _fast_amortized_posterior()
+    trained_q = posterior._amortized_q
+
+    def finite_only_with_grad(self, theta, **kwargs):
+        log_prob = self.prior.log_prob(theta)
+        return (
+            log_prob if torch.is_grad_enabled() else torch.full_like(log_prob, invalid)
+        )
+
+    monkeypatch.setattr(FakePotential, "__call__", finite_only_with_grad)
+    theta = prior.sample((100,))
+    with pytest.raises(RuntimeError, match="validation loss was not finite"):
+        posterior.train_amortized(
+            theta, theta, max_num_iters=3, retrain_from_scratch=True
+        )
+    assert posterior._amortized_q is trained_q
+
+
 def test_amortized_vi_takes_one_observation():
     """Amortized q, like a direct posterior, takes one observation in `sample()`,
     `log_prob()` and `potential()`, instead of one posterior per observation or iid

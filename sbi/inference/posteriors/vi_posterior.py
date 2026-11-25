@@ -1276,6 +1276,8 @@ class VIPosterior(NeuralPosterior):
             raise ValueError(f"n_particles must be positive, got {n_particles}")
         if batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {batch_size}")
+        if max_num_iters <= 0:
+            raise ValueError(f"max_num_iters must be positive, got {max_num_iters}")
 
         # Validate flow_type early to fail fast
         if isinstance(flow_type, str):
@@ -1337,8 +1339,9 @@ class VIPosterior(NeuralPosterior):
                 f"observations of shape {tuple(self._amortized_q.condition_shape)}. "
                 "Pass retrain_from_scratch=True to fit a new q."
             )
+        # Train a separate flow, so that a failed fit leaves the posterior unchanged.
         if self._amortized_q is None or retrain_from_scratch:
-            self._amortized_q = self._build_conditional_flow(
+            q = self._build_conditional_flow(
                 theta_train,
                 x_train,
                 flow_type=flow_type,
@@ -1347,18 +1350,20 @@ class VIPosterior(NeuralPosterior):
                 z_score_theta=z_score_theta,
                 z_score_x=z_score_x,
             )
+        else:
+            q = deepcopy(self._amortized_q)
 
         # Ensure potential_fn is on the correct device for amortized training
         self.potential_fn.to(self._device)
 
         # Setup optimizer
-        optimizer = Adam(self._amortized_q.parameters(), lr=learning_rate)
+        optimizer = Adam(q.parameters(), lr=learning_rate)
         scheduler = ExponentialLR(optimizer, gamma=gamma)
 
         # Training loop with validation-based early stopping
         best_val_loss = float("inf")
         iters_since_improvement = 0
-        best_state_dict = deepcopy(self._amortized_q.state_dict())
+        best_state_dict = deepcopy(q.state_dict())
 
         if show_progress_bar:
             iters = tqdm(range(max_num_iters), desc="Amortized VI (ELBO)")
@@ -1367,14 +1372,14 @@ class VIPosterior(NeuralPosterior):
 
         for iteration in iters:
             # Training step
-            self._amortized_q.train()
+            q.train()
             optimizer.zero_grad()
 
             # Sample batch from training set
             idx = torch.randint(0, num_train, (batch_size,), device=self._device)
             x_batch = x_train[idx]
 
-            train_loss = self._compute_amortized_elbo_loss(x_batch, n_particles)
+            train_loss = self._compute_amortized_elbo_loss(q, x_batch, n_particles)
 
             if not torch.isfinite(train_loss):
                 raise RuntimeError(
@@ -1386,12 +1391,12 @@ class VIPosterior(NeuralPosterior):
                 )
 
             train_loss.backward()
-            nn.utils.clip_grad_norm_(self._amortized_q.parameters(), clip_value)
+            nn.utils.clip_grad_norm_(q.parameters(), clip_value)
             optimizer.step()
             scheduler.step()
 
             # Compute validation loss
-            self._amortized_q.eval()
+            q.eval()
             with torch.no_grad():
                 if use_val_subset:
                     val_idx = torch.randperm(x_val.shape[0], device=self._device)[
@@ -1401,14 +1406,14 @@ class VIPosterior(NeuralPosterior):
                 else:
                     x_val_batch = x_val
                 val_loss = self._compute_amortized_elbo_loss(
-                    x_val_batch, validation_n_particles
+                    q, x_val_batch, validation_n_particles
                 ).item()
 
             # Check for improvement
-            if val_loss < best_val_loss:
+            if np.isfinite(val_loss) and val_loss < best_val_loss:
                 best_val_loss = val_loss
                 iters_since_improvement = 0
-                best_state_dict = deepcopy(self._amortized_q.state_dict())
+                best_state_dict = deepcopy(q.state_dict())
             else:
                 iters_since_improvement += 1
 
@@ -1425,9 +1430,15 @@ class VIPosterior(NeuralPosterior):
                     print(f"\nConverged at iteration {iteration}")
                 break
 
+        if best_val_loss == float("inf"):
+            raise RuntimeError(
+                "The validation loss was not finite in any iteration, so there are no "
+                "trained weights to keep. Check that potential_fn is finite for the "
+                "theta that q proposes for the validation observations."
+            )
         # Restore best model
-        self._amortized_q.load_state_dict(best_state_dict)
-        self._amortized_q.eval()
+        q.load_state_dict(best_state_dict)
+        q.eval()
         if self._mode == "single_x":
             warnings.warn(
                 "Switching from single-x to amortized mode. "
@@ -1435,28 +1446,31 @@ class VIPosterior(NeuralPosterior):
                 UserWarning,
                 stacklevel=2,
             )
+        self._amortized_q = q
         self._mode = "amortized"
         self._map = None
 
         return self
 
-    def _compute_amortized_elbo_loss(self, x_batch: Tensor, n_particles: int) -> Tensor:
+    def _compute_amortized_elbo_loss(
+        self, q: TransformedConditionalZukoFlow, x_batch: Tensor, n_particles: int
+    ) -> Tensor:
         """Compute negative ELBO loss for a batch of x values.
 
         Args:
+            q: The conditional flow q(θ|x) being trained.
             x_batch: Batch of observations (batch_size, x_dim).
             n_particles: Number of θ samples per x.
 
         Returns:
             Negative ELBO (scalar tensor).
         """
-        assert self._amortized_q is not None, "q must be built before computing ELBO"
         batch_size = x_batch.shape[0]
 
         # Reparameterized samples from q(θ|x) with their log probabilities
         # theta_samples shape: (n_particles, batch_size, θ_dim)
         # log_q shape: (n_particles, batch_size)
-        theta_samples, log_q = self._amortized_q.sample_and_log_prob(
+        theta_samples, log_q = q.sample_and_log_prob(
             torch.Size((n_particles,)), condition=x_batch
         )
 
