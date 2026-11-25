@@ -1204,16 +1204,19 @@ class VIPosterior(NeuralPosterior):
                 "with this method, or switch to vi_method='rKL'."
             )
 
+        builds_q = self._amortized_q is None or retrain_from_scratch
         # Resolve parameters: explicit args > params dataclass > instance attrs
         if params is not None:
-            # Amortized VI only supports string flow types (not VIPosterior or Callable)
-            if not isinstance(params.q, str):
-                raise ValueError(
-                    "train_amortized() only supports string flow types "
-                    f"(e.g., 'nsf', 'maf'), not {type(params.q).__name__}. "
-                    "Use set_q() to pass custom distributions for single-x VI."
-                )
-            if flow_type is None:
+            # `params.q` is used only when it names the flow to build.
+            if flow_type is None and builds_q:
+                # Amortized VI only supports string flow types (not VIPosterior or
+                # Callable)
+                if not isinstance(params.q, str):
+                    raise ValueError(
+                        "train_amortized() only supports string flow types "
+                        f"(e.g., 'nsf', 'maf'), not {type(params.q).__name__}. "
+                        "Use set_q() to pass custom distributions for single-x VI."
+                    )
                 flow_type = params.q
             if num_transforms is None:
                 num_transforms = params.num_transforms
@@ -1328,19 +1331,9 @@ class VIPosterior(NeuralPosterior):
 
         use_val_subset = validation_batch_size < x_val.shape[0]
 
-        # Build or rebuild the conditional flow (z-score on training data only)
-        if (
-            self._amortized_q is not None
-            and not retrain_from_scratch
-            and x.shape[1:] != self._amortized_q.condition_shape
-        ):
-            raise ValueError(
-                f"x has shape {tuple(x.shape)}, but the amortized q was trained on "
-                f"observations of shape {tuple(self._amortized_q.condition_shape)}. "
-                "Pass retrain_from_scratch=True to fit a new q."
-            )
+        # Build or rebuild the conditional flow (z-score on training data only).
         # Train a separate flow, so that a failed fit leaves the posterior unchanged.
-        if self._amortized_q is None or retrain_from_scratch:
+        if builds_q:
             q = self._build_conditional_flow(
                 theta_train,
                 x_train,
@@ -1351,6 +1344,14 @@ class VIPosterior(NeuralPosterior):
                 z_score_x=z_score_x,
             )
         else:
+            assert self._amortized_q is not None
+            if x.shape[1:] != self._amortized_q.condition_shape:
+                raise ValueError(
+                    f"x has shape {tuple(x.shape)}, but the amortized q was trained "
+                    "on observations of shape "
+                    f"{tuple(self._amortized_q.condition_shape)}. Pass "
+                    "retrain_from_scratch=True to fit a new q."
+                )
             q = deepcopy(self._amortized_q)
 
         # Ensure potential_fn is on the correct device for amortized training
