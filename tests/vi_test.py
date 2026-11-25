@@ -521,6 +521,40 @@ def test_multi_round_q_is_an_independent_warm_start():
     )
 
 
+def test_copied_posterior_rebuilds_q_like_its_source():
+    """A `q=` copy trains with the source's VI method, and `retrain_from_scratch`
+    builds the source's flow and link, not the copy's defaults."""
+    num_dim = 2
+    prior = MultivariateNormal(ones(num_dim), 4 * eye(num_dim))
+    source = VIPosterior(
+        FakePotential(prior=prior),
+        prior,
+        q="maf",
+        theta_transform=torch_tf.identity_transform,
+        num_transforms=1,
+        hidden_features=4,
+        vi_method="fKL",
+    )
+    copy = VIPosterior(FakePotential(prior=prior), prior, q=source)
+    assert copy.vi_method == "fKL"
+    with pytest.warns(UserWarning, match="vi_method='rKL' is ignored"):
+        assert (
+            VIPosterior(
+                FakePotential(prior=prior), prior, q=source, vi_method="rKL"
+            ).vi_method
+            == "fKL"
+        )
+    copy.set_default_x(zeros(1, num_dim))
+
+    copy.train(**TRAIN_KWARGS, retrain_from_scratch=True)
+
+    theta = prior.sample((10,))
+    assert torch.equal(copy.link_transform(theta), theta)
+    assert sum(p.numel() for p in copy.q.parameters()) == sum(
+        p.numel() for p in source.q.parameters()
+    )
+
+
 def test_amortized_posterior_survives_roundtrip():
     """Pickling, deepcopy and `q=` cloning keep the trained amortized flow."""
     num_dim = 2

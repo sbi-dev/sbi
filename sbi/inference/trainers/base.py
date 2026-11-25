@@ -653,8 +653,9 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
             posterior_parameters = RejectionPosteriorParameters(**params)
         elif sample_with == "vi":
             params = kwargs.get("vi_parameters", {}) or {}
+            vi_method = kwargs.get("vi_method")
             posterior_parameters = VIPosteriorParameters(
-                vi_method=kwargs.get("vi_method", "rKL"), **params
+                vi_method=None if vi_method == "rKL" else vi_method, **params
             )
         elif sample_with == "importance":
             params = kwargs.get("importance_sampling_parameters", {}) or {}

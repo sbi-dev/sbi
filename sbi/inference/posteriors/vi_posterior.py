@@ -127,7 +127,7 @@ class VIPosterior(NeuralPosterior):
         prior: Optional[TorchDistribution] = None,  # type: ignore
         q: QType = "maf",
         theta_transform: Optional[TorchTransform] = None,
-        vi_method: Literal["rKL", "fKL", "IW", "alpha"] = "rKL",
+        vi_method: Optional[Literal["rKL", "fKL", "IW", "alpha"]] = None,
         device: Union[str, torch.device] = "cpu",
         x_shape: Optional[torch.Size] = None,
         parameters: Optional[Iterable] = None,
@@ -172,7 +172,10 @@ class VIPosterior(NeuralPosterior):
                 variance and collapse on multimodal targets (`rKL`, `alpha` for alpha >
                 1) and some are `mass covering` i.e. they overestimate variance but
                 typically cover all modes (`fKL`, `IW`, `alpha` for alpha < 1).
-                Amortized training (train_amortized) supports only `rKL`.
+                Amortized training (train_amortized) supports only `rKL`. Defaults
+                to the method of `q` if `q` is a `VIPosterior`, else `rKL`. A copy
+                keeps the method of its source and warns if `vi_method` differs;
+                change it with `set_vi_method()`.
             device: Training device, e.g., `cpu`, `cuda` or `cuda:0`. We will ensure
                 that all other objects are also on this device.
             x_shape: Deprecated, should not be passed.
@@ -245,13 +248,23 @@ class VIPosterior(NeuralPosterior):
             parameters = []
         if modules is None:
             modules = []
-        # This will set the variational distribution and VI method
+        if vi_method is None:
+            vi_method = "rKL"
+        elif isinstance(q, VIPosterior) and vi_method != q.vi_method:
+            warnings.warn(
+                f"q is a VIPosterior with vi_method='{q.vi_method}', which the copy "
+                f"keeps, so vi_method='{vi_method}' is ignored. Call "
+                "`set_vi_method()` on the copy to change it.",
+                UserWarning,
+                stacklevel=2,
+            )
+        # A `VIPosterior` as q overrides the VI method with its own.
+        self.set_vi_method(vi_method)
         self.set_q(
             q,
             parameters=parameters,
             modules=modules,
         )
-        self.set_vi_method(vi_method)
 
         self._purpose = (
             "It provides Variational inference to .sample() from the posterior and "
@@ -592,6 +605,14 @@ class VIPosterior(NeuralPosterior):
             self._x = None if q._x is None else q._x.to(self._device)
             self._x_from_potential = q._x_from_potential
             self._map = None
+            # `retrain_from_scratch` and `train_amortized` rebuild q from these.
+            self._num_transforms = q._num_transforms
+            self._hidden_features = q._hidden_features
+            self._z_score_theta = q._z_score_theta
+            self._z_score_x = q._z_score_x
+            self.link_transform = detach_and_deepcopy(q.link_transform)
+            _apply_to_transform(self.link_transform, lambda t: t.to(self._device))
+            self.theta_transform = self.link_transform.inv
             q = detach_and_deepcopy(q.q)
             # Move copied q to self's device (source may be on a different device).
             if hasattr(q, "to"):
@@ -1169,11 +1190,12 @@ class VIPosterior(NeuralPosterior):
             self for method chaining.
 
         Raises:
-            NotImplementedError: If the posterior's `vi_method` or `params.vi_method`
-                is not `"rKL"`.
+            NotImplementedError: If the VI method is not `"rKL"`: `params.vi_method`
+                when given, else the posterior's `vi_method`. `params.vi_method`
+                applies to this call only.
         """
         vi_method = self.vi_method
-        if params is not None and params.vi_method != "rKL":
+        if params is not None and params.vi_method is not None:
             vi_method = params.vi_method
         if vi_method != "rKL":
             raise NotImplementedError(
