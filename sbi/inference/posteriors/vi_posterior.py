@@ -202,7 +202,6 @@ class VIPosterior(NeuralPosterior):
 
         # Especially the prior may be on another device -> move it...
         device = self._device
-        self.theta_transform = theta_transform
         self.x_shape = x_shape
         self.potential_fn.device = device
         self.potential_fn.to(device)
@@ -238,11 +237,12 @@ class VIPosterior(NeuralPosterior):
         )
         self._z_score_x: Literal["none", "independent", "structured"] = z_score_x
 
-        # In contrast to MCMC we want to project into constrained space.
+        # MAP optimizes in the unconstrained space in which q is learned.
         if theta_transform is None:
-            self.link_transform = mcmc_transform(self._prior, device=device).inv
-        else:
-            self.link_transform = theta_transform.inv
+            theta_transform = mcmc_transform(self._prior, device=device)
+        self.theta_transform = theta_transform
+        # In contrast to MCMC we want to project into constrained space.
+        self.link_transform = theta_transform.inv
 
         if parameters is None:
             parameters = []
