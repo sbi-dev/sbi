@@ -438,6 +438,21 @@ def test_potential_with_1d_restricted_prior_gives_one_value_per_theta():
     assert values[0] == float("-inf") and values[1:].isfinite().all()
 
 
+@pytest.mark.parametrize("x_is_iid", [True, False])
+def test_likelihood_based_potential_raises_on_unbatched_theta(x_is_iid):
+    """Test that LikelihoodBasedPotential raises ValueError when theta lacks
+    batch dim.
+    """
+    theta, x = torch.randn(20, 2), torch.randn(20, 2)
+    prior = MultivariateNormal(zeros(2), eye(2))
+    estimator = likelihood_nn("mdn")(theta, x)
+    potential = LikelihoodBasedPotential(estimator, prior).bind(
+        zeros(1, 2), x_is_iid=x_is_iid
+    )
+    with pytest.raises(ValueError, match="`theta` must have a batch dimension"):
+        potential(zeros(2))
+
+
 def test_vector_field_potential_keeps_exact_formulas_for_1d_prior():
     """Test that the stored 1-D prior keeps the exact marginal prior.
 

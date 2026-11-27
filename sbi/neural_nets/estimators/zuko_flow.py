@@ -262,6 +262,9 @@ class ZukoUnconditionalFlow(UnconditionalDensityEstimator):
             Negative log-probability of shape `(batch_dim,)`.
         """
 
+        if self.input_shape == torch.Size([]):
+            # Scalar events need a trailing feature axis for the flow's (1,) event.
+            input = input.unsqueeze(-1)
         return -self.log_prob(input.unsqueeze(0))[0]
 
     def sample(self, sample_shape: Shape) -> Tensor:
