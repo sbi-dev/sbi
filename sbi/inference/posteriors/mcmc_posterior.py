@@ -13,6 +13,7 @@ from joblib import Parallel, delayed
 from numpy import ndarray
 from torch import Tensor
 from torch import multiprocessing as mp
+from torch.distributions import Distribution
 
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.inference.potentials.base_potential import BasePotential
@@ -281,6 +282,21 @@ class MCMCPosterior(NeuralPosterior):
         x = self._x_else_default_x(x)
         self.potential_fn = self._bind_iid(x)
 
+        num_samples = torch.Size(sample_shape).numel()
+        if num_samples == 0:
+            theta_prior = self._theta_prior
+            dim_theta = (
+                (theta_prior.batch_shape + theta_prior.event_shape).numel()
+                if isinstance(theta_prior, Distribution)
+                else (
+                    torch.Size(self.proposal.event_shape).numel()
+                    if hasattr(self.proposal, "event_shape")
+                    and len(self.proposal.event_shape) > 0
+                    else self.proposal.sample((1,)).reshape(1, -1).shape[-1]
+                )
+            )
+            return torch.empty((*sample_shape, dim_theta), device=self._device)
+
         # Replace arguments that were not passed with their default.
         method = self.method if method is None else method
         thin = self.thin if thin is None else thin
@@ -403,6 +419,29 @@ class MCMCPosterior(NeuralPosterior):
             Samples from the posteriors of shape (*sample_shape, B, *input_shape)
         """
         x = self._process_x(x)
+        batch_size = x.shape[0]
+        if batch_size == 0:
+            raise ValueError(
+                f"x has an empty batch dimension (shape {tuple(x.shape)}). "
+                "Pass at least one observation."
+            )
+
+        num_samples = torch.Size(sample_shape).numel()
+        if num_samples == 0:
+            theta_prior = self._theta_prior
+            dim_theta = (
+                (theta_prior.batch_shape + theta_prior.event_shape).numel()
+                if isinstance(theta_prior, Distribution)
+                else (
+                    torch.Size(self.proposal.event_shape).numel()
+                    if hasattr(self.proposal, "event_shape")
+                    and len(self.proposal.event_shape) > 0
+                    else self.proposal.sample((1,)).reshape(1, -1).shape[-1]
+                )
+            )
+            return torch.empty(
+                (*sample_shape, batch_size, dim_theta), device=self._device
+            )
 
         # Replace arguments that were not passed with their default.
         method = self.method if method is None else method
@@ -720,6 +759,8 @@ class MCMCPosterior(NeuralPosterior):
                     init_fn() for _ in range(num_chains_per_x)
                 ]  # type: ignore
 
+        if not initial_params:
+            return torch.empty((0, 0), device=self._device)
         initial_params = torch.cat(initial_params)
         return initial_params
 
@@ -799,7 +840,10 @@ class MCMCPosterior(NeuralPosterior):
         self._posterior_sampler = posterior_sampler
 
         # Save sample as potential next init (if init_strategy == 'latest_sample').
-        self._mcmc_init_params = samples[:, -1, :].reshape(num_chains, dim_samples)
+        if samples.shape[1] > 0:
+            self._mcmc_init_params = samples[:, -1, :].reshape(num_chains, dim_samples)
+        else:
+            self._mcmc_init_params = initial_params
 
         # Update: If chains are interchangeable, return concatenated samples. Otherwise
         # return samples per chain.
