@@ -115,11 +115,12 @@ def samples_true_posterior_linear_gaussian_mvn_prior_different_dims(
     num_samples: int = 1,
 ) -> Tensor:
     """
-    Returns the posterior when likelihood and prior are Gaussian.
+    Returns posterior samples when likelihood and prior are Gaussian and the simulator
+    discards the last `num_discarded_dims` dimensions of theta.
 
-    We follow the implementation suggested by rhashimoto here:
-    https://math.stackexchange.com/questions/157172 as it requires only one matrix
-    inverse.
+    The data depend only on the kept dimensions, x = A theta + noise with A = [I, 0],
+    so the posterior over all dimensions is Gaussian. If the prior correlates the
+    discarded dimensions with the kept ones, the data also inform the discarded ones.
 
     Args:
         x_o: The observation.
@@ -130,26 +131,36 @@ def samples_true_posterior_linear_gaussian_mvn_prior_different_dims(
         num_discarded_dims: Number of output dimensions to discard.
         num_samples: Desired number of samples.
 
-    Returns: Posterior distribution.
+    Returns: Samples from the posterior.
     """
 
-    posterior_dist = true_posterior_linear_gaussian_mvn_prior(
-        x_o,
-        likelihood_shift,
-        likelihood_cov,
-        prior_mean[:-num_discarded_dims],
-        prior_cov[:-num_discarded_dims, :-num_discarded_dims],
+    # Take into account iid trials
+    x_o = atleast_2d(x_o)
+    num_trials, *_ = x_o.shape
+    x_o_mean = x_o.mean(0)
+
+    # A selects the dimensions of theta that the simulator keeps.
+    num_dims = prior_mean.shape[0]
+    A = torch.eye(
+        num_dims - num_discarded_dims,
+        num_dims,
+        dtype=prior_cov.dtype,
+        device=prior_cov.device,
     )
-    posterior_samples = posterior_dist.sample(torch.Size((num_samples,)))
 
-    # Because some dimensions were discarded, these ground truth parameters have to
-    # be sampled from the prior and then concatenated to the samples obtained above.
-    prior_dist = MultivariateNormal(prior_mean, prior_cov)
-    prior_samples = prior_dist.sample(torch.Size((num_samples,)))
-    relevant_prior_samples = prior_samples[:, -num_discarded_dims:]
-    posterior_samples = torch.cat((posterior_samples, relevant_prior_samples), dim=1)
+    prior_precision = torch.linalg.inv(prior_cov)
+    likelihood_precision = num_trials * torch.linalg.inv(likelihood_cov)
+    posterior_precision = prior_precision + A.T @ likelihood_precision @ A
+    posterior_mean = torch.linalg.solve(
+        posterior_precision,
+        prior_precision @ prior_mean
+        + A.T @ likelihood_precision @ (x_o_mean - likelihood_shift),
+    )
 
-    return posterior_samples
+    posterior_dist = MultivariateNormal(
+        posterior_mean, precision_matrix=posterior_precision
+    )
+    return posterior_dist.sample(torch.Size((num_samples,)))
 
 
 def samples_true_posterior_linear_gaussian_uniform_prior(
