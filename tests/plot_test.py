@@ -23,7 +23,6 @@ from sbi.analysis import (
     pairplot,
     plot_summary,
     plot_tarp,
-    pp_plot,
     pp_plot_lc2st,
     sbc_rank_plot,
 )
@@ -975,58 +974,36 @@ def test_plots_accept_device_and_grad_tensors(device):
     close("all")
 
 
-@pytest.mark.parametrize("scores_type", ["list", "dict"])
-@pytest.mark.parametrize("null_type", ["list", "dict"])
-def test_pp_plot_and_pp_plot_lc2st_accept_list_and_dict(
-    scores_type: str, null_type: str
-):
-    """pp_plot and pp_plot_lc2st accept List and Dict inputs for scores and
-    scores_null.
-    """
+def test_pp_plot_lc2st_draws_one_curve_per_estimator():
+    """An array is one estimator with pooled folds; a list holds one per entry."""
     rng = np.random.default_rng(0)
-    scores_data = [rng.uniform(size=50), rng.uniform(size=50)]
-    null_data = [rng.uniform(size=50), rng.uniform(size=50), rng.uniform(size=50)]
-    true_null = rng.uniform(size=50)
+    # Shapes as LC2ST returns them: (n_folds, n_eval) and (n_trials, n_folds, n_eval).
+    # One fold of zeros and one of ones: the pooled CDF is 0.5 below alpha = 1.
+    probs = [np.stack([np.zeros(50), np.ones(50)]), rng.uniform(size=(2, 50))]
+    probs_null = rng.uniform(size=(5, 2, 50))
 
-    if scores_type == "dict":
-        scores = {"est_A": scores_data[0], "est_B": scores_data[1]}
-    else:
-        scores = scores_data
-
-    if null_type == "dict":
-        scores_null = {
-            "trial_1": null_data[0],
-            "trial_2": null_data[1],
-            "trial_3": null_data[2],
-        }
-    else:
-        scores_null = null_data
-
-    # Test pp_plot
-    ax = pp_plot(scores, scores_null, true_null, conf_alpha=0.05)
-    assert isinstance(ax, Axes)
-    if scores_type == "dict":
-        legend = ax.legend()
-        legend_texts = [t.get_text() for t in legend.get_texts()]
-        assert "est_A" in legend_texts
-        assert "est_B" in legend_texts
-
-    # Test explicit labels override
-    ax_labeled = pp_plot(
-        scores, scores_null, true_null, conf_alpha=0.05, labels=["Model1", "Model2"]
-    )
-    legend_labeled = ax_labeled.legend()
-    labeled_texts = [t.get_text() for t in legend_labeled.get_texts()]
-    assert "Model1" in labeled_texts
-    assert "Model2" in labeled_texts
-
-    # Test pp_plot_lc2st
-    ax_lc2st = pp_plot_lc2st(probs=scores, probs_null=scores_null, conf_alpha=0.05)
-    assert isinstance(ax_lc2st, Axes)
-
-    # Test dictionary with None as key supplies "None" as label
-    ax_none = pp_plot({None: scores_data[0]}, null_data, true_null, conf_alpha=0.05)
-    legend_none = ax_none.legend()
-    assert "None" in [t.get_text() for t in legend_none.get_texts()]
-
+    curves = {}
+    for name, scores in (("array", probs[0]), ("list", probs)):
+        _, ax = subplots()
+        pp_plot_lc2st(scores, probs_null, conf_alpha=0.05, ax=ax)
+        # The first line is the true null curve.
+        curves[name] = [line.get_ydata() for line in ax.lines[1:]]
     close("all")
+
+    assert len(curves["array"]) == 1
+    assert len(curves["list"]) == 2
+    for curve in (curves["array"][0], curves["list"][0]):
+        np.testing.assert_array_equal(curve, [0.5] * 99 + [1.0])
+    assert not np.array_equal(curves["list"][0], curves["list"][1])
+
+
+@pytest.mark.parametrize("argument", ["labels", "colors"])
+def test_pp_plot_rejects_labels_or_colors_of_wrong_length(argument: str):
+    rng = np.random.default_rng(0)
+    with pytest.raises(ValueError, match=f"1 {argument} for 2 estimators"):
+        pp_plot_lc2st(
+            [rng.uniform(size=50), rng.uniform(size=50)],
+            rng.uniform(size=(5, 50)),
+            conf_alpha=0.05,
+            **{argument: ["red"]},
+        )

@@ -2296,8 +2296,8 @@ def _sbc_legend(legend_kwargs: Dict) -> None:
 
 
 def pp_plot(
-    scores: Union[List[np.ndarray], Dict[Any, np.ndarray]],
-    scores_null: Union[List[np.ndarray], Dict[Any, np.ndarray]],
+    scores: Union[np.ndarray, Sequence[np.ndarray]],
+    scores_null: Union[np.ndarray, Sequence[np.ndarray]],
     true_scores_null: np.ndarray,
     conf_alpha: float,
     n_alphas: int = 100,
@@ -2312,14 +2312,16 @@ def pp_plot(
     See `here <https://en.wikipedia.org/wiki/P%E2%80%93P_plot>`_ for more details.
 
     Args:
-        scores: test scores estimated on observed data and evaluated on the test set,
-            of shape (n_eval,). One array per estimator.
-        scores_null: test scores estimated under the null hypothesis and evaluated on
-            the test set, of shape (n_eval,). One array per null trial.
+        scores: test scores in [0, 1] estimated on observed data and evaluated on
+            the test set. An array is one estimator, whose values are pooled (for
+            example of shape (n_eval,)); a list holds one array per estimator.
+        scores_null: test scores in [0, 1] estimated under the null hypothesis and
+            evaluated on the test set, one entry per null trial: a list, or an array
+            whose first axis is the trials. The values of each trial are pooled.
         true_scores_null: theoretical true scores under the null hypothesis,
             of shape (n_eval,).
-        labels: labels for the estimators, defaults to None.
-        colors: colors for the estimators, defaults to None.
+        labels: labels for the estimators, one per estimator, defaults to None.
+        colors: colors for the estimators, one per estimator, defaults to None.
         conf_alpha: significance level of the hypothesis test.
         n_alphas: number of cdf-values to compute the P-P plot, defaults to 100.
         ax: axis to plot on, defaults to None.
@@ -2327,7 +2329,19 @@ def pp_plot(
 
     Returns:
         ax: axes with the P-P plot.
+
+    Raises:
+        ValueError: If `labels` or `colors` does not have one entry per estimator.
     """
+    if isinstance(scores, np.ndarray):
+        scores = [scores]
+    for name, values in (("labels", labels), ("colors", colors)):
+        if values is not None and len(values) != len(scores):
+            raise ValueError(
+                f"Got {len(values)} {name} for {len(scores)} estimators; "
+                f"pass one per estimator."
+            )
+
     if ax is None:
         ax = plt.gca()
     ax_: Axes = cast(Axes, ax)  # cast to fix pyright error
@@ -2339,10 +2353,10 @@ def pp_plot(
     ax_.plot(alphas, pp_vals_true, "--", color="black", label="True Null (H0)")
 
     # pp_vals for the estimated null hypothesis over the multiple trials
-    scores_null_list = (
-        list(scores_null.values()) if isinstance(scores_null, dict) else scores_null
-    )
-    pp_vals_null = np.array([pp_vals(s, alphas) for s in scores_null_list])
+    pp_vals_null = []
+    for t in range(len(scores_null)):
+        pp_vals_null.append(pp_vals(scores_null[t], alphas))
+    pp_vals_null = np.array(pp_vals_null)
 
     # confidence region
     quantiles = np.quantile(pp_vals_null, [conf_alpha / 2, 1 - conf_alpha / 2], axis=0)
@@ -2356,22 +2370,13 @@ def pp_plot(
     )
 
     # pp_vals for the observed data
-    is_dict_scores = isinstance(scores, dict)
-    if is_dict_scores:
-        scores_items = list(scores.items())
-    else:
-        scores_items = [(None, s) for s in scores]
-
-    for i, (key, p_) in enumerate(scores_items):
+    for i, p_ in enumerate(scores):
         pp_vals_o = pp_vals(p_, alphas)
-        plot_kwargs = kwargs.copy()
         if labels is not None:
-            plot_kwargs["label"] = labels[i]
-        elif is_dict_scores:
-            plot_kwargs["label"] = str(key)
+            kwargs["label"] = labels[i]
         if colors is not None:
-            plot_kwargs["color"] = colors[i]
-        ax_.plot(alphas, pp_vals_o, **plot_kwargs)
+            kwargs["color"] = colors[i]
+        ax_.plot(alphas, pp_vals_o, **kwargs)
     return ax_
 
 
@@ -2506,18 +2511,22 @@ def marginal_plot_with_probs_intensity(
 
 
 def pp_plot_lc2st(
-    probs: Union[List[np.ndarray], Dict[Any, np.ndarray]],
-    probs_null: Union[List[np.ndarray], Dict[Any, np.ndarray]],
+    probs: Union[np.ndarray, Sequence[np.ndarray]],
+    probs_null: Union[np.ndarray, Sequence[np.ndarray]],
     conf_alpha: float,
     **kwargs: Any,
 ) -> Axes:
     """Probability - Probability (P-P) plot for LC2ST.
 
     Args:
-        probs: predicted probability on observed data and evaluated on the test set,
-            of shape (n_eval,). One array per estimator.
+        probs: predicted probability on observed data and evaluated on the test set.
+            An array is one estimator, as `LC2ST.get_scores(...).probabilities`
+            returns it, of shape (n_folds, n_eval); a list holds one array per
+            estimator.
         probs_null: predicted probability under the null hypothesis and evaluated on
-            the test set, of shape (n_eval,). One array per null trial.
+            the test set, one entry per null trial, as
+            `LC2ST.get_statistics_under_null_hypothesis(...).probabilities` returns
+            it, of shape (n_trials, n_folds, n_eval).
         conf_alpha: significance level of the hypothesis test.
         kwargs: additional arguments for `pp_plot`.
 
@@ -2525,7 +2534,7 @@ def pp_plot_lc2st(
         ax: axes with the P-P plot.
     """
     # probability at chance level (under the null) is 0.5
-    true_probs_null = np.array([0.5] * len(probs))
+    true_probs_null = np.array([0.5])
     return pp_plot(
         scores=probs,
         scores_null=probs_null,
