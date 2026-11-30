@@ -23,6 +23,7 @@ from sbi.analysis import (
     pairplot,
     plot_summary,
     plot_tarp,
+    pp_plot_lc2st,
     sbc_rank_plot,
 )
 from sbi.analysis.plotting_classes import (
@@ -952,3 +953,38 @@ def test_plots_accept_device_and_grad_tensors(device):
     )
     conditional_pairplot(cpu_density, condition, [[-3.0, 3.0]], resolution=10)
     close("all")
+
+
+def test_pp_plot_lc2st_draws_one_curve_per_estimator():
+    """An array is one estimator with pooled folds; a list holds one per entry."""
+    rng = np.random.default_rng(0)
+    # Shapes as LC2ST returns them: (n_folds, n_eval) and (n_trials, n_folds, n_eval).
+    # One fold of zeros and one of ones: the pooled CDF is 0.5 below alpha = 1.
+    probs = [np.stack([np.zeros(50), np.ones(50)]), rng.uniform(size=(2, 50))]
+    probs_null = rng.uniform(size=(5, 2, 50))
+
+    curves = {}
+    for name, scores in (("array", probs[0]), ("list", probs)):
+        _, ax = subplots()
+        pp_plot_lc2st(scores, probs_null, conf_alpha=0.05, ax=ax)
+        # The first line is the true null curve.
+        curves[name] = [line.get_ydata() for line in ax.lines[1:]]
+    close("all")
+
+    assert len(curves["array"]) == 1
+    assert len(curves["list"]) == 2
+    for curve in (curves["array"][0], curves["list"][0]):
+        np.testing.assert_array_equal(curve, [0.5] * 99 + [1.0])
+    assert not np.array_equal(curves["list"][0], curves["list"][1])
+
+
+@pytest.mark.parametrize("argument", ["labels", "colors"])
+def test_pp_plot_rejects_labels_or_colors_of_wrong_length(argument: str):
+    rng = np.random.default_rng(0)
+    with pytest.raises(ValueError, match=f"1 {argument} for 2 estimators"):
+        pp_plot_lc2st(
+            [rng.uniform(size=50), rng.uniform(size=50)],
+            rng.uniform(size=(5, 50)),
+            conf_alpha=0.05,
+            **{argument: ["red"]},
+        )
