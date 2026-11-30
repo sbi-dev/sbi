@@ -314,7 +314,7 @@ def test_guidance_adjusts_the_combined_iid_posterior_once(iid_method):
     estimator = _build_estimator("vp", torch.randn(100, 1), torch.randn(100, 1))
     _use_exact_gaussian_score(estimator, posterior_var=0.5)
     potential, _ = vector_field_estimator_based_potential(
-        estimator, MultivariateNormal(torch.zeros(1), torch.eye(1)), x_o=None
+        estimator, MultivariateNormal(torch.zeros(1), torch.eye(1))
     )
     budget = {"precision_est_budget": 100, "precision_initial_sampler_steps": 5}
     iid_kwargs = {
@@ -685,11 +685,9 @@ def _build_gaussian_score_estimator(
         embedding_net=torch.nn.Identity(),
     )(building_thetas, building_xs)
 
-    score_fn, _ = vector_field_estimator_based_potential(
-        score_estimator, prior=None, x_o=torch.ones((1,))
-    )
+    score_fn, _ = vector_field_estimator_based_potential(score_estimator, prior=None)
 
-    return score_fn
+    return score_fn.bind(torch.ones((1,)))
 
 
 def test_langevin_corrector_scores_at_current_time():
