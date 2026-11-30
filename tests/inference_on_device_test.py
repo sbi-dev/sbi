@@ -248,7 +248,7 @@ def test_validate_theta_and_x_tensor() -> None:
     x = torch.empty((1, 1))
     theta = torch.ones((1, 1)).tolist()
 
-    with pytest.raises(AssertionError):
+    with pytest.raises(TypeError):
         validate_theta_and_x(theta, x, training_device="cpu")
 
 
@@ -257,7 +257,7 @@ def test_validate_theta_and_x_type() -> None:
     x = torch.empty((1, 1))
     theta = torch.empty((1, 1), dtype=int)
 
-    with pytest.raises(AssertionError):
+    with pytest.raises(TypeError):
         validate_theta_and_x(theta, x, training_device="cpu")
 
 

@@ -744,14 +744,17 @@ def _validate_tensor_properties_and_device(
 ) -> Tensor:
     """Helper to validate a single tensor's type and dtype,
     and move it to the data_device."""
-    assert isinstance(tensor, Tensor), f"{name} must be a `torch.Tensor`."
+    if not isinstance(tensor, Tensor):
+        raise TypeError(f"{name} must be a `torch.Tensor`, but got {type(tensor)}.")
 
     if isinstance(expected_dtype, tuple):
-        assert tensor.dtype in expected_dtype, (
-            f"Type of {name} must be one of {expected_dtype}, but got {tensor.dtype}."
-        )
-    else:
-        assert tensor.dtype == expected_dtype, (
+        if tensor.dtype not in expected_dtype:
+            raise TypeError(
+                f"Type of {name} must be one of {expected_dtype}, but got "
+                f"{tensor.dtype}."
+            )
+    elif tensor.dtype != expected_dtype:
+        raise TypeError(
             f"Type of {name} must be {expected_dtype}, but got {tensor.dtype}."
         )
 
@@ -785,8 +788,8 @@ def validate_theta_and_x(
     computations for training are performed.
 
     Raises:
-        AssertionError: If theta or x are not torch.Tensor-like,
-        do not yield the same batchsize and do not have dtype==float32.
+        TypeError: If theta or x is not a float32 `torch.Tensor`.
+        ValueError: If theta and x have different numbers of rows.
 
     Args:
         theta: Parameters.
@@ -801,10 +804,11 @@ def validate_theta_and_x(
         x, "x", data_device, training_device, torch.float32
     )
 
-    assert theta.shape[0] == x.shape[0], (
-        f"Number of parameter sets (={theta.shape[0]}) must match the number of "
-        f"simulation outputs (={x.shape[0]})"
-    )
+    if theta.shape[0] != x.shape[0]:
+        raise ValueError(
+            f"Number of parameter sets (={theta.shape[0]}) must match the number of "
+            f"simulation outputs (={x.shape[0]})."
+        )
 
     if theta.ndim == 1:
         theta = theta.unsqueeze(-1)
@@ -834,6 +838,7 @@ def validate_inputs(
         The validated inputs on `data_device`.
 
     Raises:
+        TypeError: If `inputs` is not a float32 `torch.Tensor`.
         ValueError: If `inputs` does not have 2 or 3 dimensions.
     """
     inputs = _validate_tensor_properties_and_device(
