@@ -238,7 +238,8 @@ class MarginalTrainer:
         if not torch.isfinite(x).all():
             raise ValueError(
                 "x contains NaN or Inf, for example from failed simulations. Remove "
-                "these samples first, e.g. `x = x[torch.isfinite(x).all(dim=1)]`."
+                "these samples first, e.g. "
+                "`x = x[torch.isfinite(x).reshape(len(x), -1).all(dim=1)]`."
             )
         self._x = x
         return self
