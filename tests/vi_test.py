@@ -14,6 +14,8 @@ from __future__ import annotations
 import pickle
 import warnings
 from copy import deepcopy
+from dataclasses import asdict
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -53,10 +55,15 @@ from sbi.simulators.linear_gaussian import (
     linear_gaussian,
     true_posterior_linear_gaussian_mvn_prior,
 )
-from sbi.utils import BoxUniform, MultipleIndependent
+from sbi.utils import BoxUniform, MultipleIndependent, mcmc_transform
 from sbi.utils.metrics import c2st, check_c2st
-from sbi.utils.sbiutils import _apply_to_transform, within_support
+from sbi.utils.sbiutils import (
+    CallableTransform,
+    _apply_to_transform,
+    within_support,
+)
 from sbi.utils.user_input_checks import process_x
+from tests.test_utils import zuko_hidden_layer_widths
 
 # Supported variational families for VI
 FLOWS = ["maf", "nsf", "naf", "unaf", "nice", "sospf", "gaussian", "gaussian_diag"]
@@ -454,6 +461,39 @@ def test_every_flow_family_pickles(q: str):
     expected = posterior._q.sample((3,))
     torch.manual_seed(0)
     assert torch.allclose(reloaded._q.sample((3,)), expected)
+
+
+@pytest.mark.parametrize(
+    "hidden_features, widths", [(24, [24, 24]), ([24] * 3, [24] * 3)]
+)
+def test_vi_hidden_features_set_the_hidden_layers(hidden_features, widths):
+    """An int gives two hidden layers; a list, as old checkpoints need, sets them."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    params = VIPosteriorParameters(
+        q="maf", num_transforms=3, hidden_features=hidden_features
+    )
+    posterior = VIPosterior(FakePotential(prior=prior), prior, **asdict(params))
+    posterior.train_amortized(
+        prior.sample((32,)), torch.randn(32, 2), max_num_iters=2, batch_size=16
+    )
+
+    assert zuko_hidden_layer_widths(posterior._q) == [widths] * 3
+    assert zuko_hidden_layer_widths(posterior._amortized_q) == [widths] * 3
+
+
+def test_vi_family_pickled_with_plain_link_attribute():
+    """Families pickled by sbi 0.26 and 0.27 held the link as `_link_transform`."""
+    link = mcmc_transform(BoxUniform(zeros(2), ones(2))).inv
+    q = LearnableGaussian(2, link_transform=link)
+    old = deepcopy(q)
+    del old._link
+    old._link_transform = link
+
+    theta = torch.tensor([[0.3, 0.7]])
+    loaded = pickle.loads(pickle.dumps(old))
+    assert torch.equal(loaded.log_prob(theta), q.log_prob(theta))
+    assert isinstance(loaded._link, CallableTransform)
+    assert not hasattr(loaded, "_link_transform")
 
 
 def test_deepcopy_of_trained_posterior_rewires_optimizer():
@@ -857,6 +897,272 @@ def test_forward_kl_loss_ignores_a_constant_in_the_potential():
     assert torch.allclose(loss_low, loss - 200.0)
 
 
+def test_forward_kl_loss_leaves_out_particles_outside_the_support(monkeypatch):
+    """A particle outside the target's support adds nothing to the displayed fKL
+    loss (0 * log 0 = 0), even when `weight_transform` gives it a nonzero weight.
+    `weight_transform` gets weights whose largest is 1, and its output is normalized
+    again."""
+    prior = MultivariateNormal(zeros(1), eye(1))
+    shifted = MultivariateNormal(ones(1), 0.25 * eye(1))
+
+    def target_log_prob(theta):
+        outside = theta[..., 0] < -1.5
+        return torch.where(outside, -torch.inf, shifted.log_prob(theta))
+
+    target = SimpleNamespace(log_prob=target_log_prob)
+    weight_maxima = []
+
+    def floor_weights(weights):
+        weight_maxima.append(weights.max())
+        return weights + 0.1
+
+    optimizer = ForwardKLOptimizer(
+        potential_fn=make_tractable_potential(target, prior),
+        q=LearnableGaussian(dim=1, full_covariance=False),
+        prior=prior,
+        n_particles=6,
+        weight_transform=floor_weights,
+        lr=1e-3,
+        gamma=0.999,
+    )
+    particles = torch.tensor([-2.0, -1.0, 0.0, 0.5, 1.0, 2.0]).unsqueeze(-1)
+    monkeypatch.setattr(optimizer.q, "sample", lambda sample_shape: particles)
+    surrogate_loss, loss = optimizer.loss(zeros(1))
+
+    logq = optimizer.q.log_prob(particles)
+    logweights = target.log_prob(particles) - logq.detach()
+    weights = (logweights - logweights.max()).exp() + 0.1
+    weights /= weights.sum()
+    assert torch.allclose(surrogate_loss, -(weights * logq).sum())
+
+    # The displayed loss averages over the particles inside the support only.
+    inside = logweights[1:]
+    inside_weights = (inside - inside.max()).exp() + 0.1
+    assert torch.allclose(loss, (inside_weights / inside_weights.sum() * inside).sum())
+    assert torch.allclose(torch.stack(weight_maxima), torch.ones(1))
+
+
+def _optimizer_after_losses(losses: list[float]) -> ForwardKLOptimizer:
+    prior = MultivariateNormal(zeros(1), eye(1))
+    optimizer = ForwardKLOptimizer(
+        potential_fn=FakePotential(prior=prior),
+        q=LearnableGaussian(dim=1, full_covariance=False),
+        prior=prior,
+        n_particles=4,
+        lr=1e-3,
+        gamma=0.999,
+    )
+    for loss in losses:
+        optimizer.update_loss_stats(torch.tensor(loss))
+    return optimizer
+
+
+def test_non_finite_losses_are_left_out_of_loss_stats():
+    """Non-finite losses, as from a batch entirely outside the support, neither
+    enter the running statistics nor count towards convergence."""
+    nan = float("nan")
+    before_first_finite = _optimizer_after_losses([nan]).get_loss_stats()
+    assert torch.isnan(torch.stack(before_first_finite)).all()
+
+    assert not _optimizer_after_losses([nan, 2.0, 2.0] + [nan] * 49).converged()
+    assert _optimizer_after_losses([nan, 2.0, 2.0] + [2.0] * 49).converged()
+
+    constant = [50.0] * 60
+    with_nan = constant[:30] + [nan] + constant[30:]
+    assert torch.allclose(
+        torch.stack(_optimizer_after_losses(with_nan).get_loss_stats()),
+        torch.stack(_optimizer_after_losses(constant).get_loss_stats()),
+    )
+
+
+@pytest.mark.parametrize("surrogate", ["nan", "nan gradient"])
+def test_rolled_back_step_does_not_end_training(monkeypatch, surrogate: str):
+    """A non-finite gradient loss, or a finite one with nan gradients (as from a
+    potential `log(density * mask)`), rolls q back and warms it up towards the prior.
+    The step makes no update with those gradients, restarts the loss statistics, and
+    counts towards the snapshot schedule without a snapshot of the rolled-back q."""
+    optimizer = _optimizer_after_losses([2.0] * 60)
+    assert optimizer.converged()
+
+    loc = next(optimizer.q.parameters())  # zeros: sqrt has an infinite derivative
+    surrogates = {
+        "nan": lambda: loc.sum() * float("nan"),
+        "nan gradient": lambda: (loc.sqrt() * 0).sum(),
+    }
+    loss = lambda x_o: (surrogates[surrogate](), torch.tensor(2.0))
+    monkeypatch.setattr(optimizer, "loss", loss)
+    resolve_state, recovered = optimizer.resolve_state, []
+
+    def record_recovery():
+        resolve_state()
+        recovered.extend(p.detach().clone() for p in optimizer.q.parameters())
+
+    monkeypatch.setattr(optimizer, "resolve_state", record_recovery)
+    optimizer._num_updates = 49  # this step is due for a snapshot
+    snapshot = [p.clone() for p in optimizer.state_dict]
+    optimizer.step(zeros(1))
+    assert optimizer.num_step == 0
+    assert optimizer._num_updates == 50
+    for p, p_recovered in zip(optimizer.q.parameters(), recovered, strict=True):
+        assert torch.equal(p, p_recovered)
+    for p_snapshot, p_before in zip(optimizer.state_dict, snapshot, strict=True):
+        assert torch.equal(p_snapshot, p_before)
+
+
+def _loss_and_grads(monkeypatch, optimizer_class, kwargs, noise, outside_value):
+    """Gradient loss and its gradients for fixed reparameterized particles, under a
+    target whose log density is `outside_value` for theta < -1.5."""
+    prior = MultivariateNormal(zeros(1), eye(1))
+    shifted = MultivariateNormal(ones(1), 0.25 * eye(1))
+
+    def target_log_prob(theta):
+        outside = theta[..., 0] < -1.5
+        return torch.where(outside, outside_value, shifted.log_prob(theta))
+
+    target = SimpleNamespace(log_prob=target_log_prob)
+    optimizer = optimizer_class(
+        potential_fn=make_tractable_potential(target, prior),
+        q=LearnableGaussian(dim=1, full_covariance=False),
+        prior=prior,
+        lr=1e-3,
+        gamma=0.999,
+        **kwargs,
+    )
+    q = optimizer.q
+
+    def sample_and_log_prob(sample_shape):
+        # Reparameterized, so gradients also flow through the potential.
+        samples = q.loc + q.log_scale.exp() * torch.tensor(noise).unsqueeze(-1)
+        return samples, q.log_prob(samples)
+
+    monkeypatch.setattr(q, "sample_and_log_prob", sample_and_log_prob)
+    surrogate, _ = optimizer.loss(zeros(1))
+    return surrogate, torch.autograd.grad(surrogate, list(q.parameters()))
+
+
+@pytest.mark.parametrize(
+    "optimizer_class, kwargs",
+    [
+        (IWElboOptimizer, {"n_particles": 3, "K": 2}),
+        (RenyiDivergenceOptimizer, {"n_particles": 6}),
+    ],
+)
+def test_iw_and_alpha_losses_leave_out_particles_outside_the_support(
+    monkeypatch, optimizer_class, kwargs
+):
+    """A particle where the potential is -inf (as a `RestrictedPrior` gives) has
+    weight 0 and adds nothing to the IW or alpha gradient loss (0 * log 0 = 0), as a
+    particle whose weight underflows to 0."""
+    noise = [-2.0, -1.0, 0.0, 0.5, 1.0, 2.0]
+    args = (monkeypatch, optimizer_class, kwargs, noise)
+    surrogate, grads = _loss_and_grads(*args, -torch.inf)
+    surrogate_underflow, grads_underflow = _loss_and_grads(*args, -1e4)
+    assert torch.allclose(surrogate, surrogate_underflow)
+    for grad, grad_underflow in zip(grads, grads_underflow, strict=True):
+        assert torch.isfinite(grad).all()
+        assert torch.allclose(grad, grad_underflow)
+
+
+def test_iw_loss_leaves_out_groups_entirely_outside_the_support(monkeypatch):
+    """An IW group with every particle outside the support has no estimate, so the
+    loss leaves it out, as if it had not been drawn."""
+    inside = [0.0, 0.5, 1.0, 2.0]
+    surrogate, grads = _loss_and_grads(
+        monkeypatch,
+        IWElboOptimizer,
+        {"n_particles": 3, "K": 2},
+        [-2.0, -1.8, *inside],
+        -torch.inf,
+    )
+    surrogate_ref, grads_ref = _loss_and_grads(
+        monkeypatch, IWElboOptimizer, {"n_particles": 2, "K": 2}, inside, -torch.inf
+    )
+    assert torch.allclose(surrogate, surrogate_ref)
+    for grad, grad_ref in zip(grads, grads_ref, strict=True):
+        assert torch.allclose(grad, grad_ref)
+
+
+def test_rollback_keeps_the_optimizer_settings(monkeypatch):
+    """Recovery resets the optimizer's state, not its settings, including those a
+    scheduler has changed, nor hooks registered on it."""
+    prior = MultivariateNormal(zeros(1), eye(1))
+    optimizer = ForwardKLOptimizer(
+        potential_fn=FakePotential(prior=prior),
+        q=LearnableGaussian(dim=1, full_covariance=False),
+        prior=prior,
+        optimizer=torch.optim.SGD,
+        momentum=0.9,
+        weight_decay=0.1,
+        lr=1e-3,
+        gamma=0.999,
+    )
+    monkeypatch.setattr(optimizer, "warm_up", lambda num_steps: None)
+    hook_calls = []
+    optimizer._optimizer.register_step_post_hook(lambda *args: hook_calls.append(1))
+    for p in optimizer.q.parameters():
+        p.grad = torch.ones_like(p)
+    optimizer._optimizer.step()  # fills the momentum buffers
+    settings = optimizer._optimizer.param_groups[0]
+    settings.update(lr=1e-4, momentum=0.5)  # as a scheduler may set them
+    optimizer.resolve_state()
+    assert optimizer._optimizer.param_groups[0] is settings
+    kept = [settings[key] for key in ("lr", "momentum", "weight_decay")]
+    assert kept == [1e-4, 0.5, 0.1]
+    assert not optimizer._optimizer.state
+    optimizer._optimizer.step()
+    assert len(hook_calls) == 2
+
+
+def test_alpha_loss_at_alpha_one_is_the_elbo(monkeypatch):
+    """At alpha = 1 the displayed loss is the negative ELBO, not the formula's 0 / 0,
+    which would never let training converge."""
+    prior = MultivariateNormal(zeros(1), eye(1))
+    optimizer = RenyiDivergenceOptimizer(
+        potential_fn=FakePotential(prior=prior),
+        q=LearnableGaussian(dim=1, full_covariance=False),
+        prior=prior,
+        n_particles=4,
+        alpha=1.0,
+        lr=1e-3,
+        gamma=0.999,
+    )
+    elbo_particles = torch.tensor([-1.0, -2.0, -3.0, -4.0])
+    monkeypatch.setattr(
+        optimizer,
+        "generate_elbo_particles",
+        lambda x_o, num_samples=None: elbo_particles,
+    )
+    _, loss = optimizer.loss(zeros(1))
+    assert torch.allclose(loss, torch.tensor(2.5))
+
+
+def test_optimizer_without_lr_gets_the_default_lr():
+    """Without `lr`, the optimizer gets sbi's default, not torch's (1.0 for
+    Adadelta)."""
+    prior = MultivariateNormal(zeros(1), eye(1))
+    optimizer = ForwardKLOptimizer(
+        potential_fn=FakePotential(prior=prior),
+        q=LearnableGaussian(dim=1, full_covariance=False),
+        prior=prior,
+        optimizer=torch.optim.Adadelta,
+        gamma=0.999,
+    )
+    assert optimizer._optimizer.param_groups[0]["lr"] == 1e-3
+
+
+def test_reset_loss_stats_snapshots_the_current_q():
+    """Each `train` call starts with a snapshot of the current q, so a rollback in it
+    does not restore a q from an earlier call."""
+    optimizer = _optimizer_after_losses([2.0])
+    with torch.no_grad():
+        for p in optimizer.q.parameters():
+            p.add_(1.0)
+    optimizer.reset_loss_stats()
+    q_params = optimizer.q.parameters()
+    for p_snapshot, p in zip(optimizer.state_dict, q_params, strict=True):
+        assert torch.equal(p_snapshot, p)
+
+
 @pytest.mark.parametrize("optimizer_class", [IWElboOptimizer, RenyiDivergenceOptimizer])
 @pytest.mark.parametrize("dreg_before, dreg_after", [(False, True), (True, False)])
 def test_dreg_changed_by_update_matches_new_optimizer(
@@ -1213,12 +1519,11 @@ def test_amortized_vi_requires_training(linear_gaussian_setup):
         posterior.sample((100,))
 
 
-def test_amortized_vi_takes_one_observation():
-    """Amortized q, like a direct posterior, takes one observation in `potential()`,
-    instead of combining several as iid trials."""
+def _fast_amortized_posterior():
+    """Return a cheaply trained amortized VI posterior and its prior."""
     prior = MultivariateNormal(zeros(2), eye(2))
     theta = prior.sample((100,))
-    posterior = VIPosterior(potential_fn=FakePotential(prior=prior), prior=prior)
+    posterior = VIPosterior(FakePotential(prior=prior), prior=prior)
     posterior.train_amortized(
         theta=theta,
         x=theta + 0.1 * torch.randn_like(theta),
@@ -1227,16 +1532,30 @@ def test_amortized_vi_takes_one_observation():
         num_transforms=1,
         hidden_features=8,
     )
+    return posterior, prior
+
+
+def test_amortized_vi_takes_one_observation():
+    """Amortized q, like a direct posterior, takes one observation in `sample()`,
+    `log_prob()` and `potential()`, instead of one posterior per observation or iid
+    trials."""
+    posterior, _ = _fast_amortized_posterior()
+    x_3 = zeros(3, 2)
     with pytest.raises(ValueError, match="takes one observation, but x holds 3"):
-        posterior.potential(zeros(4, 2), x=zeros(3, 2))
+        posterior.sample((10,), x=x_3)
+    with pytest.raises(ValueError, match="takes one observation, but x holds 3"):
+        posterior.log_prob(zeros(3, 2), x=x_3)
+    with pytest.raises(ValueError, match="takes one observation, but x holds 3"):
+        posterior.potential(zeros(4, 2), x=x_3)
 
 
-def test_amortized_vi_ignores_the_x_of_an_earlier_single_x_fit():
-    """Amortized q(theta|x) needs an x; it ignores the x of a stale single-x fit."""
+def test_amortized_vi_checks_a_default_x_set_before_training():
+    """A default x set before `train_amortized()` is checked against the observation
+    shape q was trained on, instead of being broadcast to it."""
     prior = MultivariateNormal(zeros(2), eye(2))
     theta = prior.sample((100,))
-    posterior = VIPosterior(FakePotential(prior=prior), prior, q="gaussian")
-    posterior.train(x=zeros(1, 2), **TRAIN_KWARGS)
+    posterior = VIPosterior(FakePotential(prior=prior), prior=prior)
+    posterior.set_default_x(zeros(1))
     posterior.train_amortized(
         theta=theta,
         x=theta,
@@ -1245,6 +1564,41 @@ def test_amortized_vi_ignores_the_x_of_an_earlier_single_x_fit():
         num_transforms=1,
         hidden_features=8,
     )
+    with pytest.raises(ValueError, match="one observation has shape"):
+        posterior.sample((5,))
+
+
+def test_amortized_vi_log_prob_batched_matches_log_prob():
+    """`log_prob_batched()` scores each theta under the observation at its position,
+    as `log_prob()` does one observation at a time, also for several sample axes."""
+    posterior, prior = _fast_amortized_posterior()
+    x_batch = prior.sample((3,))
+    theta = prior.sample((2, 5, 3))
+
+    batched = posterior.log_prob_batched(theta, x_batch)
+    assert batched.shape == (2, 5, 3)
+    for i in range(3):
+        single = posterior.log_prob(theta[..., i, :], x=x_batch[i])
+        assert torch.allclose(batched[..., i], single, atol=1e-5)
+
+
+def test_amortized_vi_ignores_the_x_of_an_earlier_single_x_fit():
+    """Amortized q(theta|x) needs an x; it ignores the x and the MAP of a stale
+    single-x fit."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    theta = prior.sample((100,))
+    posterior = VIPosterior(FakePotential(prior=prior), prior, q="gaussian")
+    posterior.train(x=zeros(1, 2), **TRAIN_KWARGS)
+    posterior._map = zeros(1, 2)
+    posterior.train_amortized(
+        theta=theta,
+        x=theta,
+        max_num_iters=3,
+        show_progress_bar=False,
+        num_transforms=1,
+        hidden_features=8,
+    )
+    assert posterior._map is None
     with pytest.raises(ValueError, match="Context `x` needed"):
         posterior.sample((5,))
 
@@ -1470,6 +1824,10 @@ def test_ensemble_of_vi_fits_to_different_x_raises():
     with pytest.raises(ValueError, match="do not all use the same observation"):
         EnsemblePosterior(fits).sample((5,))
     assert EnsemblePosterior([fits[0], fits[0]]).sample((5,)).shape == (5, 2)
+
+    weighted = EnsemblePosterior(fits, weights=[1.0, 0.0])
+    with pytest.raises(ValueError, match="not fit on the specified observation"):
+        weighted.sample((5,), x=2 * ones(1, 2))
 
 
 def test_ensemble_of_amortized_vi_takes_one_observation_in_log_prob():

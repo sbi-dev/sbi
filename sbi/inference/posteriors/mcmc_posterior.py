@@ -29,7 +29,6 @@ from sbi.utils import mcmc_transform
 from sbi.utils.pbar import progress_disabled, sampling_desc, tqdm
 from sbi.utils.potentialutils import pyro_potential_wrapper, transformed_potential
 from sbi.utils.torchutils import (
-    ensure_theta_batched,
     tensor2numpy,
 )
 from sbi.utils.typechecks import validate_target_accept
@@ -168,7 +167,7 @@ class MCMCPosterior(NeuralPosterior):
     @property
     def mcmc_method(self) -> str:
         """Returns MCMC method."""
-        return self._mcmc_method
+        return self.method
 
     @mcmc_method.setter
     def mcmc_method(self, method: str) -> None:
@@ -180,16 +179,20 @@ class MCMCPosterior(NeuralPosterior):
         """Returns sampler created by `sample`."""
         return self._posterior_sampler
 
-    def set_mcmc_method(self, method: str) -> "NeuralPosterior":
-        """Sets sampling method to for MCMC and returns `NeuralPosterior`.
+    def set_mcmc_method(self, method: str) -> "MCMCPosterior":
+        """Sets sampling method for MCMC and returns `MCMCPosterior`.
 
         Args:
             method: Method to use.
 
         Returns:
-            `NeuralPosterior` for chainable calls.
+            `MCMCPosterior` for chainable calls.
+
+        Raises:
+            NotImplementedError: If `method` is not an MCMC method of sbi.
         """
-        self._mcmc_method = method
+        self.potential_ = self._prepare_potential(method)
+        self.method = method
         return self
 
     def log_prob(
@@ -218,7 +221,7 @@ class MCMCPosterior(NeuralPosterior):
         x = self._x_else_default_x(x)
         self.potential_fn = self._bind_iid(x)
 
-        theta = ensure_theta_batched(torch.as_tensor(theta))
+        theta = self._theta_batched(theta)
         return self.potential_fn(
             theta.to(self._device), track_gradients=track_gradients
         )

@@ -52,7 +52,7 @@ class MLPClassifierModule(nn.Module):
         Returns:
             Output logits of shape `(batch, output_dim)`.
         """
-        return self.sequential(X.float())
+        return self.sequential(X.to(self.sequential[0].weight.dtype))
 
 
 def c2st(
@@ -211,6 +211,28 @@ def check_c2st(x: Tensor, y: Tensor, alg: str, tol: float = 0.1) -> None:
     )
 
 
+def _mmd_lengthscale(
+    scale: Optional[float], *squared_distances: Tensor
+) -> Union[Tensor, float]:
+    """Return `scale`, or the median of the pairwise distances if it is None.
+
+    The median is floored at 1e-8: it is zero when most samples are identical, as
+    in discrete data, and the floor then gives a kernel that is 1 for identical
+    samples and 0 otherwise, instead of NaN.
+
+    Raises:
+        ValueError: If `scale` is zero or negative.
+    """
+    if scale is None:
+        # Square root after the median: its gradient is inf at a zero distance, and
+        # NaN once the median multiplies it by zero.
+        median = torch.median(torch.cat(squared_distances))
+        return torch.sqrt(torch.clamp(median, min=1e-16))
+    if scale <= 0:
+        raise ValueError(f"scale must be positive, got {scale}.")
+    return scale
+
+
 def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
     """Unbiased approximation of the squared maximum-mean discrepancy (MMD) [1].
     The sample-based MMD relies on kernel evaluations between x_i and y_i. This
@@ -219,8 +241,8 @@ def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
     Args:
         x: Data of shape (m, d) or (m,)
         y: Data of shape (n, d) or (n,)
-        scale: Lengthscale of the exponential kernel. If not specified,
-            the lengthscale is chosen based on a median heuristic.
+        scale: Lengthscale of the exponential kernel, must be positive. If not
+            specified, the lengthscale is chosen based on a median heuristic.
 
     Return:
         A single scalar for the squared MMD.
@@ -268,9 +290,7 @@ def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
     xy = f(x, y, diag=True)
     yy = f(y, y)
 
-    s = torch.median(torch.sqrt(torch.cat((xx, xy, yy)))) if scale is None else scale
-    # Add small epsilon to prevent division by zero when distributions are identical
-    s = torch.clamp(s, min=1e-8) if isinstance(s, torch.Tensor) else max(s, 1e-8)
+    s = _mmd_lengthscale(scale, xx, xy, yy)
     c = -0.5 / (s**2)
 
     k = lambda a: torch.sum(torch.exp(c * a))
@@ -287,18 +307,19 @@ def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
 
 
 def biased_mmd(x: Tensor, y: Tensor, scale: Optional[float] = None):
-    """Biased approximation of the squared maximum-mean discrepancy (MMD) [1].
+    """Biased approximation of the maximum-mean discrepancy (MMD) [1].
     The sample-based MMD relies on kernel evaluations between x_i and y_i. This
     implementation only features a Gaussian kernel with lengthscale `scale`.
 
     Args:
         x: Data of shape (m, d) or (m,)
         y: Data of shape (n, d) or (n,)
-        scale: Lengthscale of the exponential kernel. If not specified,
-            the lengthscale is chosen based on a median heuristic.
+        scale: Lengthscale of the exponential kernel, must be positive. If not
+            specified, the lengthscale is chosen based on a median heuristic.
 
     Return:
-        A single scalar for the squared MMD.
+        A single scalar for the MMD, i.e. the square root of the biased estimate of
+        the squared MMD.
 
     References:
         [1] Gretton, A., et al. (2012). A kernel two-sample test.
@@ -328,7 +349,7 @@ def biased_mmd(x: Tensor, y: Tensor, scale: Optional[float] = None):
     xy = f(x, y)
     yy = f(y, y)
 
-    s = torch.median(torch.sqrt(torch.cat((xx, xy, yy)))) if scale is None else scale
+    s = _mmd_lengthscale(scale, xx, xy, yy)
     c = -0.5 / (s**2)
 
     k = lambda a: torch.sum(torch.exp(c * a))
@@ -343,7 +364,9 @@ def biased_mmd(x: Tensor, y: Tensor, scale: Optional[float] = None):
     mmd_square = kxx - 2 * kxy + kyy
     del kxx, kxy, kyy
 
-    return torch.sqrt(mmd_square)
+    # The estimate is non-negative, but rounding can make it slightly negative when the
+    # samples are (almost) the same, which would give a NaN from the square root.
+    return torch.sqrt(torch.clamp(mmd_square, min=0.0))
 
 
 def biased_mmd_hypothesis_test(x: Tensor, y: Tensor, alpha=0.05):
@@ -400,9 +423,10 @@ def wasserstein_2_squared(
             "Please make sure that 'x' and 'y' have the same number of dimensions, "
             f"got x.ndim={x.ndim} and y.ndim={y.ndim}."
         )
-    if x.shape[-1] != y.shape[-1]:
-        raise ValueError(
-            f"Feature dimensions of x ({x.shape[-1]}) and y ({y.shape[-1]}) must match."
+    if x.dtype != y.dtype or x.dtype not in (torch.float32, torch.float64):
+        raise TypeError(
+            "'x' and 'y' must both be float32 or both float64, got "
+            f"{x.dtype} and {y.dtype}."
         )
     if x.ndim == 2:
         nx, ny = x.shape[0], y.shape[0]
@@ -418,9 +442,19 @@ def wasserstein_2_squared(
             "This implementation of Wasserstein is only implemented "
             "if x.ndim=1, x.ndim=2 or x.ndim=3."
         )
+    if x.shape[-1] != y.shape[-1]:
+        raise ValueError(
+            f"'x' and 'y' need the same number of features, got {x.shape[-1]} "
+            f"and {y.shape[-1]}."
+        )
+    if 0 in (x.shape[-2], y.shape[-2], x.shape[-1]):
+        raise ValueError("'x' and 'y' need at least one point and one feature each.")
 
-    # Evaluate the cost matrix based on the default l2 cost
-    cost_matrix = torch.cdist(x, y, 2) ** 2
+    # Squared l2 cost from pairwise differences, since cdist's matmul path cancels
+    # far from the origin; one feature at a time keeps the memory at (B, m, n).
+    cost_matrix = sum(
+        (x[..., :, None, k] - y[..., None, :, k]) ** 2 for k in range(x.shape[-1])
+    )
 
     coupling = regularized_ot_dual(
         a,
@@ -507,7 +541,8 @@ def regularized_ot_dual(
         log_row_marginal = torch.logsumexp(-s(f, g), dim=2)
         err = (log_row_marginal.exp() - a).abs().sum(dim=1)
         if i > 0:
-            terminated = torch.logical_or(terminated, err < tol)
+            # A row with a non-finite cost never converges: stop it, warn below.
+            terminated = terminated | (err < tol) | err.isnan()
         if torch.all(terminated):
             break
         if i == max_iter:
@@ -524,6 +559,13 @@ def regularized_ot_dual(
         )
         f = torch.where(terminated.unsqueeze(-1), f, f_tmp)
         g = torch.where(terminated.unsqueeze(-1), g, g_tmp)
+
+    if err.isnan().any():
+        warnings.warn(
+            "Some optimal transport problems have non-finite costs; their "
+            "couplings are NaN.",
+            stacklevel=2,
+        )
 
     coupling = torch.exp(-s(f, g))
 
@@ -827,7 +869,7 @@ def wasserstein_distance(
     Returns:
         The squared Wasserstein-2 distance.
     """
-    batched_x_o = x_o.repeat((x.shape[0], *[1] * len(x_o.shape)))
+    batched_x_o = x_o.expand(x.shape[0], *x_o.shape)
     return wasserstein_2_squared(
         batched_x_o, x, relative_epsilon=relative_epsilon, max_iter=max_iter, tol=tol
     )
