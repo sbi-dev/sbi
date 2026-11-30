@@ -777,6 +777,9 @@ def validate_theta_and_x(
     2) If they have the same batchsize.
     3) If they are of `dtype=float32`.
 
+    A one-dimensional theta or x, passed as shape `(num_simulations,)`, gets a
+    column: `(num_simulations, 1)`. theta and x are handled independently.
+
     Additionally, We move the data to the specified `data_device`. This is where the
     data is stored and can be separate from `training_device`, where the
     computations for training are performed.
@@ -802,6 +805,11 @@ def validate_theta_and_x(
         f"Number of parameter sets (={theta.shape[0]}) must match the number of "
         f"simulation outputs (={x.shape[0]})"
     )
+
+    if theta.ndim == 1:
+        theta = theta.unsqueeze(-1)
+    if x.ndim == 1:
+        x = x.unsqueeze(-1)
 
     return theta, x
 
