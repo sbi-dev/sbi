@@ -363,8 +363,21 @@ def test_posterior_warns_when_it_uses_x_of_bound_potential():
         posterior = MCMCPosterior(potential, proposal=potential.prior)
         posterior.potential(zeros(1, 2), x=ones(1, 2))
 
-    with pytest.warns(FutureWarning, match="uses the `x` bound to its potential"):
+    match = "uses the `x` bound to its potential"
+    with pytest.warns(FutureWarning, match=match):
         assert torch.equal(posterior.default_x, zeros(1, 2))
+
+    # A VI copy keeps the source's state; `set_default_x()` silences the warning.
+    vi = VIPosterior(potential, prior=potential.prior)
+    with pytest.warns(FutureWarning, match=match):
+        _ = VIPosterior(potential, prior=potential.prior, q=vi).default_x
+    vi.set_default_x(ones(1, 2))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        posterior.set_default_x(ones(1, 2))
+        assert torch.equal(posterior.default_x, ones(1, 2))
+        vi_copy = VIPosterior(potential, prior=potential.prior, q=vi)
+        assert torch.equal(vi_copy.default_x, ones(1, 2))
 
 
 def test_set_x_none_clears_observation():

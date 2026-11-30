@@ -759,9 +759,8 @@ def test_to_method_on_potentials(device: str, potential: Union[ABC, BasePotentia
                 PosteriorBasedPotential(estimator, prior),
             ],
             prior=prior,
-            x_o=x_o,
             weights=torch.tensor([0.1, 0.9]),
-        )
+        ).bind(x_o)
     else:
         potential_fn = potential(estimator, prior)
     potential_fn.to(device)

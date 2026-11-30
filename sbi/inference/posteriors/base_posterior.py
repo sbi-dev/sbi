@@ -229,12 +229,13 @@ class NeuralPosterior:
     @property
     def default_x(self) -> Optional[Tensor]:
         """Return default x used by `.sample(), .log_prob` as conditioning context."""
+        # Can warn, so read it once per call.
         if self._x_from_potential:
             warn(
-                "This posterior uses the `x` bound to its potential as its default "
-                "`x`, since none was set. That `x` comes from your `bind()` or from "
-                "the last call of the posterior the potential came from. sbi 0.29 "
-                "stops this: call `set_default_x(x)` or pass `x` to `sample()`.",
+                "This posterior has no default `x`, so it uses the `x` bound to its "
+                "potential (by `bind()` or by an earlier posterior call). sbi 0.29 "
+                "removes this fallback: call `set_default_x(x)` or pass `x` to "
+                "`sample()`.",
                 FutureWarning,
                 stacklevel=_stacklevel_to_caller(),
             )
