@@ -3,14 +3,16 @@
 
 import math
 import warnings
-from typing import Dict, Literal, Optional, Union
+from typing import Dict, Literal, Optional, Tuple, Union
 
 import torch
 from torch import Tensor
 from torch.distributions import Distribution
 
 from sbi.inference.posteriors.base_posterior import (
+    _LEAKAGE_HINT,
     NeuralPosterior,
+    _normalize_by_support_mass,
     _require_one_observation,
 )
 from sbi.inference.potentials.vector_field_potential import (
@@ -30,7 +32,6 @@ from sbi.utils.sbiutils import (
     warn_if_outside_prior_support,
     within_support,
 )
-from sbi.utils.torchutils import ensure_theta_batched
 
 
 class VectorFieldPosterior(NeuralPosterior):
@@ -109,6 +110,24 @@ class VectorFieldPosterior(NeuralPosterior):
         self._purpose = """It samples from the vector field model given the \
             vector_field_estimator."""
 
+    def _check_x(self, x: Tensor) -> None:
+        """Raise if this posterior cannot sample several observations as iid trials.
+
+        Iid trials need the SDE sampler, and composed standardization does not support
+        them yet.
+        """
+        if self.vector_field_estimator.compose_enabled and x.shape[0] > 1:
+            raise NotImplementedError(
+                "compose_standardization does not yet support iid (x with batch>1). "
+                "Use a single observation, or disable compose_standardization."
+            )
+        if x.shape[0] > 1 and self.sample_with == "ode":
+            raise ValueError(
+                "The ODE sampler draws one posterior per observation. Use "
+                "sample_with='sde' to sample several observations as iid trials, or "
+                "`sample_batched()` for one posterior per observation."
+            )
+
     def sample(
         self,
         sample_shape: Shape = torch.Size(),
@@ -183,9 +202,10 @@ class VectorFieldPosterior(NeuralPosterior):
                 directly from the ODE/SDE sampler without rejection, which is faster but
                 may include samples outside the prior support.
             max_sampling_time: Optional maximum allowed sampling time in seconds.
-                If exceeded, sampling is aborted and a RuntimeError is raised. Only
-                applies when `reject_outside_prior=True` (no effect otherwise since
-                direct sampling does not use rejection).
+                If exceeded, sampling is aborted and a RuntimeError is raised. The
+                limit is checked between sampling batches, so a running batch is not
+                interrupted. Only applies when `reject_outside_prior=True` (no
+                effect otherwise since direct sampling does not use rejection).
             return_partial_on_timeout: If True and `max_sampling_time` is exceeded,
                 return the samples collected so far instead of raising a RuntimeError.
                 A warning will be issued. Only applies when `reject_outside_prior=True`
@@ -193,15 +213,13 @@ class VectorFieldPosterior(NeuralPosterior):
         """
 
         x = self._x_else_default_x(x)
+        self._check_x(x)
         is_iid = x.shape[0] > 1
-        # IID and guidance require transforming the prior to standardized space.
-        if self.vector_field_estimator.compose_enabled and (
-            is_iid or guidance_method is not None
-        ):
+        # Guidance requires transforming the prior to standardized space.
+        if self.vector_field_estimator.compose_enabled and guidance_method is not None:
             raise NotImplementedError(
-                "compose_standardization does not yet support iid (x with batch>1) or "
-                "guided sampling. Use a single observation, or disable "
-                "compose_standardization."
+                "compose_standardization does not yet support guided sampling. "
+                "Disable compose_standardization."
             )
         self.potential_fn = self.potential_fn.bind(
             x,
@@ -229,6 +247,7 @@ class VectorFieldPosterior(NeuralPosterior):
                     max_sampling_batch_size=max_sampling_batch_size,
                     max_sampling_time=max_sampling_time,
                     return_partial_on_timeout=return_partial_on_timeout,
+                    low_acceptance_hint=_LEAKAGE_HINT,
                 )
             else:
                 # Bypass rejection sampling entirely.
@@ -254,6 +273,7 @@ class VectorFieldPosterior(NeuralPosterior):
                     proposal_sampling_kwargs=proposal_sampling_kwargs,
                     max_sampling_time=max_sampling_time,
                     return_partial_on_timeout=return_partial_on_timeout,
+                    low_acceptance_hint=_LEAKAGE_HINT,
                 )
             else:
                 # Bypass rejection sampling entirely.
@@ -473,7 +493,7 @@ class VectorFieldPosterior(NeuralPosterior):
             x, x_is_iid=is_iid, **(ode_kwargs or {})
         )
 
-        theta = ensure_theta_batched(torch.as_tensor(theta))
+        theta = self._theta_batched(theta)
         log_prob = self.potential_fn(
             theta.to(self._device),
             track_gradients=track_gradients,
@@ -481,11 +501,10 @@ class VectorFieldPosterior(NeuralPosterior):
         if is_iid:
             warnings.warn("The log-probability is unnormalized!", stacklevel=2)
         elif norm_posterior:
-            log_prob = log_prob - torch.log(
-                self.leakage_correction(
-                    x=x, ode_kwargs=ode_kwargs, **(leakage_correction_params or {})
-                )
+            mass = self.leakage_correction(
+                x=x, ode_kwargs=ode_kwargs, **(leakage_correction_params or {})
             )
+            log_prob = _normalize_by_support_mass(log_prob, mass)
         return log_prob
 
     def leakage_correction(
@@ -494,20 +513,28 @@ class VectorFieldPosterior(NeuralPosterior):
         num_rejection_samples: int = 10_000,
         force_update: bool = False,
         ode_kwargs: Optional[Dict] = None,
+        max_num_draws: Optional[int] = None,
     ) -> Tensor:
         r"""Return the probability mass of the ODE density inside the prior support.
 
-        The mass is the fraction of probability flow ODE samples inside the prior
-        support. It is 1 for unbounded priors. The factor is saved for the last `x`
-        and re-estimated whenever `x` or `num_rejection_samples` changes, or for any
+        The mass is the share of probability flow ODE samples inside the prior
+        support. It draws until `num_rejection_samples` samples are inside or
+        `max_num_draws` samples are drawn. Without any sample inside, the mass is 0,
+        with a warning, and `log_prob()` is NaN inside the prior support. It is 1 for
+        unbounded priors. The factor is saved for the last `x` and re-estimated
+        whenever `x`, `num_rejection_samples` or `max_num_draws` changes, or for any
         call with `ode_kwargs`.
 
         Args:
             x: A single observation.
-            num_rejection_samples: Number of ODE samples used to estimate the factor.
+            num_rejection_samples: Number of ODE samples inside the prior support
+                after which the estimate stops.
             force_update: Whether to re-estimate the factor even if it is saved.
             ode_kwargs: Additional keyword arguments for the ODE solver. Must match
                 the ones used for the density that is corrected.
+            max_num_draws: Number of ODE samples after which the estimate stops,
+                whatever it found inside. Defaults to the larger of
+                `num_rejection_samples` and 10_000.
 
         Returns:
             Saved or newly-estimated correction factor (as a scalar `Tensor`).
@@ -518,37 +545,31 @@ class VectorFieldPosterior(NeuralPosterior):
             "`leakage_correction()` of a vector field posterior",
             "Pass one observation.",
         )
+        if max_num_draws is None:
+            max_num_draws = max(num_rejection_samples, 10_000)
 
-        def acceptance() -> Tensor:
+        def counts() -> Tuple[Tensor, Tensor]:
             self.potential_fn = self.potential_fn.bind(x, **(ode_kwargs or {}))
-            batch_size = self.max_sampling_batch_size
-            num_inside = sum(
-                within_support(
-                    self.prior,
-                    self.sample_via_ode(
-                        (min(batch_size, num_rejection_samples - start),),
-                        **(ode_kwargs or {}),
-                    ),
-                ).sum()
-                for start in range(0, num_rejection_samples, batch_size)
+            return rejection.count_accepted(
+                proposal=lambda num_draws, _: self.sample_via_ode(
+                    (num_draws,), **(ode_kwargs or {})
+                ),
+                accept_reject_fn=lambda theta: within_support(self.prior, theta),
+                num_xos=1,
+                target_accepted=num_rejection_samples,
+                max_num_draws=max_num_draws,
+                max_sampling_batch_size=self.max_sampling_batch_size,
             )
-            mass = torch.as_tensor(num_inside / num_rejection_samples)
-            if mass == 0:
-                raise RuntimeError(
-                    f"None of {num_rejection_samples} ODE samples lie inside the prior "
-                    "support, so `log_prob()` cannot be normalized. Use "
-                    "`norm_posterior=False` to get the unnormalized log-probability."
-                )
-            return mass
 
         return self._cached_leakage_factor(
             x,
-            num_rejection_samples,
+            (num_rejection_samples, max_num_draws),
             self.prior,
-            acceptance,
+            counts,
+            _LEAKAGE_HINT,
             force_update,
             use_cache=not ode_kwargs,
-        )
+        ).reshape(())
 
     def sample_batched(
         self,
@@ -597,8 +618,9 @@ class VectorFieldPosterior(NeuralPosterior):
                 directly from the ODE/SDE sampler without rejection, which is faster but
                 may include samples outside the prior support.
             max_sampling_time: Optional maximum allowed sampling time in seconds.
-                If exceeded, sampling is aborted and a RuntimeError is raised. Only
-                applies when `reject_outside_prior=True`.
+                If exceeded, sampling is aborted and a RuntimeError is raised. The
+                limit is checked between sampling batches, so a running batch is not
+                interrupted. Only applies when `reject_outside_prior=True`.
             return_partial_on_timeout: If True and `max_sampling_time` is exceeded,
                 return the samples collected so far instead of raising a RuntimeError.
                 A warning will be issued. Only applies when `reject_outside_prior=True`.
@@ -646,6 +668,7 @@ class VectorFieldPosterior(NeuralPosterior):
                     max_sampling_batch_size=max_sampling_batch_size,
                     max_sampling_time=max_sampling_time,
                     return_partial_on_timeout=return_partial_on_timeout,
+                    low_acceptance_hint=_LEAKAGE_HINT,
                 )
             else:
                 # Bypass rejection sampling.
@@ -675,6 +698,7 @@ class VectorFieldPosterior(NeuralPosterior):
                     proposal_sampling_kwargs=proposal_sampling_kwargs,
                     max_sampling_time=max_sampling_time,
                     return_partial_on_timeout=return_partial_on_timeout,
+                    low_acceptance_hint=_LEAKAGE_HINT,
                 )
             else:
                 # Bypass rejection sampling.
