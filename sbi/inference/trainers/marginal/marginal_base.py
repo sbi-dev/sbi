@@ -223,7 +223,23 @@ class MarginalTrainer:
 
         return train_loader, val_loader
 
-    def append_samples(self, x) -> "MarginalTrainer":
+    def append_samples(self, x: Tensor) -> "MarginalTrainer":
+        """Store the samples to train on.
+
+        Args:
+            x: Samples of shape `(num_samples, num_features)`.
+
+        Returns:
+            The trainer itself, to chain `.train()`.
+
+        Raises:
+            ValueError: If `x` contains NaN or Inf.
+        """
+        if not torch.isfinite(x).all():
+            raise ValueError(
+                "x contains NaN or Inf, for example from failed simulations. Remove "
+                "these samples first, e.g. `x = x[torch.isfinite(x).all(dim=1)]`."
+            )
         self._x = x
         return self
 
