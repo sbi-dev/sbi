@@ -84,6 +84,15 @@ class PosteriorParameters(ABC):
             annotation = field.type
             target_type = cast(type, annotation)
 
+            # `Optional[Literal[...]]` allows None or one of the literal values.
+            union_args = get_args(annotation) if get_origin(annotation) is Union else ()
+            if len(union_args) == 2 and type(None) in union_args:
+                inner = next(arg for arg in union_args if arg is not type(None))
+                if get_origin(inner) is Literal:
+                    if raw_value is None:
+                        continue
+                    annotation = inner
+
             # Check if the value is among the valid choices
             # defined by a Literal annotation
             if get_origin(annotation) is Literal:
