@@ -80,7 +80,7 @@ def c2st(
     Y: Tensor,
     seed: int = 1,
     n_folds: int = 5,
-    metric: str = "accuracy",
+    metric: str = "balanced_accuracy",
     classifier: Union[str, BaseEstimator, Callable] = "rf",
     classifier_kwargs: Optional[Dict[str, Any]] = None,
     z_score: bool = True,
@@ -111,7 +111,8 @@ def c2st(
         seed: Seed for the sklearn classifier and the KFold cross-validation.
         n_folds: Number of folds to use.
         metric: sklearn compliant metric to use for the scoring parameter of
-            cross_val_score.
+            cross_val_score. The default, balanced accuracy, has its chance level
+            at 0.5 also for unequal sample counts.
         classifier: Classifier to use. "rf" (default) for a
             RandomForestClassifier, "mlp" for an MLPClassifier, a sklearn
             classifier instance, a sklearn classifier class, or a function that
