@@ -143,6 +143,8 @@ def c2st(
         https://github.com/psteinb/c2st/
     """
     X, Y = _as_2d_samples(X, Y)
+    # Integer samples, e.g. Categorical draws, need floats for z-scoring and noise.
+    X, Y = (s if s.is_floating_point() else s.float() for s in (X, Y))
 
     # the default configuration
     if classifier == "rf":

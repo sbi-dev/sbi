@@ -151,6 +151,12 @@ def test_c2st_invalid_classifier_raises(classifier):
         c2st(torch.randn(50, 2), torch.randn(50, 2), classifier=classifier)
 
 
+def test_c2st_with_integer_samples():
+    x = torch.randint(0, 3, (200, 1))
+    y = torch.randint(0, 3, (200, 1))
+    assert c2st(x, y) == c2st(x.float(), y.float())
+
+
 def test_c2st_keeps_inputs_unchanged():
     x = torch.randn(100, 2, requires_grad=True)
     y = torch.randn(100, 2)
