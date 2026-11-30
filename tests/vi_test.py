@@ -32,7 +32,11 @@ from sbi.inference import (
     VectorFieldPosterior,
     likelihood_estimator_based_potential,
 )
-from sbi.inference.posteriors import VIPosterior, VIPosteriorParameters
+from sbi.inference.posteriors import (
+    VIPosterior,
+    VIPosteriorParameters,
+)
+from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.inference.potentials.base_potential import BasePotential
 from sbi.inference.potentials.ratio_based_potential import (
     ratio_estimator_based_potential,
@@ -1862,3 +1866,122 @@ def test_evaluate_scores_q_at_the_x_it_was_fit_to(capsys):
     torch.manual_seed(0)
     posterior.evaluate(quality_control_metric="prop", N=1000)
     assert capsys.readouterr().out == expected
+
+
+@pytest.mark.parametrize("q_family", ["gaussian", "gaussian_diag"])
+def test_vi_posterior_with_scalar_1d_prior(q_family):
+    """VIPosterior with scalar 1D prior initializes, trains, samples and evaluates."""
+    from torch.distributions import Normal
+
+    prior = Normal(0.0, 1.0)
+    assert prior.event_shape == torch.Size([])
+
+    def dummy_pot(theta, x=None):
+        return -0.5 * (theta.reshape(-1) ** 2)
+
+    posterior = VIPosterior(dummy_pot, prior, q=q_family)
+    posterior.set_default_x(zeros(1, 1))
+    posterior.train(
+        max_num_iters=3,
+        min_num_iters=1,
+        check_for_convergence=False,
+        quality_control=False,
+        show_progress_bar=False,
+    )
+
+    samples = posterior.sample((10,))
+    assert samples.shape == (10, 1)
+
+    log_prob = posterior.log_prob(samples)
+    assert log_prob.shape == (10,)
+    assert torch.isfinite(log_prob).all()
+
+
+def test_vi_posterior_raises_for_unwrapped_batched_prior():
+    """VIPosterior raises ValueError for multi-parameter priors without event_shape."""
+    from torch.distributions import Normal
+
+    # Prior with batch_shape = (2,) and empty event_shape
+    prior = Normal(zeros(2), ones(2))
+
+    def dummy_pot(theta, x=None):
+        return -0.5 * (theta.reshape(-1) ** 2)
+
+    with pytest.raises(
+        ValueError, match="wrap the distribution in `torch.distributions.Independent`"
+    ):
+        VIPosterior(dummy_pot, prior, q="gaussian")
+
+
+def test_vi_posterior_single_x_empty_theta_log_prob():
+    """Evaluating single-x VIPosterior log_prob on empty theta returns empty tensors."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    posterior = VIPosterior(_CenteredPotential(prior), prior, q="gaussian")
+    posterior.train(
+        x=zeros(1, 2),
+        max_num_iters=2,
+        min_num_iters=1,
+        check_for_convergence=False,
+        quality_control=False,
+        show_progress_bar=False,
+    )
+
+    empty_theta_1d = torch.empty((0, 2))
+    lp_1d = posterior.log_prob(empty_theta_1d)
+    assert lp_1d.shape == (0,)
+
+    empty_theta_multi = torch.empty((3, 0, 2))
+    lp_multi = posterior.log_prob(empty_theta_multi)
+    assert lp_multi.shape == (3, 0)
+
+
+def test_neural_posterior_theta_batched_1d_parameters():
+    """_theta_batched correctly shapes 1D parameter vectors for 1-parameter priors."""
+    from torch.distributions import Normal
+
+    prior = Normal(0.0, 1.0)
+
+    class DummyPost(NeuralPosterior):
+        def sample(self, *args, **kwargs):
+            return torch.empty(0)
+
+    post = DummyPost(FakePotential(prior=prior))
+
+    # 1D array of N samples
+    t_n = post._theta_batched(torch.randn(15))
+    assert t_n.shape == (15, 1)
+
+    # Empty 1D tensor
+    t_0 = post._theta_batched(torch.empty(0))
+    assert t_0.shape == (0, 1)
+
+    # Single sample
+    t_1 = post._theta_batched(torch.tensor([2.5]))
+    assert t_1.shape == (1, 1)
+
+    # Already batched
+    t_2d = post._theta_batched(torch.randn(8, 1))
+    assert t_2d.shape == (8, 1)
+
+    # Wrong parameter dimension raises
+    with pytest.raises(ValueError, match="the last axis of theta must have size 1"):
+        post._theta_batched(torch.randn(8, 2))
+
+
+def test_linked_empty_inputs():
+    """_linked_log_prob and _linked_sample_and_log_prob handle empty inputs safely."""
+    from sbi.samplers.vi.vi_utils import (
+        _linked_log_prob,
+        _linked_sample_and_log_prob,
+    )
+
+    tf = torch_tf.identity_transform
+    empty_theta = torch.empty((0, 2))
+    lp = _linked_log_prob(empty_theta, tf, lambda z: z.sum(-1))
+    assert lp.shape == (0,)
+
+    empty_z = torch.empty((0, 2))
+    empty_log_prob_z = torch.empty((0,))
+    th, lp_z = _linked_sample_and_log_prob(empty_z, empty_log_prob_z, tf)
+    assert th.shape == (0, 2)
+    assert lp_z.shape == (0,)

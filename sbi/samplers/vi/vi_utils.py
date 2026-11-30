@@ -47,6 +47,8 @@ def _linked_log_prob(
     positive prior), where the density of θ is zero. It gets `-inf` instead of the NaN
     of `-inf + inf`.
     """
+    if theta.numel() == 0:
+        return theta.sum(dim=-1)
     z = link_transform.inv(theta)
     assert isinstance(z, Tensor)
     finite = torch.isfinite(z).all(dim=-1)
@@ -60,6 +62,10 @@ def _linked_sample_and_log_prob(
     z: Tensor, log_prob_z: Tensor, link_transform: TorchTransform
 ) -> tuple[Tensor, Tensor]:
     """Map z to constrained θ, with log q(θ) = log q(z) - log|det dθ/dz|."""
+    if z.numel() == 0:
+        theta = link_transform(z)
+        assert isinstance(theta, Tensor)
+        return theta, log_prob_z
     theta = link_transform(z)
     assert isinstance(theta, Tensor)
     log_det = link_transform.log_abs_det_jacobian(z, theta)
