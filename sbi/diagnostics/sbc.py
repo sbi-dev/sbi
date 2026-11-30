@@ -180,7 +180,9 @@ def _run_sbc(
             # Rank posterior samples against true parameter, reduced to 1D
             values = reduce_fn(posterior_samples[:, sbc_idx, :], x_i)
             # Compare at the samples' precision, else an upcast truth misses ties.
-            reference = reduce_fn(true_theta.unsqueeze(0), x_i).to(values.dtype)
+            reference = reduce_fn(true_theta.unsqueeze(0), x_i)
+            if values.is_floating_point():
+                reference = reference.to(values.dtype)
             num_below = int((values < reference).sum())
             num_tied = int((values == reference).sum())
             # Break ties uniformly, so that discrete posteriors get uniform ranks.
