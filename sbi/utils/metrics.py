@@ -144,6 +144,12 @@ def c2st(
         https://github.com/psteinb/c2st/
     """
     X, Y = _as_2d_samples(X, Y)
+    if max(len(X), len(Y)) > 2 * min(len(X), len(Y)):
+        warnings.warn(
+            f"c2st got {len(X)} and {len(Y)} samples. Strongly unbalanced counts make "
+            "the score noisy; pass equally many samples from both distributions.",
+            stacklevel=2,
+        )
     # Integer samples, e.g. Categorical draws, need floats for z-scoring and noise.
     X, Y = (s if s.is_floating_point() else s.float() for s in (X, Y))
 
