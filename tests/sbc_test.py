@@ -8,7 +8,7 @@ from typing import Callable, Dict, Optional
 import pytest
 import torch
 from torch import eye, ones, zeros
-from torch.distributions import MultivariateNormal, Uniform
+from torch.distributions import Bernoulli, Independent, MultivariateNormal, Uniform
 
 from sbi.analysis import sbc_rank_plot
 from sbi.diagnostics import check_sbc, get_nltp, run_sbc
@@ -204,13 +204,20 @@ def test_consistent_sbc_results(
     assert (checks["c2st_dap"] < 0.6).all(), f"C2ST DAP too large: {checks['c2st_dap']}"
 
 
+@pytest.mark.parametrize("prior_type", ("continuous", "discrete"))
 @pytest.mark.parametrize("num_posterior_samples", (2, 1000))
-def test_sbc_accuracy(num_posterior_samples: int):
-    """Test SBC with prior as posterior (perfect calibration case)."""
+def test_sbc_accuracy(num_posterior_samples: int, prior_type: str):
+    """Test SBC with prior as posterior (perfect calibration case).
+
+    With a discrete prior, posterior samples tie with the true parameter.
+    """
     num_dim = 2
     # Gaussian toy problem, set posterior = prior
     simulator = lambda theta: torch.randn_like(theta) + theta
-    prior = BoxUniform(-ones(num_dim), ones(num_dim))
+    if prior_type == "continuous":
+        prior = BoxUniform(-ones(num_dim), ones(num_dim))
+    else:
+        prior = Independent(Bernoulli(probs=0.5 * ones(num_dim)), 1)
     posterior_dist = prior
 
     # Create tractable posterior for testing
