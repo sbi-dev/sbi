@@ -214,7 +214,8 @@ class VIPosterior(NeuralPosterior):
         ):
             self._prior = self.potential_fn.prior
         elif isinstance(q, VIPosterior) and isinstance(q._prior, Distribution):
-            self._prior = q._prior
+            # A copy, since moving it to `device` below can move it in place.
+            self._prior = detach_and_deepcopy(q._prior)
         else:
             raise ValueError(
                 "We could not find a suitable prior distribution within `potential_fn` "

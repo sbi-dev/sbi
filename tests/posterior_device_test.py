@@ -266,3 +266,18 @@ def test_vi_posterior_with_user_q_retrains_after_move(trained_on_cpu, device: st
     copy.train(retrain_from_scratch=True, **train_kwargs)
     samples = copy.sample((2,), show_progress_bars=False)
     assert samples.device.type == torch.device(device).type
+
+
+def _quadratic_potential(theta, x_o):
+    return -(theta**2).sum(-1)
+
+
+@pytest.mark.gpu
+def test_vi_copy_on_another_device_leaves_the_source_prior():
+    """A copy that takes its prior from the source must not move the source's prior."""
+    prior = BoxUniform(torch.zeros(NUM_DIM), torch.ones(NUM_DIM))
+    source = VIPosterior(_quadratic_potential, prior, q="gaussian")
+
+    VIPosterior(_quadratic_potential, q=source, device=process_device("gpu"))
+
+    assert prior.base_dist.low.device.type == "cpu"
