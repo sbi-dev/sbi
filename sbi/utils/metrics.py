@@ -4,7 +4,7 @@
 import inspect
 import warnings
 from functools import partial
-from typing import Any, Callable, Dict, Optional, Sequence, Union
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -55,6 +55,26 @@ class MLPClassifierModule(nn.Module):
         return self.sequential(X.to(self.sequential[0].weight.dtype))
 
 
+def _as_2d_samples(x: Tensor, y: Tensor) -> Tuple[Tensor, Tensor]:
+    """Return two sample sets as (num_samples, num_features), 1D input as one feature.
+
+    Raises:
+        ValueError: If an input is not 1D or 2D, or the numbers of features differ.
+    """
+    x = x.unsqueeze(1) if x.ndim == 1 else x
+    y = y.unsqueeze(1) if y.ndim == 1 else y
+    if x.ndim != 2 or y.ndim != 2:
+        raise ValueError(
+            "Expected samples of shape (n,) or (n, d), got shapes "
+            f"{tuple(x.shape)} and {tuple(y.shape)}."
+        )
+    if x.shape[1] != y.shape[1]:
+        raise ValueError(
+            f"Expected the same number of features, got {x.shape[1]} and {y.shape[1]}."
+        )
+    return x, y
+
+
 def c2st(
     X: Tensor,
     Y: Tensor,
@@ -86,8 +106,8 @@ def c2st(
     std is set to 1 to avoid division by zero.
 
     Args:
-        X: Samples from one distribution of shape (m, d) or (m,).
-        Y: Samples from another distribution of shape (n, d) or (n,).
+        X: Samples from one distribution, of shape (m, d) or (m,).
+        Y: Samples from another distribution, of shape (n, d) or (n,).
         seed: Seed for the sklearn classifier and the KFold cross-validation.
         n_folds: Number of folds to use.
         metric: sklearn compliant metric to use for the scoring parameter of
@@ -122,22 +142,7 @@ def c2st(
         https://scikit-learn.org/stable/modules/cross_validation.html [4]:
         https://github.com/psteinb/c2st/
     """
-
-    if X.ndim == 1:
-        X = X.unsqueeze(1)
-    if Y.ndim == 1:
-        Y = Y.unsqueeze(1)
-    if X.ndim != 2 or Y.ndim != 2:
-        raise ValueError(
-            f"c2st expects 1D or 2D inputs, got X with shape {tuple(X.shape)} "
-            f"and Y with shape {tuple(Y.shape)}."
-        )
-    if X.shape[-1] != Y.shape[-1]:
-        raise ValueError(
-            f"Feature dimensions of X ({X.shape[-1]}) and Y ({Y.shape[-1]}) must match."
-        )
-    if X.device != Y.device:
-        Y = Y.to(X.device)
+    X, Y = _as_2d_samples(X, Y)
 
     # the default configuration
     if classifier == "rf":
@@ -250,22 +255,7 @@ def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
     References:
         [1] Gretton, A., et al. (2012). A kernel two-sample test.
     """
-    if x.ndim == 1:
-        x = x.unsqueeze(1)
-    if y.ndim == 1:
-        y = y.unsqueeze(1)
-    if x.ndim != 2 or y.ndim != 2:
-        raise ValueError(
-            f"unbiased_mmd_squared expects 1D or 2D inputs, got x with shape "
-            f"{tuple(x.shape)} and y with shape {tuple(y.shape)}."
-        )
-    if x.shape[-1] != y.shape[-1]:
-        raise ValueError(
-            f"Feature dimensions of x ({x.shape[-1]}) and y ({y.shape[-1]}) must match."
-        )
-    if x.device != y.device:
-        y = y.to(x.device)
-
+    x, y = _as_2d_samples(x, y)
     nx, ny = x.shape[0], y.shape[0]
     assert nx != 1 and ny != 1, (
         "The unbiased MMD estimator is not defined "
@@ -277,11 +267,7 @@ def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
             return torch.sum((a[None, ...] - b[:, None, :]) ** 2, dim=-1).reshape(-1)
         else:
             m, n = a.shape[0], b.shape[0]
-            if a.device.type == "mps":
-                # PyTorch registers no MPS kernel for tril_indices.
-                ix = torch.tril_indices(m, n, offset=-1).to(a.device)
-            else:
-                ix = torch.tril_indices(m, n, offset=-1, device=a.device)
+            ix = torch.tril_indices(m, n, offset=-1)
             return torch.sum(
                 (a[None, ...] - b[:, None, :]) ** 2, dim=-1, keepdim=False
             )[ix[0, :], ix[1, :]].reshape(-1)
@@ -324,22 +310,7 @@ def biased_mmd(x: Tensor, y: Tensor, scale: Optional[float] = None):
     References:
         [1] Gretton, A., et al. (2012). A kernel two-sample test.
     """
-    if x.ndim == 1:
-        x = x.unsqueeze(1)
-    if y.ndim == 1:
-        y = y.unsqueeze(1)
-    if x.ndim != 2 or y.ndim != 2:
-        raise ValueError(
-            f"biased_mmd expects 1D or 2D inputs, got x with shape "
-            f"{tuple(x.shape)} and y with shape {tuple(y.shape)}."
-        )
-    if x.shape[-1] != y.shape[-1]:
-        raise ValueError(
-            f"Feature dimensions of x ({x.shape[-1]}) and y ({y.shape[-1]}) must match."
-        )
-    if x.device != y.device:
-        y = y.to(x.device)
-
+    x, y = _as_2d_samples(x, y)
     nx, ny = x.shape[0], y.shape[0]
 
     def f(a, b):
@@ -398,8 +369,8 @@ def wasserstein_2_squared(
     'relative_epsilon' to 0, the squared Wasserstein-2 distance is recovered.
 
     Args:
-        x: Data of shape (B, m, d), (m, d), or (m,)
-        y: Data of shape (B, n, d), (n, d), or (n,)
+        x: Data of shape (B, m, d), (m, d) or (m,)
+        y: Data of shape (B, n, d), (n, d) or (n,)
         relative_epsilon: Entropic regularization, relative to the mean squared
             distance between the points of x and y. See `regularized_ot_dual`.
         max_iter: Maximum number of Sinkhorn iterations. See `regularized_ot_dual`.
@@ -412,17 +383,11 @@ def wasserstein_2_squared(
         [1] Peyré, G., & Cuturi, M. (2019). Computational optimal transport:
             With applications to data science.
     """
-    if x.device != y.device:
-        y = y.to(x.device)
-    if x.ndim == 1:
-        x = x.unsqueeze(1)
-    if y.ndim == 1:
-        y = y.unsqueeze(1)
-    if x.ndim != y.ndim:
-        raise ValueError(
-            "Please make sure that 'x' and 'y' have the same number of dimensions, "
-            f"got x.ndim={x.ndim} and y.ndim={y.ndim}."
-        )
+    x = x.unsqueeze(1) if x.ndim == 1 else x
+    y = y.unsqueeze(1) if y.ndim == 1 else y
+    assert x.ndim == y.ndim, (
+        "Please make sure that 'x' and 'y' are both either batched or not."
+    )
     if x.dtype != y.dtype or x.dtype not in (torch.float32, torch.float64):
         raise TypeError(
             "'x' and 'y' must both be float32 or both float64, got "
@@ -439,8 +404,8 @@ def wasserstein_2_squared(
         b = torch.ones((batch_size, ny), dtype=x.dtype, device=x.device) / ny
     else:
         raise ValueError(
-            "This implementation of Wasserstein is only implemented "
-            "if x.ndim=1, x.ndim=2 or x.ndim=3."
+            "This implementation of Wasserstein is only implemented for inputs of "
+            "shape (m,), (m, d) or (B, m, d)."
         )
     if x.shape[-1] != y.shape[-1]:
         raise ValueError(
@@ -506,11 +471,6 @@ def regularized_ot_dual(
         "Please make sure that 'a' and 'b' are both either batched or not, "
         f"currently a.ndim={a.ndim} and b.ndim={b.ndim}"
     )
-
-    if a.device != b.device:
-        b = b.to(a.device)
-    if cost.device != a.device:
-        cost = cost.to(a.device)
 
     batched = True
     if a.ndim == 1 and b.ndim == 1:
@@ -602,30 +562,19 @@ def posterior_shrinkage(
         raise ValueError("Input samples are empty")
 
     if not isinstance(prior_samples, torch.Tensor):
-        prior_samples = torch.as_tensor(prior_samples, dtype=torch.float32)
+        prior_samples = torch.tensor(prior_samples, dtype=torch.float32)
     if not isinstance(post_samples, torch.Tensor):
-        post_samples = torch.as_tensor(post_samples, dtype=torch.float32)
+        post_samples = torch.tensor(post_samples, dtype=torch.float32)
 
     if prior_samples.ndim == 1:
         prior_samples = prior_samples[:, None]
     if post_samples.ndim == 1:
         post_samples = post_samples[:, None]
-
-    if prior_samples.ndim != 2 or post_samples.ndim != 2:
+    if prior_samples.shape[1:] != post_samples.shape[1:]:
         raise ValueError(
-            "posterior_shrinkage expects 1D or 2D inputs, got prior_samples with shape "
-            f"{tuple(prior_samples.shape)} and post_samples with shape "
-            f"{tuple(post_samples.shape)}."
+            "Expected the same shape per sample, got "
+            f"{tuple(prior_samples.shape[1:])} and {tuple(post_samples.shape[1:])}."
         )
-
-    if prior_samples.shape[1] != post_samples.shape[1]:
-        raise ValueError(
-            f"Parameter dimensions of prior_samples ({prior_samples.shape[1]}) and "
-            f"post_samples ({post_samples.shape[1]}) must match."
-        )
-
-    if prior_samples.device != post_samples.device:
-        post_samples = post_samples.to(prior_samples.device)
 
     prior_std = torch.std(prior_samples, dim=0)
     post_std = torch.std(post_samples, dim=0)
@@ -687,8 +636,6 @@ def l2(x: Tensor, y: Tensor, axis: int = -1) -> Tensor:
         Tensor: A tensor containing the L2 distance between x and y along the
             specified axis.
     """
-    if x.device != y.device:
-        y = y.to(x.device)
     return torch.sqrt(torch.sum((x - y) ** 2, dim=axis))
 
 
@@ -706,8 +653,6 @@ def l1(x: Tensor, y: Tensor, axis: int = -1) -> Tensor:
         Tensor: A tensor containing the L1 distance between x and y along the
             specified axis.
     """
-    if x.device != y.device:
-        y = y.to(x.device)
     return torch.sum(torch.abs(x - y), dim=axis)
 
 
@@ -787,8 +732,6 @@ class Distance:
         else:
             assert x.ndim >= 2, "simulated data needs batch dimension"
         if self.batch_size == -1:
-            if x_o.device != x.device:
-                x = x.to(x_o.device)
             return self.distance_fn(x_o, x)
         else:
             return self._batched_distance(x_o, x)
@@ -804,10 +747,7 @@ class Distance:
             x: Simulated data
         """
         return torch.cat([
-            self.distance_fn(
-                x_o,
-                x_batch.to(x_o.device) if x_o.device != x_batch.device else x_batch,
-            ).reshape(x_batch.shape[0])
+            self.distance_fn(x_o, x_batch).reshape(x_batch.shape[0])
             for x_batch in x.split(self.batch_size)
         ])
 
@@ -826,8 +766,6 @@ def mse_distance(x_o: Tensor, x: Tensor) -> Tensor:
     Returns:
         The MSE distance.
     """
-    if x_o.device != x.device:
-        x = x.to(x_o.device)
     return torch.mean((x_o - x) ** 2, dim=-1)
 
 
