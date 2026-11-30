@@ -295,7 +295,13 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
 
         # Like the other trainers, a typed `posterior_parameters` selects the sampler.
         if posterior_parameters is not None:
-            sample_with = _SAMPLE_WITH.get(type(posterior_parameters), sample_with)
+            if type(posterior_parameters) not in _SAMPLE_WITH:
+                supported = ", ".join(cls.__name__ for cls in _SAMPLE_WITH)
+                raise TypeError(
+                    f"NPE_PFN does not support {type(posterior_parameters).__name__}. "
+                    f"Pass one of: {supported}."
+                )
+            sample_with = _SAMPLE_WITH[type(posterior_parameters)]
 
         if sample_with == "filtered_direct":
             full_context_input, full_context_condition = full_theta, full_x

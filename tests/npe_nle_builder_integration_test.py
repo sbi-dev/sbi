@@ -8,7 +8,13 @@ import torch
 from torch import eye, zeros
 from torch.distributions import MultivariateNormal
 
-from sbi.inference import MNLE, MNPE, NLE_A, NPE_A, NPE_C, NPE_PFN
+from sbi.inference import MNLE, MNPE, NLE_A, NPE_A, NPE_C, NPE_PFN, DirectPosterior
+from sbi.inference.posteriors.filtered_direct_posterior import FilteredDirectPosterior
+from sbi.inference.posteriors.posterior_parameters import (
+    DirectPosteriorParameters,
+    FilteredDirectPosteriorParameters,
+    MCMCPosteriorParameters,
+)
 from sbi.neural_nets import likelihood_nn, posterior_nn
 from sbi.neural_nets.estimators import MixedDensityEstimator
 from sbi.neural_nets.estimators.base import ConditionalDensityEstimator
@@ -421,6 +427,31 @@ def test_npe_pfn_accepts_tabpfn_config():
     )
 
     assert callable(trainer._build_neural_net)
+
+
+@pytest.mark.parametrize(
+    "posterior_parameters, posterior_cls",
+    [
+        (None, FilteredDirectPosterior),
+        (DirectPosteriorParameters(), DirectPosterior),
+        (FilteredDirectPosteriorParameters(), FilteredDirectPosterior),
+        (MCMCPosteriorParameters(), TypeError),
+    ],
+)
+def test_npe_pfn_posterior_parameters_select_the_sampler(
+    posterior_parameters, posterior_cls
+):
+    prior = MultivariateNormal(zeros(2), eye(2))
+    trainer = NPE_PFN(prior, show_progress_bars=False)
+    theta = prior.sample((20,))
+    trainer.append_simulations(theta, theta + torch.randn_like(theta))
+
+    if posterior_cls is TypeError:
+        with pytest.raises(TypeError, match="does not support MCMCPosteriorParameters"):
+            trainer.build_posterior(posterior_parameters=posterior_parameters)
+    else:
+        posterior = trainer.build_posterior(posterior_parameters=posterior_parameters)
+        assert type(posterior) is posterior_cls
 
 
 @pytest.mark.parametrize("trainer_cls", [MNPE, MNLE], ids=["mnpe", "mnle"])

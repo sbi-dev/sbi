@@ -147,8 +147,9 @@ class MarginalTrainer:
             )
         elif isinstance(density_estimator, ZukoFlowType):
             warn(
-                "Passing a ZukoFlowType is deprecated. Use a marginal config "
-                "instead, e.g. `from sbi.neural_nets import MarginalNSFConfig`.",
+                "Passing a ZukoFlowType is deprecated and will be removed in sbi "
+                "v0.29.0. Use a marginal config instead, e.g. "
+                "`from sbi.neural_nets import MarginalNSFConfig`.",
                 FutureWarning,
                 stacklevel=2,
             )

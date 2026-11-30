@@ -22,6 +22,7 @@ from sbi.utils.sbiutils import (
     build_z_scored_embedding_net,
     get_simulations_since_round,
     handle_invalid_x,
+    log_prob_or_potential,
 )
 from sbi.utils.torchutils import (
     ensure_theta_batched,
@@ -497,7 +498,7 @@ def get_density_thresholder(
 
     Args:
         dist: Probability distribution to be thresholded, must have `.sample()` and
-            `.log_prob()`.
+            `.log_prob()`, or an MCMC or rejection posterior, whose potential is used.
         quantile: The returned function will be `True` for $\theta$ within the
             `1-quantile` high-probability region of the distribution. In other words:
             `quantile` is the fraction of mass that is excluded from `dist`.
@@ -510,14 +511,14 @@ def get_density_thresholder(
         of the `dist`.
     """
     samples = dist.sample((num_samples_to_estimate_support,))
-    log_probs = dist.log_prob(samples)
+    log_probs = log_prob_or_potential(dist, samples)
     sorted_log_probs, _ = torch.sort(log_probs)
     log_prob_threshold = sorted_log_probs[
         int(quantile * num_samples_to_estimate_support)
     ]
 
     def density_thresholder(theta: Tensor) -> Tensor:
-        theta_log_probs = dist.log_prob(theta)
+        theta_log_probs = log_prob_or_potential(dist, theta)
         predictions = theta_log_probs > log_prob_threshold
         return predictions.bool()
 
