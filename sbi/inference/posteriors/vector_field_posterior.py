@@ -208,9 +208,9 @@ class VectorFieldPosterior(NeuralPosterior):
                 replaces the training prior with another prior. Guidance needs a
                 posterior built with `sample_with="sde"`.
             guidance_params: Additional parameters passed to the guidance method, as
-                the method's config class: `AffineClassifierFreeGuidanceConfig`,
-                `UniversalGuidanceConfig`, `IntervalGuidanceConfig` or
-                `PriorGuideConfig`.
+                a dict of the fields of the method's config class:
+                `AffineClassifierFreeGuidanceConfig`, `UniversalGuidanceConfig`,
+                `IntervalGuidanceConfig` or `PriorGuideConfig`.
             max_sampling_batch_size: Maximum batch size for sampling.
                 If not provided, uses the value specified at initialization.
             show_progress_bars: Whether to show a progress bar during sampling.
