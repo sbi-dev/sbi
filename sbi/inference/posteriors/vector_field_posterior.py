@@ -523,12 +523,72 @@ class VectorFieldPosterior(NeuralPosterior):
             )
         return log_prob
 
+    def log_prob_batched(
+        self,
+        theta: Tensor,
+        x: Optional[Tensor] = None,
+        norm_posterior: bool = True,
+        track_gradients: bool = False,
+        leakage_correction_params: Optional[dict] = None,
+        ode_kwargs: Optional[Dict] = None,
+    ) -> Tensor:
+        r"""Given a batch of observations [x_1, ..., x_B] and a batch of parameters \
+            [$\theta_1$, ..., $\theta_B$] evaluates the log-probabilities \
+            of the posteriors $p(\theta_1|x_1)$, ..., $p(\theta_B|x_B)$ in a batched \
+            (i.e. vectorized) manner.
+
+        Each value is normalized by the mass of its own posterior inside the prior \
+        support, estimated with ODE samples.
+
+        Args:
+            theta: Batch of parameters $\theta$ of shape \
+                `(*sample_shape, batch_dim, *theta_shape)`.
+            x: Batch of observations $x$ of shape \
+                `(batch_dim, *condition_shape)`.
+            norm_posterior: Whether to enforce a normalized posterior density.
+            track_gradients: Whether the returned tensor supports tracking gradients.
+            leakage_correction_params: A `dict` of keyword arguments to override the
+                default values of `leakage_correction()`.
+            ode_kwargs: Additional keyword arguments for the ODE solver.
+
+        Returns:
+            `(*sample_shape, batch_dim)`-shaped log posterior probability.
+        """
+        x = self._x_else_default_x(x)
+        raise_if_empty_batch(x)
+        if self.vector_field_estimator.compose_enabled:
+            raise NotImplementedError(
+                "compose_standardization does not yet support log_prob_batched "
+                "(batched / multi-observation evaluation). Use a single observation "
+                "via log_prob(), or disable compose_standardization."
+            )
+        theta = self._theta_batched(theta).to(self._device)
+        if theta.numel() == 0:
+            return torch.empty(theta.shape[:-1], device=self._device, dtype=theta.dtype)
+        self.potential_fn = self.potential_fn.bind(
+            x, x_is_iid=False, **(ode_kwargs or {})
+        )
+
+        log_prob = self.potential_fn(theta, track_gradients=track_gradients)
+
+        if leakage_correction_params is None:
+            leakage_correction_params = dict()
+        if norm_posterior:
+            factor = self.leakage_correction(
+                x=x, ode_kwargs=ode_kwargs, **leakage_correction_params
+            )
+            log_prob = log_prob - torch.log(factor)
+        return log_prob
+
     def leakage_correction(
         self,
         x: Tensor,
         num_rejection_samples: int = 10_000,
         force_update: bool = False,
         ode_kwargs: Optional[Dict] = None,
+        rejection_sampling_batch_size: Optional[int] = None,
+        max_sampling_batch_size: Optional[int] = None,
+        show_progress_bars: bool = False,
     ) -> Tensor:
         r"""Return the probability mass of the ODE density inside the prior support.
 
@@ -548,32 +608,40 @@ class VectorFieldPosterior(NeuralPosterior):
             Saved or newly-estimated correction factor (as a scalar `Tensor`).
         """
         x = self._x_else_default_x(x)
-        _require_one_observation(
-            x.shape[0],
-            "`leakage_correction()` of a vector field posterior",
-            "Pass one observation.",
-        )
+        num_observations = x.shape[0]
 
         def acceptance() -> Tensor:
             self.potential_fn = self.potential_fn.bind(x, **(ode_kwargs or {}))
-            batch_size = self.max_sampling_batch_size
-            num_inside = sum(
-                within_support(
-                    self.prior,
-                    self.sample_via_ode(
-                        (min(batch_size, num_rejection_samples - start),),
-                        **(ode_kwargs or {}),
-                    ),
-                ).sum()
-                for start in range(0, num_rejection_samples, batch_size)
+            if (
+                max_sampling_batch_size is None
+                and rejection_sampling_batch_size is None
+            ):
+                batch_size = self.max_sampling_batch_size
+            elif max_sampling_batch_size is not None:
+                batch_size = max_sampling_batch_size
+            else:
+                batch_size = rejection_sampling_batch_size
+            num_inside = torch.zeros(
+                num_observations,
+                dtype=torch.long,
+                device=self._device,
             )
-            mass = torch.as_tensor(num_inside / num_rejection_samples)
-            if mass == 0:
+            for start in range(0, num_rejection_samples, batch_size):
+                chunk = min(batch_size, num_rejection_samples - start)
+                samples = self.sample_via_ode((chunk,), **(ode_kwargs or {}))
+                inside = within_support(self.prior, samples)
+                if inside.dim() == 1:
+                    inside = inside.unsqueeze(-1)
+                num_inside = num_inside + inside.sum(dim=0).to(num_inside.device)
+            mass = num_inside.float() / num_rejection_samples
+            if bool((mass == 0).any()):
                 raise RuntimeError(
                     f"None of {num_rejection_samples} ODE samples lie inside the prior "
                     "support, so `log_prob()` cannot be normalized. Use "
                     "`norm_posterior=False` to get the unnormalized log-probability."
                 )
+            if num_observations == 1:
+                return mass.squeeze()
             return mass
 
         return self._cached_leakage_factor(

@@ -53,8 +53,6 @@ def test_vector_field_leakage_correction_and_map_take_one_observation(
     one, and `map()` binds its ODE flow to one observation."""
     prior = BoxUniform(torch.zeros(2), 3 * torch.ones(2))
     posterior = _posterior(estimator_type, prior)
-    with pytest.raises(ValueError, match="takes one observation"):
-        posterior.leakage_correction(x=torch.zeros(3, 2), num_rejection_samples=10)
     with pytest.raises(ValueError, match="`map\\(\\)` of a vector field posterior"):
         posterior.set_default_x(torch.zeros(3, 2)).map(num_iter=1)
 
