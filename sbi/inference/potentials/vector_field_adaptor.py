@@ -1450,9 +1450,9 @@ def ensure_lam_positive_definite(
 
     `Lam` is the sum of the posterior precisions minus `N - 1` prior precisions.
     Along each eigenvector of `Lam` (each entry of a diagonal `Lam`) whose eigenvalue
-    is not positive, every posterior precision gets the eigenvalue's magnitude divided
-    by `N - 1`, plus a nugget. Positive definite directions stay unchanged, so exact
-    precisions give exact scores.
+    is not positive, or within the rounding error of the sum, every posterior
+    precision gets the eigenvalue's magnitude divided by `N - 1`, plus a nugget. The
+    other directions stay unchanged, so exact precisions give exact scores.
 
     Args:
         denoising_prior_precision: The prior precision tensor.
@@ -1460,9 +1460,8 @@ def ensure_lam_positive_definite(
         N: The number of observations.
         precision_nugget: The nugget per observation, relative to the largest
             posterior precision, so that it does not depend on the scale of the
-            parameters. It is at least 100 machine epsilons times the largest
-            absolute eigenvalue of `Lam`, divided by `N`. For a diagonal `Lam`, both
-            scales are taken per diagonal entry.
+            parameters. It is at least the rounding tolerance of `Lam` divided by
+            `N`. For a diagonal `Lam`, the scales are taken per diagonal entry.
 
     Returns:
         A tuple of (denoising_prior_precision, denoising_posterior_precision) where the
@@ -1473,7 +1472,13 @@ def ensure_lam_positive_definite(
     term1 = (1 - N) * denoising_prior_precision
     term2 = torch.sum(denoising_posterior_precision, axis=1, keepdim=True)  # type: ignore
     Lam = add_diag_or_dense(term1, term2, batch_dims=2)
-    eps = torch.finfo(Lam.dtype).eps
+    finfo = torch.finfo(Lam.dtype)
+    # The magnitude of the summed terms bounds the rounding error of `Lam`.
+    summed_magnitude = add_diag_or_dense(
+        (N - 1) * denoising_prior_precision.abs(),
+        denoising_posterior_precision.abs().sum(1, keepdim=True),
+        batch_dims=2,
+    )
 
     dense = d > 1 and Lam.ndim == 4
     if dense:
@@ -1481,6 +1486,7 @@ def ensure_lam_positive_definite(
         eigenvalue_scale = eigenvalues.abs().amax(-1, keepdim=True)
         posterior_scale = denoising_posterior_precision.flatten(1).abs().amax(-1)
         posterior_scale = posterior_scale.reshape(-1, 1, 1)
+        summed_magnitude = summed_magnitude.amax((-2, -1)).unsqueeze(-1)
     else:
         # A diagonal Lam, or a 1 x 1 one, is corrected elementwise; the precisions may
         # mix diagonal and dense layouts.
@@ -1490,11 +1496,13 @@ def ensure_lam_positive_definite(
         if posterior_scale.ndim < Lam.ndim:  # diagonal next to a dense 1 x 1
             posterior_scale = posterior_scale.unsqueeze(-1)
     # Eigenvalues within rounding of zero count as not positive.
-    tolerance = 100 * eps * torch.maximum(eigenvalue_scale, posterior_scale)
-    nugget = torch.maximum(max(precision_nugget, eps) * posterior_scale, tolerance / N)
+    tolerance = 2 * finfo.eps * (summed_magnitude + eigenvalue_scale)
+    nugget = torch.maximum(
+        max(precision_nugget, finfo.eps) * posterior_scale, tolerance / N
+    )
     correction = torch.where(
         eigenvalues <= tolerance,
-        eigenvalues.abs() / (N - 1) + nugget.clamp(min=eps),
+        eigenvalues.abs() / (N - 1) + nugget.clamp(min=finfo.tiny),
         torch.zeros_like(eigenvalues),
     )
     if dense:
