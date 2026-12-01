@@ -1312,11 +1312,11 @@ def test_renyi_dreg_expected_gradient_matches_vr_alpha(alpha: float):
 
 
 def test_renyi_unbiased_with_dreg_uses_dreg_weights(monkeypatch):
-    """Combining unbiased=True with dreg=True uses -alpha * exp((1-alpha)*elbo)."""
+    """Unbiased + DReG scales by -alpha*(1-alpha) and avoids forward overflow."""
     prior = MultivariateNormal(zeros(1), eye(1))
     particles = torch.tensor([-1.0, 0.0, 1.0, 2.0]).requires_grad_()
 
-    for alpha in (0.0, 0.5):
+    for alpha in (0.0, 0.5, 0.75):
         opt = RenyiDivergenceOptimizer(
             potential_fn=FakePotential(prior=prior),
             q=LearnableGaussian(dim=1, full_covariance=False),
@@ -1334,8 +1334,80 @@ def test_renyi_unbiased_with_dreg_uses_dreg_weights(monkeypatch):
         with pytest.warns(FutureWarning, match="unbiased=True"):
             surrogate, _ = opt.loss(zeros(1))
         grad = torch.autograd.grad(surrogate, particles)[0]
-        expected = -alpha * torch.exp((1.0 - alpha) * particles.detach()) / 4.0
+        expected = (
+            -alpha * (1.0 - alpha) * torch.exp((1.0 - alpha) * particles.detach()) / 4.0
+        )
         assert torch.allclose(grad, expected, atol=1e-6)
+
+    # Large finite ELBO values must not overflow surrogate_loss in float32.
+    large_particles = torch.full((4,), 170.0).requires_grad_()
+    opt_large = RenyiDivergenceOptimizer(
+        potential_fn=FakePotential(prior=prior),
+        q=LearnableGaussian(dim=1, full_covariance=False),
+        prior=prior,
+        n_particles=4,
+        alpha=0.5,
+        unbiased=True,
+        dreg=True,
+        lr=1e-3,
+        gamma=0.999,
+    )
+    monkeypatch.setattr(
+        opt_large,
+        "generate_elbo_particles",
+        lambda x_o, num_samples=None: large_particles,
+    )
+    with pytest.warns(FutureWarning, match="unbiased=True"):
+        surrogate_large, _ = opt_large.loss(zeros(1))
+    assert torch.isfinite(surrogate_large)
+
+    # -inf outside-support particles stay masked out (zero gradient, no NaN).
+    outside_particles = torch.tensor([-torch.inf, 0.0, 1.0, 2.0]).requires_grad_()
+    monkeypatch.setattr(
+        opt_large,
+        "generate_elbo_particles",
+        lambda x_o, num_samples=None: outside_particles,
+    )
+    with pytest.warns(FutureWarning, match="unbiased=True"):
+        surrogate_out, _ = opt_large.loss(zeros(1))
+    grad_out = torch.autograd.grad(surrogate_out, outside_particles)[0]
+    assert torch.isfinite(grad_out).all() and grad_out[0] == 0.0
+
+    # Check expectation agreement between dreg=True and dreg=False at alpha = 0.5.
+    prior_near = MultivariateNormal(0.4 * ones(1), eye(1))
+    q_dreg = LearnableGaussian(dim=1, full_covariance=False)
+    q_ref = deepcopy(q_dreg)
+    opt_d = RenyiDivergenceOptimizer(
+        potential_fn=FakePotential(prior=prior_near),
+        q=q_dreg,
+        prior=prior_near,
+        n_particles=400,
+        alpha=0.5,
+        unbiased=True,
+        dreg=True,
+        lr=1e-3,
+        gamma=0.999,
+    )
+    opt_r = RenyiDivergenceOptimizer(
+        potential_fn=FakePotential(prior=prior_near),
+        q=q_ref,
+        prior=prior_near,
+        n_particles=400,
+        alpha=0.5,
+        unbiased=True,
+        dreg=False,
+        lr=1e-3,
+        gamma=0.999,
+    )
+    with pytest.warns(FutureWarning, match="unbiased=True"):
+        torch.manual_seed(0)
+        s_d, _ = opt_d.loss(zeros(1))
+        g_d = torch.autograd.grad(s_d, list(q_dreg.parameters()))
+        torch.manual_seed(0)
+        s_r, _ = opt_r.loss(zeros(1))
+        g_r = torch.autograd.grad(s_r, list(q_ref.parameters()))
+    for gd, gr in zip(g_d, g_r, strict=True):
+        assert torch.allclose(gd, gr, atol=0.05, rtol=0.1)
 
 
 def test_vi_posterior_interface():

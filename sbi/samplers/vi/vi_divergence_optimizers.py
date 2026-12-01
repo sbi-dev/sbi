@@ -799,8 +799,16 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
             unnorm_weights = torch.exp((1 - self.alpha) * elbo_particles.detach())
             outside = (unnorm_weights == 0) & torch.isneginf(elbo_particles.detach())
             elbo_particles_masked = torch.where(outside, 0.0, elbo_particles)
-            surrogate_loss = -self.alpha * torch.mean(
-                unnorm_weights * elbo_particles_masked
+            # DReG cancels the score-function term +(1 - alpha) * E[w * d log q]
+            # via integration by parts, changing -(1 - alpha) to
+            # -(1 - alpha) + (1 - alpha)^2 = -alpha * (1 - alpha).
+            surrogate_loss = (
+                -self.alpha
+                * (1 - self.alpha)
+                * torch.mean(
+                    unnorm_weights
+                    * (elbo_particles_masked - elbo_particles_masked.detach())
+                )
             )
         else:
             surrogate_loss = -torch.exp(mean_log_weights)
