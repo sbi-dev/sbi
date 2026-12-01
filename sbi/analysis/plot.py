@@ -1748,9 +1748,10 @@ def sbc_rank_plot(
     Additional options can be passed via the kwargs argument, see _sbc_rank_plot.
 
     Args:
-        ranks: Tensor of ranks to be plotted shape (num_sbc_runs, num_parameters), or
-            list of Tensors when comparing several sets of ranks, e.g., set of ranks
-            obtained from different methods.
+        ranks: Tensor of ranks to be plotted shape (num_sbc_runs, num_parameters),
+            or (num_sbc_runs,) for a single parameter, or list of Tensors when
+            comparing several sets of ranks, e.g., set of ranks obtained from
+            different methods.
         num_posterior_samples: number of posterior samples used to compute the
             ranks. Ranks must lie in [0, num_posterior_samples].
         num_bins: number of bins used for binning the ranks, default is
@@ -1761,6 +1762,10 @@ def sbc_rank_plot(
         parameter_labels: list of labels for each parameter dimension.
         ranks_labels: list of labels for each set of ranks.
         colors: list of colors for each parameter dimension, or each set of ranks.
+        fig: figure object to plot in, defaults to the figure of `ax`.
+        ax: Axes to plot in: a single Axes, or an array with at least as many
+            subplots as parameters when they are plotted in separate subplots.
+        figsize: dimensions of figure object, default (8, 5) or (len(ranks) * 4, 5).
 
     Returns:
         fig, ax: figure and axis objects.
@@ -1811,9 +1816,10 @@ def _sbc_rank_plot(
     """Plot simulation-based calibration ranks as empirical CDFs or histograms.
 
     Args:
-        ranks: Tensor of ranks to be plotted shape (num_sbc_runs, num_parameters), or
-            list of Tensors when comparing several sets of ranks, e.g., set of ranks
-            obtained from different methods.
+        ranks: Tensor of ranks to be plotted shape (num_sbc_runs, num_parameters),
+            or (num_sbc_runs,) for a single parameter, or list of Tensors when
+            comparing several sets of ranks, e.g., set of ranks obtained from
+            different methods.
         num_posterior_samples: number of posterior samples used to compute the
             ranks. Ranks must lie in [0, num_posterior_samples].
         num_bins: number of bins used for binning the ranks, default is
@@ -1835,8 +1841,9 @@ def _sbc_rank_plot(
             all in one.
         show_ylabel: whether to show ylabels and ticks.
         sharey: whether to share the y-labels, ticks, and limits across subplots.
-        fig: figure object to plot in.
-        ax: axis object, must contain as many sublpots as parameters or len(ranks).
+        fig: figure object to plot in, defaults to the figure of `ax`.
+        ax: Axes to plot in: a single Axes, or an array with at least as many
+            subplots as parameters when they are plotted in separate subplots.
         figsize: dimensions of figure object, default (8, 5) or (len(ranks) * 4, 5).
 
     Returns:
@@ -1848,11 +1855,14 @@ def _sbc_rank_plot(
         ranks_list = [ranks]
     else:
         assert isinstance(ranks, List)
-        ranks_list = ranks
+        ranks_list = list(ranks)
     for idx, rank in enumerate(ranks_list):
         assert isinstance(rank, (Tensor, np.ndarray))
         # Bin in float64, like the bands: float32 edges can shift a rank by one bin.
-        ranks_list[idx] = ensure_numpy(rank).astype(np.float64)
+        rank_np = ensure_numpy(rank).astype(np.float64)
+        if rank_np.ndim == 1:
+            rank_np = rank_np[:, None]
+        ranks_list[idx] = rank_np
     if not all(((r >= 0) & (r <= num_posterior_samples)).all() for r in ranks_list):
         raise ValueError(
             f"Ranks must lie in [0, num_posterior_samples={num_posterior_samples}]. "
@@ -1904,7 +1914,7 @@ def _sbc_rank_plot(
 
     # Plot one row subplot for each parameter, different "methods" on top of each other.
     if params_in_subplots:
-        if fig is None or ax is None:
+        if ax is None:
             fig, ax = plt.subplots(
                 num_rows,
                 min(num_parameters, num_cols),
@@ -1912,19 +1922,20 @@ def _sbc_rank_plot(
                 sharey=sharey,
             )
             ax = np.atleast_1d(ax)  # type: ignore
+            for unused_ax in ax.flat[num_parameters:]:
+                unused_ax.axis("off")
         else:
+            ax = np.atleast_1d(ax)
             assert ax.size >= num_parameters, (
                 "There must be at least as many subplots as parameters."
             )
-            num_rows = ax.shape[0] if ax.ndim > 1 else 1
+            if fig is None:
+                fig = ax.flat[0].figure
         assert ax is not None
 
-        col_idx, row_idx = 0, 0
         for ii, ranki in enumerate(ranks_list):
             for jj in range(num_parameters):
-                col_idx = jj if num_rows == 1 else jj % num_cols
-                row_idx = jj // num_cols
-                plt.sca(ax[col_idx] if num_rows == 1 else ax[row_idx, col_idx])
+                plt.sca(ax.flat[jj])
 
                 if plot_type in ("cdf", "cdf-diff"):
                     _plot_ranks_as_cdf(
@@ -1972,17 +1983,14 @@ def _sbc_rank_plot(
         if plot_type == "hist" or num_ranks > 1:
             plt.sca(ax.flat[0])
             _sbc_legend(legend_kwargs)
-        # Remove empty subplots.
-        col_idx += 1
-        while num_rows > 1 and col_idx < num_cols:
-            ax[row_idx, col_idx].axis("off")
-            col_idx += 1
 
     # When there is only one set of ranks show all params in a single subplot.
     # Only "cdf" and "cdf-diff" get here: "hist" always uses subplots.
     else:
-        if fig is None or ax is None:
+        if ax is None:
             fig, ax = plt.subplots(1, 1, figsize=figsize)
+        elif fig is None:
+            fig = ax.figure
 
         plt.sca(ax)
         ranki = ranks_list[0]
@@ -2123,8 +2131,9 @@ def _plot_ranks_as_cdf(
         plt.yticks(yticks)
         plt.ylabel(ylabel)
     else:
-        # Plot ticks only
-        plt.yticks(yticks, [])
+        # Plot ticks only; tick_params keeps the labels of axes sharing this y-axis.
+        plt.yticks(yticks)
+        plt.tick_params(axis="y", labelleft=False)
 
     if diff:
         plt.axhline(y=0, color="gray", linestyle="--", alpha=0.5)
@@ -2287,8 +2296,8 @@ def _sbc_legend(legend_kwargs: Dict) -> None:
 
 
 def pp_plot(
-    scores: Union[List[np.ndarray], Dict[Any, np.ndarray]],
-    scores_null: Union[List[np.ndarray], Dict[Any, np.ndarray]],
+    scores: Union[np.ndarray, Sequence[np.ndarray]],
+    scores_null: Union[np.ndarray, Sequence[np.ndarray]],
     true_scores_null: np.ndarray,
     conf_alpha: float,
     n_alphas: int = 100,
@@ -2303,14 +2312,16 @@ def pp_plot(
     See `here <https://en.wikipedia.org/wiki/P%E2%80%93P_plot>`_ for more details.
 
     Args:
-        scores: test scores estimated on observed data and evaluated on the test set,
-            of shape (n_eval,). One array per estimator.
-        scores_null: test scores estimated under the null hypothesis and evaluated on
-            the test set, of shape (n_eval,). One array per null trial.
+        scores: test scores in [0, 1] estimated on observed data and evaluated on
+            the test set. An array is one estimator, whose values are pooled (for
+            example of shape (n_eval,)); a list holds one array per estimator.
+        scores_null: test scores in [0, 1] estimated under the null hypothesis and
+            evaluated on the test set, one entry per null trial: a list, or an array
+            whose first axis is the trials. The values of each trial are pooled.
         true_scores_null: theoretical true scores under the null hypothesis,
             of shape (n_eval,).
-        labels: labels for the estimators, defaults to None.
-        colors: colors for the estimators, defaults to None.
+        labels: labels for the estimators, one per estimator, defaults to None.
+        colors: colors for the estimators, one per estimator, defaults to None.
         conf_alpha: significance level of the hypothesis test.
         n_alphas: number of cdf-values to compute the P-P plot, defaults to 100.
         ax: axis to plot on, defaults to None.
@@ -2318,7 +2329,19 @@ def pp_plot(
 
     Returns:
         ax: axes with the P-P plot.
+
+    Raises:
+        ValueError: If `labels` or `colors` does not have one entry per estimator.
     """
+    if isinstance(scores, np.ndarray):
+        scores = [scores]
+    for name, values in (("labels", labels), ("colors", colors)):
+        if values is not None and len(values) != len(scores):
+            raise ValueError(
+                f"Got {len(values)} {name} for {len(scores)} estimators; "
+                f"pass one per estimator."
+            )
+
     if ax is None:
         ax = plt.gca()
     ax_: Axes = cast(Axes, ax)  # cast to fix pyright error
@@ -2488,18 +2511,22 @@ def marginal_plot_with_probs_intensity(
 
 
 def pp_plot_lc2st(
-    probs: Union[List[np.ndarray], Dict[Any, np.ndarray]],
-    probs_null: Union[List[np.ndarray], Dict[Any, np.ndarray]],
+    probs: Union[np.ndarray, Sequence[np.ndarray]],
+    probs_null: Union[np.ndarray, Sequence[np.ndarray]],
     conf_alpha: float,
     **kwargs: Any,
 ) -> Axes:
     """Probability - Probability (P-P) plot for LC2ST.
 
     Args:
-        probs: predicted probability on observed data and evaluated on the test set,
-            of shape (n_eval,). One array per estimator.
+        probs: predicted probability on observed data and evaluated on the test set.
+            An array is one estimator, as `LC2ST.get_scores(...).probabilities`
+            returns it, of shape (n_folds, n_eval); a list holds one array per
+            estimator.
         probs_null: predicted probability under the null hypothesis and evaluated on
-            the test set, of shape (n_eval,). One array per null trial.
+            the test set, one entry per null trial, as
+            `LC2ST.get_statistics_under_null_hypothesis(...).probabilities` returns
+            it, of shape (n_trials, n_folds, n_eval).
         conf_alpha: significance level of the hypothesis test.
         kwargs: additional arguments for `pp_plot`.
 
@@ -2507,7 +2534,7 @@ def pp_plot_lc2st(
         ax: axes with the P-P plot.
     """
     # probability at chance level (under the null) is 0.5
-    true_probs_null = np.array([0.5] * len(probs))
+    true_probs_null = np.array([0.5])
     return pp_plot(
         scores=probs,
         scores_null=probs_null,
