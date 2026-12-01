@@ -1193,6 +1193,151 @@ def test_dreg_changed_by_update_matches_new_optimizer(
         assert torch.allclose(updated, new)
 
 
+@pytest.mark.parametrize("n_particles", [4, 8])
+def test_renyi_dreg_at_alpha_zero_matches_iwelbo(n_particles: int):
+    """At alpha = 0, Renyi DReG matches IWElbo with K = n_particles."""
+    prior = MultivariateNormal(zeros(1), eye(1))
+    q_renyi = LearnableGaussian(dim=1, full_covariance=False)
+    q_iw = deepcopy(q_renyi)
+
+    renyi = RenyiDivergenceOptimizer(
+        potential_fn=FakePotential(prior=prior),
+        q=q_renyi,
+        prior=prior,
+        n_particles=n_particles,
+        alpha=0.0,
+        dreg=True,
+        lr=1e-3,
+        gamma=0.999,
+    )
+    iw = IWElboOptimizer(
+        potential_fn=FakePotential(prior=prior),
+        q=q_iw,
+        prior=prior,
+        n_particles=1,
+        K=n_particles,
+        dreg=True,
+        lr=1e-3,
+        gamma=0.999,
+    )
+
+    torch.manual_seed(0)
+    s_renyi, loss_renyi = renyi.loss(zeros(1))
+    torch.manual_seed(0)
+    s_iw, loss_iw = iw.loss(zeros(1))
+
+    assert torch.allclose(loss_renyi, loss_iw)
+    assert torch.allclose(s_renyi, s_iw)
+    for g_renyi, g_iw in zip(
+        torch.autograd.grad(s_renyi, list(q_renyi.parameters())),
+        torch.autograd.grad(s_iw, list(q_iw.parameters())),
+        strict=True,
+    ):
+        assert torch.allclose(g_renyi, g_iw, atol=1e-6)
+
+
+@pytest.mark.parametrize("alpha", [0.0, 0.3, 0.5, 1.0, 1.5, 2.0])
+def test_renyi_dreg_weights(monkeypatch, alpha: float):
+    """Renyi DReG uses normalized alpha * w + (1 - alpha) * w^2 weights."""
+    prior = MultivariateNormal(2 * ones(1), eye(1))
+    q_dreg = LearnableGaussian(dim=1, full_covariance=False)
+    particles = torch.tensor([-2.0, -1.0, 0.0, 0.5, 1.0, 2.0]).requires_grad_()
+
+    opt = RenyiDivergenceOptimizer(
+        potential_fn=FakePotential(prior=prior),
+        q=q_dreg,
+        prior=prior,
+        n_particles=6,
+        alpha=alpha,
+        dreg=True,
+        lr=1e-3,
+        gamma=0.999,
+    )
+    monkeypatch.setattr(
+        opt, "generate_elbo_particles", lambda x_o, num_samples=None: particles
+    )
+    surrogate, _ = opt.loss(zeros(1))
+    w = torch.softmax((1.0 - alpha) * particles.detach(), dim=0)
+    expected_w = alpha * w + (1.0 - alpha) * w**2
+    grad = torch.autograd.grad(surrogate, particles)[0]
+    assert torch.allclose(grad, -expected_w, atol=1e-6)
+
+
+@pytest.mark.parametrize("alpha", [0.5, 1.5])
+def test_renyi_dreg_expected_gradient_matches_vr_alpha(alpha: float):
+    """Mean Renyi DReG gradient matches pathwise VR_alpha gradient in expectation."""
+    prior_near = MultivariateNormal(0.4 * ones(1), eye(1))
+    q_dreg = LearnableGaussian(dim=1, full_covariance=False)
+    q_ref = deepcopy(q_dreg)
+    n_k = 4
+    n_draws = 500
+    opt_dreg = RenyiDivergenceOptimizer(
+        potential_fn=FakePotential(prior=prior_near),
+        q=q_dreg,
+        prior=prior_near,
+        n_particles=n_k,
+        alpha=alpha,
+        dreg=True,
+        lr=1e-3,
+        gamma=0.999,
+    )
+    opt_ref = RenyiDivergenceOptimizer(
+        potential_fn=FakePotential(prior=prior_near),
+        q=q_ref,
+        prior=prior_near,
+        n_particles=n_k,
+        alpha=alpha,
+        dreg=False,
+        lr=1e-3,
+        gamma=0.999,
+    )
+    g_dreg = [torch.zeros_like(p) for p in q_dreg.parameters()]
+    g_ref = [torch.zeros_like(p) for p in q_ref.parameters()]
+    for draw in range(n_draws):
+        torch.manual_seed(draw)
+        s_dreg, _ = opt_dreg.loss(zeros(1))
+        for acc, g in zip(
+            g_dreg, torch.autograd.grad(s_dreg, list(q_dreg.parameters())), strict=True
+        ):
+            acc.add_(g / n_draws)
+        torch.manual_seed(draw)
+        s_ref, _ = opt_ref.loss(zeros(1))
+        for acc, g in zip(
+            g_ref, torch.autograd.grad(s_ref, list(q_ref.parameters())), strict=True
+        ):
+            acc.add_(g / n_draws)
+
+    for gd, gr in zip(g_dreg, g_ref, strict=True):
+        assert torch.allclose(gd, gr, atol=0.05, rtol=0.1)
+
+
+def test_renyi_unbiased_with_dreg_uses_dreg_weights(monkeypatch):
+    """Combining unbiased=True with dreg=True uses -alpha * exp((1-alpha)*elbo)."""
+    prior = MultivariateNormal(zeros(1), eye(1))
+    particles = torch.tensor([-1.0, 0.0, 1.0, 2.0]).requires_grad_()
+
+    for alpha in (0.0, 0.5):
+        opt = RenyiDivergenceOptimizer(
+            potential_fn=FakePotential(prior=prior),
+            q=LearnableGaussian(dim=1, full_covariance=False),
+            prior=prior,
+            n_particles=4,
+            alpha=alpha,
+            unbiased=True,
+            dreg=True,
+            lr=1e-3,
+            gamma=0.999,
+        )
+        monkeypatch.setattr(
+            opt, "generate_elbo_particles", lambda x_o, num_samples=None: particles
+        )
+        with pytest.warns(FutureWarning, match="unbiased=True"):
+            surrogate, _ = opt.loss(zeros(1))
+        grad = torch.autograd.grad(surrogate, particles)[0]
+        expected = -alpha * torch.exp((1.0 - alpha) * particles.detach()) / 4.0
+        assert torch.allclose(grad, expected, atol=1e-6)
+
+
 def test_vi_posterior_interface():
     """Test VIPosterior interface: hyperparameters, training, evaluation."""
     num_dim = 2
