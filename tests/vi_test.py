@@ -22,14 +22,7 @@ import pytest
 import torch
 import torch.distributions.transforms as torch_tf
 from torch import eye, ones, zeros
-from torch.distributions import (
-    Beta,
-    Binomial,
-    Gamma,
-    Independent,
-    MultivariateNormal,
-    Normal,
-)
+from torch.distributions import Beta, Binomial, Gamma, Independent, MultivariateNormal
 
 from sbi.inference import (
     NLE,
@@ -708,10 +701,11 @@ def _count_train_calls(monkeypatch) -> list:
 @pytest.mark.parametrize("var_q", [0.25, 0.5])
 def test_psis_diagnostics_matches_analytic_pareto_k(var_q: float):
     """For a N(0, 1) target and q = N(0, var_q), the weights have tail index
-    k = 1 - var_q. Fitting the raw weights instead of their exceedances gave k ~ 0."""
+    k = 1 - var_q. Fitting the raw weights instead of their exceedances gave a much
+    smaller k."""
     torch.manual_seed(0)
-    target = Independent(Normal(zeros(1), ones(1)), 1)
-    q = Independent(Normal(zeros(1), var_q**0.5 * ones(1)), 1)
+    target = MultivariateNormal(zeros(1), eye(1))
+    q = MultivariateNormal(zeros(1), var_q * eye(1))
 
     k = psis_diagnostics(target.log_prob, q)
 
