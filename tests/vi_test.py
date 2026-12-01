@@ -22,7 +22,14 @@ import pytest
 import torch
 import torch.distributions.transforms as torch_tf
 from torch import eye, ones, zeros
-from torch.distributions import Beta, Binomial, Gamma, Independent, MultivariateNormal
+from torch.distributions import (
+    Beta,
+    Binomial,
+    Gamma,
+    Independent,
+    MultivariateNormal,
+    Normal,
+)
 
 from sbi.inference import (
     NLE,
@@ -49,6 +56,7 @@ from sbi.samplers.vi.vi_quality_control import (
     _METRIC_MESSAGE,
     _QUALITY_METRIC,
     QualityControlError,
+    psis_diagnostics,
 )
 from sbi.samplers.vi.vi_utils import AdaptedVariationalDistribution, LearnableGaussian
 from sbi.simulators.linear_gaussian import (
@@ -695,6 +703,19 @@ def _count_train_calls(monkeypatch) -> list:
 
     monkeypatch.setattr(VIPosterior, "train", counting_train)
     return calls
+
+
+@pytest.mark.parametrize("var_q", [0.25, 0.5])
+def test_psis_diagnostics_matches_analytic_pareto_k(var_q: float):
+    """For a N(0, 1) target and q = N(0, var_q), the weights have tail index
+    k = 1 - var_q. Fitting the raw weights instead of their exceedances gave k ~ 0."""
+    torch.manual_seed(0)
+    target = Independent(Normal(zeros(1), ones(1)), 1)
+    q = Independent(Normal(zeros(1), var_q**0.5 * ones(1)), 1)
+
+    k = psis_diagnostics(target.log_prob, q)
+
+    assert abs(k - (1 - var_q)) < 0.2
 
 
 def test_quality_control_checks_the_trained_observation():

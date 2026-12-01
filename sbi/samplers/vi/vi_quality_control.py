@@ -125,9 +125,11 @@ def psis_diagnostics(
         potential_fn=potential_fn, proposal=q, num_samples=N
     )
     importance_weights = exponentiate_weights(log_importance_weights)
-    largest_weight_inds = largest_weight_indices(importance_weights)
-    largest_weights = importance_weights[largest_weight_inds]
-    k, _ = gpdfit(largest_weights)
+    num_tail = len(largest_weight_indices(importance_weights))
+    sorted_weights, _ = importance_weights.sort()
+    # As in PSIS, fit the tail exceedances over the largest weight below the tail.
+    cutoff = sorted_weights[-num_tail - 1]
+    k, _ = gpdfit(sorted_weights[-num_tail:] - cutoff)
     return k
 
 
