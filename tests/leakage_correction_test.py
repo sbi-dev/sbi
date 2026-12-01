@@ -130,8 +130,6 @@ def test_vector_field_leakage_correction_and_map_take_one_observation(
     one, and `map()` binds its ODE flow to one observation."""
     prior = BoxUniform(torch.zeros(2), 3 * torch.ones(2))
     posterior = _posterior(estimator_type, prior)
-    with pytest.raises(ValueError, match="takes one observation"):
-        posterior.leakage_correction(x=torch.zeros(3, 2), num_rejection_samples=10)
     with pytest.raises(ValueError, match="`map\\(\\)` of a vector field posterior"):
         posterior.set_default_x(torch.zeros(3, 2)).map(num_iter=1)
 
@@ -237,3 +235,41 @@ def test_explicit_cpu_x_for_posterior_on_gpu(estimator_type):
     if isinstance(posterior, DirectPosterior):
         posterior.log_prob_batched(theta, x=x, leakage_correction_params=params)
         posterior.sample_batched((2,), x=x, show_progress_bars=False)
+
+
+@pytest.mark.parametrize("estimator_type", ["flow", "score"])
+def test_vector_field_log_prob_batched(estimator_type):
+    torch.manual_seed(0)
+    prior = BoxUniform(torch.zeros(2), 3 * torch.ones(2))
+    theta = 3 * torch.rand(500, 2)
+    x = theta + 0.3 * torch.randn_like(theta) + 0.5 * torch.sin(theta)
+    build = posterior_flow_nn if estimator_type == "flow" else posterior_score_nn
+    estimator = build(hidden_features=32, num_layers=3)(theta, x)
+    posterior = VectorFieldPosterior(estimator, prior, max_sampling_batch_size=7)
+
+    xs = torch.tensor(
+        [[1.5, 1.5], [0.0, 1.5], [0.0, 0.0], [4.0, 4.0]], dtype=torch.float32
+    )
+    params = {"num_rejection_samples": 50, "max_num_draws": 200}
+    mass = posterior.leakage_correction(xs, **params)
+    assert mass.shape == (4,)
+
+    mc_theta = 3 * torch.rand(2000, 2)
+    theta_batched = mc_theta.unsqueeze(1).expand(-1, 4, -1).contiguous()
+    unnormalized = posterior.log_prob_batched(theta_batched, x=xs, norm_posterior=False)
+    volume = 3.0**2
+    ref_mass = volume * unnormalized.exp().mean(dim=0)
+    assert torch.allclose(mass, ref_mass, rtol=0.25, atol=0.05)
+
+    test_theta = torch.tensor(
+        [[1.0, 1.0], [0.5, 2.0], [2.5, 0.5], [1.5, 1.5]], dtype=torch.float32
+    )
+    test_theta_batched = test_theta.unsqueeze(1).expand(-1, 4, -1).contiguous()
+    lp = posterior.log_prob_batched(
+        test_theta_batched, x=xs, leakage_correction_params=params
+    )
+    ref_lp = posterior.log_prob_batched(
+        test_theta_batched, x=xs, norm_posterior=False
+    ) - ref_mass.log().unsqueeze(0)
+    assert torch.allclose(lp, ref_lp, rtol=0.25, atol=0.1)
+    assert lp.shape == (4, 4)
