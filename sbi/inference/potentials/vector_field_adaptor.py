@@ -289,7 +289,9 @@ class UniversalGuidance(ScoreAdaptation):
 
     Adds a guidance term to the score by applying Tweedie's formula to denoise the
     input and then computing the gradient of a custom guidance function. If no
-    analytic gradient is provided, it is obtained via ``torch.autograd``.
+    analytic gradient is provided, it is obtained via ``torch.autograd``. With iid
+    observations, strong guidance can diverge for `gauss` and `fnpe`; use
+    `auto_gauss` or `jac_gauss`.
 
     Example
     --------
