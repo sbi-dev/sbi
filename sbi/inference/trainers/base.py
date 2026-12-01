@@ -328,20 +328,6 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
             epoch_durations_sec=[],
         )
 
-    @classmethod
-    def _wrap_builder(
-        cls, builder: "_PerModelConfigBase"
-    ) -> Callable[[Tensor, Tensor], ConditionalEstimatorType]:
-        """Wrap an estimator config as a ``(batch_theta, batch_x)`` callable."""
-        input_is_theta = cls._INPUT_IS_THETA
-
-        def build_fn(batch_theta, batch_x):
-            if input_is_theta:
-                return builder.build(batch_input=batch_theta, batch_condition=batch_x)
-            return builder.build(batch_input=batch_x, batch_condition=batch_theta)
-
-        return build_fn
-
     @abstractmethod
     def append_simulations(
         self,
@@ -1390,6 +1376,20 @@ class NeuralInference(
         self._theta_roundwise = []
         self._x_roundwise = []
         self._x_shape = None
+
+    @classmethod
+    def _wrap_builder(
+        cls, builder: "_PerModelConfigBase"
+    ) -> Callable[[Tensor, Tensor], ConditionalEstimatorType]:
+        """Wrap an estimator config as a ``(batch_theta, batch_x)`` callable."""
+        input_is_theta = cls._INPUT_IS_THETA
+
+        def build_fn(batch_theta, batch_x):
+            if input_is_theta:
+                return builder.build(batch_input=batch_theta, batch_condition=batch_x)
+            return builder.build(batch_input=batch_x, batch_condition=batch_theta)
+
+        return build_fn
 
     def append_simulations(
         self,
