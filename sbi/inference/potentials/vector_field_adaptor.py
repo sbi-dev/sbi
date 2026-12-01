@@ -272,7 +272,9 @@ class UniversalGuidanceConfig:
 
     Attributes:
         guidance_fn: Differentiable scalar guidance function.
-        guidance_fn_score: Optional analytic score of ``guidance_fn``.
+        guidance_fn_score: Optional analytic score of ``guidance_fn``. With iid
+            observations, ``condition`` holds all of them, and the returned score is
+            summed over them, as the gradient of the summed ``guidance_fn`` is.
     """
 
     guidance_fn: Callable[[Tensor, Tensor, Tensor, Tensor], Tensor]
@@ -360,7 +362,7 @@ class UniversalGuidance(ScoreAdaptation):
         denoised_input = (input + std**2 * score) / m
         guidance_score = self.guidance_fn_score(denoised_input, condition, m, std)
 
-        return score + guidance_score
+        return score + guidance_score.sum_to_size(score.shape)
 
 
 @dataclass
