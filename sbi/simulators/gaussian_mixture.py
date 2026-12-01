@@ -146,24 +146,24 @@ def samples_true_posterior_gaussian_mixture_uniform_prior(
             "mixture_idx",
             pdist.Categorical(torch.tensor(mixture_weights)),
         )
+        # The likelihood is x ~ N(locs_factor * theta, scale), so the posterior
+        # of each component is centred at x / locs_factor with scale / |locs_factor|.
+        loc_factor = torch.tensor(mixture_locs_factor)[idx]
         sample = pyro.sample(
             "posterior_sample",
             pdist.Normal(
-                loc=torch.tensor(mixture_locs_factor)[idx] * x_o,
-                scale=torch.tensor(mixture_scales)[idx],
+                loc=x_o / loc_factor,
+                scale=torch.tensor(mixture_scales)[idx] / loc_factor.abs(),
             ),
         )
         is_outside_prior = not prior_dist.support.check(sample).all()
 
-        if len(posterior_samples) > 0:
-            is_duplicate = sample in torch.cat(posterior_samples)
-        else:
-            is_duplicate = False
+        is_duplicate = any(torch.equal(sample, prev) for prev in posterior_samples)
 
         if not is_outside_prior and not is_duplicate:
             posterior_samples.append(sample)
 
-    posterior_samples = torch.cat(posterior_samples)
+    posterior_samples = torch.stack(posterior_samples).reshape(num_samples, dim)
     acceptance_rate = float(num_samples / counter)
 
     log.info(f"Acceptance rate: {acceptance_rate}")

@@ -13,6 +13,10 @@
   * `RestrictedPrior.log_prob()` stops the same way: `prior_acceptance()` takes `max_num_draws`, by default the larger of `num_rejection_samples` and 1_000_000. Without any accepted draw, `log_prob()` is NaN inside the restriction, with a warning. Before, it could draw forever.
   * `accept_reject_sample()` no longer takes `sample_for_correction_factor`.
 
+### 🐛 Bug Fixes
+
+* **`samples_true_posterior_gaussian_mixture_uniform_prior` uses the right posterior**: the samples are centred at `x / mixture_locs_factor` with scale `mixture_scales / |mixture_locs_factor|`, as the simulator `x = locs_factor * theta + noise` implies. Before, they were centred at `locs_factor * x`, which is wrong unless the factor is 1. A 1-D `x_o` no longer crashes once a few samples are drawn.
+
 ## v0.27.0
 
 ### ✨ Highlights
