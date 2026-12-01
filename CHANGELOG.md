@@ -14,6 +14,9 @@
   * Without any draw inside the prior support, `leakage_correction()` returns 0 with a warning, and `log_prob()` returns NaN for theta inside the prior support, per observation. Before, FMPE and NPSE raised a RuntimeError.
   * `RestrictedPrior.log_prob()` stops the same way: `prior_acceptance()` takes `max_num_draws`, by default the larger of `num_rejection_samples` and 1_000_000. Without any accepted draw, `log_prob()` is NaN inside the restriction, with a warning. Before, it could draw forever.
   * `accept_reject_sample()` no longer takes `sample_for_correction_factor`.
+* **`RestrictedPrior` uses the device of its prior, and its `device` argument is deprecated** ([#2234](https://github.com/sbi-dev/sbi/pull/2234)): `RestrictedPrior.to()` now also moves a restricted prior built on `get_density_thresholder(posterior)`, the truncated-proposal (TSNPE) recipe; before, sampling after the move failed with a device mismatch. The restricted prior returns samples on its prior's device, and moves only with `.to(device)`. Passing `device=` warns with a FutureWarning and has no effect.
+  * `get_density_thresholder` returns a `DensityThresholder` instead of a function. It moves with `to()` and can be pickled.
+  * `get_density_thresholder` now also accepts parameters whose log-prob equals the threshold (`>=`, was `>`), so a flat density such as `BoxUniform` keeps its samples, and it never accepts a zero density. For a 1D distribution whose `log_prob` returns shape `(N, 1)`, it now thresholds at the requested quantile; before, it accepted between 27% and 76% at `quantile=0.1`. It raises for a `quantile` outside [0, 1), for a batched distribution and for a distribution that gives none of its own samples a positive density.
 
 ## v0.27.0
 
