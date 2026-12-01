@@ -408,15 +408,17 @@ class IntervalGuidanceConfig:
                     "bound."
                 )
         if lower is not None and upper is not None:
-            lower, upper = torch.as_tensor(lower), torch.as_tensor(upper)
+            lower_shape = torch.as_tensor(lower).shape
+            upper_shape = torch.as_tensor(upper).shape
             try:
-                torch.broadcast_shapes(lower.shape, upper.shape)
+                torch.broadcast_shapes(lower_shape, upper_shape)
             except RuntimeError as err:
                 raise ValueError(
-                    f"lower_bound of shape {tuple(lower.shape)} and upper_bound of "
-                    f"shape {tuple(upper.shape)} do not broadcast."
+                    f"lower_bound of shape {tuple(lower_shape)} and upper_bound of "
+                    f"shape {tuple(upper_shape)} do not broadcast."
                 ) from err
-            if not (lower < upper).all():
+            # Python floats are compared as they are, without rounding to float32.
+            if not torch.as_tensor(lower < upper).all():
                 raise ValueError(
                     f"lower_bound ({self.lower_bound}) must be less than "
                     f"upper_bound ({self.upper_bound})."
