@@ -22,9 +22,11 @@ def test_uniform_normal_convolution_integrates_to_one(scale: float):
     assert torch.isclose(integral, torch.tensor(1.0, dtype=torch.float64), atol=1e-4)
 
 
-@pytest.mark.parametrize("value", [-2.0, 2.0])
+@pytest.mark.parametrize(
+    "value", [-51.0, -2.3, -2.0, 2.0, 2.3, 51.0]
+)
 def test_uniform_normal_convolution_tail_score(value: float):
-    """In float32, the score 10 noise stds outside the box must not vanish."""
+    """Float32 tail scores remain accurate 10, 13, and 500 noise stds out."""
     low, high, noise = -1.0, 1.0, 0.1
     dist = UniformNormalConvolution(low, high, 1.0, noise)
     theta = torch.tensor(value, requires_grad=True)

@@ -819,13 +819,29 @@ class UniformNormalConvolution(Distribution):
         right = z_lo + z_hi > 0
         near = torch.where(right, z_hi, -z_lo)
         far = torch.where(right, z_lo, -z_hi)
-        mass = 0.5 * (torch.erfc(near / math.sqrt(2)) - torch.erfc(far / math.sqrt(2)))
-        tiny = torch.finfo(mass.dtype).tiny
         # A box much narrower than the noise is a Gaussian up to O(width^2 / noise^2),
         # where the CDF difference above would cancel.
         narrow = u_hi - u_lo < 1e-3 * self.noise
+
+        # Compute tail probabilities in float64 to retain accurate gradients
+        # far into the Gaussian tails, even for float32 inputs.
+        near64 = near.to(torch.float64)
+        far64 = far.to(torch.float64)
+        log_mass_near = torch.special.log_ndtr(-near64)
+        log_mass_far = torch.special.log_ndtr(-far64)
+
+        # Avoid evaluating log(1 - 1) for narrow boxes. Their box density
+        # is not used, but an invalid gradient there can still contaminate
+        # the selected Gaussian branch.
+        safe_log_mass_far = torch.where(
+            narrow, log_mass_near - 1.0, log_mass_far
+        )
+        log_mass = (
+            log_mass_near
+            + torch.log1p(-torch.exp(safe_log_mass_far - log_mass_near))
+        ).to(near.dtype)
         width = torch.where(narrow, 1.0, u_hi - u_lo)
-        box = torch.log(mass.clamp_min(tiny)) - torch.log(width)
+        box = log_mass - torch.log(width)
         point = Normal((u_lo + u_hi) / 2, self.noise, validate_args=False)
         return torch.where(narrow, point.log_prob(value), box)
 
