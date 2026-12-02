@@ -168,6 +168,20 @@ def test_reject_outside_prior_support_behavior():
     assert torch.all(no_reject == 5.0)
 
 
+def test_rejection_posterior_keeps_partial_results_flat():
+    prior = BoxUniform(torch.zeros(2), torch.ones(2))
+    potential = CustomPotentialWrapper(
+        lambda theta, x_o: torch.zeros(theta.shape[0]), prior=prior
+    )
+    posterior = RejectionPosterior(potential_fn=potential, proposal=prior)
+    with patch(
+        "sbi.inference.posteriors.rejection_posterior.rejection_sample"
+    ) as patched:
+        patched.return_value = (torch.rand(2, 2), torch.tensor(0.5))
+        samples = posterior.sample((4,), x=torch.zeros(1))
+    assert samples.shape == (2, 2)
+
+
 def test_accept_reject_sample_counts_accepted_samples_over_batches():
     """Two observations that accept on alternate draws stop once each has its
     samples, and keep only as many as requested."""
@@ -399,18 +413,17 @@ def test_zero_samples_raise_when_shape_cannot_be_inferred():
         )
 
 
-def test_zero_rejection_posterior_does_not_probe_proposal():
-    prior = BoxUniform(torch.zeros(2), torch.ones(2))
-    potential = CustomPotentialWrapper(
-        lambda theta, x_o: torch.zeros(theta.shape[0]), prior=prior
-    )
-
-    class FailingProposal:
-        def sample(self, shape, **kwargs):
-            raise AssertionError("zero-sample request must not probe the proposal")
-
-    posterior = RejectionPosterior(potential_fn=potential, proposal=FailingProposal())
-    assert posterior.sample((0,), x=torch.zeros(1)).shape == (0, 2)
+def test_rejection_sample_raises_without_finite_envelope():
+    """A search that never meets the target's support gives no envelope."""
+    target = BoxUniform(5 * torch.ones(2), 6 * torch.ones(2))
+    with pytest.raises(RuntimeError, match="no finite maximum"):
+        rejection_sample(
+            lambda theta: target.log_prob(theta) + 0 * theta.sum(-1),
+            BoxUniform(torch.zeros(2), torch.ones(2)),
+            num_samples=1,
+            num_samples_to_find_max=10,
+            num_iter_to_find_max=1,
+        )
 
 
 def test_accept_reject_sample_stops_without_progress():

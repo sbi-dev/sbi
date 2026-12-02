@@ -369,6 +369,25 @@ def split_leading_dim(x: Tensor, shape: Shape) -> Tensor:
     return torch.reshape(x, new_shape)
 
 
+def reshape_to_sample_shape(samples: Tensor, sample_shape: Shape) -> Tensor:
+    """Reshape the leading dim of `samples` into `sample_shape`.
+
+    A partial result, e.g. after a sampling timeout, holds fewer samples than
+    `sample_shape` asks for and stays flat.
+
+    Args:
+        samples: Samples with one leading sample dimension.
+        sample_shape: Requested sample shape.
+
+    Returns:
+        Samples of shape `(*sample_shape, *samples.shape[1:])`, or `samples` if they
+        are fewer than requested.
+    """
+    if samples.shape[0] != torch.Size(sample_shape).numel():
+        return samples
+    return split_leading_dim(samples, sample_shape)
+
+
 def raise_if_empty_batch(x: Tensor, name: str = "x") -> None:
     """Raise a `ValueError` if the batch dimension of `x` is empty.
 
