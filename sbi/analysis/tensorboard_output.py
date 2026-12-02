@@ -55,13 +55,17 @@ def plot_summary(
             have the same length as ``tags`` if provided.
         labels: per-tag legend labels. ``None`` uses tag names. Must have the
             same length as ``tags`` if provided.
-        figsize: figure size in inches.
+        figsize: figure size in inches. Ignored when ``fig`` or ``axes`` is
+            passed.
         fontsize: fontsize for axis ticks and labels.
         xlabel: x-axis label.
         ylabel: per-tag y-axis labels. ``None`` uses tag names. Must have the
             same length as ``tags`` if provided.
-        fig: existing figure instance to plot into. If ``None``, creates one.
-        axes: existing axes to plot into. If ``None``, creates them.
+        fig: existing figure to plot into. If only ``fig`` is passed, the
+            subplots are created on it. If ``None``, it is taken from ``axes``,
+            or a new figure is created.
+        axes: existing axes to plot into: one axes with ``overlay=True``, else
+            one per tag. If ``None``, creates them.
         plot_kwargs: forwarded to ``ax.plot()``. ``colors`` and ``labels``
             (when set) take precedence over ``"color"`` / ``"label"`` here.
         verbose: if True (default), log the tensorboard launch hint and the
@@ -193,8 +197,15 @@ def plot_summary(
     plot_options = _get_default_opts()
     plot_options.update(figsize=figsize, fontsize=fontsize)
 
-    if fig is None or axes is None:
-        num_subplots = 1 if overlay else len(tags)
+    num_subplots = 1 if overlay else len(tags)
+    if axes is not None:
+        if fig is None:
+            fig = np.atleast_1d(axes).flat[0].figure
+    elif fig is not None:
+        axes = fig.subplots(  # pyright: ignore[reportAssignmentType]
+            1, num_subplots, **plot_options["subplots"]
+        )
+    else:
         fig, axes = plt.subplots(  # pyright: ignore[reportAssignmentType]
             1,
             num_subplots,
@@ -231,7 +242,7 @@ def plot_summary(
         if labels is not None or (overlay and len(tags) > 1):
             ax.legend(fontsize=fontsize)
 
-    plt.subplots_adjust(wspace=0.3)
+    fig.subplots_adjust(wspace=0.3)
 
     return fig, axes  # type: ignore
 

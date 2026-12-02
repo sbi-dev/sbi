@@ -10,7 +10,7 @@ import torch
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
-from matplotlib.pyplot import close, subplots
+from matplotlib.pyplot import close, figure, subplots
 from scipy.stats import binom
 from torch.utils.tensorboard.writer import SummaryWriter
 
@@ -313,6 +313,26 @@ def test_plot_summary_overlay_kwargs_precedence(
         lines = axes[0].get_lines()
         assert [line.get_color() for line in lines] == colors
     close()
+
+
+@pytest.mark.parametrize("passed", ("fig", "axes", "both"))
+def test_plot_summary_into_passed_fig_or_axes(mock_inference, passed):
+    """Curves land in the passed figure/axes when only one of them is given."""
+    if passed == "fig":
+        fig = figure()
+        kwargs = {"fig": fig}
+    else:
+        fig, axes = subplots(1, 2)
+        kwargs = {"axes": axes} if passed == "axes" else {"fig": fig, "axes": axes}
+    out_fig, out_axes = plot_summary(
+        mock_inference,
+        tags=["training_loss", "validation_loss"],
+        verbose=False,
+        **kwargs,
+    )
+    assert out_fig is fig
+    assert all(ax.figure is fig and len(ax.get_lines()) == 1 for ax in out_axes)
+    close("all")
 
 
 def test_plot_summary_deprecated_kwargs(mock_inference):

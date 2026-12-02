@@ -27,6 +27,7 @@
 ### 🐛 Bug Fixes
 
 * **Guided and iid sampling of vector field posteriors** ([#2111](https://github.com/sbi-dev/sbi/pull/2111)): iid data with guidance counted the guidance once per observation; `prior_guide` follows its paper for any SDE; interval guidance raises for invalid bounds; the positive definite guard of the iid methods no longer biases the score of well-posed problems, whatever the scale of the parameters; the denoising fallback for priors without a closed form works for priors of two or more dimensions.
+* **`plot_summary` draws into a passed `fig` or `axes` alone** ([#XXXX](https://github.com/sbi-dev/sbi/pull/XXXX)): with only one of the two passed, it drew into a new figure and left the passed one empty. It now takes the figure from `axes`, or creates the subplots on `fig`.
 
 ## v0.27.0
 
