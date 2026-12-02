@@ -8,10 +8,20 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from torch.distributions import Independent, Normal, Uniform
+from torch.distributions import (
+    Categorical,
+    Independent,
+    MixtureSameFamily,
+    Normal,
+    Uniform,
+)
 
+from sbi.inference import DirectPosterior
 from sbi.inference.posteriors.rejection_posterior import RejectionPosterior
+from sbi.inference.potentials.base_potential import CustomPotentialWrapper
+from sbi.neural_nets import posterior_nn
 from sbi.samplers.rejection import accept_reject_sample, rejection_sample
+from sbi.utils import BoxUniform, RestrictedPrior
 from sbi.utils.sbiutils import warn_if_outside_prior_support
 
 
@@ -164,6 +174,20 @@ def test_reject_outside_prior_support_behavior():
     assert torch.all(no_reject == 5.0)
 
 
+def test_rejection_posterior_keeps_partial_results_flat():
+    prior = BoxUniform(torch.zeros(2), torch.ones(2))
+    potential = CustomPotentialWrapper(
+        lambda theta, x_o: torch.zeros(theta.shape[0]), prior=prior
+    )
+    posterior = RejectionPosterior(potential_fn=potential, proposal=prior)
+    with patch(
+        "sbi.inference.posteriors.rejection_posterior.rejection_sample"
+    ) as patched:
+        patched.return_value = (torch.rand(2, 2), torch.tensor(0.5))
+        samples = posterior.sample((4,), x=torch.zeros(1))
+    assert samples.shape == (2, 2)
+
+
 def test_accept_reject_sample_counts_accepted_samples_over_batches():
     """Two observations that accept on alternate draws stop once each has its
     samples, and keep only as many as requested."""
@@ -258,6 +282,96 @@ def test_low_acceptance_warning_only_while_samples_remain(
 
     assert samples.shape == (num_samples, 1)
     assert ("may take a long time" in caplog.text) is expect_warning
+
+
+def _accept_all(theta):
+    return torch.ones(theta.shape[:2], dtype=torch.bool)
+
+
+@pytest.mark.parametrize(
+    "proposal, shape",
+    (
+        (Normal(0.0, 1.0), (0, 1)),
+        (
+            MixtureSameFamily(
+                Categorical(torch.ones(2)),
+                Independent(Normal(torch.zeros(2, 2), 1.0), 1),
+            ),
+            (0, 2),
+        ),
+    ),
+)
+def test_rejection_sample_zero_samples(proposal, shape):
+    samples, acceptance_rate = rejection_sample(
+        lambda theta: torch.zeros(theta.shape[0]), proposal, num_samples=0
+    )
+    assert samples.shape == shape
+    assert torch.isnan(acceptance_rate)
+
+
+def test_zero_sample_requests_keep_the_sample_shape():
+    samples, _ = accept_reject_sample(
+        proposal=lambda shape, condition: torch.randn(shape[0], 3, 1),
+        accept_reject_fn=_accept_all,
+        num_samples=0,
+        proposal_sampling_kwargs={"condition": torch.zeros(3, 2)},
+    )
+    assert samples.shape == (0, 3, 1)
+
+    prior = BoxUniform(torch.zeros(2), torch.ones(2))
+    restricted = RestrictedPrior(prior, _accept_all)
+    assert restricted.sample((0, 4)).shape == (0, 4, 2)
+    assert RestrictedPrior(restricted, _accept_all).sample((0,)).shape == (0, 2)
+
+    estimator = posterior_nn("maf", hidden_features=8, num_transforms=1)(
+        prior.sample((10,)), torch.randn(10, 2)
+    )
+    posterior = DirectPosterior(estimator, prior)
+    assert posterior.sample((0, 4), x=torch.zeros(2)).shape == (0, 4, 2)
+    assert posterior.sample_batched((0,), x=torch.zeros(3, 2)).shape == (0, 3, 2)
+
+
+def test_rejection_sample_raises_without_finite_envelope():
+    """A search that never meets the target's support gives no envelope."""
+    target = BoxUniform(5 * torch.ones(2), 6 * torch.ones(2))
+    with pytest.raises(RuntimeError, match="no finite maximum"):
+        rejection_sample(
+            lambda theta: target.log_prob(theta) + 0 * theta.sum(-1),
+            BoxUniform(torch.zeros(2), torch.ones(2)),
+            num_samples=1,
+            num_samples_to_find_max=10,
+            num_iter_to_find_max=1,
+        )
+
+
+def test_rejection_sample_under_no_grad():
+    target = Independent(Normal(torch.zeros(2), torch.ones(2)), 1)
+    with torch.no_grad():
+        samples, _ = rejection_sample(
+            target.log_prob,
+            BoxUniform(-5 * torch.ones(2), 5 * torch.ones(2)),
+            num_samples=5,
+            num_samples_to_find_max=100,
+            num_iter_to_find_max=5,
+        )
+    assert samples.shape == (5, 2)
+
+
+def test_accept_reject_sample_stops_without_progress():
+    """Stops after a million draws when one observation accepts nothing, even if
+    the batch size is small."""
+
+    def accept_first_observation_only(theta):
+        return torch.tensor([True, False]).expand(theta.shape[0], 2)
+
+    with pytest.raises(RuntimeError, match="no sample after 100000[0-9] draws"):
+        accept_reject_sample(
+            proposal=lambda shape, **kwargs: torch.randn(shape[0], 2, 1),
+            accept_reject_fn=accept_first_observation_only,
+            num_samples=1,
+            num_xos=2,
+            max_sampling_batch_size=1000,
+        )
 
 
 def test_warn_if_outside_prior_support():

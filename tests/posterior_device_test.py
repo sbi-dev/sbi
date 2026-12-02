@@ -75,7 +75,13 @@ def _build(kind: str, npe, fmpe):
     if kind == "direct":
         return npe.build_posterior()
     if kind == "rejection":
-        return npe.build_posterior(posterior_parameters=RejectionPosteriorParameters())
+        # NPE can have wider tails than the Gaussian prior, so a long search for the
+        # envelope finds one that accepts almost no draw.
+        return npe.build_posterior(
+            posterior_parameters=RejectionPosteriorParameters(
+                num_samples_to_find_max=100, num_iter_to_find_max=0
+            )
+        )
     if kind == "importance":
         return npe.build_posterior(
             posterior_parameters=ImportanceSamplingPosteriorParameters()
