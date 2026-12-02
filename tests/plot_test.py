@@ -318,6 +318,26 @@ def test_plot_summary_overlay_kwargs_precedence(
     close()
 
 
+def test_plot_summary_warns_when_any_tag_hits_scalar_limit(mocker, tmp_path, caplog):
+    """The subsampling warning fires when a later tag reaches the scalar limit."""
+    scalars = {
+        "training_loss": {"step": [0], "value": [1.0]},
+        "validation_loss": {"step": [0, 1], "value": [1.0, 0.5]},
+    }
+    mocker.patch(
+        "sbi.analysis.tensorboard_output._get_event_data_from_log_dir",
+        return_value={"scalars": scalars},
+    )
+    plot_summary(
+        tmp_path,
+        tags=["training_loss", "validation_loss"],
+        tensorboard_scalar_limit=2,
+        verbose=False,
+    )
+    assert "subsampling" in caplog.text
+    close()
+
+
 @pytest.mark.parametrize("passed", ("fig", "axes", "both"))
 def test_plot_summary_into_passed_fig_or_axes(mock_inference, passed):
     """Curves land in the passed figure/axes when only one of them is given."""

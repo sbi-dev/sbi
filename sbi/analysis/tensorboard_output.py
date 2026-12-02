@@ -185,7 +185,7 @@ def plot_summary(
 
     _check_tags(scalars, tags)
 
-    if len(scalars[tags[0]]["step"]) == tensorboard_scalar_limit:
+    if any(len(scalars[tag]["step"]) == tensorboard_scalar_limit for tag in tags):
         logger.warning(
             (
                 "Event data as large as the chosen limit for tensorboard scalars. "
