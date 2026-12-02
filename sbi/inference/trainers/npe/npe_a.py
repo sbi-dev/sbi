@@ -407,7 +407,8 @@ class NPE_A(PosteriorEstimatorTrainer):
                 If `None`, use the latest neural density estimator that was trained.
                 A passed estimator is corrected for the proposal of the round this
                 trainer last trained, and the posterior uses its device.
-            prior: Prior distribution.
+            prior: Prior distribution. It sets the support of the posterior. The
+                proposal correction always uses the prior passed at initialization.
             sample_with: Must be "direct". Other sampling methods are not supported.
             posterior_parameters: Configuration passed to NPE_A_Posterior. Must be
                 `DirectPosteriorParameters`.
