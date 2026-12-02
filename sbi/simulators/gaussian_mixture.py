@@ -139,11 +139,13 @@ def samples_true_posterior_gaussian_mixture_uniform_prior(
     # Each component is x ~ N(c * theta, s), so as a function of theta it is
     # N(theta; x / c, s / |c|) times 1 / |c|^dim. The posterior is therefore a
     # mixture with locations x / c, scales s / |c| and weights w / |c|^dim.
-    locs_factor = torch.tensor(mixture_locs_factor, dtype=torch.float32)
-    weights = (
-        torch.tensor(mixture_weights, dtype=torch.float32) / locs_factor.abs() ** dim
+    dtype = x_o.dtype if x_o.is_floating_point() else torch.get_default_dtype()
+    locs_factor = torch.tensor(mixture_locs_factor, dtype=dtype)
+    scales = torch.tensor(mixture_scales, dtype=dtype) / locs_factor.abs()
+    # In log space, so that large factors or many dimensions cannot overflow.
+    log_weights = (
+        torch.tensor(mixture_weights, dtype=dtype).log() - dim * locs_factor.abs().log()
     )
-    scales = torch.tensor(mixture_scales, dtype=torch.float32) / locs_factor.abs()
     x_o = x_o.reshape(dim)
 
     posterior_samples = []
@@ -152,7 +154,7 @@ def samples_true_posterior_gaussian_mixture_uniform_prior(
     counter = 0
     while len(posterior_samples) < num_samples:
         counter += 1
-        idx = pyro.sample("mixture_idx", pdist.Categorical(weights / weights.sum()))
+        idx = pyro.sample("mixture_idx", pdist.Categorical(logits=log_weights))
         sample = pyro.sample(
             "posterior_sample",
             pdist.Normal(loc=x_o / locs_factor[idx], scale=scales[idx]),
