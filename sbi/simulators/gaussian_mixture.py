@@ -139,9 +139,11 @@ def samples_true_posterior_gaussian_mixture_uniform_prior(
     # Each component is x ~ N(c * theta, s), so as a function of theta it is
     # N(theta; x / c, s / |c|) times 1 / |c|^dim. The posterior is therefore a
     # mixture with locations x / c, scales s / |c| and weights w / |c|^dim.
-    locs_factor = torch.tensor(mixture_locs_factor)
-    weights = torch.tensor(mixture_weights) / locs_factor.abs() ** dim
-    scales = torch.tensor(mixture_scales) / locs_factor.abs()
+    locs_factor = torch.tensor(mixture_locs_factor, dtype=torch.float32)
+    weights = (
+        torch.tensor(mixture_weights, dtype=torch.float32) / locs_factor.abs() ** dim
+    )
+    scales = torch.tensor(mixture_scales, dtype=torch.float32) / locs_factor.abs()
     x_o = x_o.reshape(dim)
 
     posterior_samples = []
