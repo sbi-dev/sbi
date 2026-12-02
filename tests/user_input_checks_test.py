@@ -30,6 +30,7 @@ from sbi.inference import NPE_A, NPE_C, simulate_for_sbi
 from sbi.inference.posteriors import EnsemblePosterior
 from sbi.inference.posteriors.direct_posterior import DirectPosterior
 from sbi.inference.posteriors.mcmc_posterior import MCMCPosterior
+from sbi.inference.posteriors.npe_a_posterior import NPE_A_Posterior
 from sbi.inference.posteriors.vector_field_posterior import VectorFieldPosterior
 from sbi.inference.potentials.posterior_based_potential import (
     posterior_estimator_based_potential,
@@ -45,6 +46,7 @@ from sbi.neural_nets.embedding_nets import (
 from sbi.neural_nets.estimators.mixture_density_estimator import (
     MultivariateGaussianMDN,
 )
+from sbi.neural_nets.estimators.mog import MoG
 from sbi.neural_nets.net_builders import build_categoricalmassestimator
 from sbi.simulators import linear_gaussian
 from sbi.simulators.linear_gaussian import diagonal_linear_gaussian
@@ -1157,17 +1159,12 @@ def test_proposal_wrapping_the_trainers_network_raises():
     correction. The check must also find the trainer's network inside it."""
     prior = BoxUniform(low=zeros(2), high=ones(2))
     inference = NPE_A(prior=prior, num_components=1, show_progress_bars=False)
-    x_o = 0.5 * ones(1, 2)
     theta = prior.sample((50,))
-    inference.append_simulations(theta, theta).train(max_num_epochs=1)
-    proposal = inference.build_posterior().set_default_x(x_o)
-    theta = proposal.sample((50,))
-    net_reference = inference.append_simulations(theta, theta, proposal=proposal).train(
-        max_num_epochs=1
-    )
+    net_reference = inference.append_simulations(theta, theta).train(max_num_epochs=1)
 
-    unsafe_proposal = inference.build_posterior(net_reference).set_default_x(x_o)
-    theta = unsafe_proposal.sample((50,))
+    unsafe_proposal = NPE_A_Posterior(
+        net_reference, prior, proposal_mog=MoG.from_gaussian(zeros(2), eye(2))
+    ).set_default_x(0.5 * ones(1, 2))
 
     with pytest.raises(ValueError, match="same object"):
         inference.append_simulations(theta, theta, proposal=unsafe_proposal)
