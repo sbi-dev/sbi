@@ -112,7 +112,7 @@ def rejection_sample(
 
     # Define a potential as the ratio between target distribution and proposal.
     # One value per sample: a 1-D proposal without `Independent` returns (N, 1).
-    def potential_over_proposal(theta, track_gradients: bool = True):
+    def potential_over_proposal(theta, track_gradients: bool):
         num_theta = theta.shape[0]
         return potential_fn(theta).reshape(num_theta) - log_prob_or_potential(
             proposal, theta, track_gradients=track_gradients
@@ -122,7 +122,9 @@ def rejection_sample(
     # samples under `torch.no_grad()`.
     with torch.enable_grad():
         _, max_log_ratio = gradient_ascent(
-            potential_fn=potential_over_proposal,
+            potential_fn=lambda theta: potential_over_proposal(
+                theta, torch.is_grad_enabled()
+            ),
             inits=samples_to_find_max,
             theta_transform=theta_transform,
             num_iter=num_iter_to_find_max,

@@ -1470,7 +1470,8 @@ def gradient_ascent(
     else:
         theta_transform = theta_transform
 
-    init_probs = potential_fn(inits).detach()
+    with torch.no_grad():
+        init_probs = potential_fn(inits).detach()
     inits = inits.to(init_probs.device)
 
     # Pick the `num_to_optimize` best init locations.
@@ -1506,7 +1507,10 @@ def gradient_ascent(
             optimizer.zero_grad()
             probs = potential_fn(theta_transform.inv(optimize_inits)).squeeze()
             loss = -probs.sum()
-            loss.backward()
+            # Only theta gets a gradient, not the parameters of the potential.
+            (optimize_inits.grad,) = torch.autograd.grad(
+                loss, [optimize_inits], allow_unused=True
+            )
             optimizer.step()
 
             with torch.no_grad():
