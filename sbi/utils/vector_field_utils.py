@@ -810,47 +810,87 @@ class UniformNormalConvolution(Distribution):
         Returns:
             Log density at each point of `value`.
         """
-        u_lo = torch.minimum(self.scale * self.low, self.scale * self.high)
-        u_hi = torch.maximum(self.scale * self.low, self.scale * self.high)
-        z_lo = (value - u_lo) / self.noise
-        z_hi = (value - u_hi) / self.noise
-        # Take the CDF difference from the small tail probabilities on value's side
-        # of the box, so it does not round to zero (and lose its gradient) there.
+        # Perform the tail calculation in float64.
+        # MPS does not support float64, so calculate on CPU in that case.
+        if value.device.type == "mps":
+            value_work = value.cpu().double()
+            low_work = self.low.cpu().double()
+            high_work = self.high.cpu().double()
+            scale_work = self.scale.cpu().double()
+            noise_work = self.noise.cpu().double()
+        else:
+            value_work = value.double()
+            low_work = self.low.double()
+            high_work = self.high.double()
+            scale_work = self.scale.double()
+            noise_work = self.noise.double()
+
+        # Calculate bounds after promotion to avoid losing precision.
+        scaled_low = scale_work * low_work
+        scaled_high = scale_work * high_work
+        u_lo_work = torch.minimum(scaled_low, scaled_high)
+        u_hi_work = torch.maximum(scaled_low, scaled_high)
+
+        z_lo = (value_work - u_lo_work) / noise_work
+        z_hi = (value_work - u_hi_work) / noise_work
+
+        # Use the smaller Gaussian tail probabilities for stability.
         right = z_lo + z_hi > 0
         near = torch.where(right, z_hi, -z_lo)
         far = torch.where(right, z_lo, -z_hi)
-        # Compute tail probabilities in float64 for numerical stability.
-        # MPS does not support float64, so perform the calculation on CPU.
-        if near.device.type == "mps":
-            tail_near = near.to(device="cpu", dtype=torch.float64)
-            tail_far = far.to(device="cpu", dtype=torch.float64)
-        else:
-            tail_near = near.to(torch.float64)
-            tail_far = far.to(torch.float64)
 
-        log_near = torch.special.log_ndtr(-tail_near)
-        log_far = torch.special.log_ndtr(-tail_far)
+        # Avoid unstable gradients for extremely large tail arguments.
+        # Beyond this limit, use the finite tiny-mass fallback below.
+        tail_limit = 1e6
+        near_for_log = near.clamp(max=tail_limit)
+        far_for_log = far.clamp(max=tail_limit)
 
-        narrow = u_hi - u_lo < 1e-3 * self.noise
-        narrow_tail = narrow.to(device=tail_near.device)
+        log_near = torch.special.log_ndtr(-near_for_log)
+        log_far = torch.special.log_ndtr(-far_for_log)
 
-        # Avoid log(0) in the unused tail branch for narrow boxes.
-        log_delta = torch.where(
-            narrow_tail,
-            -torch.ones_like(log_near),
-            log_far - log_near,
+        narrow = u_hi_work - u_lo_work < 1e-3 * noise_work
+
+        # Detect when the two tail probabilities are indistinguishable.
+        log_delta = log_far - log_near
+        invalid_mass = ~(log_delta < 0) | (far > tail_limit)
+
+        # Replace invalid values before evaluating log(-expm1(...)).
+        # This prevents NaNs in the unused branch and its gradients.
+        safe_log_near = torch.where(invalid_mass, torch.zeros_like(log_near), log_near)
+        safe_log_delta = torch.where(
+            invalid_mass, -torch.ones_like(log_delta), log_delta
         )
 
-        # Stable log difference: log(exp(log_near) - exp(log_far)).
-        log_mass = log_near + torch.log(-torch.expm1(log_delta))
+        # Stable log(exp(log_near) - exp(log_far)).
+        log_mass = safe_log_near + torch.log(-torch.expm1(safe_log_delta))
+
+        # Preserve the previous implementation's finite tiny-mass fallback.
+        log_tiny = math.log(torch.finfo(value.dtype).tiny)
+        log_mass = torch.where(
+            invalid_mass,
+            torch.full_like(log_mass, log_tiny),
+            log_mass,
+        )
 
         # Return the result to the original device and dtype.
-        log_mass = log_mass.to(device=near.device, dtype=near.dtype)
-        width = torch.where(narrow, 1.0, u_hi - u_lo)
+        if value.device.type == "mps":
+            log_mass = log_mass.to(value.dtype).to(value.device)
+        else:
+            log_mass = log_mass.to(device=value.device, dtype=value.dtype)
+
+        narrow = narrow.to(device=value.device)
+        u_lo = self.scale * self.low
+        u_hi = self.scale * self.high
+        width = torch.where(
+            narrow, 1.0, torch.maximum(u_lo, u_hi) - torch.minimum(u_lo, u_hi)
+        )
         box = log_mass - torch.log(width)
 
         point = Normal((u_lo + u_hi) / 2, self.noise, validate_args=False)
-        return torch.where(narrow, point.log_prob(value), box)
+
+        # Avoid evaluating the unused Gaussian branch at extreme values.
+        point_value = torch.where(narrow, value, point.loc)
+        return torch.where(narrow, point.log_prob(point_value), box)
 
 
 # Utility functions --------------------------------------------------------

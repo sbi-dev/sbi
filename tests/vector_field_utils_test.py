@@ -41,6 +41,18 @@ def test_uniform_normal_convolution_tail_score(value: float):
     assert torch.isclose(score.double(), expected, rtol=1e-4)
 
 
+def test_uniform_normal_convolution_large_value_has_finite_log_prob_and_score():
+    """The log probability and score remain finite for extreme finite inputs."""
+    dist = UniformNormalConvolution(-1.0, 1.0, 1.0, 0.1)
+    theta = torch.tensor(1e30, dtype=torch.float32, requires_grad=True)
+
+    log_prob = dist.log_prob(theta)
+    score = torch.autograd.grad(log_prob, theta)[0]
+
+    assert torch.isfinite(log_prob)
+    assert torch.isfinite(score)
+
+
 @pytest.mark.parametrize("scale", [0.0, 1e-7])
 def test_uniform_normal_convolution_narrow_box_is_gaussian(scale: float):
     """A box much narrower than the noise reduces to a Gaussian at its center."""
