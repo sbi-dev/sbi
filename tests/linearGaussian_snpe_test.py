@@ -37,6 +37,7 @@ from sbi.neural_nets import posterior_nn
 from sbi.neural_nets.estimators.mixture_density_estimator import (
     MixtureDensityEstimator,
     MultivariateGaussianMDN,
+    ProposalCorrectedMDN,
 )
 from sbi.neural_nets.estimators.mog import MoG
 from sbi.neural_nets.net_builders.estimator_configs import MDNConfig
@@ -1191,3 +1192,36 @@ def test_npe_a_gaussian_proposal_equal_to_prior_keeps_the_density():
         assert torch.allclose(
             estimator.log_prob(theta, x), estimator.net.log_prob(theta, x), atol=1e-3
         )
+
+
+def test_npe_a_corrects_with_the_proposal_of_the_trained_round():
+    """Prior simulations appended after a proposal round do not drop the correction."""
+    prior = MultivariateNormal(zeros(2), 4 * eye(2))
+    inference = NPE_A(prior, num_components=1, show_progress_bars=False)
+    theta = prior.sample((100,))
+    inference.append_simulations(theta, theta).train(max_num_epochs=1)
+
+    proposal = MultivariateNormal(ones(2), 4 * eye(2))
+    theta = proposal.sample((100,))
+    inference.append_simulations(theta, theta, proposal=proposal)
+    theta = prior.sample((100,))
+    inference.append_simulations(theta, theta).train(max_num_epochs=1)
+
+    estimator = inference.build_posterior().posterior_estimator
+    assert isinstance(estimator, ProposalCorrectedMDN)
+
+
+def test_npe_a_builds_a_posterior_from_an_estimator_on_a_fresh_trainer():
+    """A first-round estimator gives the same posterior on a trainer without data."""
+    prior = MultivariateNormal(zeros(2), 4 * eye(2))
+    inference = NPE_A(prior, show_progress_bars=False)
+    theta = prior.sample((100,))
+    estimator = inference.append_simulations(theta, theta).train(max_num_epochs=1)
+
+    posterior = NPE_A(prior).build_posterior(density_estimator=estimator)
+
+    theta, x = prior.sample((5,)), zeros(1, 2)
+    assert torch.allclose(
+        posterior.log_prob(theta, x=x),
+        inference.build_posterior().log_prob(theta, x=x),
+    )

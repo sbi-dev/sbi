@@ -452,13 +452,14 @@ class NPE_A(PosteriorEstimatorTrainer):
             )
 
         # Compute correction parameters
-        proposal = self._proposal_roundwise[-1]
-        is_first_round = proposal is self._prior or proposal is None
-
-        if is_first_round:
+        if self._round == 0:
             proposal_mog = None
             prior_mog = None
         else:
+            # The proposal of the round the estimator was last trained on.
+            proposal = self._proposal_roundwise[
+                self._data_round_index.index(self._round)
+            ]
             proposal_mog = self._get_proposal_mog(proposal, density_estimator)
             prior_mog = _z_scored_prior_mog(self._prior, density_estimator)
 
