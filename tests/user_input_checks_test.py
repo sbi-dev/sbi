@@ -769,6 +769,13 @@ def test_process_simulator_passes_numpy_to_numpy_simulator(batched: bool):
     check_sbi_inputs(simulator, prior)
 
 
+def test_process_simulator_raises_for_complex_output():
+    prior, _, prior_returns_numpy = process_prior(BoxUniform(zeros(2), ones(2)))
+    simulator = process_simulator(torch.fft.fft, prior, prior_returns_numpy)
+    with pytest.raises(TypeError, match="complex"):
+        simulator(prior.sample((3,)))
+
+
 @pytest.mark.parametrize(
     "simulator, prior",
     (

@@ -31,6 +31,7 @@
 
 * **Guided and iid sampling of vector field posteriors** ([#2111](https://github.com/sbi-dev/sbi/pull/2111)): iid data with guidance counted the guidance once per observation; `prior_guide` follows its paper for any SDE; interval guidance raises for invalid bounds; the positive definite guard of the iid methods no longer biases the score of well-posed problems, whatever the scale of the parameters; the denoising fallback for priors without a closed form works for priors of two or more dimensions.
 * **Reversed numpy views in and out of simulators** ([#2224](https://github.com/sbi-dev/sbi/pull/2224)): a processed simulator that returned, for example, `x[..., ::-1]`, or a numpy simulator called with such a view, raised a ValueError, because torch cannot read negative strides. The wrapper now passes numpy input unchanged and copies numpy output.
+* **Complex simulator outputs raise** ([#2224](https://github.com/sbi-dev/sbi/pull/2224)): a simulator processed by `process_simulator`, as `infer` does, silently dropped the imaginary part of a complex output, with only a torch warning. It now raises a TypeError.
 
 ## v0.27.0
 
