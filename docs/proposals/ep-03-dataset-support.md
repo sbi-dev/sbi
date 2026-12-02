@@ -71,13 +71,17 @@ posterior = trainer.build_posterior()
 
 `append_dataset` takes no z-score arguments: the z-score mode stays on the network
 config, where it is today. The dataset path needs an explicit prior: it leaves out the
-tensor path's fallback to an empirical prior built from the stored parameters.
+tensor path's fallback to an empirical prior built from the stored parameters. It also
+needs a network config: a custom build function receives all training rows at once,
+which a stream cannot provide, so sbi raises a clear error for it.
 
 ### Z-scoring
 
-At the first `train()`, sbi finds invalid rows, splits the remaining rows into training
-and validation rows, and computes the statistics in a streaming pass over the training
-rows. The network is built with these statistics.
+At the first `train()`, sbi finds invalid rows and handles them as each method does
+today: NPE drops them by default, NLE and NRE raise unless told to drop them. sbi then
+splits the remaining rows into training and validation rows and computes the statistics
+in a streaming pass over the training rows. The network is built with these
+statistics.
 
 ### Storage
 
