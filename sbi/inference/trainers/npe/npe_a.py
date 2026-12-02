@@ -405,6 +405,8 @@ class NPE_A(PosteriorEstimatorTrainer):
         Args:
             density_estimator: The density estimator that the posterior is based on.
                 If `None`, use the latest neural density estimator that was trained.
+                A passed estimator is corrected for the proposal of the round this
+                trainer last trained, and the posterior uses its device.
             prior: Prior distribution.
             sample_with: Must be "direct". Other sampling methods are not supported.
             posterior_parameters: Configuration passed to NPE_A_Posterior. Must be
@@ -440,16 +442,14 @@ class NPE_A(PosteriorEstimatorTrainer):
             )
             parameter_kwargs = asdict(posterior_parameters)
 
-        # Resolve and validate density estimator
-        if density_estimator is None:
-            density_estimator = deepcopy(self._neural_net)
-
-        if not isinstance(density_estimator, MixtureDensityEstimator):
+        estimator, device = self._resolve_estimator(density_estimator)
+        if not isinstance(estimator, MixtureDensityEstimator):
             raise TypeError(
                 "NPE_A requires MixtureDensityEstimator, "
-                f"got {type(density_estimator).__name__}. "
+                f"got {type(estimator).__name__}. "
                 "Use density_estimator=MDNConfig() when initializing NPE_A."
             )
+        density_estimator = deepcopy(estimator)
 
         # Compute correction parameters
         if self._round == 0:
@@ -469,7 +469,7 @@ class NPE_A(PosteriorEstimatorTrainer):
             prior=prior,
             proposal_mog=proposal_mog,
             prior_mog=prior_mog,
-            device=self._device,
+            device=device,
             **parameter_kwargs,
             **kwargs,
         )
