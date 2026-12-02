@@ -1,4 +1,4 @@
-name: Thank outside contributors
+name: Review time notice
 
 # pull_request_target gives fork PRs a token that can comment. It is safe here
 # only because the job never checks out or runs code from the PR.
@@ -9,14 +9,14 @@ on:
 permissions: {}
 
 jobs:
-  comment:
+  notice:
     if: >-
       !contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)
       && github.event.pull_request.user.type != 'Bot'
       && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     concurrency:
-      group: thank-contributors-${{ github.event.pull_request.number }}
+      group: review-time-notice-${{ github.event.pull_request.number }}
       cancel-in-progress: false
     permissions:
       pull-requests: write
