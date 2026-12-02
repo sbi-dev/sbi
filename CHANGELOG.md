@@ -22,7 +22,7 @@
 * **Structured z-scoring uses the std over all values** ([#2240](https://github.com/sbi-dev/sbi/pull/2240)) instead of the mean of per-simulation stds, so z-scored inputs have variance one. Only newly built networks change.
 * **z-scoring leaves constant features unscaled** ([#2240](https://github.com/sbi-dev/sbi/pull/2240)): features that are constant, also up to rounding, get std one instead of `min_std`, which gave inputs up to 1e11. FMPE and NPSE keep the near-zero spread of a constant parameter, since their Gaussian baseline uses it. The `min_std` of `standardizing_net` drops from 1e-7 to 1e-14, as in the other z-scoring paths. Only newly built networks change.
 * **z-scoring keeps float32 precision for data with a large mean and a small spread** ([#2246](https://github.com/sbi-dev/sbi/pull/2246)): flows z-score as `(x - mean) / std`, and the std is computed from centred values. sbi warns when the std is below about 1e-5 of the mean.
-  * Flows saved with this version do not load into older sbi; flows saved with older sbi still load.
+  * Flows saved with this version do not load into older sbi. Flows saved with older sbi still load; their outputs change only for data that trigger the warning.
 
 ### ⚠️ Deprecations
 
