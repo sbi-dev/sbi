@@ -136,34 +136,29 @@ def samples_true_posterior_gaussian_mixture_uniform_prior(
     # Define prior distribution
     prior_dist = uniform_prior_gaussian_mixture(dim, prior_bound)
 
+    # Each component is x ~ N(c * theta, s), so as a function of theta it is
+    # N(theta; x / c, s / |c|) times 1 / |c|^dim. The posterior is therefore a
+    # mixture with locations x / c, scales s / |c| and weights w / |c|^dim.
+    locs_factor = torch.tensor(mixture_locs_factor)
+    weights = torch.tensor(mixture_weights) / locs_factor.abs() ** dim
+    scales = torch.tensor(mixture_scales) / locs_factor.abs()
+    x_o = x_o.reshape(dim)
+
     posterior_samples = []
 
     # Reject samples outside of prior bounds
     counter = 0
     while len(posterior_samples) < num_samples:
         counter += 1
-        idx = pyro.sample(
-            "mixture_idx",
-            pdist.Categorical(torch.tensor(mixture_weights)),
-        )
+        idx = pyro.sample("mixture_idx", pdist.Categorical(weights / weights.sum()))
         sample = pyro.sample(
             "posterior_sample",
-            pdist.Normal(
-                loc=torch.tensor(mixture_locs_factor)[idx] * x_o,
-                scale=torch.tensor(mixture_scales)[idx],
-            ),
+            pdist.Normal(loc=x_o / locs_factor[idx], scale=scales[idx]),
         )
-        is_outside_prior = not prior_dist.support.check(sample).all()
-
-        if len(posterior_samples) > 0:
-            is_duplicate = sample in torch.cat(posterior_samples)
-        else:
-            is_duplicate = False
-
-        if not is_outside_prior and not is_duplicate:
+        if prior_dist.support.check(sample).all():
             posterior_samples.append(sample)
 
-    posterior_samples = torch.cat(posterior_samples)
+    posterior_samples = torch.stack(posterior_samples)
     acceptance_rate = float(num_samples / counter)
 
     log.info(f"Acceptance rate: {acceptance_rate}")
