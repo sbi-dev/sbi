@@ -949,39 +949,53 @@ def add_diag_or_dense(
         raise ValueError("Incompatible dimensions for addition")
 
 
-class _NegativePart(torch.autograd.Function):
-    r"""Negative part :math:`V \max(-\Lambda, 0) V^T` of a symmetric matrix
-    :math:`V \Lambda V^T`.
+class _EigenvalueMap(torch.autograd.Function):
+    r"""Computes :math:`V \operatorname{diag}(\text{values}) V^T`, where `values` map
+    the `eigenvalues` of `matrix`, with eigenvectors `V`.
 
-    The backward of `torch.linalg.eigh` divides by eigenvalue gaps, which gives NaN
-    at repeated eigenvalues. This backward uses the divided differences of
-    :math:`f(\lambda) = \max(-\lambda, 0)` instead (Daleckii-Krein), which are
-    finite. At :math:`\lambda = 0`, it takes the slope :math:`-1` of the branch that
-    the forward uses for :math:`\lambda \le 0`.
+    The map is piecewise linear: two eigenvalues lie on the same linear piece when
+    their `slopes` agree and the boolean mask `pieces`, which separates parts with a
+    jump between them, agrees. The backward of `torch.linalg.eigh` divides by
+    eigenvalue gaps and is NaN at repeated eigenvalues. This backward uses the divided
+    differences of the map instead (Daleckii-Krein): the slope within a piece, which
+    is finite.
     """
 
-    @staticmethod
-    def forward(ctx, matrix: Tensor) -> Tensor:
-        eigenvalues, eigenvectors = torch.linalg.eigh(matrix)
-        ctx.save_for_backward(eigenvalues, eigenvectors)
-        negative_part = torch.where(eigenvalues <= 0, -eigenvalues, 0.0)
-        return (eigenvectors * negative_part[..., None, :]) @ eigenvectors.mT
+    generate_vmap_rule = True
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
-    def backward(ctx, grad_output: Tensor) -> Tensor:
-        eigenvalues, eigenvectors = ctx.saved_tensors
-        nonpositive = eigenvalues <= 0
-        negative_part = torch.where(nonpositive, -eigenvalues, 0.0)
-        # f is linear on each side of zero. Its divided difference is the slope, -1 or
-        # 0, for two eigenvalues of the same sign, and the chord for opposite signs.
-        same_sign = nonpositive[..., :, None] == nonpositive[..., None, :]
-        gaps = eigenvalues[..., :, None] - eigenvalues[..., None, :]
-        rises = negative_part[..., :, None] - negative_part[..., None, :]
-        slopes = -nonpositive[..., :, None].to(eigenvalues.dtype)
-        divided_differences = torch.where(
-            same_sign, slopes, rises / torch.where(same_sign, 1.0, gaps)
-        )
-        grad_output = (grad_output + grad_output.mT) / 2
+    def forward(
+        matrix: Tensor,
+        eigenvalues: Tensor,
+        eigenvectors: Tensor,
+        values: Tensor,
+        slopes: Tensor,
+        pieces: Tensor,
+    ) -> Tensor:
+        return (eigenvectors * values[..., None, :]) @ eigenvectors.mT
+
+    @staticmethod
+    def setup_context(ctx, inputs, output) -> None:
+        ctx.save_for_backward(*inputs[1:])
+
+    @staticmethod
+    def backward(ctx, grad_output: Tensor) -> Tuple[Optional[Tensor], ...]:
+        eigenvalues, eigenvectors, values, slopes, pieces = ctx.saved_tensors
+        grad_output = grad_output.to(eigenvectors.dtype)  # autocast in the forward
         rotated = eigenvectors.mT @ grad_output @ eigenvectors
-        return eigenvectors @ (divided_differences * rotated) @ eigenvectors.mT
+        slope = slopes[..., :, None]
+        same_piece = (slope == slopes[..., None, :]) & (
+            pieces[..., :, None] == pieces[..., None, :]
+        )
+        gaps = eigenvalues[..., :, None] - eigenvalues[..., None, :]
+        rises = values[..., :, None] - values[..., None, :]
+        divided_differences = torch.where(
+            same_piece, slope, rises / torch.where(same_piece, 1.0, gaps)
+        )
+        # The diagonal, along the eigenvalues, flows through `values`.
+        divided_differences = divided_differences * (
+            1 - torch.eye(values.shape[-1]).to(values)
+        )
+        symmetric = (rotated + rotated.mT) / 2
+        grad_matrix = eigenvectors @ (divided_differences * symmetric) @ eigenvectors.mT
+        return grad_matrix, None, None, rotated.diagonal(dim1=-2, dim2=-1), None, None
