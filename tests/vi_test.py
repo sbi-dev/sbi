@@ -713,8 +713,9 @@ def _gaussian_log_prob(theta, std=1.0, log_scale=0.0):
 
 
 def _plateau_log_prob(theta):
-    # Weights 1e4 on about 0.5% of q and 1 elsewhere: a failed fit, with ties.
-    spike = torch.where(theta[:, 0] > 2.6, math.log(1e4), 0.0)
+    # Weights 1e4 on about 2% of q, more than the Pareto tail, and 1 elsewhere: a
+    # failed fit whose whole tail ties.
+    spike = torch.where(theta[:, 0] > 2.0, math.log(1e4), 0.0)
     return _gaussian_log_prob(theta) + spike
 
 

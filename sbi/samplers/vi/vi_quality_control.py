@@ -157,9 +157,10 @@ def psis_diagnostics(
     # gpdfit scales by the first-quartile excess, so ties at the cutoff leave the fit
     # undefined.
     if excesses[int(tail_length / 4 + 0.5) - 1] == 0:
-        if cutoff > 0 and -torch.log(cutoff) <= max(1e-4, log_weight_resolution):
-            # The whole tail equals the cutoff up to rounding, e.g. for q equal to
-            # the target: no tail at all. The largest weight is 1.
+        # A tied tail can sit on a plateau above most weights, so check all of them.
+        if -torch.log(importance_weights[0]) <= max(1e-4, log_weight_resolution):
+            # All weights are equal up to rounding, e.g. for q equal to the target:
+            # no tail at all. The largest weight is 1.
             return float("-inf")
         raise QualityControlError(
             "Too many importance weights are tied or underflow for the Pareto fit of "
