@@ -2,8 +2,10 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 import logging
+import os
 import random
 import warnings
+from inspect import currentframe
 from math import pi
 from pathlib import Path
 from typing import (
@@ -42,6 +44,35 @@ from sbi.utils.torchutils import unwrap_mixture_support
 
 _T = TypeVar("_T")
 logger = logging.getLogger(__name__)
+
+
+_SBI_ROOT = str(Path(__file__).parents[1]) + os.sep
+
+
+def _stacklevel_to_caller(default: int = 2) -> int:
+    """Return the `warnings.warn` stacklevel of the first frame outside sbi.
+
+    Callers reach the warning through a different number of internal frames each
+    (trainers, potential subclasses), so no constant is right for all of them. A
+    constant also makes Python's "once per location" filter collapse every call in a
+    process into one warning. (`warn(skip_file_prefixes=...)` would do this, but
+    needs Python 3.12.)
+
+    Args:
+        default: Stacklevel to fall back to if every frame is inside sbi.
+
+    Returns:
+        Stacklevel that attributes the warning to the caller's own code.
+    """
+    frame = currentframe()
+    frame = frame.f_back if frame is not None else None
+    level = 1
+    while frame is not None:
+        if not frame.f_code.co_filename.startswith(_SBI_ROOT):
+            return level
+        frame = frame.f_back
+        level += 1
+    return default
 
 
 def save_with_version(obj: Any, filename: Union[str, Path]) -> None:
@@ -138,8 +169,8 @@ def warn_if_invalid_for_zscoring(
     if len(constant_dims) > 0:
         warnings.warn(
             f"Data has constant values in dimension(s) {constant_dims.tolist()}. "
-            "These dimensions carry no information and will be mapped to zero after "
-            "z-scoring. Consider removing constant features from your data.",
+            "These dimensions carry no information. Consider removing constant "
+            "features from your data.",
             UserWarning,
             stacklevel=2,
         )
@@ -287,12 +318,11 @@ def standardizing_transform(
     """Builds standardizing transform for nflows
 
     Args:
-        batch_t: Batched tensor from which mean and std deviation (across
-            first dimension) are computed.
+        batch_t: Batched tensor from which mean and std deviation are computed,
+            across the first dimension or, for structured data, over all values.
         structured_dims: Whether data dimensions are structured (e.g., time-series,
-            images), which requires computing mean and std per sample first before
-            aggregating over samples for a single standardization mean and std for the
-            batch, or independent (default), which z-scores dimensions independently.
+            images), which uses one mean and one std over all values of the batch, or
+            independent (default), which z-scores dimensions independently.
         min_std:  Minimum value of the standard deviation to use when z-scoring to
             avoid division by zero.
 
@@ -312,12 +342,11 @@ def standardizing_transform_zuko(
     """Builds standardizing transform for Zuko flows
 
     Args:
-        batch_t: Batched tensor from which mean and std deviation (across
-            first dimension) are computed.
+        batch_t: Batched tensor from which mean and std deviation are computed,
+            across the first dimension or, for structured data, over all values.
         structured_dims: Whether data dimensions are structured (e.g., time-series,
-            images), which requires computing mean and std per sample first before
-            aggregating over samples for a single standardization mean and std for the
-            batch, or independent (default), which z-scores dimensions independently.
+            images), which uses one mean and one std over all values of the batch, or
+            independent (default), which z-scores dimensions independently.
         min_std:  Minimum value of the standard deviation to use when z-scoring to
             avoid division by zero.
 
@@ -407,18 +436,23 @@ def z_standardization(
     batch_t: Tensor,
     structured_dims: bool = False,
     min_std: float = 1e-14,
-) -> [Tensor, Tensor]:
+    unit_std_for_constant: bool = True,
+) -> Tuple[Tensor, Tensor]:
     """Computes mean and standard deviation for z-scoring
 
     Args:
-        batch_t: Batched tensor from which mean and std deviation (across
-            first dimension) are computed.
+        batch_t: Batched tensor from which mean and std deviation are computed,
+            across the first dimension or, for structured data, over all values.
         structured_dims: Whether data dimensions are structured (e.g., time-series,
-            images), which requires computing mean and std per sample first before
-            aggregating over samples for a single standardization mean and std for the
-            batch, or independent (default), which z-scores dimensions independently.
+            images), which uses one mean and one std over all values of the batch, or
+            independent (default), which z-scores dimensions independently.
         min_std:  Minimum value of the standard deviation to use when z-scoring to
             avoid division by zero.
+        unit_std_for_constant: Whether constant features, also those that vary only
+            by rounding, get std one, as in scikit-learn's `StandardScaler`, so they
+            are centred but not rescaled. If False, they keep their own spread,
+            floored by `min_std`, for estimators that use the std as the spread of
+            the data and not only to rescale it.
 
     Returns:
         Mean and standard deviation for z-scoring. From a single valid row, the
@@ -427,10 +461,8 @@ def z_standardization(
     """
     is_valid_t, *_ = handle_invalid_x(batch_t, True)
     valid_t = batch_t[is_valid_t]
-
-    # Structured data gets a single mean over all dimensions, equivalent to the mean
-    # over per-sample means.
-    t_mean = torch.mean(valid_t) if structured_dims else torch.mean(valid_t, dim=0)
+    values = valid_t.reshape(-1) if structured_dims else valid_t
+    t_mean = values.mean(dim=0)
 
     if len(valid_t) == 1:
         warnings.warn(
@@ -444,17 +476,17 @@ def z_standardization(
         )
         return t_mean, torch.ones_like(t_mean)
 
-    if structured_dims:
-        # Compute std per-sample first, over all of its dimensions.
-        sample_std = torch.std(valid_t.flatten(start_dim=1), dim=1)
-        sample_std[sample_std < min_std] = min_std
-        # Average over all samples for batch std.
-        t_std = torch.mean(sample_std)
+    t_std = values.std(dim=0)
+    equal = values.amax(dim=0) == values.amin(dim=0)
+    # The float32 mean of equal values is off by rounding, so take the value itself.
+    t_mean = torch.where(equal, values[0], t_mean)
+    if unit_std_for_constant:
+        # A spread below the float resolution of the mean is rounding, not data.
+        rounding = t_std <= torch.finfo(values.dtype).eps * t_mean.abs()
+        t_std = torch.where(equal | rounding, torch.ones_like(t_std), t_std)
     else:
-        t_std = torch.std(valid_t, dim=0)
-        t_std[t_std < min_std] = min_std
-
-    return t_mean, t_std
+        t_std = torch.where(equal, torch.zeros_like(t_std), t_std)
+    return t_mean, t_std.clamp(min=min_std)
 
 
 class _MeanStdBuffers(nn.Module):
@@ -505,17 +537,16 @@ def nan_tolerant_input_net(net: Optional[nn.Module]) -> Optional[nn.Module]:
 def standardizing_net(
     batch_t: Tensor,
     structured_dims: bool = False,
-    min_std: float = 1e-7,
+    min_std: float = 1e-14,
 ) -> nn.Module:
     """Builds standardizing network
 
     Args:
-        batch_t: Batched tensor from which mean and std deviation (across
-            first dimension) are computed.
+        batch_t: Batched tensor from which mean and std deviation are computed,
+            across the first dimension or, for structured data, over all values.
         structured_dims: Whether data dimensions are structured (e.g., time-series,
-            images), which requires computing mean and std per sample first before
-            aggregating over samples for a single standardization mean and std for the
-            batch, or independent (default), which z-scores dimensions independently.
+            images), which uses one mean and one std over all values of the batch, or
+            independent (default), which z-scores dimensions independently.
         min_std:  Minimum value of the standard deviation to use when z-scoring to
             avoid division by zero.
 

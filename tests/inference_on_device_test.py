@@ -209,11 +209,11 @@ def test_training_and_mcmc_on_device(
             # build potential for NLE or NRE and construct ImportanceSamplingPosterior
             if method == NLE:
                 potential_fn, theta_transform = likelihood_estimator_based_potential(
-                    estimator, prior, x_o
+                    estimator, prior
                 )
             elif method in [NRE_A, NRE_B, NRE_C]:
                 potential_fn, theta_transform = ratio_estimator_based_potential(
-                    estimator, prior, x_o
+                    estimator, prior
                 )
             else:
                 raise ValueError()
@@ -661,9 +661,7 @@ def test_conditioned_posterior_on_gpu(
     )
 
     potential_fn, prior_transform = likelihood_estimator_based_potential(
-        estimator,
-        proposal,
-        x_o.to(inference_device),
+        estimator, proposal
     )
     conditioned_potential_fn = potential_fn.condition_on_theta(
         condition_o, dims_global_theta=[0, 1]
@@ -761,9 +759,8 @@ def test_to_method_on_potentials(device: str, potential: Union[ABC, BasePotentia
                 PosteriorBasedPotential(estimator, prior),
             ],
             prior=prior,
-            x_o=x_o,
             weights=torch.tensor([0.1, 0.9]),
-        )
+        ).bind(x_o)
     else:
         potential_fn = potential(estimator, prior)
     potential_fn.to(device)
@@ -1131,6 +1128,22 @@ def test_restricted_prior_on_gpu():
 
     restricted_prior.to("cpu")
     assert restricted_prior.sample((10,)).device.type == "cpu"
+
+
+@pytest.mark.gpu
+def test_restricted_prior_with_density_thresholder_moves_with_to():
+    """`to()` also moves the distribution of a `get_density_thresholder`."""
+    device = process_device("gpu")
+    thresholder = utils.get_density_thresholder(
+        MultivariateNormal(zeros(2), eye(2)), num_samples_to_estimate_support=1_000
+    )
+    restricted_prior = utils.RestrictedPrior(
+        BoxUniform(-2 * ones(2), 2 * ones(2)), thresholder
+    )
+
+    restricted_prior.to(device)
+    samples = restricted_prior.sample((10,))
+    assert samples.device.type == torch.device(device).type
 
 
 @pytest.mark.gpu
