@@ -588,6 +588,8 @@ def wrap_as_joblib_efficient_simulator(
         x = simulator(theta)
         if isinstance(x, ndarray) and any(stride < 0 for stride in x.strides):
             x = x.copy()  # Torch cannot read negative strides.
+        if isinstance(x, list) and x and all(isinstance(item, Tensor) for item in x):
+            x = torch.stack(x)
         x = torch.as_tensor(x)
         if x.is_complex():
             raise TypeError(
@@ -608,17 +610,41 @@ def ensure_batched_simulator(simulator: Callable, prior) -> Callable:
     """
 
     is_batched_simulator = True
-    try:
-        # Probe two distinct batch sizes (both > 1): a non-batched simulator whose
-        # output leading dim coincidentally matches one size cannot match both (#1878).
-        for batch_size in (2, 3):
-            output_shape = simulator(prior.sample((batch_size,))).shape
-            assert len(output_shape) > 1
-            assert output_shape[0] == batch_size
-    except Exception:
-        is_batched_simulator = False
+    has_single_feature = False
 
-    return simulator if is_batched_simulator else get_batch_loop_simulator(simulator)
+    # Probe two distinct batch sizes (both > 1).
+    for batch_size in (2, 3):
+        try:
+            output = simulator(prior.sample((batch_size,)))
+        except AssertionError:
+            # Some non-batched simulators explicitly reject batched inputs.
+            is_batched_simulator = False
+            break
+        except TypeError as exc:
+            # Defer the complex-output error until the simulator is called.
+            if "returns complex values" in str(exc):
+                return simulator
+            raise
+
+        if output.ndim == 0 or output.shape[0] != batch_size:
+            is_batched_simulator = False
+            break
+
+        if output.ndim == 1:
+            has_single_feature = True
+
+    if not is_batched_simulator:
+        return get_batch_loop_simulator(simulator)
+
+    if has_single_feature:
+
+        def batch_simulator_with_feature_dim(theta: Tensor) -> Tensor:
+            output = simulator(theta)
+            return output.unsqueeze(-1) if output.ndim == 1 else output
+
+        return batch_simulator_with_feature_dim
+
+    return simulator
 
 
 def get_batch_loop_simulator(simulator: Callable) -> Callable:
