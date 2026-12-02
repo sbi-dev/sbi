@@ -310,31 +310,6 @@ def assert_transform_to_unconstrained_supported(
         )
 
 
-class _MeanStdBuffers(nn.Module):
-    """Holds `mean` and `std` as buffers, so `.to()` moves and casts them."""
-
-    def __init__(self, mean: Union[Tensor, float], std: Union[Tensor, float]):
-        super().__init__()
-        mean, std = map(torch.as_tensor, (mean, std))
-        self.register_buffer("_mean", mean)
-        self.register_buffer("_std", std)
-
-    @property
-    def mean(self) -> Tensor:
-        return self._mean
-
-    @property
-    def std(self) -> Tensor:
-        return self._std
-
-    def __setstate__(self, state: Dict[str, Any]) -> None:
-        # Older pickles carry plain `mean`/`std` attributes; drop them so only the
-        # buffers remain.
-        state.pop("mean", None)
-        state.pop("std", None)
-        super().__setstate__(state)
-
-
 def _shift_scale_to_mean_std(
     state_dict: Dict[str, Tensor], prefix: str, shift: str, scale: str
 ) -> None:
@@ -346,38 +321,48 @@ def _shift_scale_to_mean_std(
         state_dict[prefix + "_std"] = 1 / scale_t
 
 
-class StandardizingTransform(_MeanStdBuffers, nflows_tf.Transform):
+class StandardizingTransform(nflows_tf.Transform):
     """nflows z-scoring `(x - mean) / std`, inverse `z * std + mean`.
 
     Subtracting first keeps neighbouring float32 values apart; nflows'
     `x * scale + shift` rounds a term of size mean / std before it cancels.
     """
 
+    def __init__(self, mean: Tensor, std: Tensor):
+        super().__init__()
+        self.register_buffer("_mean", mean)
+        self.register_buffer("_std", std)
+
     def _logabsdet(self, inputs: Tensor) -> Tensor:
-        logabsdet = -self.std.log().expand(inputs.shape[1:]).sum()
+        logabsdet = -self._std.log().expand(inputs.shape[1:]).sum()
         return logabsdet.expand(inputs.shape[0])
 
     def forward(
         self, inputs: Tensor, context: Optional[Tensor] = None
     ) -> Tuple[Tensor, Tensor]:
-        return (inputs - self.mean) / self.std, self._logabsdet(inputs)
+        return (inputs - self._mean) / self._std, self._logabsdet(inputs)
 
     def inverse(
         self, inputs: Tensor, context: Optional[Tensor] = None
     ) -> Tuple[Tensor, Tensor]:
-        return inputs * self.std + self.mean, -self._logabsdet(inputs)
+        return inputs * self._std + self._mean, -self._logabsdet(inputs)
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         _shift_scale_to_mean_std(state_dict, prefix, "_shift", "_scale")
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
 
-class ZukoStandardizingTransform(_MeanStdBuffers, zuko.lazy.LazyTransform):
+class ZukoStandardizingTransform(zuko.lazy.LazyTransform):
     """zuko z-scoring `(x - mean) / std`, inverse `z * std + mean`, see
     `StandardizingTransform`."""
 
+    def __init__(self, mean: Tensor, std: Tensor):
+        super().__init__()
+        self.register_buffer("_mean", mean)
+        self.register_buffer("_std", std)
+
     def forward(self, c: Optional[Tensor] = None) -> TorchTransform:
-        return AffineTransform(loc=self.mean, scale=self.std).inv
+        return AffineTransform(loc=self._mean, scale=self._std).inv
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         _shift_scale_to_mean_std(state_dict, prefix, "loc", "scale")
@@ -586,6 +571,31 @@ def _warn_if_below_resolution(mean: Tensor, std: Tensor, skip: Tensor) -> None:
             UserWarning,
             stacklevel=3,
         )
+
+
+class _MeanStdBuffers(nn.Module):
+    """Holds `mean` and `std` as buffers, so `.to()` moves and casts them."""
+
+    def __init__(self, mean: Union[Tensor, float], std: Union[Tensor, float]):
+        super().__init__()
+        mean, std = map(torch.as_tensor, (mean, std))
+        self.register_buffer("_mean", mean)
+        self.register_buffer("_std", std)
+
+    @property
+    def mean(self) -> Tensor:
+        return self._mean
+
+    @property
+    def std(self) -> Tensor:
+        return self._std
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        # Older pickles carry plain `mean`/`std` attributes; drop them so only the
+        # buffers remain.
+        state.pop("mean", None)
+        state.pop("std", None)
+        super().__setstate__(state)
 
 
 class Standardize(_MeanStdBuffers):
