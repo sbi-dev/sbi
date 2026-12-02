@@ -28,6 +28,7 @@ from sbi.neural_nets.estimators.mixture_density_estimator import (
 from sbi.neural_nets.estimators.mog import MoG, _check_single_gaussian_proposal
 from sbi.neural_nets.net_builders.estimator_configs import MDNConfig
 from sbi.sbi_types import Tracker
+from sbi.utils import RestrictedPrior
 from sbi.utils.sbiutils import del_entries
 
 _MDN_DEFAULT_COMPONENTS = MDNConfig().num_components
@@ -488,8 +489,15 @@ class NPE_A(PosteriorEstimatorTrainer):
             proposal: The proposal passed to `append_simulations()`.
 
         Raises:
-            ValueError: If the proposal is a mixture, e.g. a final-round posterior.
+            ValueError: If the proposal is a mixture, e.g. a final-round posterior,
+                or a `RestrictedPrior`.
         """
+        if isinstance(proposal, RestrictedPrior):
+            raise ValueError(
+                "NPE_A does not support a RestrictedPrior proposal. Truncated "
+                "proposals (TSNPE) work with NPE, trained with "
+                "`force_first_round_loss=True`."
+            )
         if not isinstance(proposal, MultivariateNormal):
             super()._check_proposal(proposal)
         if isinstance(proposal, NPE_A_Posterior):

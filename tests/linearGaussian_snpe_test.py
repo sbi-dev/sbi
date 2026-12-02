@@ -1247,3 +1247,14 @@ def test_npe_a_builds_a_posterior_from_an_estimator_on_a_fresh_trainer():
         posterior.log_prob(theta, x=x),
         inference.build_posterior().log_prob(theta, x=x),
     )
+
+
+def test_npe_a_rejects_a_restricted_prior_proposal():
+    """Truncated proposals (TSNPE) are for NPE, not NPE-A."""
+    prior = MultivariateNormal(zeros(2), 4 * eye(2))
+    inference = NPE_A(prior, show_progress_bars=False)
+    proposal = RestrictedPrior(prior, lambda theta: ones(theta.shape[0], dtype=bool))
+    theta = prior.sample((10,))
+
+    with pytest.raises(ValueError, match="RestrictedPrior"):
+        inference.append_simulations(theta, theta, proposal=proposal)
