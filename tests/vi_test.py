@@ -49,6 +49,7 @@ from sbi.samplers.vi.vi_quality_control import (
     _METRIC_MESSAGE,
     _QUALITY_METRIC,
     QualityControlError,
+    psis_diagnostics,
 )
 from sbi.samplers.vi.vi_utils import AdaptedVariationalDistribution, LearnableGaussian
 from sbi.simulators.linear_gaussian import (
@@ -695,6 +696,18 @@ def _count_train_calls(monkeypatch) -> list:
 
     monkeypatch.setattr(VIPosterior, "train", counting_train)
     return calls
+
+
+@pytest.mark.parametrize("N, log_scale", [(4, 0.0), (100, float("-inf"))])
+def test_psis_rejects_too_few_finite_weights(N, log_scale):
+    """Fewer than five weights, or none finite, raised a cryptic error."""
+    q = MultivariateNormal(zeros(2), eye(2))
+
+    def potential_fn(theta):
+        return q.log_prob(theta) + log_scale
+
+    with pytest.raises(QualityControlError, match="too few"):
+        psis_diagnostics(potential_fn, q, N=N)
 
 
 def test_quality_control_checks_the_trained_observation():

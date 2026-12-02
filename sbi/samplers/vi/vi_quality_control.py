@@ -117,6 +117,10 @@ def psis_diagnostics(
     Returns:
         float: Quality metric
 
+    Raises:
+        QualityControlError: If too few importance weights are finite to fit the
+            tail.
+
     References:
         [1] _Yes, but Did It Work?: Evaluating Variational Inference_, Yuling Yao, Aki
         Vehtari, Daniel Simpson, Andrew Gelman, 2018, https://arxiv.org/abs/1802.02538
@@ -126,6 +130,11 @@ def psis_diagnostics(
     )
     importance_weights = exponentiate_weights(log_importance_weights)
     largest_weight_inds = largest_weight_indices(importance_weights)
+    if len(largest_weight_inds) == 0:
+        raise QualityControlError(
+            f"Only {len(importance_weights)} of the {N} importance weights are "
+            "finite, too few to fit the Pareto tail of the PSIS diagnostic."
+        )
     largest_weights = importance_weights[largest_weight_inds]
     k, _ = gpdfit(largest_weights)
     return k
