@@ -23,12 +23,14 @@ from sbi.analysis import (
     pairplot,
     plot_summary,
     plot_tarp,
+    pp_plot_lc2st,
     sbc_rank_plot,
 )
 from sbi.analysis.plotting_classes import (
     FigOptions,
     HistDiagOptions,
     HistOffDiagOptions,
+    PlotOffDiagOptions,
 )
 from sbi.inference import NLE, NPE, NRE
 from sbi.utils import BoxUniform
@@ -143,11 +145,99 @@ def test_pairplot_dep(
     samples, labels, legend, offdiag, samples_labels, points_labels, points
 ):
     # uses old style keywords, checks backward compatibility
-    fig, axs = pairplot(**{k: v for k, v in locals().items() if v is not None})
+    with pytest.warns(FutureWarning, match="v0.29.0"):
+        fig, axs = pairplot(**{k: v for k, v in locals().items() if v is not None})
 
     assert isinstance(fig, Figure)
     assert isinstance(axs, np.ndarray)
     assert isinstance(axs[0, 0], Axes)
+    close()
+
+
+@pytest.mark.parametrize(
+    "plot_call, expected",
+    [
+        (lambda s: pairplot(s, legend=True), "['legend']"),
+        (lambda s: marginal_plot(s, legend=True), "['legend']"),
+        (
+            lambda s: pairplot(s, legend=True, upper_kwargs={}),
+            "ignores ['upper_kwargs']",
+        ),
+        (
+            lambda s: marginal_plot(s, legend=True, diag_kwargs={}),
+            "ignores ['diag_kwargs']",
+        ),
+        (
+            lambda s: pairplot(LabeledSamples(s, name="a"), legend=True),
+            "ignores ['LabeledSamples names']",
+        ),
+        (lambda s: pairplot(s, legend=True, diag="bar"), "ignores ['diag']"),
+        (
+            lambda s: marginal_plot(s, legend=True, diag="scatter"),
+            "ignores ['diag']",
+        ),
+        (
+            lambda s: pairplot(
+                s, legend=True, diag="scatter", upper="scatter", upper_kwargs={}
+            ),
+            "ignores ['upper_kwargs']",
+        ),
+        (
+            lambda s: pairplot(
+                [s, s],
+                legend=True,
+                diag=["scatter", "hist"],
+                upper=["scatter", "hist"],
+                upper_kwargs={},
+            ),
+            "ignores ['upper_kwargs']",
+        ),
+        (
+            lambda s: pairplot(s, legend=True, diag=None, upper="scatter"),
+            "ignores ['diag']",
+        ),
+        (
+            lambda s: pairplot(
+                s,
+                legend=True,
+                diag="scatter",
+                upper=["scatter", "hist"],
+                upper_kwargs={},
+            ),
+            "ignores ['upper_kwargs']",
+        ),
+        (lambda s: pairplot(s, offdiag="hist"), "`offdiag`"),
+        (lambda s: plt.pairplot_dep(s), "`pairplot_dep`"),
+        (lambda s: plt.marginal_plot_dep(s), "`marginal_plot_dep`"),
+        (lambda s: PlotOffDiagOptions(), "`PlotOffDiagOptions`"),
+    ],
+    ids=[
+        "pairplot",
+        "marginal_plot",
+        "pairplot_ignored",
+        "marginal_plot_ignored",
+        "labeled_samples_ignored",
+        "pairplot_diag_ignored",
+        "marginal_plot_diag_ignored",
+        "pairplot_scatter_diag_drawn",
+        "per_sample_styles_drawn",
+        "no_diag_under_scatter_ignored",
+        "extra_upper_entries_unused",
+        "offdiag",
+        "pairplot_dep",
+        "marginal_plot_dep",
+        "PlotOffDiagOptions",
+    ],
+)
+def test_deprecated_plotting_warns_once_at_the_caller(plot_call, expected):
+    """Each deprecated entry point warns once, names v0.29.0 and points at the
+    caller, so that Python's default warning filters show it."""
+    with pytest.warns(FutureWarning) as record:
+        plot_call(torch.randn(50, 2))
+    ours = [w for w in record if "v0.29.0" in str(w.message)]
+    assert len(ours) == 1
+    assert ours[0].filename == __file__
+    assert expected in str(ours[0].message)
     close()
 
 
@@ -330,6 +420,18 @@ def test_sbc_rank_plot(num_parameters, num_cols, custom_figure, plot_type):
             )
         else:
             assert ax.shape == (num_parameters,)
+    close()
+
+
+def test_sbc_rank_plot_into_passed_axes():
+    """1D ranks in a list plot into a passed Axes and leave the list unchanged."""
+    ranks = [torch.randint(0, 101, (100,))]
+    _, ax = subplots()
+
+    sbc_rank_plot(ranks, 100, plot_type="hist", ax=ax)
+
+    assert len(ax.patches) > 0
+    assert isinstance(ranks[0], torch.Tensor)
     close()
 
 
@@ -618,6 +720,19 @@ def test_pairplot_legend_labels_from_labeled_samples(samples_labels, expected):
 
 
 @pytest.mark.parametrize(
+    "triangles, legend_cell",
+    ((dict(upper="hist"), (-1, 0)), (dict(upper=None, lower="hist"), (0, -1))),
+)
+def test_pairplot_legend_cell_has_no_axis_labels(triangles, legend_cell):
+    """The legend goes into an empty cell without that cell's axis labels."""
+    _, axes = pairplot(torch.randn(100, 3), fig_kwargs=dict(legend=True), **triangles)
+    legend_ax = axes[legend_cell]
+    assert legend_ax.get_legend() is not None
+    assert (legend_ax.get_xlabel(), legend_ax.get_ylabel()) == ("", "")
+    close()
+
+
+@pytest.mark.parametrize(
     "kwargs", (dict(dim_labels=["a"]), dict(limits=[(-1.0, 1.0)] * 3))
 )
 def test_labeled_samples_validation(kwargs):
@@ -857,3 +972,38 @@ def test_plots_accept_device_and_grad_tensors(device):
     )
     conditional_pairplot(cpu_density, condition, [[-3.0, 3.0]], resolution=10)
     close("all")
+
+
+def test_pp_plot_lc2st_draws_one_curve_per_estimator():
+    """An array is one estimator with pooled folds; a list holds one per entry."""
+    rng = np.random.default_rng(0)
+    # Shapes as LC2ST returns them: (n_folds, n_eval) and (n_trials, n_folds, n_eval).
+    # One fold of zeros and one of ones: the pooled CDF is 0.5 below alpha = 1.
+    probs = [np.stack([np.zeros(50), np.ones(50)]), rng.uniform(size=(2, 50))]
+    probs_null = rng.uniform(size=(5, 2, 50))
+
+    curves = {}
+    for name, scores in (("array", probs[0]), ("list", probs)):
+        _, ax = subplots()
+        pp_plot_lc2st(scores, probs_null, conf_alpha=0.05, ax=ax)
+        # The first line is the true null curve.
+        curves[name] = [line.get_ydata() for line in ax.lines[1:]]
+    close("all")
+
+    assert len(curves["array"]) == 1
+    assert len(curves["list"]) == 2
+    for curve in (curves["array"][0], curves["list"][0]):
+        np.testing.assert_array_equal(curve, [0.5] * 99 + [1.0])
+    assert not np.array_equal(curves["list"][0], curves["list"][1])
+
+
+@pytest.mark.parametrize("argument", ["labels", "colors"])
+def test_pp_plot_rejects_labels_or_colors_of_wrong_length(argument: str):
+    rng = np.random.default_rng(0)
+    with pytest.raises(ValueError, match=f"1 {argument} for 2 estimators"):
+        pp_plot_lc2st(
+            [rng.uniform(size=50), rng.uniform(size=50)],
+            rng.uniform(size=(5, 50)),
+            conf_alpha=0.05,
+            **{argument: ["red"]},
+        )

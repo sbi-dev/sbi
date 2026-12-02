@@ -12,7 +12,7 @@ from sbi.inference.potentials.base_potential import BasePotential
 from sbi.samplers.importance.importance_sampling import importance_sample
 from sbi.samplers.importance.sir import sampling_importance_resampling
 from sbi.sbi_types import Proposal, Shape, TorchTransform
-from sbi.utils.torchutils import ensure_theta_batched, move_tensors
+from sbi.utils.torchutils import move_tensors
 
 
 class ImportanceSamplingPosterior(NeuralPosterior):
@@ -113,7 +113,7 @@ class ImportanceSamplingPosterior(NeuralPosterior):
         x = self._x_else_default_x(x)
         self.potential_fn = self._bind_iid(x)
 
-        theta = ensure_theta_batched(torch.as_tensor(theta))
+        theta = self._theta_batched(theta)
 
         with torch.set_grad_enabled(track_gradients):
             potential_values = self.potential_fn(
@@ -329,11 +329,14 @@ class ImportanceSamplingPosterior(NeuralPosterior):
         init_method: Union[str, Tensor],
         num_init_samples: int,
         x: Optional[Tensor] = None,
+        show_progress_bars: bool = False,
     ) -> Tensor:
         # With method="importance", `.sample()` returns weighted proposal samples.
         if init_method == "posterior":
-            return self._sir_sample((num_init_samples,))
-        return super()._map_inits(init_method, num_init_samples, x)
+            return self._sir_sample(
+                (num_init_samples,), show_progress_bars=show_progress_bars
+            )
+        return super()._map_inits(init_method, num_init_samples, x, show_progress_bars)
 
     def map(
         self,

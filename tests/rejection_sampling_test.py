@@ -3,6 +3,7 @@
 
 import logging
 import warnings
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -38,6 +39,45 @@ def test_accept_reject_sample_timeout():
             num_samples=5,
             max_sampling_time=0.01,
         )
+
+
+@pytest.mark.parametrize(
+    "accept, suggest_options, blames, bypass",
+    (
+        (True, True, False, False),
+        (False, True, True, True),
+        (False, False, True, False),
+    ),
+)
+def test_accept_reject_sample_timeout_blames_only_low_acceptance(
+    accept, suggest_options, blames, bypass
+):
+    """The timeout error blames low acceptance only after a low-acceptance batch.
+
+    A fake clock lets each batch take one second, so the deadline of half a second
+    always runs out during the first batch.
+    """
+    clock = [0.0]
+
+    def slow_proposal(shape, **kwargs):
+        clock[0] += 1.0
+        return torch.randn(shape[0], 1)
+
+    fake_time = SimpleNamespace(time=lambda: clock[0])
+    with (
+        patch("sbi.samplers.rejection.rejection.time", fake_time),
+        pytest.raises(RuntimeError, match="rejection sampling exceeded") as error,
+    ):
+        accept_reject_sample(
+            proposal=slow_proposal,
+            accept_reject_fn=lambda x: torch.full((x.shape[0],), accept),
+            num_samples=20,
+            max_sampling_batch_size=10,
+            max_sampling_time=0.5,
+            suggest_sampling_options=suggest_options,
+        )
+    assert ("low acceptance" in str(error.value)) == blames
+    assert ("reject_outside_prior" in str(error.value)) == bypass
 
 
 def test_rejection_sample_timeout():
@@ -122,6 +162,32 @@ def test_reject_outside_prior_support_behavior():
         no_reject = unbounded_posterior.sample((5,), reject_outside_prior=False)
 
     assert torch.all(no_reject == 5.0)
+
+
+def test_accept_reject_sample_counts_accepted_samples_over_batches():
+    """Two observations that accept on alternate draws stop once each has its
+    samples, and keep only as many as requested."""
+    draws = iter(range(100))
+
+    def proposal(sample_shape, **kwargs):
+        values = torch.tensor([float(next(draws)) for _ in range(sample_shape[0])])
+        return values.reshape(-1, 1, 1).expand(-1, 2, 1)
+
+    def accept_alternating(theta):
+        values = theta[:, 0, 0].long()
+        return torch.stack((values % 2 == 0, values % 2 == 1), dim=1)
+
+    samples, acceptance_rate = accept_reject_sample(
+        proposal=proposal,
+        accept_reject_fn=accept_alternating,
+        num_samples=2,
+        num_xos=2,
+        max_sampling_batch_size=1,
+    )
+
+    assert next(draws) == 4, "The loop must stop after four draws."
+    assert samples[:, :, 0].T.tolist() == [[0, 2], [1, 3]]
+    assert acceptance_rate.tolist() == [0.5, 0.5]
 
 
 def test_accept_reject_sample_partial_return():
