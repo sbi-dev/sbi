@@ -314,7 +314,7 @@ def standardizing_transform(
     batch_t: Tensor,
     structured_dims: bool = False,
     min_std: float = 1e-14,
-) -> nflows_tf.PointwiseAffineTransform:
+) -> "StandardizingTransform":
     """Builds standardizing transform for nflows
 
     Args:
@@ -329,16 +329,14 @@ def standardizing_transform(
     Returns:
         Affine transform for z-scoring
     """
-    t_mean, t_std = z_standardization(batch_t, structured_dims, min_std)
-    return nflows_tf.PointwiseAffineTransform(shift=-t_mean / t_std, scale=1 / t_std)
+    return StandardizingTransform(*z_standardization(batch_t, structured_dims, min_std))
 
 
-# NOTE: we need a separate function for zuko to return the precise type for pyright.
 def standardizing_transform_zuko(
     batch_t: Tensor,
     structured_dims: bool = False,
     min_std: float = 1e-14,
-) -> zuko.flows.UnconditionalTransform:
+) -> "ZukoStandardizingTransform":
     """Builds standardizing transform for Zuko flows
 
     Args:
@@ -353,12 +351,8 @@ def standardizing_transform_zuko(
     Returns:
         Affine transform for z-scoring
     """
-    t_mean, t_std = z_standardization(batch_t, structured_dims, min_std)
-    return zuko.flows.UnconditionalTransform(
-        AffineTransform,
-        loc=-t_mean / t_std,
-        scale=1 / t_std,
-        buffer=True,
+    return ZukoStandardizingTransform(
+        *z_standardization(batch_t, structured_dims, min_std)
     )
 
 
@@ -476,17 +470,48 @@ def z_standardization(
         )
         return t_mean, torch.ones_like(t_mean)
 
-    t_std = values.std(dim=0)
     equal = values.amax(dim=0) == values.amin(dim=0)
     # The float32 mean of equal values is off by rounding, so take the value itself.
     t_mean = torch.where(equal, values[0], t_mean)
+    values.sub_(t_mean)  # `valid_t` is a copy of the batch
+    t_mean = t_mean + values.mean(dim=0)
+    t_std = values.std(dim=0)
     if unit_std_for_constant:
         # A spread below the float resolution of the mean is rounding, not data.
         rounding = t_std <= torch.finfo(values.dtype).eps * t_mean.abs()
+        _warn_if_below_resolution(t_mean, t_std, equal | rounding)
         t_std = torch.where(equal | rounding, torch.ones_like(t_std), t_std)
     else:
+        _warn_if_below_resolution(t_mean, t_std, equal)
         t_std = torch.where(equal, torch.zeros_like(t_std), t_std)
     return t_mean, t_std.clamp(min=min_std)
+
+
+def _warn_if_below_resolution(mean: Tensor, std: Tensor, skip: Tensor) -> None:
+    """Warn about features whose std spans fewer than about 100 representable
+    values at their mean: the data lost precision before z-scoring.
+
+    Args:
+        mean: Mean of each feature, or one pooled mean.
+        std: Standard deviation of each feature, or one pooled std.
+        skip: Features not to check, e.g. constant ones.
+    """
+    eps = torch.finfo(std.dtype).eps
+    low = ~skip & (std < 100 * eps * mean.abs())
+    if low.any():
+        where = (
+            f"Dimension(s) {low.flatten().nonzero().flatten().tolist()}"
+            if low.ndim
+            else "The data"
+        )
+        warnings.warn(
+            f"{where} have a std below {100 * eps:.1e} "
+            f"of their mean, so {std.dtype} resolves fewer than about 100 values "
+            "per std. Subtract an offset before training (and from the prior, for "
+            "parameters).",
+            UserWarning,
+            stacklevel=_stacklevel_to_caller(),
+        )
 
 
 class _MeanStdBuffers(nn.Module):
@@ -512,6 +537,55 @@ class _MeanStdBuffers(nn.Module):
         state.pop("mean", None)
         state.pop("std", None)
         super().__setstate__(state)
+
+
+def _shift_scale_to_mean_std(
+    state_dict: Dict[str, Tensor], prefix: str, shift: str, scale: str
+) -> None:
+    """Converts the z-scoring buffers of older sbi, `x * scale + shift`, in place to
+    `_mean` and `_std`, so that their state dicts still load."""
+    if prefix + shift in state_dict and prefix + scale in state_dict:
+        scale_t = state_dict.pop(prefix + scale)
+        state_dict[prefix + "_mean"] = -state_dict.pop(prefix + shift) / scale_t
+        state_dict[prefix + "_std"] = 1 / scale_t
+
+
+class StandardizingTransform(_MeanStdBuffers, nflows_tf.Transform):
+    """nflows z-scoring `(x - mean) / std`, inverse `z * std + mean`.
+
+    Subtracting first keeps neighbouring float32 values apart; nflows'
+    `x * scale + shift` rounds a term of size mean / std before it cancels.
+    """
+
+    def _logabsdet(self, inputs: Tensor) -> Tensor:
+        logabsdet = -self._std.log().expand(inputs.shape[1:]).sum()
+        return logabsdet.expand(inputs.shape[0])
+
+    def forward(
+        self, inputs: Tensor, context: Optional[Tensor] = None
+    ) -> Tuple[Tensor, Tensor]:
+        return (inputs - self._mean) / self._std, self._logabsdet(inputs)
+
+    def inverse(
+        self, inputs: Tensor, context: Optional[Tensor] = None
+    ) -> Tuple[Tensor, Tensor]:
+        return inputs * self._std + self._mean, -self._logabsdet(inputs)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        _shift_scale_to_mean_std(state_dict, prefix, "_shift", "_scale")
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+
+class ZukoStandardizingTransform(_MeanStdBuffers, zuko.lazy.LazyTransform):
+    """zuko z-scoring `(x - mean) / std`, inverse `z * std + mean`, see
+    `StandardizingTransform`."""
+
+    def forward(self, c: Optional[Tensor] = None) -> TorchTransform:
+        return AffineTransform(loc=self._mean, scale=self._std).inv
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        _shift_scale_to_mean_std(state_dict, prefix, "loc", "scale")
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
 
 class Standardize(_MeanStdBuffers):
