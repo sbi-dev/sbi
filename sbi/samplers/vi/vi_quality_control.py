@@ -133,12 +133,6 @@ def psis_diagnostics(
     _, log_importance_weights = importance_sample(
         potential_fn=potential_fn, proposal=q, num_samples=N
     )
-    finite_log_weights = log_importance_weights[log_importance_weights.isfinite()]
-    # Log weights are only exact up to the rounding of their dtype at their
-    # magnitude, which is large e.g. for a potential of many iid trials.
-    log_weight_resolution = 8 * torch.finfo(finite_log_weights.dtype).eps
-    if len(finite_log_weights) > 0:
-        log_weight_resolution *= max(1.0, finite_log_weights.max().abs().item())
     # Double precision, so that tail weights far below the largest do not underflow;
     # on the CPU, as MPS has no float64.
     importance_weights = exponentiate_weights(log_importance_weights.cpu().double())
@@ -154,18 +148,15 @@ def psis_diagnostics(
     # the tail, as in [2].
     cutoff = importance_weights[-tail_length - 1]
     excesses = importance_weights[-tail_length:] - cutoff
-    # gpdfit scales by the first-quartile excess, so ties at the cutoff leave the fit
-    # undefined.
+    # gpdfit scales by the first-quartile excess, so ties at the cutoff, e.g. from
+    # rounding, leave the fit undefined: lower the cutoff to the next weight below.
     if excesses[int(tail_length / 4 + 0.5) - 1] == 0:
-        # A tied tail can sit on a plateau above most weights, so check all of them.
-        if -torch.log(importance_weights[0]) <= max(1e-4, log_weight_resolution):
-            # All weights are equal up to rounding, e.g. for q equal to the target:
-            # no tail at all. The largest weight is 1.
+        below = importance_weights[importance_weights < cutoff]
+        if len(below) > 0:
+            excesses = importance_weights[-tail_length:] - below[-1]
+        elif cutoff > 0:
+            # All weights are equal, e.g. for q equal to the target: no tail.
             return float("-inf")
-        raise QualityControlError(
-            "Too many importance weights are tied or underflow for the Pareto fit of "
-            "the PSIS diagnostic, which indicates very uneven importance weights."
-        )
     k, sigma = gpdfit(excesses)
     if not (torch.isfinite(k) and torch.isfinite(sigma) and sigma > 0):
         raise QualityControlError(
