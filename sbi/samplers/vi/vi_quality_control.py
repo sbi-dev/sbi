@@ -155,7 +155,7 @@ def psis_diagnostics(
         if len(below) > 0:
             excesses = importance_weights[-tail_length:] - below[-1]
         elif cutoff > 0:
-            # All weights are equal, e.g. for q equal to the target: no tail.
+            # No weight below the tied cutoff, e.g. for q equal to the target: no tail.
             return float("-inf")
     k, sigma = gpdfit(excesses)
     if not (torch.isfinite(k) and torch.isfinite(sigma) and sigma > 0):
