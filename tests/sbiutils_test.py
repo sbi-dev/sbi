@@ -26,7 +26,10 @@ from sbi.analysis import (
 from sbi.analysis.sensitivity_analysis import Destandardize
 from sbi.inference import NPE
 from sbi.neural_nets import classifier_nn, likelihood_nn, posterior_nn
-from sbi.neural_nets.net_builders.vector_field_nets import _finite_z_score_stats
+from sbi.neural_nets.net_builders.vector_field_nets import (
+    _compute_theta_standardization,
+    _finite_z_score_stats,
+)
 from sbi.utils import BoxUniform, get_kde
 from sbi.utils.sbiutils import (
     Standardize,
@@ -1033,13 +1036,14 @@ def test_sbi_warnings_use_module_loggers(caplog):
 
 @pytest.mark.parametrize("stats_fn", [z_standardization, _finite_z_score_stats])
 def test_constant_features_are_centred_not_rescaled(stats_fn):
-    """A feature whose values are all equal gets std one, as in scikit-learn, so
-    the float32 rounding of its mean does not become a huge input. A small but
-    real spread on a large level is still rescaled."""
+    """A feature whose values are all equal, or vary only by rounding, gets std
+    one, as in scikit-learn, so float32 rounding does not become a huge input. A
+    small but real spread on a large level is still rescaled."""
     batch = torch.cat(
         [
             torch.full((1000, 1), 3.3333),
             1e4 + 1e-2 * torch.randn(1000, 1),
+            torch.softmax(torch.randn(1000, 10), dim=1).sum(dim=1, keepdim=True),
         ],
         dim=1,
     )
@@ -1048,22 +1052,31 @@ def test_constant_features_are_centred_not_rescaled(stats_fn):
 
     assert mean[0] == batch[0, 0] and std[0] == 1.0
     assert std[1] < 0.1
+    assert std[2] == 1.0
+
+
+def test_vector_field_theta_stats_keep_spread_of_constant_parameters():
+    """FMPE and NPSE use std_0 as the data spread of their Gaussian baseline, so a
+    constant parameter keeps a near-zero std, not the unit std of z-scoring."""
+    theta = torch.cat([torch.randn(100, 1), torch.full((100, 1), 0.3)], dim=1)
+
+    mean_0, std_0, *_ = _compute_theta_standardization(theta, "independent", False)
+
+    assert mean_0[1] == theta[0, 1] and std_0[1] <= 1e-14
 
 
 def test_z_scoring_keeps_float32_resolution():
     """Data a few float32 steps wide at a large level keep their mean and std, and
     the flows' z-scoring and its inverse keep neighbouring values distinct and map
     the fitted mean to zero."""
-    batch = torch.full((1000, 1), 1e8)
-    batch[0] += 8  # one float32 step
-    k = torch.arange(8.0)
-    x = 1e6 + 0.0625 * torch.stack([k, (k == 7).float()], 1)  # in float32 steps
+    batch = 1e8 + 8 * (torch.arange(1000) % 6).float()[:, None]  # float32 steps of 8
+    x = 1e6 + 0.0625 * torch.arange(16.0)[:, None]  # 16 neighbouring float32 values
 
     for stats_fn in (z_standardization, _finite_z_score_stats):
         for structured in (False, True):
             with pytest.warns(UserWarning, match="resolves fewer"):
                 mean, std = stats_fn(batch, structured)
-            assert mean == 1e8
+            assert mean == batch.double().mean().float()
             assert torch.allclose(std, batch.double().std().float())
     with warnings.catch_warnings():
         warnings.simplefilter("error")
@@ -1075,8 +1088,8 @@ def test_z_scoring_keeps_float32_resolution():
 
     z_nflows, z_zuko = nflows(x)[0], zuko_t(x)
     for out in (z_nflows, z_zuko, nflows.inverse(z_nflows)[0], zuko_t.inv(z_zuko)):
-        assert [out[:, j].unique().numel() for j in range(2)] == [8, 2]
-    assert (nflows(x_mean[None])[0] == 0).all() and (zuko_t(x_mean[None]) == 0).all()
+        assert out.unique().numel() == 16
+    assert nflows(x_mean[None])[0] == 0 and zuko_t(x_mean[None]) == 0
 
 
 def test_flows_load_z_scoring_of_older_sbi():

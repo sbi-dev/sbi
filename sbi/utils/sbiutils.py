@@ -2,8 +2,10 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 import logging
+import os
 import random
 import warnings
+from inspect import currentframe
 from math import pi
 from pathlib import Path
 from typing import (
@@ -42,6 +44,35 @@ from sbi.utils.torchutils import unwrap_mixture_support
 
 _T = TypeVar("_T")
 logger = logging.getLogger(__name__)
+
+
+_SBI_ROOT = str(Path(__file__).parents[1]) + os.sep
+
+
+def _stacklevel_to_caller(default: int = 2) -> int:
+    """Return the `warnings.warn` stacklevel of the first frame outside sbi.
+
+    Callers reach the warning through a different number of internal frames each
+    (trainers, potential subclasses), so no constant is right for all of them. A
+    constant also makes Python's "once per location" filter collapse every call in a
+    process into one warning. (`warn(skip_file_prefixes=...)` would do this, but
+    needs Python 3.12.)
+
+    Args:
+        default: Stacklevel to fall back to if every frame is inside sbi.
+
+    Returns:
+        Stacklevel that attributes the warning to the caller's own code.
+    """
+    frame = currentframe()
+    frame = frame.f_back if frame is not None else None
+    level = 1
+    while frame is not None:
+        if not frame.f_code.co_filename.startswith(_SBI_ROOT):
+            return level
+        frame = frame.f_back
+        level += 1
+    return default
 
 
 def save_with_version(obj: Any, filename: Union[str, Path]) -> None:
@@ -473,6 +504,7 @@ def z_standardization(
     batch_t: Tensor,
     structured_dims: bool = False,
     min_std: float = 1e-14,
+    unit_std_for_constant: bool = True,
 ) -> Tuple[Tensor, Tensor]:
     """Computes mean and standard deviation for z-scoring
 
@@ -484,12 +516,16 @@ def z_standardization(
             independent (default), which z-scores dimensions independently.
         min_std:  Minimum value of the standard deviation to use when z-scoring to
             avoid division by zero.
+        unit_std_for_constant: Whether constant features, also those that vary only
+            by rounding, get std one, as in scikit-learn's `StandardScaler`, so they
+            are centred but not rescaled. If False, they keep their own spread,
+            floored by `min_std`, for estimators that use the std as the spread of
+            the data and not only to rescale it.
 
     Returns:
-        Mean and standard deviation for z-scoring. Features whose values are all
-        equal get std one, as in scikit-learn's `StandardScaler`, so they are
-        centred but not rescaled. From a single valid row, the mean is that row and
-        the std is one, so a net built from one row can load trained weights.
+        Mean and standard deviation for z-scoring. From a single valid row, the
+        mean is that row and the std is one, so a net built from one row can load
+        trained weights.
     """
     is_valid_t, *_ = handle_invalid_x(batch_t, True)
     valid_t = batch_t[is_valid_t]
@@ -508,16 +544,22 @@ def z_standardization(
         )
         return t_mean, torch.ones_like(t_mean)
 
-    constant = values.amax(dim=0) == values.amin(dim=0)
-    t_mean = torch.where(constant, values[0], t_mean)
+    equal = values.amax(dim=0) == values.amin(dim=0)
+    # The float32 mean of equal values is off by rounding, so take the value itself.
+    t_mean = torch.where(equal, values[0], t_mean)
     # A float32 mean can be steps off; the mean of the centred values corrects it,
     # and centring keeps that error out of the std. `valid_t` is a copy, so this
     # works in place.
     values.sub_(t_mean)
     t_mean = t_mean + values.mean(dim=0)
     t_std = values.std(dim=0)
-    _warn_if_below_resolution(t_mean, t_std, constant)
-    t_std = torch.where(constant, torch.ones_like(t_std), t_std)
+    # A spread below the float resolution of the mean is rounding, not data.
+    rounding = t_std <= torch.finfo(values.dtype).eps * t_mean.abs()
+    _warn_if_below_resolution(t_mean, t_std, equal | rounding)
+    if unit_std_for_constant:
+        t_std = torch.where(equal | rounding, torch.ones_like(t_std), t_std)
+    else:
+        t_std = torch.where(equal, torch.zeros_like(t_std), t_std)
     return t_mean, t_std.clamp(min=min_std)
 
 
@@ -571,7 +613,7 @@ def nan_tolerant_input_net(net: Optional[nn.Module]) -> Optional[nn.Module]:
 def standardizing_net(
     batch_t: Tensor,
     structured_dims: bool = False,
-    min_std: float = 1e-7,
+    min_std: float = 1e-14,
 ) -> nn.Module:
     """Builds standardizing network
 
