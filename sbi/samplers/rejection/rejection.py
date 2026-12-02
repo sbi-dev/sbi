@@ -118,16 +118,18 @@ def rejection_sample(
             theta
         ).reshape(num_theta)
 
-    # Search for the maximum of the ratio.
-    _, max_log_ratio = gradient_ascent(
-        potential_fn=potential_over_proposal,
-        inits=samples_to_find_max,
-        theta_transform=theta_transform,
-        num_iter=num_iter_to_find_max,
-        learning_rate=0.01,
-        num_to_optimize=max(1, int(num_samples_to_find_max / 10)),
-        show_progress_bars=False,
-    )
+    # Search for the maximum of the ratio. It needs gradients also when the caller
+    # samples under `torch.no_grad()`.
+    with torch.enable_grad():
+        _, max_log_ratio = gradient_ascent(
+            potential_fn=potential_over_proposal,
+            inits=samples_to_find_max,
+            theta_transform=theta_transform,
+            num_iter=num_iter_to_find_max,
+            learning_rate=0.01,
+            num_to_optimize=max(1, int(num_samples_to_find_max / 10)),
+            show_progress_bars=False,
+        )
 
     if not torch.isfinite(max_log_ratio):
         raise RuntimeError(

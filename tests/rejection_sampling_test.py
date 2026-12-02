@@ -344,6 +344,19 @@ def test_rejection_sample_raises_without_finite_envelope():
         )
 
 
+def test_rejection_sample_under_no_grad():
+    target = Independent(Normal(torch.zeros(2), torch.ones(2)), 1)
+    with torch.no_grad():
+        samples, _ = rejection_sample(
+            target.log_prob,
+            BoxUniform(-5 * torch.ones(2), 5 * torch.ones(2)),
+            num_samples=5,
+            num_samples_to_find_max=100,
+            num_iter_to_find_max=5,
+        )
+    assert samples.shape == (5, 2)
+
+
 def test_accept_reject_sample_stops_without_progress():
     """Stops after a million draws when one observation accepts nothing, even if
     the batch size is small."""
