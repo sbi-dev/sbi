@@ -38,16 +38,18 @@ def sampling_importance_resampling(
         Tensor: Samples of shape (num_samples, event_shape).
 
     Raises:
+        ValueError: If `num_samples`, `num_candidate_samples` or
+            `max_sampling_batch_size` is not positive.
         RuntimeError: If none of the first 100_000 or more candidates has a finite
             importance weight.
     """
-    if num_samples == 0:
-        try:
-            dummy = proposal.sample((0,))
-        except Exception:
-            dummy = proposal.sample((1,))[:0]
-        device = getattr(potential_fn, "device", dummy.device)
-        return torch.empty((0, *dummy.shape[1:]), dtype=dummy.dtype, device=device)
+    for name, value in (
+        ("num_samples", num_samples),
+        ("num_candidate_samples", num_candidate_samples),
+        ("max_sampling_batch_size", max_sampling_batch_size),
+    ):
+        if value < 1:
+            raise ValueError(f"{name} must be positive, got {value}.")
 
     selected_samples = []
 
@@ -75,10 +77,7 @@ def sampling_importance_resampling(
             uniform_decision = torch.rand(batch_size, 1, device=log_weights.device)
             # Strict, so that a draw of 0 cannot select a zero-weight candidate.
             mask = torch.cumsum(weights > uniform_decision, -1) == 1
-            thetas = thetas.to(log_weights.device)
-            samples = thetas.reshape(
-                batch_size, num_candidate_samples, *thetas.shape[1:]
-            )[mask]
+            samples = thetas.reshape(batch_size, num_candidate_samples, -1)[mask]
             selected_samples.append(samples)
 
         num_remaining -= samples.shape[0]
@@ -100,5 +99,5 @@ def sampling_importance_resampling(
             )
     pbar.close()
 
-    selected_samples = torch.cat(selected_samples, dim=0)
+    selected_samples = torch.cat(selected_samples)
     return selected_samples

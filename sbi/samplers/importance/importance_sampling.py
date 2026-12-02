@@ -29,43 +29,40 @@ def importance_sample(
 
     Returns:
         Samples and logarithm of importance weights.
+
+    Raises:
+        ValueError: If `num_samples` is not positive, or if the potential or the
+            proposal does not return one log-probability per sample.
     """
-    if num_samples == 0:
-        try:
-            samples = proposal.sample((0,))
-        except Exception:
-            samples = proposal.sample((1,))[:0]
-        device = getattr(potential_fn, "device", samples.device)
-        samples = samples.to(device)
-        log_importance_weights = torch.empty(0, dtype=samples.dtype, device=device)
-        return samples, log_importance_weights
+    if num_samples < 1:
+        raise ValueError(f"num_samples must be positive, got {num_samples}.")
 
     # The proposal's own progress bar, if it has one, is the only bar here. It is
     # suppressed like a nested bar unless progress bars are requested.
     with nullcontext() if show_progress_bars else nested_pbar_context():
         samples = proposal.sample((num_samples,))
 
-    potential_device = getattr(potential_fn, "device", None)
-    samples_for_potential = (
-        samples.to(potential_device) if potential_device is not None else samples
-    )
-
-    potential_logprobs = potential_fn(samples_for_potential)
+    potential_logprobs = potential_fn(samples)
     proposal_logprobs = proposal.log_prob(samples)
-
-    if potential_logprobs.ndim > 1:
-        potential_logprobs = potential_logprobs.reshape(num_samples, -1).sum(dim=-1)
-    else:
-        potential_logprobs = potential_logprobs.reshape(num_samples)
-
-    if proposal_logprobs.ndim > 1:
-        proposal_logprobs = proposal_logprobs.reshape(num_samples, -1).sum(dim=-1)
-    else:
-        proposal_logprobs = proposal_logprobs.reshape(num_samples)
-
-    proposal_logprobs = proposal_logprobs.to(potential_logprobs.device)
-    log_importance_weights = potential_logprobs - proposal_logprobs
-    samples = samples.to(log_importance_weights.device)
+    # One value per sample: a 1-D distribution without `Independent` returns
+    # (N, 1), which would broadcast against (N,) to an (N, N) tensor.
+    for name, logprobs in (
+        ("potential", potential_logprobs),
+        ("proposal", proposal_logprobs),
+    ):
+        if logprobs.numel() != num_samples or (
+            logprobs.ndim > 0 and logprobs.shape[0] != num_samples
+        ):
+            raise ValueError(
+                f"The {name} must return one log-probability per sample, but "
+                f"returned shape {tuple(logprobs.shape)} for {num_samples} samples. "
+                "Wrap a distribution with one value per parameter in "
+                "`torch.distributions.Independent(dist, 1)`, and check that a "
+                "custom potential does not broadcast or reduce over the samples."
+            )
+    log_importance_weights = potential_logprobs.reshape(
+        num_samples
+    ) - proposal_logprobs.reshape(num_samples)
 
     return samples, log_importance_weights
 
