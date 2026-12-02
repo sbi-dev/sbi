@@ -586,16 +586,15 @@ def wrap_as_joblib_efficient_simulator(
         elif isinstance(theta, Tensor):
             theta = theta.detach().cpu().numpy()
         x = simulator(theta)
-        if isinstance(x, ndarray):
-            # Torch cannot read negative strides, and the simulator may reuse x.
-            x = x.copy()
+        if isinstance(x, ndarray) and any(stride < 0 for stride in x.strides):
+            x = x.copy()  # Torch cannot read negative strides.
         x = torch.as_tensor(x)
         if x.is_complex():
             raise TypeError(
                 "The simulator returns complex values, but sbi needs real ones. "
                 "Return, for example, the real and imaginary parts as features."
             )
-        return x.to(float32)
+        return x.to(float32, copy=True)  # The simulator may reuse x.
 
     return joblib_simulator
 
