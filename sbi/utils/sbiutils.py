@@ -310,70 +310,11 @@ def assert_transform_to_unconstrained_supported(
         )
 
 
-def _shift_scale_to_mean_std(
-    state_dict: Dict[str, Tensor], prefix: str, shift: str, scale: str
-) -> None:
-    """Converts the z-scoring buffers of older sbi, `x * scale + shift`, in place to
-    `_mean` and `_std`, so that their state dicts still load."""
-    if prefix + shift in state_dict and prefix + scale in state_dict:
-        scale_t = state_dict.pop(prefix + scale)
-        state_dict[prefix + "_mean"] = -state_dict.pop(prefix + shift) / scale_t
-        state_dict[prefix + "_std"] = 1 / scale_t
-
-
-class StandardizingTransform(nflows_tf.Transform):
-    """nflows z-scoring `(x - mean) / std`, inverse `z * std + mean`.
-
-    Subtracting first keeps neighbouring float32 values apart; nflows'
-    `x * scale + shift` rounds a term of size mean / std before it cancels.
-    """
-
-    def __init__(self, mean: Tensor, std: Tensor):
-        super().__init__()
-        self.register_buffer("_mean", mean)
-        self.register_buffer("_std", std)
-
-    def _logabsdet(self, inputs: Tensor) -> Tensor:
-        logabsdet = -self._std.log().expand(inputs.shape[1:]).sum()
-        return logabsdet.expand(inputs.shape[0])
-
-    def forward(
-        self, inputs: Tensor, context: Optional[Tensor] = None
-    ) -> Tuple[Tensor, Tensor]:
-        return (inputs - self._mean) / self._std, self._logabsdet(inputs)
-
-    def inverse(
-        self, inputs: Tensor, context: Optional[Tensor] = None
-    ) -> Tuple[Tensor, Tensor]:
-        return inputs * self._std + self._mean, -self._logabsdet(inputs)
-
-    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        _shift_scale_to_mean_std(state_dict, prefix, "_shift", "_scale")
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
-
-
-class ZukoStandardizingTransform(zuko.lazy.LazyTransform):
-    """zuko z-scoring `(x - mean) / std`, inverse `z * std + mean`, see
-    `StandardizingTransform`."""
-
-    def __init__(self, mean: Tensor, std: Tensor):
-        super().__init__()
-        self.register_buffer("_mean", mean)
-        self.register_buffer("_std", std)
-
-    def forward(self, c: Optional[Tensor] = None) -> TorchTransform:
-        return AffineTransform(loc=self._mean, scale=self._std).inv
-
-    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        _shift_scale_to_mean_std(state_dict, prefix, "loc", "scale")
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
-
-
 def standardizing_transform(
     batch_t: Tensor,
     structured_dims: bool = False,
     min_std: float = 1e-14,
-) -> StandardizingTransform:
+) -> "StandardizingTransform":
     """Builds standardizing transform for nflows
 
     Args:
@@ -395,7 +336,7 @@ def standardizing_transform_zuko(
     batch_t: Tensor,
     structured_dims: bool = False,
     min_std: float = 1e-14,
-) -> ZukoStandardizingTransform:
+) -> "ZukoStandardizingTransform":
     """Builds standardizing transform for Zuko flows
 
     Args:
@@ -596,6 +537,55 @@ class _MeanStdBuffers(nn.Module):
         state.pop("mean", None)
         state.pop("std", None)
         super().__setstate__(state)
+
+
+def _shift_scale_to_mean_std(
+    state_dict: Dict[str, Tensor], prefix: str, shift: str, scale: str
+) -> None:
+    """Converts the z-scoring buffers of older sbi, `x * scale + shift`, in place to
+    `_mean` and `_std`, so that their state dicts still load."""
+    if prefix + shift in state_dict and prefix + scale in state_dict:
+        scale_t = state_dict.pop(prefix + scale)
+        state_dict[prefix + "_mean"] = -state_dict.pop(prefix + shift) / scale_t
+        state_dict[prefix + "_std"] = 1 / scale_t
+
+
+class StandardizingTransform(_MeanStdBuffers, nflows_tf.Transform):
+    """nflows z-scoring `(x - mean) / std`, inverse `z * std + mean`.
+
+    Subtracting first keeps neighbouring float32 values apart; nflows'
+    `x * scale + shift` rounds a term of size mean / std before it cancels.
+    """
+
+    def _logabsdet(self, inputs: Tensor) -> Tensor:
+        logabsdet = -self._std.log().expand(inputs.shape[1:]).sum()
+        return logabsdet.expand(inputs.shape[0])
+
+    def forward(
+        self, inputs: Tensor, context: Optional[Tensor] = None
+    ) -> Tuple[Tensor, Tensor]:
+        return (inputs - self._mean) / self._std, self._logabsdet(inputs)
+
+    def inverse(
+        self, inputs: Tensor, context: Optional[Tensor] = None
+    ) -> Tuple[Tensor, Tensor]:
+        return inputs * self._std + self._mean, -self._logabsdet(inputs)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        _shift_scale_to_mean_std(state_dict, prefix, "_shift", "_scale")
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+
+class ZukoStandardizingTransform(_MeanStdBuffers, zuko.lazy.LazyTransform):
+    """zuko z-scoring `(x - mean) / std`, inverse `z * std + mean`, see
+    `StandardizingTransform`."""
+
+    def forward(self, c: Optional[Tensor] = None) -> TorchTransform:
+        return AffineTransform(loc=self._mean, scale=self._std).inv
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        _shift_scale_to_mean_std(state_dict, prefix, "loc", "scale")
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
 
 class Standardize(_MeanStdBuffers):
