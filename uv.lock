@@ -4611,7 +4611,7 @@ requires-dist = [
     { name = "torch", specifier = ">=2.5.0" },
     { name = "torchtestcase", marker = "extra == 'dev'" },
     { name = "tqdm" },
-    { name = "zuko", specifier = ">=1.2.0" },
+    { name = "zuko", specifier = ">=1.3.0" },
 ]
 provides-extras = ["tabpfn", "notebook", "pymc", "pyro", "all", "doc", "dev"]
 

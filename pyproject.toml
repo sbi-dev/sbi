@@ -40,7 +40,7 @@ dependencies = [
     "tensorboard",
     "torch>=2.5.0",
     "tqdm",
-    "zuko>=1.2.0",
+    "zuko>=1.3.0",
 ]
 
 [project.optional-dependencies]
