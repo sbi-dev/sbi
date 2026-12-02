@@ -28,6 +28,15 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
+          # author_association reads CONTRIBUTOR for private org members, so
+          # check the author's repository permission as well.
+          perm=$(gh api "repos/$GH_REPO/collaborators/$AUTHOR/permission" --jq .permission || true)
+          case "$perm" in
+            admin|maintain|write)
+              echo "$AUTHOR has $perm access, no note."
+              exit 0
+              ;;
+          esac
           marker='<!-- review-time-note -->'
           bodies=$(gh pr view "$PR" --json comments --jq '.comments[].body')
           if grep -qF "$marker" <<< "$bodies"; then
