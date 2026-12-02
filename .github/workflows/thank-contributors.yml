@@ -15,6 +15,9 @@ jobs:
       && github.event.pull_request.user.type != 'Bot'
       && !github.event.pull_request.draft
     runs-on: ubuntu-latest
+    concurrency:
+      group: thank-contributors-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     permissions:
       pull-requests: write
     steps:
@@ -26,7 +29,8 @@ jobs:
           AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           marker='<!-- review-time-note -->'
-          if gh pr view "$PR" --json comments --jq '.comments[].body' | grep -qF "$marker"; then
+          bodies=$(gh pr view "$PR" --json comments --jq '.comments[].body')
+          if grep -qF "$marker" <<< "$bodies"; then
             echo "Note already posted."
             exit 0
           fi
