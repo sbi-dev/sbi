@@ -22,24 +22,22 @@ def test_uniform_normal_convolution_integrates_to_one(scale: float):
     assert torch.isclose(integral, torch.tensor(1.0, dtype=torch.float64), atol=1e-4)
 
 
-@pytest.mark.parametrize(
-    "value", [-51.0, -2.3, -2.0, 2.0, 2.3, 51.0]
-)
+@pytest.mark.parametrize("value", [-51.0, -2.3, -2.0, 2.0, 2.3, 51.0])
 def test_uniform_normal_convolution_tail_score(value: float):
-    """Float32 tail scores remain accurate 10, 13, and 500 noise stds out."""
+    """The score must remain finite far into both Gaussian tails."""
     low, high, noise = -1.0, 1.0, 0.1
     dist = UniformNormalConvolution(low, high, 1.0, noise)
     theta = torch.tensor(value, requires_grad=True)
     score = torch.autograd.grad(dist.log_prob(theta), theta)[0]
 
-    # Reference in float64 log space: on the right of the box the CDF difference
-    # is Phi(-z_hi) - Phi(-z_lo); the left side follows by symmetry.
+    # Reference in float64 log space, using symmetry for the left tail.
     theta64 = torch.tensor(abs(value), dtype=torch.float64, requires_grad=True)
     log_upper_hi = log_ndtr(-(theta64 - high) / noise)
     log_upper_lo = log_ndtr(-(theta64 - low) / noise)
     log_mass = log_upper_hi + torch.log1p(-torch.exp(log_upper_lo - log_upper_hi))
     expected = torch.autograd.grad(log_mass, theta64)[0] * (1 if value > 0 else -1)
 
+    assert torch.isfinite(score)
     assert torch.isclose(score.double(), expected, rtol=1e-4)
 
 
@@ -91,3 +89,33 @@ def test_uniform_denoise_matches_truncated_normal(x_t, s, mean, var):
 
     assert dist.mean.item() == pytest.approx(mean, rel=1e-4, abs=0)
     assert dist.variance.item() == pytest.approx(var, rel=1e-4, abs=0)
+
+
+@pytest.mark.skipif(
+    not torch.backends.mps.is_available(),
+    reason="MPS is not available",
+)
+@pytest.mark.parametrize("value", [-2.0, 2.0])
+def test_uniform_normal_convolution_mps_tail_score(value: float):
+    """The float64 tail calculation preserves gradients on MPS."""
+    device = torch.device("mps")
+    low, high, noise = -1.0, 1.0, 0.1
+
+    dist = UniformNormalConvolution(
+        torch.tensor(low, device=device),
+        torch.tensor(high, device=device),
+        torch.tensor(1.0, device=device),
+        torch.tensor(noise, device=device),
+    )
+    theta = torch.tensor(value, device=device, requires_grad=True)
+    score = torch.autograd.grad(dist.log_prob(theta), theta)[0]
+
+    theta64 = torch.tensor(abs(value), dtype=torch.float64, requires_grad=True)
+    log_upper_hi = log_ndtr(-(theta64 - high) / noise)
+    log_upper_lo = log_ndtr(-(theta64 - low) / noise)
+    log_mass = log_upper_hi + torch.log1p(-torch.exp(log_upper_lo - log_upper_hi))
+    expected = torch.autograd.grad(log_mass, theta64)[0] * (1 if value > 0 else -1)
+
+    assert score.device.type == "mps"
+    assert torch.isfinite(score)
+    assert torch.isclose(score.cpu().double(), expected, rtol=1e-4)

@@ -819,29 +819,36 @@ class UniformNormalConvolution(Distribution):
         right = z_lo + z_hi > 0
         near = torch.where(right, z_hi, -z_lo)
         far = torch.where(right, z_lo, -z_hi)
-        # A box much narrower than the noise is a Gaussian up to O(width^2 / noise^2),
-        # where the CDF difference above would cancel.
+        # Compute tail probabilities in float64 for numerical stability.
+        # MPS does not support float64, so perform the calculation on CPU.
+        if near.device.type == "mps":
+            tail_near = near.to(device="cpu", dtype=torch.float64)
+            tail_far = far.to(device="cpu", dtype=torch.float64)
+        else:
+            tail_near = near.to(torch.float64)
+            tail_far = far.to(torch.float64)
+
+        log_near = torch.special.log_ndtr(-tail_near)
+        log_far = torch.special.log_ndtr(-tail_far)
+
         narrow = u_hi - u_lo < 1e-3 * self.noise
+        narrow_tail = narrow.to(device=tail_near.device)
 
-        # Compute tail probabilities in float64 to retain accurate gradients
-        # far into the Gaussian tails, even for float32 inputs.
-        near64 = near.to(torch.float64)
-        far64 = far.to(torch.float64)
-        log_mass_near = torch.special.log_ndtr(-near64)
-        log_mass_far = torch.special.log_ndtr(-far64)
-
-        # Avoid evaluating log(1 - 1) for narrow boxes. Their box density
-        # is not used, but an invalid gradient there can still contaminate
-        # the selected Gaussian branch.
-        safe_log_mass_far = torch.where(
-            narrow, log_mass_near - 1.0, log_mass_far
+        # Avoid log(0) in the unused tail branch for narrow boxes.
+        log_delta = torch.where(
+            narrow_tail,
+            -torch.ones_like(log_near),
+            log_far - log_near,
         )
-        log_mass = (
-            log_mass_near
-            + torch.log1p(-torch.exp(safe_log_mass_far - log_mass_near))
-        ).to(near.dtype)
+
+        # Stable log difference: log(exp(log_near) - exp(log_far)).
+        log_mass = log_near + torch.log(-torch.expm1(log_delta))
+
+        # Return the result to the original device and dtype.
+        log_mass = log_mass.to(device=near.device, dtype=near.dtype)
         width = torch.where(narrow, 1.0, u_hi - u_lo)
         box = log_mass - torch.log(width)
+
         point = Normal((u_lo + u_hi) / 2, self.noise, validate_args=False)
         return torch.where(narrow, point.log_prob(value), box)
 
