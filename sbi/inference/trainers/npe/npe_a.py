@@ -286,8 +286,6 @@ class NPE_A(PosteriorEstimatorTrainer):
                 "before calling .train()."
             )
 
-        self._round = max(self._data_round_index)
-
         if final_round is None:
             if resume_training and self._neural_net is not None:
                 # Resuming keeps the network, and with it the round's choice.
@@ -295,7 +293,7 @@ class NPE_A(PosteriorEstimatorTrainer):
                 assert isinstance(mdn, MultivariateGaussianMDN)
                 final_round = mdn.num_components > 1
             else:
-                final_round = self._round == 0
+                final_round = max(self._data_round_index) == 0
         num_components = self._num_components if final_round else 1
         if self._neural_net is None:
             self._build_neural_net = partial(
@@ -317,7 +315,13 @@ class NPE_A(PosteriorEstimatorTrainer):
                     "`final_round=False` in the first round of a multi-round run."
                 )
 
-        density_estimator = super().train(**kwargs)
+        # A failed call must not move `build_posterior` to the new round.
+        trained_round = self._round
+        try:
+            density_estimator = super().train(**kwargs)
+        except Exception:
+            self._round = trained_round
+            raise
 
         return density_estimator
 

@@ -1208,7 +1208,29 @@ def test_npe_a_corrects_with_the_proposal_of_the_trained_round():
     inference.append_simulations(theta, theta).train(max_num_epochs=1)
 
     estimator = inference.build_posterior().posterior_estimator
-    assert isinstance(estimator, ProposalCorrectedMDN)
+    theta, x = torch.tensor([[0.0, 0.0], [1.0, 1.0]]), zeros(2, 2)
+    with torch.no_grad():
+        correction = estimator.log_prob(theta, x) - estimator.net.log_prob(theta, x)
+    expected = prior.log_prob(theta) - proposal.log_prob(theta)
+    # Equal up to the normalizing constant.
+    assert torch.allclose(correction - expected, (correction - expected)[0], atol=1e-3)
+
+
+def test_npe_a_keeps_the_trained_round_after_a_failed_train():
+    """A rejected `train()` call leaves the posterior of the last trained round."""
+    prior = MultivariateNormal(zeros(2), 4 * eye(2))
+    inference = NPE_A(prior, num_components=1, show_progress_bars=False)
+    theta = prior.sample((100,))
+    inference.append_simulations(theta, theta).train(max_num_epochs=1)
+    proposal = MultivariateNormal(ones(2), 4 * eye(2))
+    theta = proposal.sample((100,))
+    inference.append_simulations(theta, theta, proposal=proposal)
+
+    with pytest.raises(ValueError, match="resume_training"):
+        inference.train(max_num_epochs=1, resume_training=True)
+
+    estimator = inference.build_posterior().posterior_estimator
+    assert not isinstance(estimator, ProposalCorrectedMDN)
 
 
 def test_npe_a_builds_a_posterior_from_an_estimator_on_a_fresh_trainer():
