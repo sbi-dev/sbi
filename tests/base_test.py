@@ -9,7 +9,17 @@ import torch
 
 import sbi.inference
 from sbi import utils
-from sbi.inference import FMPE, NPE, VectorFieldPosterior, infer
+from sbi.diagnostics import LC2ST
+from sbi.inference import (
+    FMPE,
+    NPE,
+    NPSE,
+    MCMCPosterior,
+    MarginalTrainer,
+    RejectionPosterior,
+    VectorFieldPosterior,
+    infer,
+)
 from sbi.inference.posteriors import EnsemblePosterior
 from sbi.inference.trainers import nle, npe, nre
 from sbi.neural_nets import FlowMatchingConfig
@@ -352,3 +362,47 @@ def test_vector_field_converged_resets_between_runs():
     inference._converged(epoch=0, stop_after_epochs=20)
 
     assert inference._best_val_loss == pytest.approx(stale_best + 10.0)
+
+
+@pytest.mark.parametrize(
+    ("build", "replacement"),
+    [
+        (lambda prior: NPE(prior, summary_writer=object()), "tracker="),
+        (lambda prior: MarginalTrainer(summary_writer=object()), "tracker="),
+        (lambda prior: FMPE(prior, density_estimator=object()), "vf_estimator"),
+        (lambda prior: NPSE(prior, density_estimator=object()), "vf_estimator"),
+        (lambda prior: NPSE(prior, score_estimator=object()), "vf_estimator"),
+    ],
+    ids=["summary_writer", "marginal_summary_writer", "fmpe", "npse", "npse_score"],
+)
+def test_removed_arguments_name_their_replacement(build, replacement):
+    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
+    with pytest.raises(TypeError, match=rf"removed.*v0\.28\.0.*{replacement}"):
+        build(prior)
+
+
+@pytest.mark.parametrize("posterior_cls", (MCMCPosterior, RejectionPosterior))
+def test_log_prob_of_unnormalized_posteriors_warns_and_returns_the_potential(
+    posterior_cls,
+):
+    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
+    posterior = posterior_cls(lambda theta, x_o: prior.log_prob(theta), prior)
+    posterior.set_default_x(torch.zeros(1, 2))
+    theta = prior.sample((3,))
+
+    with pytest.warns(FutureWarning, match=r"removed in sbi v0\.29\.0.*potential"):
+        log_prob = posterior.log_prob(theta)
+
+    assert torch.equal(log_prob, posterior.potential(theta))
+
+
+def test_logging_level_warns():
+    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
+    with pytest.warns(FutureWarning, match=r"`logging_level` has no effect"):
+        NPE(prior, logging_level="INFO")
+
+
+def test_lc2st_requires_a_null_trial():
+    samples = torch.zeros(10, 2)
+    with pytest.raises(ValueError, match="num_trials_null must be at least 1"):
+        LC2ST(samples, samples, samples, num_trials_null=0)

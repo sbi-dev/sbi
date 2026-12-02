@@ -142,7 +142,8 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
                     f"{density_estimator!r}. {pretrained._REJECTION_HINT}"
                 )
             warnings.warn(
-                "Passing a string for `density_estimator` is deprecated. "
+                "Passing a string for `density_estimator` is deprecated and will be "
+                "removed in sbi v0.30.0. "
                 "Use a per-model config instead, e.g. "
                 "`from sbi.neural_nets import MAFConfig`.",
                 FutureWarning,

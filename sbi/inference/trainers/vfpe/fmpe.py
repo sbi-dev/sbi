@@ -125,7 +125,8 @@ class FMPE(VectorFieldTrainer):
             vf_estimator = FlowMatchingConfig()
         elif isinstance(vf_estimator, str):
             warnings.warn(
-                "Passing a string for `vf_estimator` is deprecated. "
+                "Passing a string for `vf_estimator` is deprecated and will be "
+                "removed in sbi v0.30.0. "
                 "Use FlowMatchingConfig() instead, e.g. "
                 "`from sbi.neural_nets import FlowMatchingConfig`.",
                 FutureWarning,

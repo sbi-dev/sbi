@@ -1502,17 +1502,15 @@ def log_prob_or_potential(
 ) -> Tensor:
     """Returns the log-density of `theta`, up to a constant for some posteriors.
 
-    MCMC and rejection posteriors only evaluate the log-probability up to a
-    normalizing constant, their `potential()`, and their `log_prob()` is deprecated.
-    Callers that cancel a constant, such as rejection and importance sampling with a
-    proposal or a density plot scaled to its maximum, use the potential instead. A
-    subclass that overrides `log_prob()` keeps it.
+    Samplers and analysis tools take any object with a `log_prob()`, such as a prior
+    or an sbi posterior. MCMC and rejection posteriors only know their density up to
+    a constant, so their `log_prob()` is deprecated; this uses their `potential()`.
 
     Args:
         density: Object with a `log_prob()`, or an MCMC or rejection posterior.
         theta: Parameters to evaluate.
-        track_gradients: Whether the log-density of an sbi posterior supports
-            gradients. Other densities, such as a prior, track gradients anyway.
+        track_gradients: Whether the result of an sbi posterior supports gradients.
+            Other densities, such as a prior, track gradients anyway.
 
     Returns:
         Log-density of `theta`, up to a constant for MCMC and rejection posteriors.
@@ -1521,8 +1519,7 @@ def log_prob_or_potential(
     from sbi.inference.posteriors.mcmc_posterior import MCMCPosterior
     from sbi.inference.posteriors.rejection_posterior import RejectionPosterior
 
-    deprecated = (MCMCPosterior.log_prob, RejectionPosterior.log_prob)
-    if getattr(type(density), "log_prob", None) in deprecated:
+    if isinstance(density, (MCMCPosterior, RejectionPosterior)):
         return density.potential(theta, track_gradients=track_gradients)
     if isinstance(density, NeuralPosterior):
         return density.log_prob(theta, track_gradients=track_gradients)

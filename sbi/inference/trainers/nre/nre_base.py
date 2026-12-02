@@ -109,7 +109,8 @@ class RatioEstimatorTrainer(NeuralInference[RatioEstimator], ABC):
             self._build_neural_net = self._wrap_builder(ResNetClassifierConfig())
         elif isinstance(classifier, str):
             warnings.warn(
-                "Passing a string for `classifier` is deprecated. "
+                "Passing a string for `classifier` is deprecated and will be "
+                "removed in sbi v0.30.0. "
                 "Use a per-model config instead, e.g. "
                 "`from sbi.neural_nets import ResNetClassifierConfig`.",
                 FutureWarning,

@@ -41,7 +41,7 @@ class _FlowMatchingSDE:
         else:
             warnings.warn(
                 "The argument `effective_t_max` is deprecated and will be removed in "
-                "a future release. Set the attribute `effective_t_max` of the "
+                "sbi v0.29.0. Set the attribute `effective_t_max` of the "
                 "estimator instead: all SDE functions, including `score` and "
                 "`std_fn`, use it.",
                 FutureWarning,

@@ -725,9 +725,9 @@ class RestrictedPrior(Distribution):
         self.acceptance_rate = None  # Only defined for rejection sampling.
         if device is not None:
             warnings.warn(
-                "The `device` argument of `RestrictedPrior` is deprecated and ignored. "
-                "The restricted prior uses the device of its prior; move it with "
-                "`.to(device)`.",
+                "The `device` argument of `RestrictedPrior` is ignored and will be "
+                "removed in sbi v0.29.0. The restricted prior uses the device of its "
+                "prior; move it with `.to(device)`.",
                 FutureWarning,
                 stacklevel=2,
             )

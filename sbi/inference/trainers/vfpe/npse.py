@@ -153,7 +153,8 @@ class NPSE(VectorFieldTrainer):
             vf_estimator = _score_config_from_sde_type(resolved_sde_type)
         elif isinstance(vf_estimator, str):
             warnings.warn(
-                "Passing a string for `vf_estimator` is deprecated. "
+                "Passing a string for `vf_estimator` is deprecated and will be "
+                "removed in sbi v0.30.0. "
                 "Use a score config instead, e.g. "
                 "`from sbi.neural_nets import VEScoreConfig`.",
                 FutureWarning,

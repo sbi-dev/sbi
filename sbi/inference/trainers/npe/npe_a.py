@@ -161,7 +161,8 @@ class NPE_A(PosteriorEstimatorTrainer):
                     "MDNConfig, a callable, or the string 'mdn_snpe_a'!"
                 )
             warnings.warn(
-                "Passing a string for `density_estimator` is deprecated. "
+                "Passing a string for `density_estimator` is deprecated and will be "
+                "removed in sbi v0.30.0. "
                 "Use MDNConfig() instead, e.g. "
                 "`from sbi.neural_nets import MDNConfig`.",
                 FutureWarning,
