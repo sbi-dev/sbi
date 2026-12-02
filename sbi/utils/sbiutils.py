@@ -547,10 +547,7 @@ def z_standardization(
     equal = values.amax(dim=0) == values.amin(dim=0)
     # The float32 mean of equal values is off by rounding, so take the value itself.
     t_mean = torch.where(equal, values[0], t_mean)
-    # A float32 mean can be steps off; the mean of the centred values corrects it,
-    # and centring keeps that error out of the std. `valid_t` is a copy, so this
-    # works in place.
-    values.sub_(t_mean)
+    values.sub_(t_mean)  # `valid_t` is a copy of the batch
     t_mean = t_mean + values.mean(dim=0)
     t_std = values.std(dim=0)
     if unit_std_for_constant:

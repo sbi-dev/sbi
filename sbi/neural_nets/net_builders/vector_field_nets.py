@@ -1560,8 +1560,6 @@ def _finite_z_score_stats(
         )
     mean = values.sum(dim=dims) / count.clamp(min=1)
     centered = torch.where(finite, batch_x - mean, torch.zeros_like(batch_x))
-    # A float32 mean can be steps off: centre a second time on the mean of the
-    # centred values, which keeps that error out of the std.
     residual = centered.sum(dim=dims) / count.clamp(min=1)
     centered.sub_(residual).masked_fill_(~finite, 0)
     var = centered.pow(2).sum(dim=dims) / (count - 1).clamp(min=1)
