@@ -1555,6 +1555,7 @@ def _finite_z_score_stats(
     mean = values.sum(dim=dims) / count.clamp(min=1)
     centered = torch.where(finite, batch_x - mean, torch.zeros_like(batch_x))
     var = centered.pow(2).sum(dim=dims) / (count - 1).clamp(min=1)
+    # The float32 mean of equal values is off by rounding, so take the value itself.
     mean = torch.where(constant, highest, mean)
     std = torch.where(constant | too_few, torch.ones_like(var), var).sqrt()
     return mean, std.clamp(min=min_std)

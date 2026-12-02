@@ -473,6 +473,7 @@ def z_standardization(
 
     t_std = values.std(dim=0)
     constant = values.amax(dim=0) == values.amin(dim=0)
+    # The float32 mean of equal values is off by rounding, so take the value itself.
     t_mean = torch.where(constant, values[0], t_mean)
     t_std = torch.where(constant, torch.ones_like(t_std), t_std)
     return t_mean, t_std.clamp(min=min_std)
