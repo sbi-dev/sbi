@@ -22,16 +22,26 @@ from sbi.utils.torchutils import (
 
 logger = logging.getLogger(__name__)
 
-_MAX_DRAWS_WITHOUT_ACCEPTANCE_FACTOR = 100
 
-
-def _no_progress_error(num_draws: int) -> RuntimeError:
-    """Error for a rejection loop that has not accepted a single draw."""
-    return RuntimeError(
-        f"No samples were accepted after {num_draws} draws from the proposal. "
-        "This is likely due to an extremely low acceptance rate. Use "
-        "`max_sampling_time` to limit runtime or switch to MCMC or VI."
-    )
+def _low_acceptance_options(
+    suggest_sampling_options: bool,
+    alternative_method: Optional[str],
+    low_acceptance_hint: Optional[str],
+) -> str:
+    """What the caller can do about a low acceptance rate, for error messages."""
+    msg = ""
+    if suggest_sampling_options:
+        msg += (
+            " You can disable rejection sampling using "
+            "`reject_outside_prior=False` to draw samples directly from "
+            "the trained estimator."
+        )
+    if alternative_method is not None:
+        msg += f" Consider switching to `{alternative_method}`."
+    msg += " Low acceptance can also point to model misspecification."
+    if low_acceptance_hint is not None:
+        msg += f" {low_acceptance_hint}"
+    return msg
 
 
 def rejection_sample(
@@ -316,7 +326,9 @@ def accept_reject_sample(
             If exceeded, the sampling loop is interrupted and a RuntimeError is raised
             unless `return_partial_on_timeout=True`. This prevents infinite or
             excessively slow rejection sampling runs, e.g. in cases of heavy leakage
-            or extremely low acceptance rates.
+            or extremely low acceptance rates. If None, sampling raises a
+            RuntimeError once an observation has no accepted draw after
+            `max(100 * max_sampling_batch_size, 1_000_000)` draws.
         return_partial_on_timeout: If True and `max_sampling_time` is exceeded, return
             the samples collected so far instead of raising a RuntimeError. A warning
             will be issued indicating the partial return. Default is False.
@@ -381,6 +393,9 @@ def accept_reject_sample(
     sampling_batch_size = min(num_samples, max_sampling_batch_size)
     num_sampled_total = torch.zeros(num_xos, dtype=torch.long)
     num_samples_possible = 0
+    # Without a time limit, stop when an observation has no accepted draw after this
+    # many draws. The floor keeps the limit when callers cap the batch size.
+    max_draws_without_acceptance = max(100 * max_sampling_batch_size, 1_000_000)
     # Shape of one draw without the sample dim: `(*event_shape)` for flat proposals,
     # `(num_xos, *event_shape)` for batched ones. Set at each draw.
     draw_shape = torch.Size()
@@ -419,27 +434,30 @@ def accept_reject_sample(
                 and acceptance_rate.min().item() < warn_acceptance
             ):
                 msg += " This is likely due to extremely low acceptance."
-                if suggest_sampling_options:
-                    msg += (
-                        " You can disable rejection sampling using "
-                        "`reject_outside_prior=False` to draw samples directly from "
-                        "the trained estimator."
-                    )
-                if alternative_method is not None:
-                    msg += f" Consider switching to `{alternative_method}`."
-                msg += " Low acceptance can also point to model misspecification."
-                if low_acceptance_hint is not None:
-                    msg += f" {low_acceptance_hint}"
+                msg += _low_acceptance_options(
+                    suggest_sampling_options, alternative_method, low_acceptance_hint
+                )
             raise RuntimeError(msg)
 
         if (
             max_sampling_time is None
-            and num_samples_possible
-            >= _MAX_DRAWS_WITHOUT_ACCEPTANCE_FACTOR * max_sampling_batch_size
+            and num_samples_possible >= max_draws_without_acceptance
             and (num_sampled_total == 0).any()
         ):
             pbar.close()
-            raise _no_progress_error(num_samples_possible)
+            msg = (
+                f"Rejection sampling accepted no sample after {num_samples_possible} "
+                "draws from the proposal"
+                + (" for at least one observation." if num_xos > 1 else ".")
+            )
+            if suggest_sampling_options:
+                msg += " Set `max_sampling_time` to sample for longer."
+            raise RuntimeError(
+                msg
+                + _low_acceptance_options(
+                    suggest_sampling_options, alternative_method, low_acceptance_hint
+                )
+            )
 
         # Sample and reject.
         with nested_pbar_context():

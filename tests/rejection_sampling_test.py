@@ -413,13 +413,20 @@ def test_zero_rejection_posterior_does_not_probe_proposal():
     assert posterior.sample((0,), x=torch.zeros(1)).shape == (0, 2)
 
 
-def test_rejection_sample_stops_without_progress():
-    with pytest.raises(RuntimeError, match="No samples were accepted after"):
+def test_accept_reject_sample_stops_without_progress():
+    """Stops after a million draws when one observation accepts nothing, even if
+    the batch size is small."""
+
+    def accept_first_observation_only(theta):
+        return torch.tensor([True, False]).expand(theta.shape[0], 2)
+
+    with pytest.raises(RuntimeError, match="no sample after 100000[0-9] draws"):
         accept_reject_sample(
-            proposal=DummyProposal(),
-            accept_reject_fn=always_reject_fn,
+            proposal=lambda shape, **kwargs: torch.randn(shape[0], 2, 1),
+            accept_reject_fn=accept_first_observation_only,
             num_samples=1,
-            max_sampling_batch_size=1,
+            num_xos=2,
+            max_sampling_batch_size=1000,
         )
 
 
