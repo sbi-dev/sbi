@@ -716,11 +716,7 @@ class RestrictedPrior(Distribution):
             device: Deprecated and ignored. The restricted prior uses the device of
                 its prior; move it with `to()`.
         """
-        super().__init__(
-            batch_shape=prior.batch_shape,
-            event_shape=prior.event_shape,
-            validate_args=False,
-        )
+        super().__init__(validate_args=False)
         self._prior = prior
         self._accept_reject_fn = accept_reject_fn
         self._posterior = posterior  # Only used for SIR.
@@ -840,7 +836,7 @@ class RestrictedPrior(Distribution):
         sample_with = self._sample_with if sample_with is None else sample_with
 
         if num_samples == 0:
-            draw_shape = self._prior.batch_shape + self._prior.event_shape
+            draw_shape = self.batch_shape + self.event_shape
             return torch.empty((*sample_shape, *draw_shape), device=self._device)
 
         if sample_with == "rejection":

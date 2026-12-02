@@ -14,11 +14,6 @@ from torch import Tensor, as_tensor
 from sbi.sbi_types import AcceptRejectFn, Proposal, SampleProposal
 from sbi.utils.pbar import is_nested, nested_pbar_context, sampling_desc, tqdm
 from sbi.utils.sbiutils import gradient_ascent
-from sbi.utils.torchutils import (
-    empty_samples,
-    infer_empty_draw,
-    raise_if_empty_batch,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -257,25 +252,17 @@ def accept_reject_sample(
     if proposal_sampling_kwargs is None:
         proposal_sampling_kwargs = {}
 
-    condition = proposal_sampling_kwargs.get("condition")
-    if condition is not None:
-        raise_if_empty_batch(condition)
-
     num_remaining = num_samples
 
     # NOTE: We might want to change this to a more general approach in the future.
     # Currently limited to a single "batch_dim" for the condition.
     # But this would require giving the method the condition_shape explicitly...
-    if condition is not None:
-        num_xos = condition.shape[0]
+    if "condition" in proposal_sampling_kwargs:
+        num_xos = proposal_sampling_kwargs["condition"].shape[0]
 
     if num_samples == 0:
-        draw_shape, proposal_device = infer_empty_draw(
-            proposal, proposal_sampling_kwargs
-        )
-        device = getattr(condition, "device", proposal_device)
-        samples = empty_samples((0,), draw_shape, device)
-        return samples, torch.full((num_xos,), float("nan"), device=device)
+        samples = proposal(torch.Size((1,)), **proposal_sampling_kwargs)[:0]
+        return samples, torch.full((num_xos,), float("nan"), device=samples.device)
 
     pbar = tqdm(
         disable=not show_progress_bars or is_nested(),

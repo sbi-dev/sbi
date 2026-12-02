@@ -26,11 +26,7 @@ from sbi.neural_nets.estimators.shape_handling import (
 from sbi.samplers.rejection import rejection
 from sbi.sbi_types import Shape
 from sbi.utils.sbiutils import warn_if_outside_prior_support, within_support
-from sbi.utils.torchutils import (
-    empty_samples,
-    raise_if_empty_batch,
-    split_leading_dim,
-)
+from sbi.utils.torchutils import reshape_to_sample_shape
 from sbi.utils.user_input_checks import check_prior
 
 _NPE_LEAKAGE_HINT = (
@@ -160,12 +156,12 @@ class DirectPosterior(NeuralPosterior):
         """
         num_samples = torch.Size(sample_shape).numel()
         x = self._x_else_default_x(x)
-        raise_if_empty_batch(x)
         self._check_num_observations(x.shape[0])
 
         if num_samples == 0:
-            return empty_samples(
-                sample_shape, self.posterior_estimator.input_shape, self._device
+            return torch.empty(
+                (*sample_shape, *self.posterior_estimator.input_shape),
+                device=self._device,
             )
 
         max_sampling_batch_size = (
@@ -197,17 +193,7 @@ class DirectPosterior(NeuralPosterior):
             warn_if_outside_prior_support(self.prior, samples[:, 0])
 
         # Remove batch dimension.
-        return self._reshape_to_sample_shape(samples[:, 0], sample_shape)
-
-    @staticmethod
-    def _reshape_to_sample_shape(samples: Tensor, sample_shape: Shape) -> Tensor:
-        """Reshape the leading sample dimension of `samples` into `sample_shape`.
-
-        A partial result on timeout holds fewer samples and stays flat.
-        """
-        if samples.shape[0] != torch.Size(sample_shape).numel():
-            return samples
-        return split_leading_dim(samples, sample_shape)
+        return reshape_to_sample_shape(samples[:, 0], sample_shape)
 
     def sample_batched(
         self,
@@ -250,13 +236,11 @@ class DirectPosterior(NeuralPosterior):
         x = self._process_x(x)
         num_samples = torch.Size(sample_shape).numel()
         num_xos = x.shape[0]
-        raise_if_empty_batch(x)
 
         if num_samples == 0:
-            return empty_samples(
-                sample_shape,
-                (num_xos, *self.posterior_estimator.input_shape),
-                self._device,
+            return torch.empty(
+                (*sample_shape, num_xos, *self.posterior_estimator.input_shape),
+                device=self._device,
             )
 
         # throw warning if num_x * num_samples is too large
@@ -307,7 +291,7 @@ class DirectPosterior(NeuralPosterior):
             )
             warn_if_outside_prior_support(self.prior, samples)
 
-        return self._reshape_to_sample_shape(samples, sample_shape)
+        return reshape_to_sample_shape(samples, sample_shape)
 
     def log_prob(
         self,
