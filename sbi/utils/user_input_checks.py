@@ -659,21 +659,24 @@ def process_x(x: Array, x_event_shape: Optional[torch.Size] = None) -> Tensor:
         x: Observed data of shape `(num_observations, *x_event_shape)`.
 
     Raises:
-        ValueError: If `x` does not match `x_event_shape`.
+        ValueError: If `x` does not match `x_event_shape` or holds no observation.
     """
     input_shape = tuple(torch.as_tensor(x).shape)
     x = atleast_2d(torch.as_tensor(x, dtype=float32))
-    if x_event_shape is None:
-        return x
-
-    if len(x.shape) == len(x_event_shape):
-        x = x.unsqueeze(0)
-    if x.shape[1:] != x_event_shape:
-        event = tuple(x_event_shape)
+    if x_event_shape is not None:
+        if len(x.shape) == len(x_event_shape):
+            x = x.unsqueeze(0)
+        if x.shape[1:] != x_event_shape:
+            event = tuple(x_event_shape)
+            raise ValueError(
+                f"x has shape {input_shape}, but one observation has shape {event}. "
+                f"Pass one observation of shape {event}, or several of shape "
+                f"(num_observations, {', '.join(str(d) for d in event)})."
+            )
+    if x.shape[0] == 0:
         raise ValueError(
-            f"x has shape {input_shape}, but one observation has shape {event}. "
-            f"Pass one observation of shape {event}, or several of shape "
-            f"(num_observations, {', '.join(str(d) for d in event)})."
+            f"x must hold at least one observation, but its batch dimension is "
+            f"empty: {input_shape}."
         )
     return x
 

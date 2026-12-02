@@ -12,6 +12,7 @@ from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.inference.potentials.base_potential import BasePotential, CustomPotential
 from sbi.samplers.rejection.rejection import rejection_sample
 from sbi.sbi_types import Proposal, Shape, TorchTransform
+from sbi.utils.torchutils import reshape_to_sample_shape
 
 
 class RejectionPosterior(NeuralPosterior):
@@ -197,7 +198,8 @@ class RejectionPosterior(NeuralPosterior):
                 stacklevel=2,
             )
 
-        return samples.reshape((*sample_shape, -1))
+        samples = samples.unsqueeze(-1) if samples.ndim == 1 else samples.flatten(1)
+        return reshape_to_sample_shape(samples, sample_shape)
 
     def sample_batched(
         self,
