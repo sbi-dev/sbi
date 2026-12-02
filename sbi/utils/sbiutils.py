@@ -436,6 +436,7 @@ def z_standardization(
     batch_t: Tensor,
     structured_dims: bool = False,
     min_std: float = 1e-14,
+    unit_std_for_constant: bool = True,
 ) -> Tuple[Tensor, Tensor]:
     """Computes mean and standard deviation for z-scoring
 
@@ -447,12 +448,16 @@ def z_standardization(
             independent (default), which z-scores dimensions independently.
         min_std:  Minimum value of the standard deviation to use when z-scoring to
             avoid division by zero.
+        unit_std_for_constant: Whether constant features, also those that vary only
+            by rounding, get std one, as in scikit-learn's `StandardScaler`, so they
+            are centred but not rescaled. If False, they keep their own spread,
+            floored by `min_std`, for estimators that use the std as the spread of
+            the data and not only to rescale it.
 
     Returns:
-        Mean and standard deviation for z-scoring. Features whose values are all
-        equal get std one, as in scikit-learn's `StandardScaler`, so they are
-        centred but not rescaled. From a single valid row, the mean is that row and
-        the std is one, so a net built from one row can load trained weights.
+        Mean and standard deviation for z-scoring. From a single valid row, the
+        mean is that row and the std is one, so a net built from one row can load
+        trained weights.
     """
     is_valid_t, *_ = handle_invalid_x(batch_t, True)
     valid_t = batch_t[is_valid_t]
@@ -472,10 +477,15 @@ def z_standardization(
         return t_mean, torch.ones_like(t_mean)
 
     t_std = values.std(dim=0)
-    constant = values.amax(dim=0) == values.amin(dim=0)
+    equal = values.amax(dim=0) == values.amin(dim=0)
     # The float32 mean of equal values is off by rounding, so take the value itself.
-    t_mean = torch.where(constant, values[0], t_mean)
-    t_std = torch.where(constant, torch.ones_like(t_std), t_std)
+    t_mean = torch.where(equal, values[0], t_mean)
+    if unit_std_for_constant:
+        # A spread below the float resolution of the mean is rounding, not data.
+        rounding = t_std <= torch.finfo(values.dtype).eps * t_mean.abs()
+        t_std = torch.where(equal | rounding, torch.ones_like(t_std), t_std)
+    else:
+        t_std = torch.where(equal, torch.zeros_like(t_std), t_std)
     return t_mean, t_std.clamp(min=min_std)
 
 
@@ -527,7 +537,7 @@ def nan_tolerant_input_net(net: Optional[nn.Module]) -> Optional[nn.Module]:
 def standardizing_net(
     batch_t: Tensor,
     structured_dims: bool = False,
-    min_std: float = 1e-7,
+    min_std: float = 1e-14,
 ) -> nn.Module:
     """Builds standardizing network
 
