@@ -408,6 +408,12 @@ def test_process_x(x, x_shape):
     process_x(x, x_shape)
 
 
+@pytest.mark.parametrize("x_event_shape", (torch.Size([3]), None))
+def test_process_x_rejects_empty_batch(x_event_shape):
+    with pytest.raises(ValueError, match="batch dimension is empty"):
+        process_x(torch.empty(0, 3), x_event_shape)
+
+
 @pytest.fixture(scope="module")
 def trained_npe():
     """A minimally trained NPE, shared by the non-finite `x_o` tests."""

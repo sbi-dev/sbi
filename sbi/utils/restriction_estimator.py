@@ -836,6 +836,10 @@ class RestrictedPrior(Distribution):
         num_samples = torch.Size(sample_shape).numel()
         sample_with = self._sample_with if sample_with is None else sample_with
 
+        if num_samples == 0:
+            draw_shape = self.batch_shape + self.event_shape
+            return torch.empty((*sample_shape, *draw_shape), device=self._device)
+
         if sample_with == "rejection":
             samples, acceptance_rate = rejection.accept_reject_sample(
                 proposal=lambda sample_shape, **kwargs: self._prior.sample(

@@ -32,6 +32,7 @@ from sbi.utils.sbiutils import (
     warn_if_outside_prior_support,
     within_support,
 )
+from sbi.utils.torchutils import reshape_to_sample_shape
 
 
 class VectorFieldPosterior(NeuralPosterior):
@@ -242,6 +243,12 @@ class VectorFieldPosterior(NeuralPosterior):
         )
 
         num_samples = torch.Size(sample_shape).numel()
+        if num_samples == 0:
+            return torch.empty(
+                (*sample_shape, *self.vector_field_estimator.input_shape),
+                device=self._device,
+            )
+
         max_sampling_batch_size = (
             self.max_sampling_batch_size
             if max_sampling_batch_size is None
@@ -301,10 +308,12 @@ class VectorFieldPosterior(NeuralPosterior):
         if not reject_outside_prior:
             warn_if_outside_prior_support(self.prior, samples)
 
-        samples = samples.reshape(
-            sample_shape + self.vector_field_estimator.input_shape
-        )
-        return samples
+        if (
+            samples.ndim == len(self.vector_field_estimator.input_shape) + 2
+            and samples.shape[1] == 1
+        ):
+            samples = samples[:, 0]
+        return reshape_to_sample_shape(samples, sample_shape)
 
     def _sample_via_diffusion(
         self,
@@ -650,6 +659,11 @@ class VectorFieldPosterior(NeuralPosterior):
         condition_dim = len(self.vector_field_estimator.condition_shape)
         batch_shape = x.shape[:-condition_dim]
         batch_size = batch_shape.numel()
+        if num_samples == 0:
+            return torch.empty(
+                (*sample_shape, *batch_shape, *self.vector_field_estimator.input_shape),
+                device=self._device,
+            )
         self.potential_fn = self.potential_fn.bind(x)
 
         max_sampling_batch_size = (
@@ -684,9 +698,7 @@ class VectorFieldPosterior(NeuralPosterior):
             else:
                 # Bypass rejection sampling.
                 samples = self.sample_via_ode(torch.Size([num_samples]))
-            samples = samples.reshape(
-                sample_shape + batch_shape + self.vector_field_estimator.input_shape
-            )
+            samples = reshape_to_sample_shape(samples, sample_shape)
         elif self.sample_with == "sde":
             proposal_sampling_kwargs = {
                 "predictor": predictor,
@@ -716,9 +728,7 @@ class VectorFieldPosterior(NeuralPosterior):
                 samples = self._sample_via_diffusion(
                     (num_samples,), **proposal_sampling_kwargs
                 )
-            samples = samples.reshape(
-                sample_shape + batch_shape + self.vector_field_estimator.input_shape
-            )
+            samples = reshape_to_sample_shape(samples, sample_shape)
 
         if not reject_outside_prior:
             warn_if_outside_prior_support(self.prior, samples)
