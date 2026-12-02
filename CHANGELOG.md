@@ -6,6 +6,7 @@
 
 * **sbi requires torch 2.5 or newer** ([#2245](https://github.com/sbi-dev/sbi/pull/2245)): sbi declared `torch>=1.13.0`, but did not work with any torch before 2.5 (released October 2024). Below 2.4, `sbi.neural_nets.embedding_nets` does not import; below 2.3, torch cannot exchange arrays with numpy 2, which a fresh install of sbi pulls in. Installing or upgrading sbi now upgrades an older torch, or fails if your environment pins torch below 2.5. Intel Macs have no torch 2.5, so pip installs an older sbi there.
   * `LRUEmbedding(mode="scan")` now raises on torch below 2.8. Older torch runs the scan through `torch.compile`, which turns off argument validation for all `torch.distributions` in the process. Use `mode="loop"`, which computes the same result.
+* **sbi requires zuko 1.3 or newer** ([#2289](https://github.com/sbi-dev/sbi/pull/2289)): sbi declared `zuko>=1.2.0` but imports `zuko.lazy`, which zuko 1.2 lacks, so `sbi.inference` failed to import there.
 * **`PermutationInvariantEmbedding` passes log(1 + N) instead of the trial count N** ([#2113](https://github.com/sbi-dev/sbi/pull/2113)): the embedding appended the raw number of real trials N to the aggregated trial embedding before its fully connected net. With 100 trials, that input was about 100 next to inputs of order 1, which scales badly when the number of trials varies. It now appends log(1 + N), which is 0 for an observation without real trials.
   * A network trained before this change gives different outputs after it, also when it was saved with `save()` or pickled whole, because the forward pass changed. Retrain it.
 * **Zuko flows get two hidden layers for an int `hidden_features`** ([#2115](https://github.com/sbi-dev/sbi/pull/2115)): sbi passed an int width to zuko as one hidden layer per transform, so at the defaults each transform's network had five hidden layers instead of two. An int now gives two hidden layers of that width, zuko's own default; a list still sets the hidden-layer widths directly. The default networks of the `zuko_*` density estimators, the zuko marginal flows and the VI flows are smaller as a result. sbi's own `maf` and `nsf` do not change.
@@ -23,6 +24,7 @@
 * **z-scoring leaves constant features unscaled** ([#2240](https://github.com/sbi-dev/sbi/pull/2240)): features that are constant, also up to rounding, get std one instead of `min_std`, which gave inputs up to 1e11. FMPE and NPSE keep the near-zero spread of a constant parameter, since their Gaussian baseline uses it. The `min_std` of `standardizing_net` drops from 1e-7 to 1e-14, as in the other z-scoring paths. Only newly built networks change.
 * **z-scoring keeps float32 precision for data with a large mean and a small spread** ([#2246](https://github.com/sbi-dev/sbi/pull/2246)): flows z-score as `(x - mean) / std`, and the std is computed from centred values. sbi warns when the std is below about 1e-5 of the mean.
   * Flows saved with this version do not load into older sbi. Flows saved with older sbi still load; their outputs change only for data that trigger the warning.
+* **A prior that returns numpy arrays passes numpy arrays to the simulator** ([#2224](https://github.com/sbi-dev/sbi/pull/2224)): since sbi 0.23, `process_simulator` and `infer` passed a torch tensor to the simulator also for such a prior, so a simulator that needs numpy arrays, for example one compiled with numba, failed. A simulator that uses torch operations on its input now fails with such a prior: convert the input with `torch.as_tensor(theta)` in the simulator, or let the prior return tensors.
 
 ### ⚠️ Deprecations
 
@@ -31,6 +33,8 @@
 ### 🐛 Bug Fixes
 
 * **Guided and iid sampling of vector field posteriors** ([#2111](https://github.com/sbi-dev/sbi/pull/2111)): iid data with guidance counted the guidance once per observation; `prior_guide` follows its paper for any SDE; interval guidance raises for invalid bounds; the positive definite guard of the iid methods no longer biases the score of well-posed problems, whatever the scale of the parameters; the denoising fallback for priors without a closed form works for priors of two or more dimensions.
+* **Reversed numpy views in and out of simulators** ([#2224](https://github.com/sbi-dev/sbi/pull/2224)): a processed simulator that returned, for example, `x[..., ::-1]`, or a numpy simulator called with such a view, raised a ValueError, because torch cannot read negative strides. The wrapper now passes numpy input unchanged and copies numpy output.
+* **Complex simulator outputs raise** ([#2224](https://github.com/sbi-dev/sbi/pull/2224)): a simulator processed by `process_simulator`, as `infer` does, silently dropped the imaginary part of a complex output, with only a torch warning. It now raises a TypeError.
 
 ## v0.27.0
 
