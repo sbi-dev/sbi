@@ -553,12 +553,13 @@ def z_standardization(
     values.sub_(t_mean)
     t_mean = t_mean + values.mean(dim=0)
     t_std = values.std(dim=0)
-    # A spread below the float resolution of the mean is rounding, not data.
-    rounding = t_std <= torch.finfo(values.dtype).eps * t_mean.abs()
-    _warn_if_below_resolution(t_mean, t_std, equal | rounding)
     if unit_std_for_constant:
+        # A spread below the float resolution of the mean is rounding, not data.
+        rounding = t_std <= torch.finfo(values.dtype).eps * t_mean.abs()
+        _warn_if_below_resolution(t_mean, t_std, equal | rounding)
         t_std = torch.where(equal | rounding, torch.ones_like(t_std), t_std)
     else:
+        _warn_if_below_resolution(t_mean, t_std, equal)
         t_std = torch.where(equal, torch.zeros_like(t_std), t_std)
     return t_mean, t_std.clamp(min=min_std)
 
