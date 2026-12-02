@@ -230,6 +230,7 @@ def test_potential_with_1d_restricted_prior_gives_one_value_per_theta():
     """Test that a theta outside a 1-D restriction does not affect the others."""
     theta, x = torch.randn(20, 1), torch.randn(20, 2)
     prior = RestrictedPrior(Normal(zeros(1), ones(1)), lambda theta: theta > 0.0)
+    assert prior.event_shape == (1,)  # VI reads the parameter dimension from it.
 
     estimator = likelihood_nn("mdn")(theta, x)
     potential = LikelihoodBasedPotential(estimator, prior).bind(zeros(1, 2))

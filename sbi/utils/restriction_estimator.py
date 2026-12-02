@@ -743,10 +743,11 @@ class RestrictedPrior(Distribution):
 
     @property
     def event_shape(self) -> torch.Size:
-        """Batch and event shape of the prior together, the shape of one sample."""
-        return getattr(self._prior, "batch_shape", torch.Size()) + getattr(
+        """Shape of one sample: the prior's batch and event shape, flattened."""
+        shape = getattr(self._prior, "batch_shape", torch.Size()) + getattr(
             self._prior, "event_shape", torch.Size()
         )
+        return torch.Size([shape.numel()]) if shape else shape
 
     def to(self, device: Union[str, torch.device]) -> Self:
         """Move the restricted prior to `device` in place.
