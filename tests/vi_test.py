@@ -710,6 +710,7 @@ def test_psis_diagnostics_matches_analytic_pareto_k(var_q: float):
     k = psis_diagnostics(target.log_prob, q)
 
     assert abs(k - (1 - var_q)) < 0.2
+    assert psis_diagnostics(target.log_prob, q, N=4) == float("inf")
 
 
 def test_quality_control_checks_the_trained_observation():

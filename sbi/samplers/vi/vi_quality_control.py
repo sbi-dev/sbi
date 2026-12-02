@@ -126,6 +126,9 @@ def psis_diagnostics(
     )
     importance_weights = exponentiate_weights(log_importance_weights)
     num_tail = len(largest_weight_indices(importance_weights))
+    if num_tail <= 4:
+        # Too few weights to fit the tail, as in PSIS.
+        return float("inf")
     sorted_weights, _ = importance_weights.sort()
     # As in PSIS, fit the tail exceedances over the largest weight below the tail.
     cutoff = sorted_weights[-num_tail - 1]
