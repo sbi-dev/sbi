@@ -569,7 +569,7 @@ def _warn_if_below_resolution(mean: Tensor, std: Tensor, skip: Tensor) -> None:
             "per std. Subtract an offset before training (and from the prior, for "
             "parameters).",
             UserWarning,
-            stacklevel=3,
+            stacklevel=_stacklevel_to_caller(),
         )
 
 
