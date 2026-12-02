@@ -35,6 +35,7 @@ from sbi.neural_nets.net_builders.estimator_configs import (
 )
 from sbi.utils.nn_utils import get_numel
 from sbi.utils.sbiutils import (
+    _warn_if_below_resolution,
     build_z_scored_embedding_net,
     z_score_parser,
     z_standardization,
@@ -1559,11 +1560,14 @@ def _finite_z_score_stats(
         )
     mean = values.sum(dim=dims) / count.clamp(min=1)
     centered = torch.where(finite, batch_x - mean, torch.zeros_like(batch_x))
+    residual = centered.sum(dim=dims) / count.clamp(min=1)
+    centered.sub_(residual).masked_fill_(~finite, 0)
     var = centered.pow(2).sum(dim=dims) / (count - 1).clamp(min=1)
     # The float32 mean of equal values is off by rounding, so take the value itself.
-    mean = torch.where(constant, highest, mean)
+    mean = torch.where(constant, highest, mean + residual)
     # A spread below the float resolution of the mean is rounding, not data.
     rounding = var <= (torch.finfo(batch_x.dtype).eps * mean) ** 2
+    _warn_if_below_resolution(mean, var.sqrt(), constant | rounding | too_few)
     std = torch.where(constant | rounding | too_few, torch.ones_like(var), var).sqrt()
     return mean, std.clamp(min=min_std)
 

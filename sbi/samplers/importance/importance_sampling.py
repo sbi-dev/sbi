@@ -30,17 +30,40 @@ def importance_sample(
 
     Returns:
         Samples and logarithm of importance weights.
+
+    Raises:
+        ValueError: If `num_samples` is not positive, or if the potential or the
+            proposal does not return one log-probability per sample.
     """
+    if num_samples < 1:
+        raise ValueError(f"num_samples must be positive, got {num_samples}.")
+
     # The proposal's own progress bar, if it has one, is the only bar here. It is
     # suppressed like a nested bar unless progress bars are requested.
     with nullcontext() if show_progress_bars else nested_pbar_context():
         samples = proposal.sample((num_samples,))
 
+    potential_logprobs = potential_fn(samples)
+    proposal_logprobs = log_prob_or_potential(proposal, samples)
     # One value per sample: a 1-D distribution without `Independent` returns
     # (N, 1), which would broadcast against (N,) to an (N, N) tensor.
-    potential_logprobs = potential_fn(samples).reshape(num_samples)
-    proposal_logprobs = log_prob_or_potential(proposal, samples).reshape(num_samples)
-    log_importance_weights = potential_logprobs - proposal_logprobs
+    for name, logprobs in (
+        ("potential", potential_logprobs),
+        ("proposal", proposal_logprobs),
+    ):
+        if logprobs.numel() != num_samples or (
+            logprobs.ndim > 0 and logprobs.shape[0] != num_samples
+        ):
+            raise ValueError(
+                f"The {name} must return one log-probability per sample, but "
+                f"returned shape {tuple(logprobs.shape)} for {num_samples} samples. "
+                "Wrap a distribution with one value per parameter in "
+                "`torch.distributions.Independent(dist, 1)`, and check that a "
+                "custom potential does not broadcast or reduce over the samples."
+            )
+    log_importance_weights = potential_logprobs.reshape(
+        num_samples
+    ) - proposal_logprobs.reshape(num_samples)
 
     return samples, log_importance_weights
 
@@ -58,6 +81,8 @@ def exponentiate_weights(log_weights: Tensor) -> Tensor:
         Tensor: Importance weights.
     """
     log_weights = log_weights[torch.isfinite(log_weights)]
+    if log_weights.numel() == 0:
+        return log_weights
     logweights_max = log_weights.max()
     weights = torch.exp(log_weights - logweights_max)
     return weights
@@ -78,6 +103,8 @@ def largest_weight_indices(weights: Tensor) -> Tensor:
     # Yao, Vehtari, Simpson, Gelman, 2018
     number_of_weights = int(min(len(weights) / 5, 3 * sqrt(len(weights))))
     _, inds = weights.sort()
+    if number_of_weights == 0:
+        return inds[:0]
     return inds[-number_of_weights:]
 
 

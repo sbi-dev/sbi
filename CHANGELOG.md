@@ -38,6 +38,9 @@
   * `get_density_thresholder` now also accepts parameters whose log-prob equals the threshold (`>=`, was `>`), so a flat density such as `BoxUniform` keeps its samples, and it never accepts a zero density. For a 1D distribution whose `log_prob` returns shape `(N, 1)`, it now thresholds at the requested quantile; before, it accepted between 27% and 76% at `quantile=0.1`. It raises for a `quantile` outside [0, 1), for a batched distribution and for a distribution that gives none of its own samples a positive density.
 * **Structured z-scoring uses the std over all values** ([#2240](https://github.com/sbi-dev/sbi/pull/2240)) instead of the mean of per-simulation stds, so z-scored inputs have variance one. Only newly built networks change.
 * **z-scoring leaves constant features unscaled** ([#2240](https://github.com/sbi-dev/sbi/pull/2240)): features that are constant, also up to rounding, get std one instead of `min_std`, which gave inputs up to 1e11. FMPE and NPSE keep the near-zero spread of a constant parameter, since their Gaussian baseline uses it. The `min_std` of `standardizing_net` drops from 1e-7 to 1e-14, as in the other z-scoring paths. Only newly built networks change.
+* **z-scoring keeps float32 precision for data with a large mean and a small spread** ([#2246](https://github.com/sbi-dev/sbi/pull/2246)): flows z-score as `(x - mean) / std`, and the std is computed from centred values. sbi warns when the std is below about 1e-5 of the mean.
+  * Flows saved with this version do not load into older sbi. Flows saved with older sbi still load; their outputs change only for data that trigger the warning.
+* **A prior that returns numpy arrays passes numpy arrays to the simulator** ([#2224](https://github.com/sbi-dev/sbi/pull/2224)): since sbi 0.23, `process_simulator` and `infer` passed a torch tensor to the simulator also for such a prior, so a simulator that needs numpy arrays, for example one compiled with numba, failed. A simulator that uses torch operations on its input now fails with such a prior: convert the input with `torch.as_tensor(theta)` in the simulator, or let the prior return tensors.
 
 ### ⚠️ Deprecations
 
@@ -54,6 +57,8 @@
 * **Vector-field configs build with a BatchNorm embedding net** ([#2249](https://github.com/sbi-dev/sbi/pull/2249)): the shape probe ran the embedding net on one observation in training mode, so a BatchNorm layer failed or counted the probe in its running statistics. The probe now runs in eval mode.
 * **Rejection sampling with a `DirectPosterior` or `VIPosterior` proposal finds the right envelope** ([#2249](https://github.com/sbi-dev/sbi/pull/2249)): the search for the largest ratio of potential to proposal got no gradient from these proposals, so it ignored them.
 * **`get_density_thresholder()` uses the potential of an MCMC or rejection posterior** ([#2249](https://github.com/sbi-dev/sbi/pull/2249)), so it no longer calls their deprecated `log_prob()`.
+* **Reversed numpy views in and out of simulators** ([#2224](https://github.com/sbi-dev/sbi/pull/2224)): a processed simulator that returned, for example, `x[..., ::-1]`, or a numpy simulator called with such a view, raised a ValueError, because torch cannot read negative strides. The wrapper now passes numpy input unchanged and copies numpy output.
+* **Complex simulator outputs raise** ([#2224](https://github.com/sbi-dev/sbi/pull/2224)): a simulator processed by `process_simulator`, as `infer` does, silently dropped the imaginary part of a complex output, with only a torch warning. It now raises a TypeError.
 
 ## v0.27.0
 

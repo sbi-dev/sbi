@@ -554,7 +554,7 @@ def process_simulator(
     assert isinstance(user_simulator, Callable), "Simulator must be a function."
 
     joblib_simulator = wrap_as_joblib_efficient_simulator(
-        user_simulator, prior, is_numpy_simulator
+        user_simulator, is_numpy_simulator
     )
 
     batch_simulator = ensure_batched_simulator(joblib_simulator, prior)
@@ -563,45 +563,40 @@ def process_simulator(
 
 
 # New simulator wrapper, deriving from #1175 refactoring of simulate_for_sbi.
-# For now it just blindly applies a cast to tensor to the input and the output
-# of the simulator. This is not efficient (~3 times slowdown), but is compatible
-# with the new joblib and, importantly, does not break previous code. It should
-# be removed with a future restructuring of the simulation pipeline.
+# It casts the simulator output to a tensor, and the input to numpy for a numpy
+# prior. This is not efficient (~3 times slowdown), but is compatible with the new
+# joblib. It should be removed with a future restructuring of the simulation pipeline.
 def wrap_as_joblib_efficient_simulator(
-    simulator: Callable, prior, is_numpy_simulator
+    simulator: Callable, is_numpy_simulator: bool
 ) -> Callable:
-    """Return a simulator that accepts `ndarray` and returns `Tensor` arguments."""
+    """Return a simulator that accepts `ndarray` or `Tensor` and returns a `Tensor`.
 
-    def joblib_simulator(theta: ndarray) -> Tensor:
-        return torch.as_tensor(simulator(torch.as_tensor(theta)), dtype=float32)
+    Args:
+        simulator: User simulator.
+        is_numpy_simulator: Whether to pass the simulator `theta` as a numpy array
+            instead of a `Tensor`.
+
+    Returns:
+        Simulator that returns float32 tensors.
+    """
+
+    def joblib_simulator(theta: Union[ndarray, Tensor]) -> Tensor:
+        if not is_numpy_simulator:
+            theta = torch.as_tensor(theta)
+        elif isinstance(theta, Tensor):
+            theta = theta.detach().cpu().numpy()
+        x = simulator(theta)
+        if isinstance(x, ndarray) and any(stride < 0 for stride in x.strides):
+            x = x.copy()  # Torch cannot read negative strides.
+        x = torch.as_tensor(x)
+        if x.is_complex():
+            raise TypeError(
+                "The simulator returns complex values, but sbi needs real ones. "
+                "Return, for example, the real and imaginary parts as features."
+            )
+        return x.to(float32, copy=True)  # The simulator may reuse x.
 
     return joblib_simulator
-
-
-# Probably not used anymore
-def wrap_as_pytorch_simulator(
-    simulator: Callable, prior, is_numpy_simulator
-) -> Callable:
-    """Return a simulator that accepts and returns `Tensor` arguments."""
-
-    if is_numpy_simulator:
-        # Get data to check input type is consistent with data.
-        theta = prior.sample().numpy()  # Cast to numpy because is in PyTorch already.
-        x = simulator(theta)
-        assert isinstance(x, ndarray), (
-            f"Simulator output type {type(x)} must match its input type {type(theta)}"
-        )
-
-        # Define a wrapper function to PyTorch
-        def pytorch_simulator(theta: Tensor) -> Tensor:
-            return torch.as_tensor(simulator(theta.numpy()), dtype=float32)
-
-    else:
-        # Define a wrapper to make sure that the output of the simulator is `float32`.
-        def pytorch_simulator(theta: Tensor) -> Tensor:
-            return torch.as_tensor(simulator(theta), dtype=float32)
-
-    return pytorch_simulator
 
 
 def ensure_batched_simulator(simulator: Callable, prior) -> Callable:
