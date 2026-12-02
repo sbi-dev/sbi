@@ -11,10 +11,12 @@ This module tests both:
 
 from __future__ import annotations
 
+import math
 import pickle
 import warnings
 from copy import deepcopy
 from dataclasses import asdict
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
@@ -22,7 +24,15 @@ import pytest
 import torch
 import torch.distributions.transforms as torch_tf
 from torch import eye, ones, zeros
-from torch.distributions import Beta, Binomial, Gamma, Independent, MultivariateNormal
+from torch.distributions import (
+    Beta,
+    Binomial,
+    Gamma,
+    Independent,
+    MultivariateNormal,
+    Normal,
+    Uniform,
+)
 
 from sbi.inference import (
     NLE,
@@ -698,16 +708,62 @@ def _count_train_calls(monkeypatch) -> list:
     return calls
 
 
-@pytest.mark.parametrize("N, log_scale", [(4, 0.0), (100, float("-inf"))])
-def test_psis_rejects_too_few_finite_weights(N, log_scale):
-    """Fewer than five weights, or none finite, raised a cryptic error."""
+def _gaussian_log_prob(theta, std=1.0, log_scale=0.0):
+    return MultivariateNormal(zeros(2), std**2 * eye(2)).log_prob(theta) + log_scale
+
+
+def _plateau_log_prob(theta):
+    # Weights 1e4 on about 0.5% of q and 1 elsewhere: a failed fit, with ties.
+    spike = torch.where(theta[:, 0] > 2.6, math.log(1e4), 0.0)
+    return _gaussian_log_prob(theta) + spike
+
+
+@pytest.mark.parametrize(
+    "N, potential_fn",
+    [
+        (4, _gaussian_log_prob),
+        (100, partial(_gaussian_log_prob, log_scale=float("-inf"))),
+        (1000, partial(_gaussian_log_prob, std=1e-4)),
+        (50_000, _plateau_log_prob),
+    ],
+    ids=["four-weights", "none-finite", "underflowing-weights", "tied-weights"],
+)
+def test_psis_rejects_unusable_weights(N, potential_fn):
+    """Too few finite weights raised a cryptic error, and weights that underflow or
+    tie far below the largest scored as good."""
+    torch.manual_seed(0)
     q = MultivariateNormal(zeros(2), eye(2))
 
-    def potential_fn(theta):
-        return q.log_prob(theta) + log_scale
-
-    with pytest.raises(QualityControlError, match="too few"):
+    with pytest.raises(QualityControlError, match="PSIS diagnostic"):
         psis_diagnostics(potential_fn, q, N=N)
+
+
+def test_psis_recovers_a_known_pareto_tail():
+    """Weights theta**-0.9 under a uniform proposal have Pareto shape 0.9; the fit to
+    the raw weights instead of their excesses over the cutoff gave about 0.4."""
+    torch.manual_seed(0)
+    q = Independent(Uniform(zeros(1), ones(1)), 1)
+
+    k = psis_diagnostics(lambda theta: -0.9 * torch.log(theta).squeeze(-1), q, N=50_000)
+
+    assert abs(k - 0.9) < 0.2
+
+
+@pytest.mark.parametrize(
+    "potential_fn",
+    [
+        Independent(Normal(zeros(2), ones(2)), 1).log_prob,
+        partial(_gaussian_log_prob, std=1.003, log_scale=-1e5),
+    ],
+    ids=["rounding", "large-potential"],
+)
+def test_psis_of_q_equal_to_the_target_is_best(potential_fn):
+    """Weights equal up to rounding, also the coarse rounding of a large potential,
+    have no tail, which the Pareto fit cannot handle."""
+    torch.manual_seed(0)
+    q = MultivariateNormal(zeros(2), eye(2))
+
+    assert psis_diagnostics(potential_fn, q, N=50_000) == float("-inf")
 
 
 def test_quality_control_checks_the_trained_observation():

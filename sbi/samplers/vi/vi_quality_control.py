@@ -18,6 +18,8 @@ from sbi.samplers.importance.importance_sampling import (
 
 _QUALITY_METRIC = {}
 _METRIC_MESSAGE = {}
+# Fewest tail weights for a Pareto fit; 25 finite importance weights give five.
+_MIN_PARETO_TAIL = 5
 
 
 class QualityControlError(Exception):
@@ -119,25 +121,57 @@ def psis_diagnostics(
 
     Raises:
         QualityControlError: If too few importance weights are finite to fit the
-            tail.
+            tail, or if the fit fails.
 
     References:
         [1] _Yes, but Did It Work?: Evaluating Variational Inference_, Yuling Yao, Aki
         Vehtari, Daniel Simpson, Andrew Gelman, 2018, https://arxiv.org/abs/1802.02538
+
+        [2] _Pareto Smoothed Importance Sampling_, Aki Vehtari, Daniel Simpson, Andrew
+        Gelman, Yuling Yao, Jonah Gabry, 2015, https://arxiv.org/abs/1507.02646
     """
     _, log_importance_weights = importance_sample(
         potential_fn=potential_fn, proposal=q, num_samples=N
     )
-    importance_weights = exponentiate_weights(log_importance_weights)
-    largest_weight_inds = largest_weight_indices(importance_weights)
-    if len(largest_weight_inds) == 0:
+    finite_log_weights = log_importance_weights[log_importance_weights.isfinite()]
+    # Log weights are only exact up to the rounding of their dtype at their
+    # magnitude, which is large e.g. for a potential of many iid trials.
+    log_weight_resolution = 8 * torch.finfo(finite_log_weights.dtype).eps
+    if len(finite_log_weights) > 0:
+        log_weight_resolution *= max(1.0, finite_log_weights.max().abs().item())
+    # Double precision, so that tail weights far below the largest do not underflow;
+    # on the CPU, as MPS has no float64.
+    importance_weights = exponentiate_weights(log_importance_weights.cpu().double())
+    importance_weights, _ = importance_weights.sort()
+    tail_length = len(largest_weight_indices(importance_weights))
+    if tail_length < _MIN_PARETO_TAIL:
         raise QualityControlError(
             f"Only {len(importance_weights)} of the {N} importance weights are "
-            "finite, too few to fit the Pareto tail of the PSIS diagnostic."
+            "finite, too few to fit the Pareto tail of the PSIS diagnostic, which "
+            f"needs at least {5 * _MIN_PARETO_TAIL}."
         )
-    largest_weights = importance_weights[largest_weight_inds]
-    k, _ = gpdfit(largest_weights)
-    return k
+    # The Pareto distribution is fit to the excesses over the largest weight below
+    # the tail, as in [2].
+    cutoff = importance_weights[-tail_length - 1]
+    excesses = importance_weights[-tail_length:] - cutoff
+    # gpdfit scales by the first-quartile excess, so ties at the cutoff leave the fit
+    # undefined.
+    if excesses[int(tail_length / 4 + 0.5) - 1] == 0:
+        if cutoff > 0 and -torch.log(cutoff) <= max(1e-4, log_weight_resolution):
+            # The whole tail equals the cutoff up to rounding, e.g. for q equal to
+            # the target: no tail at all. The largest weight is 1.
+            return float("-inf")
+        raise QualityControlError(
+            "Too many importance weights are tied or underflow for the Pareto fit of "
+            "the PSIS diagnostic, which indicates very uneven importance weights."
+        )
+    k, sigma = gpdfit(excesses)
+    if not (torch.isfinite(k) and torch.isfinite(sigma) and sigma > 0):
+        raise QualityControlError(
+            "The Pareto fit of the PSIS diagnostic failed, which indicates "
+            "extremely uneven importance weights."
+        )
+    return float(k)
 
 
 def proportional_to_joint_diagnostics(
