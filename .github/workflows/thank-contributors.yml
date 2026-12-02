@@ -1,0 +1,41 @@
+name: Thank outside contributors
+
+# pull_request_target gives fork PRs a token that can comment. It is safe here
+# only because the job never checks out or runs code from the PR.
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    types: [opened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  comment:
+    if: >-
+      !contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)
+      && github.event.pull_request.user.type != 'Bot'
+      && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Post the review-time note once
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          marker='<!-- review-time-note -->'
+          if gh pr view "$PR" --json comments --jq '.comments[].body' | grep -qF "$marker"; then
+            echo "Note already posted."
+            exit 0
+          fi
+          cat > "$RUNNER_TEMP/body.md" <<BODY
+          $marker
+          Hi @$AUTHOR, thanks for your pull request!
+
+          We are a small team, and many pull requests are waiting for review at the moment. The first review will likely take one to three weeks. Please do not ping us about the review before then.
+
+          Until then, please make sure the checks pass and the pull request template is filled in. The [contribution guidelines](https://sbi.readthedocs.io/en/latest/contributing.html) explain what we look for.
+          BODY
+          gh pr comment "$PR" --body-file "$RUNNER_TEMP/body.md"
