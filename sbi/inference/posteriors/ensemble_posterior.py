@@ -21,7 +21,7 @@ from sbi.inference.potentials.base_potential import (
 )
 from sbi.sbi_types import Shape, TorchTransform
 from sbi.utils.sbiutils import gradient_ascent, mcmc_transform
-from sbi.utils.torchutils import ensure_theta_batched, process_device
+from sbi.utils.torchutils import _iter_tensors, ensure_theta_batched, process_device
 
 
 class EnsemblePosterior(NeuralPosterior):
@@ -225,16 +225,35 @@ class EnsemblePosterior(NeuralPosterior):
 
         Raises:
             TypeError if weights are provided in an unsupported format.
+            ValueError if weights length does not match the number of components or
+                if weights are negative or sum to zero.
 
         Args:
             weights: Assigns weight to each posterior distribution.
         """
         if weights is None:
-            self._weights = torch.tensor([
-                1.0 / self.num_components for _ in range(self.num_components)
-            ])
+            self._weights = torch.full(
+                (self.num_components,), 1.0 / self.num_components
+            )
         elif isinstance(weights, (Tensor, List)):
-            self._weights = torch.tensor(weights) / sum(weights)
+            weights_tensor = torch.as_tensor(weights)
+            if not weights_tensor.is_floating_point():
+                weights_tensor = weights_tensor.to(dtype=torch.float32)
+            if weights_tensor.ndim != 1:
+                raise ValueError(
+                    f"Weights must be 1D, got {weights_tensor.ndim}D tensor."
+                )
+            if weights_tensor.shape[0] != self.num_components:
+                raise ValueError(
+                    f"Number of weights ({weights_tensor.shape[0]}) does not match "
+                    f"number of posteriors ({self.num_components})."
+                )
+            if (weights_tensor < 0).any() or weights_tensor.sum() <= 0:
+                raise ValueError(
+                    "Weights must be non-negative and sum to a positive value."
+                )
+            normalized = weights_tensor / weights_tensor.sum()
+            self._weights = normalized.to(dtype=torch.float32)
         else:
             raise TypeError
         self._weights = self._weights.to(self.device)
@@ -275,20 +294,24 @@ class EnsemblePosterior(NeuralPosterior):
         x = self._x_else_default_x(x)
         self._check_num_observations(x.shape[0])
         self._check_x(x, **kwargs)
-        num_samples = torch.Size(sample_shape).numel()
-        posterior_indizes = torch.multinomial(
+        sample_shape = torch.Size(sample_shape)
+        num_samples = sample_shape.numel()
+        if num_samples == 0:
+            return self._empty_sample(sample_shape)
+
+        posterior_indices = torch.multinomial(
             self._weights, num_samples, replacement=True
         )
         samples = []
         for posterior_index, sample_size in torch.vstack(
-            posterior_indizes.unique(return_counts=True)
+            posterior_indices.unique(return_counts=True)
         ).T:
             sample_shape_c = torch.Size((int(sample_size),))
             samples.append(
                 self.posteriors[posterior_index].sample(sample_shape_c, x=x, **kwargs)
             )
         samples = self._stack_and_shuffle(samples, num_samples)
-        return samples.reshape(*sample_shape, -1)
+        return samples.reshape(sample_shape + samples.shape[1:])
 
     def sample_batched(
         self,
@@ -298,7 +321,11 @@ class EnsemblePosterior(NeuralPosterior):
     ) -> Tensor:
         # Guard here so validation of `x` does not depend on the component draw.
         x = self._process_x(x)
-        num_samples = torch.Size(sample_shape).numel()
+        sample_shape = torch.Size(sample_shape)
+        num_samples = sample_shape.numel()
+        if num_samples == 0:
+            return self._empty_sample_batched(sample_shape, x.shape[0])
+
         posterior_indices = torch.multinomial(
             self._weights, num_samples, replacement=True
         )
@@ -314,6 +341,50 @@ class EnsemblePosterior(NeuralPosterior):
             )
         samples = self._stack_and_shuffle(samples, num_samples)
         return samples.reshape(sample_shape + samples.shape[1:])
+
+    def _empty_event_shape_and_dtype(self) -> Tuple[torch.Size, torch.dtype]:
+        """Return parameter event shape and dtype without drawing samples."""
+        candidates = [self.prior] if self.prior is not None else []
+        for component in self.posteriors:
+            candidates.extend([
+                getattr(component, "prior", None),
+                getattr(component, "_prior", None),
+                getattr(component, "proposal", None),
+                getattr(component, "posterior_estimator", None),
+                component,
+            ])
+
+        for obj in candidates:
+            # Unwrap wrappers like RestrictedPrior that hide the base prior.
+            while obj is not None:
+                shape = getattr(obj, "batch_shape", torch.Size()) + getattr(
+                    obj, "event_shape", torch.Size()
+                )
+                if not shape:
+                    shape = getattr(obj, "input_shape", torch.Size())
+                if shape:
+                    dtype = next(
+                        (t.dtype for t in _iter_tensors(obj) if t.is_floating_point()),
+                        torch.float32,
+                    )
+                    return torch.Size(shape), dtype
+                obj = getattr(obj, "_prior", None)
+
+        return torch.Size([1]), torch.float32
+
+    def _empty_sample(self, sample_shape: torch.Size) -> Tensor:
+        """Return an empty sample tensor of shape `sample_shape + event_shape`."""
+        event_shape, dtype = self._empty_event_shape_and_dtype()
+        return torch.empty(sample_shape + event_shape, dtype=dtype, device=self.device)
+
+    def _empty_sample_batched(self, sample_shape: torch.Size, num_obs: int) -> Tensor:
+        """Return an empty sample tensor of shape
+        `sample_shape + (num_obs, *event_shape)`.
+        """
+        event_shape, dtype = self._empty_event_shape_and_dtype()
+        return torch.empty(
+            sample_shape + (num_obs, *event_shape), dtype=dtype, device=self.device
+        )
 
     @staticmethod
     def _stack_and_shuffle(samples: List[Tensor], num_samples: int) -> Tensor:
