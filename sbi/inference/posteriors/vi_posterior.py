@@ -1473,6 +1473,11 @@ class VIPosterior(NeuralPosterior):
             quality_control_metric: The metric of choice, we currently support [psis,
                 prop, prop_prior].
             N: Number of samples which is used to evaluate the metric.
+
+        Raises:
+            QualityControlError: If `q` fails a basic check, or if the metric cannot
+                be computed, e.g. for too few finite or very uneven importance
+                weights.
         """
         quality_control_fn, quality_control_msg = get_quality_metric(
             quality_control_metric
