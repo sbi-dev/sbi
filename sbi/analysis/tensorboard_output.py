@@ -139,7 +139,8 @@ def plot_summary(
         if vals is not None and len(vals) != len(tags)
     ]
     if axes is not None:
-        n_axes = len(np.atleast_1d(axes))
+        axes = np.ravel(axes)  # type: ignore
+        n_axes = len(axes)
         expected_n_axes = 1 if overlay else len(tags)
         if n_axes != expected_n_axes:
             length_errors.append(
@@ -200,7 +201,7 @@ def plot_summary(
     num_subplots = 1 if overlay else len(tags)
     if axes is not None:
         if fig is None:
-            fig = np.atleast_1d(axes).flat[0].figure
+            fig = axes[0].figure
     elif fig is not None:
         axes = fig.subplots(  # pyright: ignore[reportAssignmentType]
             1, num_subplots, **plot_options["subplots"]

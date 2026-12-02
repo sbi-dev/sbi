@@ -324,14 +324,15 @@ def test_plot_summary_into_passed_fig_or_axes(mock_inference, passed):
     else:
         fig, axes = subplots(1, 2)
         kwargs = {"axes": axes} if passed == "axes" else {"fig": fig, "axes": axes}
-    out_fig, out_axes = plot_summary(
+    out_fig, _ = plot_summary(
         mock_inference,
         tags=["training_loss", "validation_loss"],
         verbose=False,
         **kwargs,
     )
     assert out_fig is fig
-    assert all(ax.figure is fig and len(ax.get_lines()) == 1 for ax in out_axes)
+    assert len(fig.axes) == 2
+    assert all(len(ax.get_lines()) == 1 for ax in fig.axes)
     close("all")
 
 
