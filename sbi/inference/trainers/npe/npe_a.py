@@ -3,7 +3,7 @@
 
 import warnings
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 from functools import partial
 from typing import Any, Callable, Dict, Literal, Optional, Union
 
@@ -388,6 +388,7 @@ class NPE_A(PosteriorEstimatorTrainer):
         density_estimator: Optional[ConditionalDensityEstimator] = None,
         prior: Optional[Distribution] = None,
         sample_with: Literal["direct"] = "direct",
+        posterior_parameters: Optional[DirectPosteriorParameters] = None,
         **kwargs,
     ) -> NPE_A_Posterior:
         r"""Build posterior from the neural density estimator.
@@ -406,6 +407,8 @@ class NPE_A(PosteriorEstimatorTrainer):
                 If `None`, use the latest neural density estimator that was trained.
             prior: Prior distribution.
             sample_with: Must be "direct". Other sampling methods are not supported.
+            posterior_parameters: Configuration passed to NPE_A_Posterior. Must be
+                `DirectPosteriorParameters`.
             **kwargs: Additional arguments passed to NPE_A_Posterior.
 
         Returns:
@@ -413,6 +416,7 @@ class NPE_A(PosteriorEstimatorTrainer):
 
         Raises:
             ValueError: If sample_with is not "direct".
+            TypeError: If posterior_parameters is not `DirectPosteriorParameters`.
         """
         if sample_with != "direct":
             raise ValueError(
@@ -423,6 +427,18 @@ class NPE_A(PosteriorEstimatorTrainer):
             )
 
         prior = self._resolve_prior(prior, DirectPosteriorParameters())
+
+        parameter_kwargs = {}
+        if posterior_parameters is not None:
+            if not isinstance(posterior_parameters, DirectPosteriorParameters):
+                raise TypeError(
+                    "NPE_A only supports DirectPosteriorParameters, got "
+                    f"{type(posterior_parameters).__name__}."
+                )
+            self._resolve_posterior_parameters(
+                sample_with, posterior_parameters, **kwargs
+            )
+            parameter_kwargs = asdict(posterior_parameters)
 
         # Resolve and validate density estimator
         if density_estimator is None:
@@ -453,6 +469,7 @@ class NPE_A(PosteriorEstimatorTrainer):
             proposal_mog=proposal_mog,
             prior_mog=prior_mog,
             device=self._device,
+            **parameter_kwargs,
             **kwargs,
         )
 
