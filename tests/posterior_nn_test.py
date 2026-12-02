@@ -23,7 +23,9 @@ from sbi.inference import (
     NRE_B,
     NRE_C,
     DirectPosterior,
+    FlowMatchingSimformer,
     ImportanceSamplingPosterior,
+    Simformer,
     VectorFieldPosterior,
 )
 from sbi.inference.posteriors.ensemble_posterior import EnsemblePosterior
@@ -173,6 +175,13 @@ def test_batched_sample_log_prob_with_different_x(
         assert log_probs_2d.shape == (1, x_o_batch_dim), "2D theta logprob shape wrong"
         assert torch.allclose(log_probs_2d[0], batched_log_probs[0], atol=1e-1)
 
+        # Several sample axes give the values of the flat call.
+        theta_4d = samples.reshape(2, 5, *samples.shape[1:])
+        log_probs_4d = posterior.log_prob_batched(theta_4d, x_o)
+        assert torch.allclose(
+            log_probs_4d, batched_log_probs.reshape(2, 5, -1), atol=1e-4
+        ), "Several sample axes give other values than the flat call."
+
     # Test consistency with non-batched log_prob
     # NOTE: Leakage factor is a MC estimate, so we need to relax the tolerance here.
     if x_o_batch_dim == 0:
@@ -268,11 +277,11 @@ def test_importance_posterior_uses_constructor_sampling_arguments(monkeypatch):
     prior = MultivariateNormal(loc=zeros(num_dim), covariance_matrix=eye(num_dim))
     theta = prior.sample((10,))
     potential_fn, _ = posterior_estimator_based_potential(
-        posterior_nn("mdn")(theta, theta), prior, x_o=ones(1, num_dim)
+        posterior_nn("mdn")(theta, theta), prior
     )
     posterior = ImportanceSamplingPosterior(
         potential_fn, proposal=prior, oversampling_factor=5, max_sampling_batch_size=40
-    )
+    ).set_default_x(ones(1, num_dim))
     calls = _spy_on_sampler(
         monkeypatch,
         "sbi.inference.posteriors.importance_posterior.sampling_importance_resampling",
@@ -307,6 +316,40 @@ def test_filtered_direct_posterior_defers_max_sampling_batch_size(monkeypatch):
     posterior.sample((1,), x=ones(1, 2), max_sampling_batch_size=7)
 
     assert received == [None, 7]
+
+
+def test_filtered_direct_posterior_sets_context_for_its_x(monkeypatch):
+    """`potential()` and `leakage_correction()` use the context of their own `x`."""
+    events = []
+    # Position of `x` in the arguments passed on to the parent.
+    for method, x_position in (("potential", 1), ("leakage_correction", 0)):
+        monkeypatch.setattr(
+            DirectPosterior,
+            method,
+            lambda self, *args, m=method, i=x_position: events.append((m, args[i])),
+        )
+    posterior = object.__new__(FilteredDirectPosterior)
+    monkeypatch.setattr(posterior, "_x_else_default_x", lambda x: x, raising=False)
+    monkeypatch.setattr(
+        posterior,
+        "_set_context_for_x_o",
+        lambda x: events.append(("context", x)),
+        raising=False,
+    )
+    x_a, x_b = zeros(1, 2), ones(1, 2)
+
+    posterior.potential(zeros(3, 2), x_a)
+    posterior.potential(zeros(3, 2), x_b)
+    posterior.leakage_correction(x_a)
+
+    assert [(name, int(x.sum())) for name, x in events] == [
+        ("context", 0),
+        ("potential", 0),
+        ("context", 2),
+        ("potential", 2),
+        ("context", 0),
+        ("leakage_correction", 0),
+    ]
 
 
 @pytest.mark.parametrize("reject_outside_prior", [True, False])
@@ -539,7 +582,9 @@ def test_batched_mcmc_sample_log_prob_with_different_x(
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("vector_field_method", [NPSE, FMPE])
+@pytest.mark.parametrize(
+    "vector_field_method", [NPSE, FMPE, Simformer, FlowMatchingSimformer]
+)
 @pytest.mark.parametrize("x_o_batch_dim", (0, 1, 2))
 @pytest.mark.parametrize("sampling_method", ["sde", "ode"])
 @pytest.mark.parametrize(
@@ -561,14 +606,31 @@ def test_batched_score_sample_with_different_x(
     prior = MultivariateNormal(loc=zeros(num_dim), covariance_matrix=eye(num_dim))
     simulator = diagonal_linear_gaussian
 
-    inference = vector_field_method(prior=prior)
+    vf_params = {}
+    if vector_field_method in {NPSE, FMPE}:
+        vf_params = {
+            "prior": prior,
+        }
+    elif vector_field_method in {Simformer, FlowMatchingSimformer}:
+        vf_params = {
+            "posterior_latent_idx": [0],
+            "posterior_observed_idx": [1],
+        }
+
+    inference = vector_field_method(**vf_params)
     theta = prior.sample((num_simulations,))
     x = simulator(theta)
-    inference.append_simulations(theta, x).train(max_num_epochs=2)
+    if vector_field_method in {Simformer, FlowMatchingSimformer}:
+        inputs = torch.stack([theta, x], dim=1)
+        inference.append_simulations(inputs)
+    else:
+        inference.append_simulations(theta, x)
+
+    inference.train(max_num_epochs=2)
 
     x_o = ones(num_dim) if x_o_batch_dim == 0 else ones(x_o_batch_dim, num_dim)
 
-    posterior = inference.build_posterior(sample_with=sampling_method)
+    posterior = inference.build_posterior(prior=prior, sample_with=sampling_method)
 
     samples = posterior.sample_batched(
         sample_shape,
@@ -584,9 +646,15 @@ def test_batched_score_sample_with_different_x(
     # test only for 1 sample_shape case to avoid repeating this test.
     if x_o_batch_dim > 1 and sample_shape == (5,):
         assert samples.shape[1] == x_o_batch_dim, "Batch dimension wrong"
-        inference = vector_field_method(prior=prior)
-        _ = inference.append_simulations(theta, x).train()
-        posterior = inference.build_posterior(sample_with=sampling_method)
+        inference = vector_field_method(**vf_params)
+        if vector_field_method in {Simformer, FlowMatchingSimformer}:
+            inputs = torch.stack([theta, x], dim=1)
+            inference.append_simulations(inputs)
+        else:
+            inference.append_simulations(theta, x)
+
+        inference.train()
+        posterior = inference.build_posterior(prior=prior, sample_with=sampling_method)
 
         x_o = torch.stack([0.5 * ones(num_dim), -0.5 * ones(num_dim)], dim=0)
         # test with multiple chains to test whether correct chains are
@@ -713,7 +781,8 @@ def test_batched_sampling_and_logprob_accuracy(density_estimator: str):
 
         target_log_probs = gt_posterior.log_prob(samples_batched[:, idx])
         log_probs = posterior.log_prob(samples_batched[:, idx], xos[idx])
-        assert torch.allclose(log_probs, log_probs_batched[:, idx])
+        # float32 rounding differs between batch shapes, by up to about 1e-5.
+        assert torch.allclose(log_probs, log_probs_batched[:, idx], atol=1e-4)
         assert torch.allclose(
             target_log_probs.exp(), log_probs.exp(), atol=0.4, rtol=0.4
         ), "Batched log probs are not consistent with non-batched log probs."
@@ -795,9 +864,7 @@ def test_posterior_based_potential_iid_log_prob(iid_batch_size: int):
         x_o, likelihood_shift, likelihood_cov, prior_mean, prior_cov
     )
 
-    potential_fn, _ = posterior_estimator_based_potential(
-        posterior_estimator, prior, x_o=None
-    )
+    potential_fn, _ = posterior_estimator_based_potential(posterior_estimator, prior)
     potential_fn = potential_fn.bind(x_o, x_is_iid=True)
 
     posterior_samples = true_posterior.sample((num_posterior_samples,))
@@ -952,11 +1019,8 @@ def test_ensemble_mixture_takes_one_observation(method, estimator, request):
         calls[method]()
 
 
-@pytest.mark.parametrize(
-    "method", ["sample", "log_prob", "potential", "map_individually"]
-)
 def test_ensemble_raises_when_its_posteriors_use_different_observations(
-    method, npe_for_iid_x
+    npe_for_iid_x,
 ):
     """Without an x of its own, the ensemble would mix posteriors of different
     observations."""
@@ -965,15 +1029,14 @@ def test_ensemble_raises_when_its_posteriors_use_different_observations(
     components[0].set_default_x(zeros(1, 2))
     components[1].set_default_x(ones(1, 2))
     posterior = EnsemblePosterior(components)
-    theta = zeros(4, 2)
-    calls = {
-        "sample": lambda: posterior.sample((5,), show_progress_bars=False),
-        "log_prob": lambda: posterior.log_prob(theta),
-        "potential": lambda: posterior.potential(theta),
-        "map_individually": lambda: posterior.map(individually=True, num_iter=2),
-    }
     with pytest.raises(ValueError, match="do not all use the same observation"):
-        calls[method]()
+        posterior.sample((5,), show_progress_bars=False)
+    with pytest.raises(ValueError, match="do not all use the same observation"):
+        posterior.log_prob(zeros(4, 2))
+    with pytest.raises(ValueError, match="do not all use the same observation"):
+        posterior.potential(zeros(4, 2))
+    with pytest.raises(ValueError, match="do not all use the same observation"):
+        posterior.map(individually=True, num_iter=2)
 
 
 def test_ensemble_evaluates_its_posteriors_at_its_default_x(npe_for_iid_x):

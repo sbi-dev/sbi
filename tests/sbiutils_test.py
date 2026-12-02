@@ -21,15 +21,23 @@ from sbi.analysis import (
     eval_conditional_density,
     sensitivity_analysis,
 )
+from sbi.analysis.sensitivity_analysis import Destandardize
 from sbi.inference import NPE
 from sbi.neural_nets import classifier_nn, likelihood_nn, posterior_nn
+from sbi.neural_nets.net_builders.vector_field_nets import (
+    _compute_theta_standardization,
+    _finite_z_score_stats,
+)
 from sbi.utils import BoxUniform, get_kde
 from sbi.utils.sbiutils import (
+    Standardize,
     clamp_and_warn,
     gradient_ascent,
     mcmc_transform,
+    standardizing_net,
     warn_if_invalid_for_zscoring,
     z_score_parser,
+    z_standardization,
 )
 
 
@@ -550,6 +558,14 @@ def test_z_score_parser_rejects_bool(z_score_flag):
         z_score_parser(z_score_flag)
 
 
+@pytest.mark.parametrize("layer_cls", (Standardize, Destandardize))
+def test_mean_and_std_follow_dtype_cast(layer_cls):
+    """`mean` and `std` must be the buffers that `.to()` casts, not stale copies."""
+    layer = layer_cls(torch.zeros(2), torch.ones(2)).double()
+
+    assert layer.mean.dtype == layer.std.dtype == torch.float64
+
+
 @pytest.mark.parametrize(
     "z_x",
     [
@@ -690,6 +706,20 @@ def test_z_scoring_structured(z_x, z_theta, build_fn):
     # plt.plot(x_zstructured.T)
     # plt.title('z-scored: structured dims');
     # plt.show()
+
+
+@pytest.mark.parametrize("event_shape", [(1, 6, 6), (3, 6, 6), (2, 18)])
+def test_structured_z_scoring_gives_unit_variance(event_shape):
+    """Structured z-scoring also counts the spread between simulations, so the
+    z-scored batch has std one, whatever the event shape."""
+    levels = torch.randn(50, *[1] * len(event_shape)) * 10.0
+    batch = torch.randn(50, *event_shape) + levels
+
+    t_mean, t_std = z_standardization(batch, structured_dims=True)
+    z_net = standardizing_net(batch, structured_dims=True)
+
+    assert torch.allclose(((batch - t_mean) / t_std).std(), torch.tensor(1.0))
+    assert torch.allclose(z_net(batch).std(), torch.tensor(1.0))
 
 
 @pytest.mark.parametrize(
@@ -926,12 +956,18 @@ def test_mdn_prior_transform_is_read_only():
     assert est._prior_transform is not None
 
 
-@pytest.mark.parametrize("orientation", ["concrete", "inverse", "composed_inverse"])
+@pytest.mark.parametrize(
+    "orientation", ["concrete", "inverse", "composed_inverse", "nested_inverse"]
+)
 def test_callable_transform_preserves_orientation_and_dtype(orientation):
     """CallableTransform safely owns concrete and inverse transforms."""
     import pickle
 
-    from torch.distributions.transforms import AffineTransform, ComposeTransform
+    from torch.distributions.transforms import (
+        AffineTransform,
+        ComposeTransform,
+        SigmoidTransform,
+    )
 
     from sbi.utils.sbiutils import CallableTransform
 
@@ -943,6 +979,9 @@ def test_callable_transform_preserves_orientation_and_dtype(orientation):
             transform,
             AffineTransform(torch.ones(2), 3 * torch.ones(2)),
         ]).inv
+    elif orientation == "nested_inverse":
+        # The VI link of a `theta_transform` that ends in a logit.
+        transform = ComposeTransform([transform, SigmoidTransform().inv]).inv
 
     wrapped = pickle.loads(pickle.dumps(CallableTransform(transform)))
     x = torch.ones(2)
@@ -989,3 +1028,34 @@ def test_sbi_warnings_use_module_loggers(caplog):
         clamp_and_warn("learning_rate", 5.0, 0.0, 1.0)
 
     assert [record.name for record in caplog.records] == ["sbi.utils.sbiutils"]
+
+
+@pytest.mark.parametrize("stats_fn", [z_standardization, _finite_z_score_stats])
+def test_constant_features_are_centred_not_rescaled(stats_fn):
+    """A feature whose values are all equal, or vary only by rounding, gets std
+    one, as in scikit-learn, so float32 rounding does not become a huge input. A
+    small but real spread on a large level is still rescaled."""
+    batch = torch.cat(
+        [
+            torch.full((1000, 1), 3.3333),
+            1e4 + 1e-2 * torch.randn(1000, 1),
+            torch.softmax(torch.randn(1000, 10), dim=1).sum(dim=1, keepdim=True),
+        ],
+        dim=1,
+    )
+
+    mean, std = stats_fn(batch, False)
+
+    assert mean[0] == batch[0, 0] and std[0] == 1.0
+    assert std[1] < 0.1
+    assert std[2] == 1.0
+
+
+def test_vector_field_theta_stats_keep_spread_of_constant_parameters():
+    """FMPE and NPSE use std_0 as the data spread of their Gaussian baseline, so a
+    constant parameter keeps a near-zero std, not the unit std of z-scoring."""
+    theta = torch.cat([torch.randn(100, 1), torch.full((100, 1), 0.3)], dim=1)
+
+    mean_0, std_0, *_ = _compute_theta_standardization(theta, "independent", False)
+
+    assert mean_0[1] == theta[0, 1] and std_0[1] <= 1e-14

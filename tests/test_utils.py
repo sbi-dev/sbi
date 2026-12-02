@@ -7,7 +7,8 @@ from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 import pytest
 import torch
-from torch import Tensor
+import zuko
+from torch import Tensor, nn
 from torch.distributions import Distribution
 
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
@@ -172,7 +173,6 @@ class PosteriorPotential(BasePotential):
         self,
         posterior: Distribution,
         prior: Distribution,
-        x_o: Optional[Tensor] = None,
         device: str = "cpu",
     ):
         r"""Returns the potential for a closed-form posterior.
@@ -183,16 +183,11 @@ class PosteriorPotential(BasePotential):
         Args:
             posterior: The posterior distribution
             prior: The prior distribution.
-            x_o: The observed data at which to evaluate the posterior.
 
         Returns:
             The potential function.
         """
-        super().__init__(prior, x_o, device)
-
-        assert x_o is None, (
-            "No need to pass x_o, passed Posterior must be fixed to x_o."
-        )
+        super().__init__(prior, device=device)
         self.posterior = posterior
 
     def __call__(self, theta: Tensor, track_gradients: bool = True) -> Tensor:
@@ -310,3 +305,12 @@ class TractablePosterior(NeuralPosterior):
             show_progress_bars=show_progress_bars,
             force_update=force_update,
         )
+
+
+def zuko_hidden_layer_widths(flow: nn.Module) -> list[list[int]]:
+    """Return the hidden-layer widths of each autoregressive network in a Zuko flow."""
+    return [
+        [layer.out_features for layer in mlp if isinstance(layer, nn.Linear)][:-1]
+        for mlp in flow.modules()
+        if isinstance(mlp, zuko.nn.MaskedMLP)
+    ]
