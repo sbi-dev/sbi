@@ -581,8 +581,14 @@ def wrap_as_joblib_efficient_simulator(
     """
 
     def joblib_simulator(theta: Union[ndarray, Tensor]) -> Tensor:
-        theta = torch.as_tensor(theta)
-        x = simulator(theta.detach().cpu().numpy() if is_numpy_simulator else theta)
+        if not is_numpy_simulator:
+            theta = torch.as_tensor(theta)
+        elif isinstance(theta, Tensor):
+            theta = theta.detach().cpu().numpy()
+        x = simulator(theta)
+        if isinstance(x, ndarray):
+            # Torch cannot read negative strides, and the simulator may reuse x.
+            x = x.copy()
         return torch.as_tensor(x, dtype=float32)
 
     return joblib_simulator

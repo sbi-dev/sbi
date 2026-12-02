@@ -756,16 +756,16 @@ def test_process_simulator_passes_numpy_to_numpy_simulator(batched: bool):
         assert isinstance(theta, np.ndarray), f"Expected ndarray, got {type(theta)}."
         if not batched:
             assert theta.ndim == 1
-        return np.sin(theta)
+        return np.sin(theta)[..., ::-1]
 
     prior, _, prior_returns_numpy = process_prior(
         UserNumpyUniform(zeros(2), ones(2), return_numpy=True)
     )
     simulator = process_simulator(numpy_only_simulator, prior, prior_returns_numpy)
 
-    for theta in (prior.sample((5,)), prior.sample((5,)).numpy()):
+    for theta in (prior.sample((5,)), prior.sample((5,)).numpy()[:, ::-1]):
         x = simulator(theta)
-        assert_close(x, torch.sin(torch.as_tensor(theta)))
+        assert_close(x, torch.as_tensor(np.sin(np.asarray(theta))[..., ::-1].copy()))
     check_sbi_inputs(simulator, prior)
 
 
