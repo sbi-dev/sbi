@@ -291,6 +291,7 @@ def mock_inference(mocker, tmp_path):
         (True, None, None, 1),
         (True, {"color": "red"}, None, 1),
         (True, {"color": "red"}, ["blue", "green"], 1),
+        (False, {"label": "loss"}, None, 2),
     ),
 )
 def test_plot_summary_overlay_kwargs_precedence(
@@ -312,6 +313,8 @@ def test_plot_summary_overlay_kwargs_precedence(
         # colors wins over plot_kwargs["color"]
         lines = axes[0].get_lines()
         assert [line.get_color() for line in lines] == colors
+    if plot_kwargs is not None and "label" in plot_kwargs:
+        assert all(ax.get_lines()[0].get_label() == "loss" for ax in axes)
     close()
 
 

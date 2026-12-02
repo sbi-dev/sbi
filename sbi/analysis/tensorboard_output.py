@@ -230,7 +230,9 @@ def plot_summary(
     for ax, tag_items in subplot_specs:
         for i, tag in tag_items:
             # Precedence: explicit `colors`/`labels` > plot_kwargs > matplotlib default.
-            kw = {**user_kwargs, "label": _labels[i]}
+            kw = dict(user_kwargs)
+            if labels is not None or "label" not in kw:
+                kw["label"] = _labels[i]
             if colors is not None:
                 kw["color"] = colors[i]
             ax.plot(scalars[tag]["step"], scalars[tag]["value"], **kw)
