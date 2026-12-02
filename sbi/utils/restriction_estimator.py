@@ -738,13 +738,15 @@ class RestrictedPrior(Distribution):
 
     @property
     def batch_shape(self) -> torch.Size:
-        """Batch shape of the prior."""
-        return getattr(self._prior, "batch_shape", torch.Size())
+        """Empty, since `log_prob()` returns one value per parameter vector."""
+        return torch.Size()
 
     @property
     def event_shape(self) -> torch.Size:
-        """Event shape of the prior."""
-        return getattr(self._prior, "event_shape", torch.Size())
+        """Batch and event shape of the prior together, the shape of one sample."""
+        return getattr(self._prior, "batch_shape", torch.Size()) + getattr(
+            self._prior, "event_shape", torch.Size()
+        )
 
     def to(self, device: Union[str, torch.device]) -> Self:
         """Move the restricted prior to `device` in place.
