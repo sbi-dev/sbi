@@ -1206,7 +1206,7 @@ def mcmc_transform(
                 prior_mean = theta.mean(dim=0).to(device)
                 prior_std = theta.std(dim=0).to(device)
             # A parameter without spread keeps its scale, so the transform inverts.
-            scale = torch.where(prior_std > 0, prior_std, torch.ones_like(prior_std))
+            scale = torch.where(prior_std == 0, torch.ones_like(prior_std), prior_std)
             return torch_tf.AffineTransform(loc=prior_mean, scale=scale)
 
         support_is_bounded = prior_support_is_bounded(prior)
@@ -1294,8 +1294,9 @@ class ImproperEmpirical(Distribution):
 
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
-        # Pickles from sbi 0.25 and older have an empty event shape.
-        self._event_shape = self._mean.shape
+        # Pickles of sbi 0.26 and 0.27 have an empty event shape.
+        if "_mean" in state and not self._event_shape:
+            self._event_shape = self._mean.shape
 
     def sample(self, sample_shape=torch.Size()):
         raise NotImplementedError(

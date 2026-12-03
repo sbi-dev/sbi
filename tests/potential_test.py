@@ -542,6 +542,7 @@ def test_vector_field_posterior_without_prior_rejects_iid_observations():
 
 
 def test_npe_pfn_without_prior_builds_its_default_posterior():
+    pytest.importorskip("tabpfn")
     theta = torch.rand(20, 2)
     inference = NPE_PFN(show_progress_bars=False)
     with pytest.warns(UserWarning, match="No prior was passed"):

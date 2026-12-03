@@ -1112,10 +1112,14 @@ def test_flows_load_z_scoring_of_older_sbi():
     assert torch.allclose(zuko_t()(x), old_zuko()(x), atol=1e-5)
 
 
-def test_improper_empirical_of_older_sbi_loads_with_its_event_shape():
-    """Pickles of sbi 0.25 and older store an empty event shape."""
+@pytest.mark.parametrize("sbi_version", ("0.25", "0.27"))
+def test_improper_empirical_of_older_sbi_loads_with_its_event_shape(sbi_version):
+    """sbi 0.26 and 0.27 pickle an empty event shape, sbi 0.25 no `_mean`."""
     prior = ImproperEmpirical(torch.rand(20, 3))
-    prior._event_shape = torch.Size([])
+    if sbi_version == "0.25":
+        del prior._mean
+    else:
+        prior._event_shape = torch.Size([])
 
     assert pickle.loads(pickle.dumps(prior)).event_shape == (3,)
 
