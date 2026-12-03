@@ -439,9 +439,11 @@ def plt_hist_2d(
     """Plot 2D histogram."""
     hist_kwargs = copy.deepcopy(offdiag_kwargs)
 
-    if isinstance(limits_col, torch.Tensor):
+    # Python floats: with float32 limits, numpy bins in float32, which moves samples
+    # that lie on a bin edge.
+    if isinstance(limits_col, (torch.Tensor, np.ndarray)):
         limits_col = limits_col.tolist()
-    if isinstance(limits_row, torch.Tensor):
+    if isinstance(limits_row, (torch.Tensor, np.ndarray)):
         limits_row = limits_row.tolist()
 
     if (

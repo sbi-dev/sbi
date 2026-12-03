@@ -911,6 +911,23 @@ def test_hist_2d_of_a_spike_uses_fallback_bins():
     close()
 
 
+def test_hist_2d_bins_over_float_limits():
+    """The 2D histogram bins over the limits as Python floats, as before the numpy
+    limits: float32 bin edges move samples that lie on an edge to another bin."""
+    samples = torch.stack([torch.arange(50) / 50, torch.zeros(50)], dim=1)
+    limits = torch.tensor([[0.0, 1.0], [-1.0, 1.0]])
+    _, axes = pairplot(samples, limits=limits, diag=None)
+    # The upper panel plots dimension 1 on x and dimension 0 on y.
+    expected, _, _ = np.histogram2d(
+        samples[:, 1].numpy(),
+        samples[:, 0].numpy(),
+        bins=50,
+        range=[limits[1].tolist(), limits[0].tolist()],
+    )
+    assert np.array_equal(axes[0, 1].images[0].get_array(), expected.T)
+    close()
+
+
 @pytest.mark.parametrize(
     "plot, dims, subset, centers, axes_shape",
     [
