@@ -1582,10 +1582,12 @@ def log_prob_or_potential(
 
     Samplers and analysis tools take any object with a `log_prob()`, such as a prior
     or an sbi posterior. MCMC and rejection posteriors only know their density up to
-    a constant, so their `log_prob()` is deprecated; this uses their `potential()`.
+    a constant, so their `log_prob()` is deprecated; this uses their `potential()`,
+    also for an ensemble of them.
 
     Args:
-        density: Object with a `log_prob()`, or an MCMC or rejection posterior.
+        density: Object with a `log_prob()`, or an MCMC or rejection posterior or an
+            ensemble of them.
         theta: Parameters to evaluate.
         track_gradients: Whether the result of an sbi posterior supports gradients.
             Other densities, such as a prior, track gradients anyway.
@@ -1594,10 +1596,15 @@ def log_prob_or_potential(
         Log-density of `theta`, up to a constant for MCMC and rejection posteriors.
     """
     from sbi.inference.posteriors.base_posterior import NeuralPosterior
+    from sbi.inference.posteriors.ensemble_posterior import EnsemblePosterior
     from sbi.inference.posteriors.mcmc_posterior import MCMCPosterior
     from sbi.inference.posteriors.rejection_posterior import RejectionPosterior
 
-    if isinstance(density, (MCMCPosterior, RejectionPosterior)):
+    unnormalized = (MCMCPosterior, RejectionPosterior)
+    if isinstance(density, unnormalized) or (
+        isinstance(density, EnsemblePosterior)
+        and all(isinstance(p, unnormalized) for p in density.posteriors)
+    ):
         return density.potential(theta, track_gradients=track_gradients)
     if isinstance(density, NeuralPosterior):
         return density.log_prob(theta, track_gradients=track_gradients)
