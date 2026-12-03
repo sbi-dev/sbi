@@ -157,6 +157,8 @@ def samples_true_posterior_linear_gaussian_mvn_prior_different_dims(
         + A.T @ likelihood_precision @ (x_o_mean - likelihood_shift),
     )
 
+    # Symmetrise: the summed precision is not exactly symmetric in float32.
+    posterior_precision = (posterior_precision + posterior_precision.T) / 2
     posterior_dist = MultivariateNormal(
         posterior_mean, precision_matrix=posterior_precision
     )
