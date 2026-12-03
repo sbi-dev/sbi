@@ -1205,8 +1205,9 @@ def mcmc_transform(
                 theta = prior.sample(torch.Size((num_prior_samples_for_zscoring,)))
                 prior_mean = theta.mean(dim=0).to(device)
                 prior_std = theta.std(dim=0).to(device)
-            transform = torch_tf.AffineTransform(loc=prior_mean, scale=prior_std)
-            return transform
+            # A parameter without spread keeps its scale, so the transform inverts.
+            scale = torch.where(prior_std > 0, prior_std, torch.ones_like(prior_std))
+            return torch_tf.AffineTransform(loc=prior_mean, scale=scale)
 
         support_is_bounded = prior_support_is_bounded(prior)
         if support_is_bounded is None:

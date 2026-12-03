@@ -1118,3 +1118,11 @@ def test_improper_empirical_of_older_sbi_loads_with_its_event_shape():
     prior._event_shape = torch.Size([])
 
     assert pickle.loads(pickle.dumps(prior)).event_shape == (3,)
+
+
+def test_mcmc_transform_of_a_prior_with_a_constant_parameter():
+    theta = torch.rand(64, 2)
+    theta[:, 1] = 0.5
+    transform = mcmc_transform(ImproperEmpirical(theta))
+
+    assert torch.allclose(transform.inv(transform(theta)), theta)
