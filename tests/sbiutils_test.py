@@ -2,6 +2,7 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 import logging
+import math
 import warnings
 from typing import Tuple
 
@@ -10,6 +11,7 @@ import numpy as np
 import pytest
 import torch
 from nflows.transforms import PointwiseAffineTransform
+from scipy.stats import gaussian_kde
 from sklearn.model_selection import GridSearchCV
 from sklearn.neighbors import KernelDensity
 from torch import Tensor, ones, zeros
@@ -451,6 +453,174 @@ def test_kde_cv_bandwidth_falls_back_for_concentrated_weights():
         kde = get_kde(samples, "cv", sample_weights=weights)
 
     assert kde.kde.bandwidth == get_kde(samples, "cv").kde.bandwidth
+
+
+def _correlated_samples(num_samples: int, stds: list, rho: float) -> Tensor:
+    """Return Gaussian samples with the given stds and pairwise correlation rho."""
+    num_dim = len(stds)
+    corr = torch.full((num_dim, num_dim), rho) + (1 - rho) * torch.eye(num_dim)
+    cov = torch.tensor(stds).outer(torch.tensor(stds)) * corr
+    return torch.randn(num_samples, num_dim) @ torch.linalg.cholesky(cov).T
+
+
+def _heuristic_factor(bandwidth: str, num_samples: float, num_dim: int) -> float:
+    """Return the dimensionless factor of Scott's or Silverman's rule."""
+    if bandwidth == "scott":
+        return num_samples ** (-1 / (num_dim + 4))
+    return (num_samples * (num_dim + 2) / 4) ** (-1 / (num_dim + 4))
+
+
+@pytest.mark.parametrize("bandwidth", ("scott", "silvermann"))
+@pytest.mark.parametrize("scale", (1e-3, 1e3))
+def test_kde_heuristic_bandwidth_is_scale_equivariant(bandwidth, scale):
+    """For y = c * x, the KDE of y must satisfy p_y(c * q) = p_x(q) / c^d."""
+    samples = _correlated_samples(1000, [1.0, 1.0], 0.0)
+    query = _correlated_samples(50, [1.0, 1.0], 0.0)
+
+    log_p = get_kde(samples, bandwidth=bandwidth).log_prob(query)
+    log_p_scaled = get_kde(samples * scale, bandwidth=bandwidth).log_prob(query * scale)
+
+    assert torch.allclose(log_p_scaled, log_p - 2 * math.log(scale), atol=1e-3)
+
+
+@pytest.mark.parametrize(
+    "bandwidth, scipy_rule", (("scott", "scott"), ("silvermann", "silverman"))
+)
+@pytest.mark.parametrize("std", (1e-2, 1e2))
+def test_kde_heuristic_matches_scipy_1d(bandwidth, scipy_rule, std):
+    """In 1D all conventions agree: h = std * factor, as in scipy's gaussian_kde."""
+    samples = _correlated_samples(500, [std], 0.0)
+    query = torch.linspace(-3, 3, 20).unsqueeze(1) * std
+
+    reference = gaussian_kde(samples.T.double().numpy(), bw_method=scipy_rule)
+    log_p = get_kde(samples, bandwidth=bandwidth).log_prob(query)
+
+    assert np.allclose(
+        log_p.numpy(), reference.logpdf(query.T.double().numpy()), atol=1e-3
+    )
+
+
+@pytest.mark.parametrize(
+    "stds, rho", (([1.0, 100.0], 0.9), ([0.01, 1.0, 100.0], 0.5), ([1.0, 1.0], 0.999))
+)
+def test_kde_heuristic_matches_scipy_for_correlated_samples(stds, rho):
+    """The kernel covariance is factor^2 times the sample covariance, as in scipy."""
+    samples = _correlated_samples(1000, stds, rho)
+    query = _correlated_samples(100, stds, rho)
+
+    reference = gaussian_kde(samples.T.double().numpy(), bw_method="scott")
+    log_p = get_kde(samples, bandwidth="scott").log_prob(query)
+
+    assert np.allclose(
+        log_p.numpy(), reference.logpdf(query.T.double().numpy()), atol=1e-3
+    )
+
+
+# sklearn warns about log(0) for zero weights.
+@pytest.mark.filterwarnings("ignore:divide by zero:RuntimeWarning")
+def test_kde_heuristic_matches_scipy_for_weighted_samples():
+    """Weighted mean and covariance, and n_eff = (sum w)^2 / sum w^2, as in scipy."""
+    samples = _correlated_samples(1000, [1.0, 10.0], 0.8)
+    weights = torch.distributions.Dirichlet(0.3 * torch.ones(1000)).sample()
+    weights[:10] = 0.0  # Zero-weight samples must act as if they were removed.
+    query = _correlated_samples(100, [1.0, 10.0], 0.8)
+
+    # scipy's logpdf is NaN for zero weights, so its reference drops those samples.
+    kept = weights > 0
+    reference = gaussian_kde(
+        samples[kept].T.double().numpy(),
+        bw_method="scott",
+        weights=weights[kept].double().numpy(),
+    )
+    log_p = get_kde(samples, bandwidth="scott", sample_weights=weights).log_prob(query)
+
+    assert np.allclose(
+        log_p.numpy(), reference.logpdf(query.T.double().numpy()), atol=1e-3
+    )
+
+
+@pytest.mark.parametrize("bandwidth", ("scott", "silvermann"))
+@pytest.mark.parametrize("constant", ("exact", "up_to_rounding"))
+def test_kde_heuristic_keeps_constant_dimensions_unscaled(bandwidth, constant):
+    """A constant dimension, also up to rounding, keeps the kernel width `factor`:
+    finite log probs off the constant value, no point mass from a zero variance."""
+    num_samples = 300
+    if constant == "exact":
+        level, column = 3.0, torch.full((num_samples, 1), 3.0)
+    else:
+        # Values one float32 step apart around 1e4: a spread of pure rounding.
+        level = 1e4
+        column = level + torch.randint(0, 2, (num_samples, 1)) * 2.0**-10
+    samples = torch.cat([_correlated_samples(num_samples, [5.0], 0.0), column], dim=1)
+    factor = _heuristic_factor(bandwidth, num_samples, 2)
+
+    kde = get_kde(samples, bandwidth=bandwidth)
+
+    on, off = torch.tensor([[1.0, level]]), torch.tensor([[1.0, level + 0.05]])
+    assert torch.isfinite(kde.log_prob(off)).all()
+    assert torch.allclose(
+        kde.log_prob(off) - kde.log_prob(on),
+        torch.tensor(-0.5 * (0.05 / factor) ** 2),
+        atol=1e-3,
+    )
+    assert torch.isfinite(kde.sample(100)).all()
+
+
+@pytest.mark.parametrize("case", ("collinear", "more_dims_than_samples"))
+def test_kde_heuristic_singular_covariance_falls_back_to_spread(case):
+    """A singular sample covariance gives a scale-equivariant KDE and a warning,
+    not an error and not a NaN."""
+    if case == "collinear":
+        x = torch.randn(500, 1)
+        samples = torch.cat([x, 100.0 * x], dim=1)
+    else:
+        samples = torch.randn(3, 5)
+    query = samples[:2] + 0.1 * samples.std(0)
+
+    with pytest.warns(UserWarning, match="singular"):
+        log_p = get_kde(samples, bandwidth="scott").log_prob(query)
+    with pytest.warns(UserWarning, match="singular"):
+        log_p_scaled = get_kde(1e3 * samples, bandwidth="scott").log_prob(1e3 * query)
+
+    assert torch.isfinite(log_p).all()
+    num_dim = samples.shape[1]
+    assert torch.allclose(log_p_scaled, log_p - num_dim * math.log(1e3), atol=1e-3)
+
+
+@pytest.mark.parametrize("bandwidth", ("scott", "silvermann"))
+def test_kde_heuristic_with_transform_is_normalized(bandwidth):
+    """With a user transform, log_prob includes its Jacobian, so the density of a
+    bounded parameter integrates to one, and samples stay in the bounds."""
+    upper = 1e-3
+    prior = BoxUniform(torch.zeros(1), upper * torch.ones(1))
+    samples = upper * torch.distributions.Beta(2.0, 5.0).sample((500, 1))
+
+    kde = get_kde(samples, bandwidth=bandwidth, transform=mcmc_transform(prior))
+
+    edges = torch.linspace(0, upper, 20_001, dtype=torch.float64)
+    midpoints = ((edges[:-1] + edges[1:]) / 2).unsqueeze(1).float()
+    integral = kde.log_prob(midpoints).double().exp().sum() * (upper / 20_000)
+    assert integral.item() == pytest.approx(1.0, abs=1e-3)
+    kde_samples = kde.sample(1000)
+    assert ((kde_samples > 0) & (kde_samples < upper)).all()
+
+
+@pytest.mark.parametrize("dtype", (torch.float32, torch.float64))
+def test_kde_heuristic_samples_match_log_prob(dtype):
+    """Samples follow the density of log_prob: their covariance is the sample
+    covariance plus the kernel covariance factor^2 * cov, for float32 and float64."""
+    samples = _correlated_samples(400, [1.0, 50.0], 0.95).to(dtype)
+
+    kde = get_kde(samples, bandwidth="scott")
+    kde_samples = kde.sample(200_000).double()
+
+    cov = torch.cov(samples.T.double())
+    expected = cov * (399 / 400) + _heuristic_factor("scott", 400, 2) ** 2 * cov
+    std = expected.diagonal().sqrt()
+    assert torch.allclose(
+        torch.cov(kde_samples.T) / std.outer(std), expected / std.outer(std), atol=0.01
+    )
+    assert torch.isfinite(kde.log_prob(samples[:5])).all()
 
 
 @pytest.mark.parametrize("z_score", (None, "none", "independent", "structured"))

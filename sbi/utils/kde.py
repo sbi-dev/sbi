@@ -9,7 +9,13 @@ import torch
 from sklearn.model_selection import KFold
 from sklearn.neighbors import KernelDensity
 from torch import Tensor
-from torch.distributions.transforms import IndependentTransform, identity_transform
+from torch.distributions import constraints
+from torch.distributions.transforms import (
+    ComposeTransform,
+    IndependentTransform,
+    Transform,
+    identity_transform,
+)
 
 from sbi.sbi_types import transform_types
 
@@ -42,6 +48,106 @@ class KDEWrapper:
         ), """batch shape mismatch, log_abs_det_jacobian not summing over event
               dimensions?"""
         return log_probs
+
+
+class _WhiteningTransform(Transform):
+    r"""Affine map $y = L^{-1} (x - \mu)$ for a lower triangular $L$.
+
+    With $L L^T = \Sigma$, samples with mean $\mu$ and covariance $\Sigma$ are mapped
+    to mean zero and identity covariance.
+    """
+
+    domain = constraints.real_vector
+    codomain = constraints.real_vector
+    bijective = True
+
+    def __init__(self, shift: Tensor, scale_tril: Tensor):
+        r"""Initialize the map.
+
+        Args:
+            shift: Mean $\mu$, shape (dim,).
+            scale_tril: Lower triangular $L$ with positive diagonal, shape
+                (dim, dim). Both are cast to the dtype and device of the inputs.
+        """
+        super().__init__()
+        self.shift = shift
+        self.scale_tril = scale_tril
+
+    def _call(self, x: Tensor) -> Tensor:
+        centered = (x - self.shift.to(x)).unsqueeze(-1)
+        return torch.linalg.solve_triangular(
+            self.scale_tril.to(x), centered, upper=False
+        ).squeeze(-1)
+
+    def _inverse(self, y: Tensor) -> Tensor:
+        return self.shift.to(y) + (self.scale_tril.to(y) @ y.unsqueeze(-1)).squeeze(-1)
+
+    def log_abs_det_jacobian(self, x: Tensor, y: Tensor) -> Tensor:
+        log_det = -torch.log(torch.diagonal(self.scale_tril.to(x))).sum()
+        return log_det.expand(x.shape[:-1])
+
+
+# Smallest fraction of the variance of a dimension that the preceding dimensions
+# may leave unexplained (squared diagonal of the Cholesky factor over the variance)
+# before the covariance counts as singular. Exactly collinear float32 samples give
+# about 1e-14 from rounding.
+_MIN_CONDITIONAL_VARIANCE_FRACTION = 1e-10
+
+
+def _whitening_transform(
+    samples: np.ndarray, weights: Optional[np.ndarray], resolution: float
+) -> _WhiteningTransform:
+    """Return the map that whitens the samples for Scott's and Silverman's rules.
+
+    The map uses the weighted mean and the Cholesky factor of the weighted sample
+    covariance, as `np.cov(samples.T, aweights=weights)`. An isotropic KDE with the
+    rule's factor as bandwidth on the whitened samples is then the KDE of
+    `scipy.stats.gaussian_kde`.
+
+    Dimensions that are constant, also up to rounding, are centered but not scaled,
+    as in z-scoring. If the covariance of the other dimensions is singular, they are
+    only divided by their standard deviations, with a warning.
+
+    Args:
+        samples: Samples, shape (num_samples, dim).
+        weights: Non-negative weights, not all zero, or None for equal weights.
+        resolution: Relative float resolution of the samples. A standard deviation
+            below this fraction of the mean is rounding, not spread.
+    """
+    num_samples, dim = samples.shape
+    probs = np.ones(num_samples) if weights is None else weights
+    probs = probs / probs.sum()
+    mean = probs @ samples
+    scale_tril = np.eye(dim)
+
+    sum_squared_probs = np.sum(probs**2)
+    # Without two samples of positive weight, every dimension is constant.
+    if sum_squared_probs < 1:
+        centered = samples - mean
+        cov = (centered * probs[:, None]).T @ centered / (1 - sum_squared_probs)
+        kept = samples[probs > 0]
+        is_constant = (kept.max(axis=0) == kept.min(axis=0)) | (
+            np.sqrt(np.diag(cov)) <= resolution * np.abs(mean)
+        )
+        varying = np.flatnonzero(~is_constant)
+        cov = cov[np.ix_(varying, varying)]
+        try:
+            chol = np.linalg.cholesky(cov)
+            fractions = np.diag(chol) ** 2 / np.diag(cov)
+            is_singular = bool(np.any(fractions < _MIN_CONDITIONAL_VARIANCE_FRACTION))
+        except np.linalg.LinAlgError:
+            is_singular = True
+        if is_singular:
+            warnings.warn(
+                "The covariance of the samples is singular, e.g. for collinear "
+                "parameters or fewer samples than dimensions, so the bandwidth uses "
+                "the standard deviation of each dimension, without correlations.",
+                stacklevel=3,
+            )
+            chol = np.diag(np.sqrt(np.diag(cov)))
+        scale_tril[np.ix_(varying, varying)] = chol
+
+    return _WhiteningTransform(torch.from_numpy(mean), torch.from_numpy(scale_tril))
 
 
 _KDE_KWARGS = dict(
@@ -194,6 +300,16 @@ def get_kde(
         samples: Samples to perform KDE on
         bandwidth: Bandwidth method, 'silvermann' or 'scott' heuristics, or 'cv' for a
             tailored cross validation to find the best bandwidth for passed samples.
+            For 'scott' and 'silvermann', the kernel covariance is the square of the
+            rule's factor times the (weighted) covariance of the samples, as in
+            `scipy.stats.gaussian_kde`, with the effective sample size
+            `sum(w)**2 / sum(w**2)` for weighted samples. Dimensions that are
+            constant, also up to rounding, keep the factor as their bandwidth. If the
+            covariance of the samples is singular, e.g. for collinear parameters or
+            fewer samples than dimensions, the bandwidth uses the standard deviation
+            of each dimension instead, with a warning. The KDE is fitted on whitened
+            samples, so `.kde.bandwidth_` is then the factor, and `.transform` maps to
+            the whitened space.
         transform: Optional transform applied before running kde.
         sample_weights: Sample weights attached to the samples, used to perform weighted
             KDE. With `bandwidth="cv"`, the cross-validation is weighted as well,
@@ -241,12 +357,29 @@ def get_kde(
         # Max 1, so that sums cannot overflow. The KDE does not depend on the scale.
         sample_weights = sample_weights / sample_weights.max()
 
-    if bandwidth == "scott":
-        bandwidth_selected = num_samples ** (-1.0 / (dim_samples + 4))
-    elif bandwidth == "silvermann":
-        bandwidth_selected = (num_samples * (dim_samples + 2) / 4.0) ** (
-            -1.0 / (dim_samples + 4)
+    if bandwidth in ("scott", "silvermann"):
+        # Effective sample size; the number of samples without weights.
+        num_effective = (
+            num_samples
+            if sample_weights is None
+            else sample_weights.sum() ** 2 / np.sum(sample_weights**2)
         )
+        if bandwidth == "scott":
+            bandwidth_selected = num_effective ** (-1.0 / (dim_samples + 4))
+        else:
+            bandwidth_selected = (num_effective * (dim_samples + 2) / 4.0) ** (
+                -1.0 / (dim_samples + 4)
+            )
+        # The factors are bandwidths for whitened samples, not in their own units.
+        whitening = _whitening_transform(
+            transformed_samples.astype(np.float64),
+            sample_weights,
+            resolution=float(np.finfo(transformed_samples.dtype).eps),
+        )
+        transform_ = ComposeTransform([transform_, whitening])
+        transformed_samples = whitening(
+            torch.from_numpy(transformed_samples.astype(np.float64))
+        ).numpy()  # type: ignore
     elif bandwidth == "cv":
         if num_cv_partitions < 2 or num_cv_repetitions < 1:
             raise ValueError(
