@@ -2,6 +2,7 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 import logging
+import pickle
 import warnings
 from typing import Tuple
 
@@ -32,6 +33,7 @@ from sbi.neural_nets.net_builders.vector_field_nets import (
 )
 from sbi.utils import BoxUniform, get_kde
 from sbi.utils.sbiutils import (
+    ImproperEmpirical,
     Standardize,
     clamp_and_warn,
     gradient_ascent,
@@ -1108,3 +1110,11 @@ def test_flows_load_z_scoring_of_older_sbi():
 
     assert torch.allclose(nflows(x)[0], old_nflows(x)[0], atol=1e-5)
     assert torch.allclose(zuko_t()(x), old_zuko()(x), atol=1e-5)
+
+
+def test_improper_empirical_of_older_sbi_loads_with_its_event_shape():
+    """Pickles of sbi 0.25 and older store an empty event shape."""
+    prior = ImproperEmpirical(torch.rand(20, 3))
+    prior._event_shape = torch.Size([])
+
+    assert pickle.loads(pickle.dumps(prior)).event_shape == (3,)

@@ -13,6 +13,7 @@ from torch import Tensor, eye, ones, zeros
 from torch.distributions import Independent, MultivariateNormal, Normal
 
 from sbi.inference import (
+    FMPE,
     NPE,
     ImportanceSamplingPosterior,
     MCMCPosterior,
@@ -521,3 +522,18 @@ def test_posterior_of_npe_without_prior_accepts_theta_of_every_parameter():
 
     assert posterior.prior.event_shape == (3,)
     assert posterior.log_prob(theta[:4], x=x[0]).shape == (4,)
+
+
+def test_vector_field_posterior_without_prior_rejects_iid_observations():
+    """The iid combination subtracts the prior, which the improper prior cannot give."""
+    theta = torch.rand(100, 2)
+    x = theta + 0.1 * torch.randn_like(theta)
+    inference = FMPE(show_progress_bars=False)
+    with pytest.warns(UserWarning, match="No prior was passed"):
+        inference.append_simulations(theta, x)
+    inference.train(max_num_epochs=1)
+    posterior = inference.build_posterior()
+
+    assert posterior.log_prob(theta[:2], x=x[0]).shape == (2,)
+    with pytest.raises(ValueError, match="Several iid observations need the prior"):
+        posterior.log_prob(theta[:2], x=x[:3])

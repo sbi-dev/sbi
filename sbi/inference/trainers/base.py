@@ -1490,10 +1490,10 @@ class NeuralInference(
         if self._prior is None:
             cls_name = self.__class__.__name__
             warnings.warn(
-                "No prior was passed, so the simulated parameters define an "
-                "improper prior. The posterior then rejects no samples outside a "
-                "prior support, and MCMC, VI and rejection sampling need a prior. "
-                f"Pass the prior if you have one: `{cls_name}(prior)`.",
+                f"No prior was passed, so {cls_name} uses an improper prior without "
+                "a support: the posterior rejects no samples, and MCMC, VI, "
+                "rejection and importance sampling need a prior. Pass the prior if "
+                f"you have one, to `{cls_name}(prior)` or to `build_posterior()`.",
                 UserWarning,
                 stacklevel=3,
             )

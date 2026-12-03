@@ -1209,7 +1209,7 @@ def mcmc_transform(
             return transform
 
         support_is_bounded = prior_support_is_bounded(prior)
-        if support_is_bounded is None and not isinstance(prior, ImproperEmpirical):
+        if support_is_bounded is None:
             warnings.warn(
                 "The passed prior has no support property, transform will be "
                 "constructed from mean and std. If the passed prior is supposed to be "
@@ -1281,11 +1281,20 @@ class ImproperEmpirical(Distribution):
     criterion.
     """
 
+    @property
+    def support(self) -> constraints.Constraint:
+        return constraints.real_vector
+
     def __init__(self, values: Tensor, log_weights: Optional[Tensor] = None):
         super().__init__(event_shape=values.shape[1:])
         # Warn if extremely large to inform about memory/serialization cost.
         self._mean = self._compute_mean(values, log_weights)
         self._variance = self._compute_variance(values, log_weights)
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        # Pickles from sbi 0.25 and older have an empty event shape.
+        self._event_shape = self._mean.shape
 
     def sample(self, sample_shape=torch.Size()):
         raise NotImplementedError(
