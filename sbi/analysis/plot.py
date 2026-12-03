@@ -1554,7 +1554,7 @@ def _arrange_grid(
     # select the subset of rows and cols to be plotted
     if flat:
         rows = 1
-        subset_rows = [1]
+        subset_rows = [None]
     else:
         subset_rows = subset
     subset_cols = subset
@@ -1607,8 +1607,6 @@ def _arrange_grid(
                 if excl_diag:
                     ax.axis("off")  # pyright: ignore reportOptionalMemberAccess
                 else:
-                    # On the diagonal, row == col. One-row plots only have a
-                    # meaningful col, so select the dimension by col.
                     for sample_ind, sample in enumerate(samples):
                         diag_f = diag_funcs[sample_ind]
                         diag_kw = diag_kwargs[sample_ind]
