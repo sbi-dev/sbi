@@ -296,10 +296,7 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
                     "run single-round inference with "
                     "`append_simulations(..., proposal=None)`."
                 )
-            theta_prior = self.get_simulations()[0].to(self._device)
-            self._prior = ImproperEmpirical(
-                theta_prior, ones(theta_prior.shape[0], device=self._device)
-            )
+            self._set_improper_prior_from_simulations()
 
         return self
 

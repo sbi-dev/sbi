@@ -1209,7 +1209,7 @@ def mcmc_transform(
             return transform
 
         support_is_bounded = prior_support_is_bounded(prior)
-        if support_is_bounded is None:
+        if support_is_bounded is None and not isinstance(prior, ImproperEmpirical):
             warnings.warn(
                 "The passed prior has no support property, transform will be "
                 "constructed from mean and std. If the passed prior is supposed to be "

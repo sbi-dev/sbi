@@ -506,13 +506,17 @@ def test_posterior_rejects_theta_of_another_width():
 
 
 def test_posterior_of_npe_without_prior_accepts_theta_of_every_parameter():
-    """NPE without a prior falls back to `ImproperEmpirical`, whose event shape must
-    give the number of parameters, else the theta check rejects any theta of more
-    than one parameter."""
+    """NPE without a prior warns once and falls back to `ImproperEmpirical`, whose
+    event shape must give the number of parameters, else the theta check rejects any
+    theta of more than one parameter."""
     theta = torch.rand(100, 3)
     x = theta + 0.1 * torch.randn_like(theta)
     inference = NPE()
-    inference.append_simulations(theta, x).train(max_num_epochs=1)
+    with pytest.warns(UserWarning, match="No prior was passed"):
+        inference.append_simulations(theta[:50], x[:50])
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="No prior was passed")
+        inference.append_simulations(theta[50:], x[50:]).train(max_num_epochs=1)
     posterior = inference.build_posterior()
 
     assert posterior.prior.event_shape == (3,)

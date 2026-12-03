@@ -1482,6 +1482,26 @@ class NeuralInference(
 
         return theta, x, prior_masks
 
+    def _set_improper_prior_from_simulations(self) -> None:
+        """Use an improper prior built from all simulated parameters.
+
+        Warns when no prior was passed, not again when later rounds update it.
+        """
+        if self._prior is None:
+            cls_name = self.__class__.__name__
+            warnings.warn(
+                "No prior was passed, so the simulated parameters define an "
+                "improper prior. The posterior then rejects no samples outside a "
+                "prior support, and MCMC, VI and rejection sampling need a prior. "
+                f"Pass the prior if you have one: `{cls_name}(prior)`.",
+                UserWarning,
+                stacklevel=3,
+            )
+        theta = self.get_simulations()[0].to(self._device)
+        self._prior = ImproperEmpirical(
+            theta, torch.ones(theta.shape[0], device=self._device)
+        )
+
     def build_posterior(
         self,
         estimator: Optional[ConditionalEstimator],
