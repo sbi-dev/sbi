@@ -3,7 +3,7 @@
 
 import math
 import warnings
-from typing import Any, List, Optional, Self, Tuple, Union
+from typing import Any, Dict, List, Optional, Self, Tuple, Union
 
 import torch
 from torch import Tensor
@@ -467,12 +467,17 @@ class EnsemblePosterior(NeuralPosterior):
         """Return what each component's `log_prob()` misses to be a density.
 
         Components whose `log_prob()` is normalized add zero. The constant of the
-        others is estimated on their potential, see `EnsemblePotential`.
+        others is estimated on their potential, see `EnsemblePotential`. The estimate
+        is cached on `self.potential_fn`, which hands it to the copies that `bind()`
+        makes, so repeated calls for one observation reuse it.
         """
         if all(posterior.log_prob_is_normalized for posterior in self.posteriors):
             return torch.zeros(self.num_components, device=self._device)
 
-        return self.potential_fn.bind(x, x_is_iid=True).log_normalizers()
+        bound = self.potential_fn.bind(x, x_is_iid=True)
+        normalizers = bound.log_normalizers()
+        self.potential_fn._log_normalizer_cache = bound._log_normalizer_cache
+        return normalizers
 
     def potential(
         self, theta: Tensor, x: Optional[Tensor] = None, track_gradients: bool = False
@@ -728,6 +733,19 @@ class EnsemblePotential(BasePotential):
             self._log_normalizer_cache, self.device
         )
         return self
+
+    def __setstate__(self, state_dict: Dict):
+        """Sets the state when being loaded from pickle.
+
+        Ensembles pickled before their components were normalized miss the state of
+        the estimate, which `bind()`, `log_normalizers()` and `to()` read.
+
+        Args:
+            state_dict: State to be restored.
+        """
+        state_dict.setdefault("num_normalization_samples", 10_000)
+        state_dict.setdefault("_log_normalizer_cache", None)
+        self.__dict__ = state_dict
 
     @property
     def x_event_shape(self) -> Optional[torch.Size]:

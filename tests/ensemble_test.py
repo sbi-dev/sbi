@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import pickle
 from dataclasses import asdict
 
 import pytest
@@ -369,6 +370,34 @@ def test_ensemble_normalizes_unnormalized_components():
 
     assert_close(ensemble.potential(theta), expected, atol=0.05, rtol=0)
     assert_close(ensemble.log_prob(theta), expected, atol=0.05, rtol=0)
+
+    first_log_prob = ensemble.log_prob(theta)
+    assert torch.equal(ensemble.log_prob(theta), first_log_prob)
+
+
+def test_ensemble_loads_without_normalization_state():
+    """Ensembles pickled before their components were normalized load again."""
+    prior = MultivariateNormal(zeros(1), 10 * eye(1))
+    components = MultivariateNormal(tensor([[-2.0], [2.0]]), eye(1))
+    posteriors = [
+        _UnnormalizedPosterior(
+            _UnnormalizedPotential(MultivariateNormal(mean, eye(1)), prior, factor)
+        )
+        for mean, factor in zip(components.mean, [0.5, 4.0], strict=True)
+    ]
+    ensemble = EnsemblePosterior(posteriors, weights=[3.0, 1.0])
+    ensemble.set_default_x(zeros(1, 1))
+    del ensemble.potential_fn.num_normalization_samples
+    del ensemble.potential_fn._log_normalizer_cache
+
+    loaded = pickle.loads(pickle.dumps(ensemble))
+    loaded.set_default_x(zeros(1, 1))
+
+    theta = tensor([[-2.0], [0.0], [2.0]])
+    expected = MixtureSameFamily(Categorical(tensor([3.0, 1.0])), components).log_prob(
+        theta
+    )
+    assert_close(loaded.log_prob(theta), expected, atol=0.05, rtol=0)
 
 
 class _BatchedTractablePosterior(TractablePosterior):
