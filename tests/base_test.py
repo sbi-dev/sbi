@@ -54,6 +54,20 @@ def test_get_dataloaders(training_batch_size):
     assert len(val_loader) * val_loader.batch_size == int(validation_fraction * N)
 
 
+@pytest.mark.parametrize(
+    "num_simulations, validation_fraction",
+    [(1, 0.1), (10, 0.0), (10, 0.95)],
+)
+def test_get_dataloaders_rejects_empty_split(num_simulations, validation_fraction):
+    """An empty training or validation split raises a clear error."""
+    inferer = NPE()
+    inferer.append_simulations(
+        torch.zeros(num_simulations, 1), torch.zeros(num_simulations, 1)
+    )
+    with pytest.raises(ValueError, match="validation_fraction"):
+        inferer.get_dataloaders(0, validation_fraction=validation_fraction)
+
+
 @pytest.mark.parametrize("name", ("NPE", "NLE", "NRE"))
 def test_shorthands_agree_across_import_paths(name):
     """`sbi.inference` and the trainer sub-package must resolve to the same class."""
