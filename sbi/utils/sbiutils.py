@@ -1282,7 +1282,7 @@ class ImproperEmpirical(Distribution):
     """
 
     def __init__(self, values: Tensor, log_weights: Optional[Tensor] = None):
-        super().__init__()
+        super().__init__(event_shape=values.shape[1:])
         # Warn if extremely large to inform about memory/serialization cost.
         self._mean = self._compute_mean(values, log_weights)
         self._variance = self._compute_variance(values, log_weights)

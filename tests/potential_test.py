@@ -13,6 +13,7 @@ from torch import Tensor, eye, ones, zeros
 from torch.distributions import Independent, MultivariateNormal, Normal
 
 from sbi.inference import (
+    NPE,
     ImportanceSamplingPosterior,
     MCMCPosterior,
     RejectionPosterior,
@@ -502,3 +503,17 @@ def test_posterior_rejects_theta_of_another_width():
     match = r"theta has shape \(4, 1\), but the prior has 2 parameter"
     with pytest.raises(ValueError, match=match):
         posterior.potential(zeros(4, 1), x=zeros(1, 3))
+
+
+def test_posterior_of_npe_without_prior_accepts_theta_of_every_parameter():
+    """NPE without a prior falls back to `ImproperEmpirical`, whose event shape must
+    give the number of parameters, else the theta check rejects any theta of more
+    than one parameter."""
+    theta = torch.rand(100, 3)
+    x = theta + 0.1 * torch.randn_like(theta)
+    inference = NPE()
+    inference.append_simulations(theta, x).train(max_num_epochs=1)
+    posterior = inference.build_posterior()
+
+    assert posterior.prior.event_shape == (3,)
+    assert posterior.log_prob(theta[:4], x=x[0]).shape == (4,)
