@@ -92,6 +92,11 @@ class LikelihoodBasedPotential(BasePotential):
         super().__init__(prior, x_o, device)
 
     @property
+    def potential_is_normalized(self) -> bool:
+        """The likelihood times the prior is unnormalized: it misses `p(x_o)`."""
+        return False
+
+    @property
     def x_event_shape(self) -> torch.Size:
         """Shape of one observation: the input shape of the likelihood estimator."""
         return self.likelihood_estimator.input_shape

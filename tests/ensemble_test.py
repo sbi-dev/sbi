@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict
 
 import pytest
@@ -312,6 +313,62 @@ def test_ensemble_potential_follows_weight_change():
 
     expected = MixtureSameFamily(Categorical(tensor([1.0, 3.0])), components)
     assert_close(ensemble.potential(theta), expected.log_prob(theta))
+
+
+class _UnnormalizedPotential(PosteriorPotential):
+    """Potential of a closed-form posterior, multiplied by a constant.
+
+    Its values are `log(factor) + posterior.log_prob(theta)`, so that the potential is
+    normalized only up to `log(factor)`.
+    """
+
+    def __init__(self, posterior, prior, factor):
+        super().__init__(posterior, prior)
+        self.log_factor = math.log(factor)
+
+    @property
+    def potential_is_normalized(self):
+        return False
+
+    def __call__(self, theta, track_gradients=True):
+        return super().__call__(theta, track_gradients) + self.log_factor
+
+
+class _UnnormalizedPosterior(TractablePosterior):
+    """Posterior whose `log_prob()` misses the same constant as its potential."""
+
+    def log_prob(self, theta, x=None):
+        return super().log_prob(theta) + self.potential_fn.log_factor
+
+    @property
+    def log_prob_is_normalized(self):
+        return False
+
+
+def test_ensemble_normalizes_unnormalized_components():
+    """The mixture divides out each component's normalizing constant (issue #2135).
+
+    Likelihood and ratio potentials are known only up to such a constant, so the
+    weights alone would mix them at the wrong relative height.
+    """
+    prior = MultivariateNormal(zeros(1), 10 * eye(1))
+    components = MultivariateNormal(tensor([[-2.0], [2.0]]), eye(1))
+    posteriors = [
+        _UnnormalizedPosterior(
+            _UnnormalizedPotential(MultivariateNormal(mean, eye(1)), prior, factor)
+        )
+        for mean, factor in zip(components.mean, [0.5, 4.0], strict=True)
+    ]
+    ensemble = EnsemblePosterior(posteriors, weights=[3.0, 1.0])
+    ensemble.set_default_x(zeros(1, 1))
+
+    theta = tensor([[-2.0], [0.0], [2.0]])
+    expected = MixtureSameFamily(Categorical(tensor([3.0, 1.0])), components).log_prob(
+        theta
+    )
+
+    assert_close(ensemble.potential(theta), expected, atol=0.05, rtol=0)
+    assert_close(ensemble.log_prob(theta), expected, atol=0.05, rtol=0)
 
 
 class _BatchedTractablePosterior(TractablePosterior):

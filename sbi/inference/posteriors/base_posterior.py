@@ -289,6 +289,16 @@ class NeuralPosterior:
         return x.to(self._device)
 
     @property
+    def log_prob_is_normalized(self) -> bool:
+        """Whether `log_prob()` returns a normalized density over `theta`.
+
+        MCMC and rejection posteriors only know their posterior up to a normalizing
+        constant and return False, so that an ensemble can divide it out before it
+        mixes their components with weights.
+        """
+        return True
+
+    @property
     def _one_observation_hint(self) -> Optional[str]:
         """What to do instead, if this posterior takes exactly one observation `x`.
 

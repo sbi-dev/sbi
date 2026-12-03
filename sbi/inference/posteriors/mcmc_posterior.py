@@ -165,6 +165,11 @@ class MCMCPosterior(NeuralPosterior):
         return self
 
     @property
+    def log_prob_is_normalized(self) -> bool:
+        """`log_prob()` returns the unnormalized potential."""
+        return False
+
+    @property
     def mcmc_method(self) -> str:
         """Returns MCMC method."""
         return self.method

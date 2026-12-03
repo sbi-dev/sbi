@@ -80,6 +80,11 @@ class RatioBasedPotential(BasePotential):
         return getattr(self.ratio_estimator, "embedding_net_x", None)
 
     @property
+    def potential_is_normalized(self) -> bool:
+        """The ratio times the prior is unnormalized: it misses the evidence."""
+        return False
+
+    @property
     def x_event_shape(self) -> Optional[torch.Size]:
         """Shape of one observation, if the ratio estimator saves it."""
         return getattr(self.ratio_estimator, "x_shape", None)
