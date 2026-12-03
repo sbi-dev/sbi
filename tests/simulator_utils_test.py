@@ -73,8 +73,8 @@ def test_simulating_leaves_cudnn_flags(seed, nondefault_cudnn_flags):
     """Simulating must not change global cuDNN settings, see #2159.
 
     With `num_workers > 1` the seeded simulator runs in a worker process, so its cuDNN
-    flags are not visible here. The parallel call is still exercised below, and the
-    seeding helper is checked directly by `test_seed_random_states_leaves_cudnn_flags`.
+    flags are not visible to the assertions below. That path is covered by
+    `test_workers_leave_cudnn_flags`, and the helper by the test above.
     """
     prior = BoxUniform(zeros(5), ones(5))
     theta = prior.sample((4,))
