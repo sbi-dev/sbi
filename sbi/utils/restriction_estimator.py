@@ -892,7 +892,7 @@ class RestrictedPrior(Distribution):
         self,
         theta: Tensor,
         norm_restricted_prior: bool = True,
-        track_gradients: bool = False,
+        track_gradients: Optional[bool] = None,
         prior_acceptance_params: Optional[dict] = None,
     ) -> Tensor:
         r"""Returns the log-probability of the restricted prior.
@@ -906,8 +906,8 @@ class RestrictedPrior(Distribution):
                 to -∞ outside of the restricted prior support regardless of this
                 setting.
             track_gradients: Whether the returned tensor supports tracking gradients.
-                This can be helpful for e.g. sensitivity analysis, but increases memory
-                consumption.
+                Defaults to the caller's grad mode, as for a torch distribution. The
+                `accept_reject_fn` is always evaluated without gradients.
             prior_acceptance_params: A `dict` of keyword arguments to override the
                 default values of `prior_acceptance()`. Possible options are:
                 `num_rejection_samples`, `force_update`, `show_progress_bars`,
@@ -920,12 +920,17 @@ class RestrictedPrior(Distribution):
             prior, -∞ (corresponding to 0 probability) outside.
         """
         theta = ensure_theta_batched(torch.as_tensor(theta))
+        if track_gradients is None:
+            track_gradients = torch.is_grad_enabled()
 
         with torch.set_grad_enabled(track_gradients):
             # A univariate prior or an `accept_reject_fn` can return shape (N, 1).
             batch_shape = theta.shape[:-1]
             prior_log_prob = self._prior.log_prob(theta).reshape(batch_shape)
-            accepted = self._accept_reject_fn(theta).bool().reshape(batch_shape)
+            # The restriction is a mask without a gradient. Without gradients, a
+            # classifier builds no graph and a NumPy function can read `theta`.
+            with torch.no_grad():
+                accepted = self._accept_reject_fn(theta).bool().reshape(batch_shape)
             masked_log_prob = prior_log_prob.masked_fill(~accepted, float("-inf"))
 
             if not norm_restricted_prior:

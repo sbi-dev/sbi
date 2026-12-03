@@ -450,6 +450,17 @@ def test_restricted_prior_log_prob_one_value_per_theta():
     assert samples.shape == (2, 1) and bool((samples > 0).all())
 
 
+def test_restricted_prior_log_prob_has_the_prior_gradient():
+    """log_prob has the prior's gradient, which VI and the FNPE iid score need."""
+    restricted_prior = utils.RestrictedPrior(
+        torch.distributions.Normal(zeros(1), ones(1)), lambda theta: theta > -1.0
+    )
+    theta = torch.tensor([[-2.0], [0.5], [2.0]], requires_grad=True)
+    (grad,) = torch.autograd.grad(restricted_prior.log_prob(theta).sum(), theta)
+    # N(0, 1) has the log-density gradient -theta; the rejected theta has none.
+    assert torch.allclose(grad, torch.tensor([[0.0], [-0.5], [-2.0]]))
+
+
 def test_density_thresholder_keeps_quantile_of_univariate_prior():
     """The threshold is the quantile also when log_prob returns shape (N, 1)."""
     torch.manual_seed(0)
