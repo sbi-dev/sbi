@@ -100,3 +100,23 @@ def test_simulating_leaves_cudnn_flags(seed, nondefault_cudnn_flags):
 
     assert torch.backends.cudnn.deterministic is False
     assert torch.backends.cudnn.benchmark is True
+
+
+def _worker_flag_simulator(theta):
+    """Report the cuDNN flag of the process that runs this simulator."""
+    return torch.full((len(theta), 1), float(torch.backends.cudnn.deterministic))
+
+
+def test_workers_leave_cudnn_flags(nondefault_cudnn_flags):
+    # With more than one worker, seeding happens in the worker process, whose flags
+    # the parent cannot see, so the simulator reports them back through its output.
+    x = simulate_in_batches(
+        _worker_flag_simulator,
+        zeros(4, 2),
+        2,
+        num_workers=2,
+        seed=42,
+        show_progress_bars=False,
+    )
+
+    assert x.unique().tolist() == [0.0]
