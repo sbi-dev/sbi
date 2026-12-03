@@ -907,6 +907,30 @@ def test_plot_panels_show_their_own_dimension(plot, dims, subset, centers, axes_
     close()
 
 
+@pytest.mark.parametrize(
+    "plot, dims, subset",
+    [(marginal_plot, 3, None), (marginal_plot, 1, None), (pairplot, 2, [0])],
+    ids=["marginal_plot", "marginal_plot_1d", "pairplot_subset"],
+)
+def test_plot_overlays_on_returned_axes(plot, dims, subset):
+    """Passing the returned axes back draws a second sample set on the same panels."""
+    samples = torch.randn(100, dims)
+    fig, axes = plot(samples, subset=subset)
+    _, axes_overlay = plot(samples + 1, subset=subset, fig=fig, axes=axes)
+    assert axes_overlay is axes
+    for ax in np.ravel(axes):
+        assert len(ax.patches) == 2
+    close()
+
+
+def test_plot_rejects_wrong_number_of_axes():
+    """Axes with too few panels raise a ValueError."""
+    fig, axes = subplots(1, 2)
+    with pytest.raises(ValueError, match="must hold 3 panels"):
+        marginal_plot(torch.randn(100, 3), fig=fig, axes=axes)
+    close()
+
+
 # --- Tests for discrete_indices support ---
 
 

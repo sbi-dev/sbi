@@ -1545,14 +1545,15 @@ def _arrange_grid(
     # Create fig and axes if they were not passed.
     if fig is None or axes is None:
         fig, axes = plt.subplots(rows, cols, figsize=figsize, **fig_kwargs.subplots)  # pyright: ignore reportAssignmenttype
-    else:
-        assert axes.shape == (  # pyright: ignore reportAttributeAccessIssue
-            rows,
-            cols,
-        ), f"Passed axes must match subplot shape: {rows, cols}."
     # `axes` is one Axes, a row of Axes or a grid, depending on the layout and on
     # the caller. Index the panels through one (rows, cols) grid.
-    grid = np.asarray(axes, dtype=object).reshape(rows, cols)
+    grid = np.asarray(axes, dtype=object)
+    if grid.size != rows * cols:
+        raise ValueError(
+            f"Passed axes must hold {rows * cols} panels for a {rows} x {cols} "
+            f"layout, got {grid.size}."
+        )
+    grid = grid.reshape(rows, cols)
 
     # Style figure
     fig.subplots_adjust(**fig_kwargs.fig_subplots_adjust)
