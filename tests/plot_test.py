@@ -869,10 +869,20 @@ def test_marginal_plot_validates_diag_style():
         marginal_plot(torch.randn(100, 3), diag="cond")
 
 
-@pytest.mark.filterwarnings("error:__array__ implementation:DeprecationWarning")
-def test_pairplot_hist_bins_from_tensor_limits():
-    """The histogram bins are computed without numpy converting torch tensors."""
-    pairplot(torch.randn(100, 2))
+@pytest.mark.filterwarnings("error::DeprecationWarning")
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"diag": "kde", "upper": "kde"},
+        {"upper": "contour"},
+        {"diag_kwargs": {"mpl_kwargs": {"bins": 20}}},
+    ],
+    ids=["default", "kde", "contour", "int_bins"],
+)
+def test_pairplot_without_numpy_deprecation_warnings(kwargs):
+    """The plot functions get numpy limits, so numpy never converts torch tensors."""
+    pairplot(torch.randn(100, 2), **kwargs)
     close()
 
 

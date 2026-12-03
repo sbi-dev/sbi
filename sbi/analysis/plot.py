@@ -370,8 +370,7 @@ def plt_hist_1d(
         if diag_kwargs["bin_heuristic"] == "Freedman-Diaconis":
             # The Freedman-Diaconis heuristic
             binsize = 2 * iqr(samples) * len(samples) ** (-1 / 3)
-            low, high = np.asarray(limits)
-            hist_kwargs["bins"] = np.arange(low, high + binsize, binsize)
+            hist_kwargs["bins"] = np.arange(limits[0], limits[1] + binsize, binsize)
         else:
             # TODO: add more bin heuristics
             pass
@@ -1554,6 +1553,8 @@ def _arrange_grid(
             f"layout, got {grid.size}."
         )
     grid = grid.reshape(rows, cols)
+    # numpy warns about torch tensors, so the plot functions get numpy limits.
+    limits_np = np.asarray(limits)
 
     # Style figure
     fig.subplots_adjust(**fig_kwargs.fig_subplots_adjust)
@@ -1618,7 +1619,7 @@ def _arrange_grid(
                                 fig_kwargs.samples_labels[sample_ind]  # pyright: ignore reportOptionalSubscript
                             )
                         if callable(diag_f):
-                            diag_f(ax, sample[:, col], limits[col], diag_kw)
+                            diag_f(ax, sample[:, col], limits_np[col], diag_kw)
 
                 if len(points) > 0:
                     extent = ax.get_ylim()  # pyright: ignore reportOptionalMemberAccess
@@ -1666,8 +1667,8 @@ def _arrange_grid(
                                 ax,
                                 samples_col,
                                 samples_row,
-                                limits[col],
-                                limits[row],
+                                limits_np[col],
+                                limits_np[row],
                                 offdiag_kw,
                             )
                     if len(points) > 0:
