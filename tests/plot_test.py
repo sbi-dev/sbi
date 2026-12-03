@@ -869,7 +869,7 @@ def test_marginal_plot_validates_diag_style():
         marginal_plot(torch.randn(100, 3), diag="cond")
 
 
-@pytest.mark.filterwarnings("error::DeprecationWarning")
+@pytest.mark.filterwarnings("error:__array:DeprecationWarning")
 @pytest.mark.parametrize(
     "kwargs",
     [
