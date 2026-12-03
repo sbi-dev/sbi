@@ -502,14 +502,14 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         if prior is None:
             if self._prior is None or (
                 isinstance(self._prior, ImproperEmpirical)
-                and sample_with not in {'direct', 'sde', 'ode'}
+                and sample_with not in {'direct', 'filtered_direct', 'sde', 'ode'}
             ):
                 cls_name = self.__class__.__name__
                 raise ValueError(
                     f"""You did not pass a prior. You have to pass the prior either at
                     initialization `inference = {cls_name}(prior)` or to `
                     .build_posterior (prior=prior)` for
-                    sample_with not in {'direct', 'sde', 'ode'}."""
+                    sample_with not in {'direct', 'filtered_direct', 'sde', 'ode'}."""
                 )
             prior = self._prior
         else:

@@ -15,6 +15,7 @@ from torch.distributions import Independent, MultivariateNormal, Normal
 from sbi.inference import (
     FMPE,
     NPE,
+    NPE_PFN,
     ImportanceSamplingPosterior,
     MCMCPosterior,
     RejectionPosterior,
@@ -23,6 +24,7 @@ from sbi.inference import (
     ratio_estimator_based_potential,
 )
 from sbi.inference.posteriors.ensemble_posterior import EnsemblePotential
+from sbi.inference.posteriors.filtered_direct_posterior import FilteredDirectPosterior
 from sbi.inference.posteriors.posterior_parameters import MCMCPosteriorParameters
 from sbi.inference.potentials.base_potential import (
     BasePotential,
@@ -537,3 +539,12 @@ def test_vector_field_posterior_without_prior_rejects_iid_observations():
     assert posterior.log_prob(theta[:2], x=x[0]).shape == (2,)
     with pytest.raises(ValueError, match="Several iid observations need the prior"):
         posterior.log_prob(theta[:2], x=x[:3])
+
+
+def test_npe_pfn_without_prior_builds_its_default_posterior():
+    theta = torch.rand(20, 2)
+    inference = NPE_PFN(show_progress_bars=False)
+    with pytest.warns(UserWarning, match="No prior was passed"):
+        inference.append_simulations(theta, theta)
+
+    assert isinstance(inference.build_posterior(), FilteredDirectPosterior)
