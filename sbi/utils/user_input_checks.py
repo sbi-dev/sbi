@@ -53,6 +53,36 @@ def check_prior(prior: Any) -> None:
         lists of independent priors."""
 
 
+def maybe_wrap_batched_1d_prior(
+    prior: Optional[Distribution],
+) -> Optional[Distribution]:
+    """Return the prior such that its log prob has one value per sample.
+
+    A 1-D prior with batch shape (1,), e.g. `Normal(zeros(1), ones(1))`, returns log
+    probs of shape (N, 1). Added to a log likelihood of shape (N,), they would
+    broadcast to (N, N). `Independent` makes the batch dimension an event dimension
+    and keeps the base distribution visible to code that chooses a formula by type.
+
+    Args:
+        prior: Prior distribution, or None.
+
+    Returns:
+        `Independent(prior, 1)` if the prior has batch shape (1,) and no event shape,
+        else the prior unchanged.
+    """
+    # `OneDimPriorWrapper` declares batch shape (1,) but returns one value per sample.
+    # A prior with an event shape already returns one value per row of flat (N, D)
+    # parameters; `Independent` would sum over the rows.
+    if (
+        isinstance(prior, Distribution)
+        and not isinstance(prior, OneDimPriorWrapper)
+        and prior.batch_shape == torch.Size([1])
+        and prior.event_shape == torch.Size([])
+    ):
+        return Independent(prior, 1)
+    return prior
+
+
 def process_prior(
     prior: Union[Sequence[Distribution], Distribution, CustomPrior],
     custom_prior_wrapper_kwargs: Optional[Dict] = None,
@@ -524,7 +554,7 @@ def process_simulator(
     assert isinstance(user_simulator, Callable), "Simulator must be a function."
 
     joblib_simulator = wrap_as_joblib_efficient_simulator(
-        user_simulator, prior, is_numpy_simulator
+        user_simulator, is_numpy_simulator
     )
 
     batch_simulator = ensure_batched_simulator(joblib_simulator, prior)
@@ -533,45 +563,40 @@ def process_simulator(
 
 
 # New simulator wrapper, deriving from #1175 refactoring of simulate_for_sbi.
-# For now it just blindly applies a cast to tensor to the input and the output
-# of the simulator. This is not efficient (~3 times slowdown), but is compatible
-# with the new joblib and, importantly, does not break previous code. It should
-# be removed with a future restructuring of the simulation pipeline.
+# It casts the simulator output to a tensor, and the input to numpy for a numpy
+# prior. This is not efficient (~3 times slowdown), but is compatible with the new
+# joblib. It should be removed with a future restructuring of the simulation pipeline.
 def wrap_as_joblib_efficient_simulator(
-    simulator: Callable, prior, is_numpy_simulator
+    simulator: Callable, is_numpy_simulator: bool
 ) -> Callable:
-    """Return a simulator that accepts `ndarray` and returns `Tensor` arguments."""
+    """Return a simulator that accepts `ndarray` or `Tensor` and returns a `Tensor`.
 
-    def joblib_simulator(theta: ndarray) -> Tensor:
-        return torch.as_tensor(simulator(torch.as_tensor(theta)), dtype=float32)
+    Args:
+        simulator: User simulator.
+        is_numpy_simulator: Whether to pass the simulator `theta` as a numpy array
+            instead of a `Tensor`.
+
+    Returns:
+        Simulator that returns float32 tensors.
+    """
+
+    def joblib_simulator(theta: Union[ndarray, Tensor]) -> Tensor:
+        if not is_numpy_simulator:
+            theta = torch.as_tensor(theta)
+        elif isinstance(theta, Tensor):
+            theta = theta.detach().cpu().numpy()
+        x = simulator(theta)
+        if isinstance(x, ndarray) and any(stride < 0 for stride in x.strides):
+            x = x.copy()  # Torch cannot read negative strides.
+        x = torch.as_tensor(x)
+        if x.is_complex():
+            raise TypeError(
+                "The simulator returns complex values, but sbi needs real ones. "
+                "Return, for example, the real and imaginary parts as features."
+            )
+        return x.to(float32, copy=True)  # The simulator may reuse x.
 
     return joblib_simulator
-
-
-# Probably not used anymore
-def wrap_as_pytorch_simulator(
-    simulator: Callable, prior, is_numpy_simulator
-) -> Callable:
-    """Return a simulator that accepts and returns `Tensor` arguments."""
-
-    if is_numpy_simulator:
-        # Get data to check input type is consistent with data.
-        theta = prior.sample().numpy()  # Cast to numpy because is in PyTorch already.
-        x = simulator(theta)
-        assert isinstance(x, ndarray), (
-            f"Simulator output type {type(x)} must match its input type {type(theta)}"
-        )
-
-        # Define a wrapper function to PyTorch
-        def pytorch_simulator(theta: Tensor) -> Tensor:
-            return torch.as_tensor(simulator(theta.numpy()), dtype=float32)
-
-    else:
-        # Define a wrapper to make sure that the output of the simulator is `float32`.
-        def pytorch_simulator(theta: Tensor) -> Tensor:
-            return torch.as_tensor(simulator(theta), dtype=float32)
-
-    return pytorch_simulator
 
 
 def ensure_batched_simulator(simulator: Callable, prior) -> Callable:
@@ -629,21 +654,24 @@ def process_x(x: Array, x_event_shape: Optional[torch.Size] = None) -> Tensor:
         x: Observed data of shape `(num_observations, *x_event_shape)`.
 
     Raises:
-        ValueError: If `x` does not match `x_event_shape`.
+        ValueError: If `x` does not match `x_event_shape` or holds no observation.
     """
     input_shape = tuple(torch.as_tensor(x).shape)
     x = atleast_2d(torch.as_tensor(x, dtype=float32))
-    if x_event_shape is None:
-        return x
-
-    if len(x.shape) == len(x_event_shape):
-        x = x.unsqueeze(0)
-    if x.shape[1:] != x_event_shape:
-        event = tuple(x_event_shape)
+    if x_event_shape is not None:
+        if len(x.shape) == len(x_event_shape):
+            x = x.unsqueeze(0)
+        if x.shape[1:] != x_event_shape:
+            event = tuple(x_event_shape)
+            raise ValueError(
+                f"x has shape {input_shape}, but one observation has shape {event}. "
+                f"Pass one observation of shape {event}, or several of shape "
+                f"(num_observations, {', '.join(str(d) for d in event)})."
+            )
+    if x.shape[0] == 0:
         raise ValueError(
-            f"x has shape {input_shape}, but one observation has shape {event}. "
-            f"Pass one observation of shape {event}, or several of shape "
-            f"(num_observations, {', '.join(str(d) for d in event)})."
+            f"x must hold at least one observation, but its batch dimension is "
+            f"empty: {input_shape}."
         )
     return x
 

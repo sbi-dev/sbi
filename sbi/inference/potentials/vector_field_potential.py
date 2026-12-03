@@ -9,8 +9,13 @@ from torch import Tensor, nn
 from torch.distributions import Distribution
 from zuko.distributions import NormalizingFlow
 
-from sbi.inference.potentials.base_potential import BasePotential
+from sbi.inference.potentials.base_potential import (
+    _UNSET,
+    BasePotential,
+    _DeprecatedXo,
+)
 from sbi.inference.potentials.vector_field_adaptor import (
+    CombinedIIDScore,
     get_guidance_method,
     get_iid_method,
 )
@@ -30,7 +35,7 @@ class VectorFieldBasedPotential(BasePotential):
         self,
         vector_field_estimator: ConditionalVectorFieldEstimator,
         prior: Optional[Distribution],  # type: ignore
-        x_o: Optional[Tensor] = None,
+        x_o: _DeprecatedXo = _UNSET,
         device: Union[str, torch.device] = "cpu",
         iid_method: Literal["fnpe", "gauss", "auto_gauss", "jac_gauss"] = "auto_gauss",
         iid_params: Optional[Dict[str, Any]] = None,
@@ -49,7 +54,7 @@ class VectorFieldBasedPotential(BasePotential):
         Args:
             vector_field_estimator: The neural network modelling the vector field.
             prior: The prior distribution.
-            x_o: The observed data at which to evaluate the posterior.
+            x_o: Deprecated, will be removed in sbi 0.29. Use `bind(x_o)` instead.
             device: The device on which to evaluate the potential.
             iid_method: Which method to use for computing the score in the iid setting.
                 We currently support "fnpe", "gauss", "auto_gauss", "jac_gauss".
@@ -82,7 +87,7 @@ class VectorFieldBasedPotential(BasePotential):
 
         super().__init__(prior, x_o, device=device)
         self._x_is_iid = False
-        if self._x_o is not None:
+        if self._x_o is not None:  # Deprecated `x_o`, removed in sbi 0.29.
             self.flow = self.rebuild_flow()
 
     @property
@@ -128,6 +133,7 @@ class VectorFieldBasedPotential(BasePotential):
             Self for method chaining.
         """
         super().to(device)
+        self.__dict__.pop("_guided_estimators", None)
         self.vector_field_estimator.to(self.device)
         self.neural_ode.to(self.device)
         # Cached flows hold x_o and the ODE's base distribution of the old device.
@@ -167,8 +173,7 @@ class VectorFieldBasedPotential(BasePotential):
         """
 
         warnings.warn(
-            "set_x() is deprecated and will be removed in a future release. "
-            "Use bind() instead.",
+            "`set_x()` is deprecated and will be removed in sbi 0.29. Use `bind()`.",
             FutureWarning,
             stacklevel=2,
         )
@@ -187,6 +192,7 @@ class VectorFieldBasedPotential(BasePotential):
         self.iid_params = bound.iid_params
         self.guidance_method = bound.guidance_method
         self.guidance_params = bound.guidance_params
+        self.__dict__.pop("_guided_estimators", None)
         self._flow_kwargs = bound._flow_kwargs
         if not bound._x_is_iid and (bound._x_o is not None):
             self.flow = bound.flow
@@ -226,7 +232,6 @@ class VectorFieldBasedPotential(BasePotential):
         bound = VectorFieldBasedPotential(
             vector_field_estimator=self.vector_field_estimator,
             prior=self.prior,
-            x_o=None,
             device=self.device,
             iid_method=iid_method if iid_method is not None else self.iid_method,
             iid_params=(
@@ -271,6 +276,7 @@ class VectorFieldBasedPotential(BasePotential):
             raise NotImplementedError(
                 "Potential evaluation for guidance is not supported yet."
             )
+        x_o = self.x_o  # Raises if no `x_o` is bound.
 
         theta = ensure_theta_batched(torch.as_tensor(theta))
         theta_density_estimator = reshape_to_sample_batch_event(
@@ -293,7 +299,7 @@ class VectorFieldBasedPotential(BasePotential):
                 assert self.flows is not None, (
                     "Flows for each iid x are required for evaluating log_prob."
                 )
-                num_iid = self.x_o.shape[0]  # number of iid samples
+                num_iid = x_o.shape[0]  # number of iid samples
                 iid_posteriors_prob = torch.sum(
                     torch.stack(
                         [flow.log_prob(flow_input).squeeze(-1) for flow in self.flows],
@@ -319,6 +325,12 @@ class VectorFieldBasedPotential(BasePotential):
                 torch.tensor(float("-inf"), dtype=torch.float32, device=self.device),
             )
             return masked_log_prob
+
+    def __getstate__(self) -> Dict[str, Any]:
+        # Guided estimators may hold local functions; they are rebuilt on first use.
+        state = self.__dict__.copy()
+        state.pop("_guided_estimators", None)
+        return state
 
     def gradient(
         self,
@@ -351,58 +363,51 @@ class VectorFieldBasedPotential(BasePotential):
 
         if time is None:
             time = torch.tensor([self.vector_field_estimator.t_min])
-        assert time is not None
+        time = time.to(device)
 
-        if self._x_o is None:
-            raise ValueError(
-                "No observed data x_o is available. Please reinitialize "
-                "the potential or manually set self._x_o."
-            )
-
-        if self.guidance_method is not None:
-            score_wrapper, config_cls = get_guidance_method(self.guidance_method)
-            config_params = config_cls(**(self.guidance_params or {}))
-            # Note to make this cross compatible with IID we need make this
-            # wrapper more like a proper estimator.
-            vf_estimator = score_wrapper(
-                self.vector_field_estimator,
-                self.prior,
-                config=config_params,
-                device=device,
-            )
+        if self.guidance_method is None:
+            vf_estimator = self._combined_estimator(device)
         else:
-            vf_estimator = self.vector_field_estimator
+            # Reused at every step, so that auto_gauss and prior_guide keep their
+            # estimates.
+            guided = self.__dict__.setdefault("_guided_estimators", {})
+            if device not in guided:
+                score_wrapper, config_cls = get_guidance_method(self.guidance_method)
+                guided[device] = score_wrapper(
+                    self._combined_estimator(device),
+                    self.prior,
+                    config=config_cls(**(self.guidance_params or {})),
+                    device=device,
+                )
+            vf_estimator = guided[device]
 
         with torch.set_grad_enabled(track_gradients):
-            if self.num_iid_observations == 1:
-                score = vf_estimator.score(
-                    input=theta, condition=self.x_o, t=time.to(device)
-                )
-            else:
-                assert self.prior is not None, "Prior is required for iid methods."
+            return vf_estimator.score(input=theta, condition=self.x_o, t=time)
 
-                iid_method = get_iid_method(self.iid_method)
-                score_fn_iid = iid_method(
-                    vf_estimator,
-                    self.prior,
-                    device=device,
-                    **(self.iid_params or {}),
-                )
-
-                score = score_fn_iid(theta, self.x_o, time)
-
-        return score
+    def _combined_estimator(
+        self, device: Union[str, torch.device]
+    ) -> Union[ConditionalVectorFieldEstimator, CombinedIIDScore]:
+        """Return the estimator, or for several iid observations their combined score,
+        which guidance then adjusts once."""
+        if self.num_iid_observations == 1:
+            return self.vector_field_estimator
+        assert self.prior is not None, "Prior is required for iid methods."
+        iid_method = get_iid_method(self.iid_method)
+        return CombinedIIDScore(
+            self.vector_field_estimator,
+            iid_method(
+                self.vector_field_estimator,
+                self.prior,
+                device=device,
+                **(self.iid_params or {}),
+            ),
+        )
 
     def rebuild_flow(self, **kwargs) -> NormalizingFlow:
         """
         Rebuilds the continuous normalizing flow. This is used when
         a new default x is set, or to evaluate the log probs at higher precision.
         """
-        if self._x_o is None:
-            raise ValueError(
-                "No observed data x_o is available. Please reinitialize "
-                "the potential or manually set self._x_o."
-            )
         x_density_estimator = reshape_to_batch_event(
             self.x_o, event_shape=self.vector_field_estimator.condition_shape
         )
@@ -415,14 +420,9 @@ class VectorFieldBasedPotential(BasePotential):
         Rebuilds the continuous normalizing flows for each iid in x_o. This is used when
         a new default x_o is set, or to evaluate the log probs at higher precision.
         """
-        if self._x_o is None:
-            raise ValueError(
-                "No observed data x_o is available. Please reinitialize "
-                "the potential or manually set self._x_o."
-            )
         flows = []
-        for i in range(self._x_o.shape[0]):
-            iid_x = self._x_o[i]
+        for i in range(self.x_o.shape[0]):
+            iid_x = self.x_o[i]
             x_density_estimator = reshape_to_batch_event(
                 iid_x, event_shape=self.vector_field_estimator.condition_shape
             )
@@ -435,7 +435,7 @@ class VectorFieldBasedPotential(BasePotential):
 def vector_field_estimator_based_potential(
     vector_field_estimator: ConditionalVectorFieldEstimator,
     prior: Optional[Distribution],
-    x_o: Optional[Tensor],
+    x_o: _DeprecatedXo = _UNSET,
     enable_transform: bool = True,
     **kwargs,
 ) -> Tuple[VectorFieldBasedPotential, TorchTransform]:
@@ -444,7 +444,7 @@ def vector_field_estimator_based_potential(
     Args:
         vector_field_estimator: The neural network modelling the vector field.
         prior: The prior distribution.
-        x_o: The observed data at which to evaluate the vector field.
+        x_o: Deprecated, will be removed in sbi 0.29. Use `potential_fn.bind(x_o)`.
         enable_transform: Whether to enable transforms. Not supported yet.
         **kwargs: Additional keyword arguments passed to
             `VectorFieldBasedPotential`.
