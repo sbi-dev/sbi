@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import pickle
+import warnings
 from dataclasses import asdict
 
 import pytest
 import torch
 from torch import Tensor, eye, ones, zeros
-from torch.distributions import MultivariateNormal, Normal
+from torch.distributions import Independent, MultivariateNormal, Normal
 
 from sbi.inference import (
     ImportanceSamplingPosterior,
@@ -24,6 +25,9 @@ from sbi.inference.posteriors.posterior_parameters import MCMCPosteriorParameter
 from sbi.inference.potentials.base_potential import (
     BasePotential,
     CustomPotentialWrapper,
+)
+from sbi.inference.potentials.likelihood_based_potential import (
+    LikelihoodBasedPotential,
 )
 from sbi.inference.potentials.posterior_based_potential import (
     PosteriorBasedPotential,
@@ -157,6 +161,39 @@ def _quadratic_potential(theta, x_o):
     return -((theta - x_o) ** 2).sum(-1)
 
 
+def _broadcasting_potential(theta, x_o=None):
+    # (N, 1) against (N,) broadcasts to (N, N).
+    return MultivariateNormal(zeros(2), eye(2)).log_prob(theta) + theta[:, :1]
+
+
+def _sample_axis_summed_potential(theta, x_o=None):
+    # One value per parameter, (1, 2), instead of one per sample.
+    return -(theta**2).sum(0, keepdim=True)
+
+
+_GAUSS2 = MultivariateNormal(zeros(2), eye(2))
+
+
+@pytest.mark.parametrize(
+    "method, potential, proposal, num_samples",
+    [
+        ("importance", _quadratic_potential, Normal(zeros(2), ones(2)), 10),
+        ("importance", _broadcasting_potential, _GAUSS2, 10),
+        ("importance", _sample_axis_summed_potential, _GAUSS2, 2),
+        ("importance", _quadratic_potential, _GAUSS2, 0),
+        ("sir", _quadratic_potential, _GAUSS2, 0),
+    ],
+)
+def test_importance_posterior_rejects_invalid_inputs(
+    method, potential, proposal, num_samples
+):
+    """An unwrapped multi-dimensional proposal or a broadcasting potential gave
+    wrong weights or a cryptic reshape error, and zero samples a cryptic error."""
+    posterior = ImportanceSamplingPosterior(potential, proposal=proposal)
+    with pytest.raises(ValueError, match="one log-probability|must be positive"):
+        posterior.sample((num_samples,), x=zeros(1, 2), method=method)
+
+
 def test_importance_posterior_pickled_before_log_space_cache():
     """Posteriors pickled by sbi 0.27 saved Z as `_normalization_constant`."""
     proposal = MultivariateNormal(zeros(2), eye(2))
@@ -190,15 +227,53 @@ def test_conditioned_potential(condition: Tensor):
     ConditionedPotential(potential_fn, condition=condition, dims_to_sample=[0])
 
 
-def _build_potential(potential_type: str, x_o: Tensor | None = None) -> BasePotential:
+def _build_potential(potential_type: str, **kwargs) -> BasePotential:
     """Build a small untrained potential of the given type."""
     prior = BoxUniform(zeros(2), ones(2))
     theta = prior.sample((20,))
     x = torch.randn(20, 2)
 
     if potential_type == "posterior":
-        return PosteriorBasedPotential(posterior_nn("mdn")(theta, x), prior, x_o=x_o)
-    return VectorFieldBasedPotential(posterior_score_nn()(theta, x), prior, x_o=x_o)
+        return PosteriorBasedPotential(posterior_nn("mdn")(theta, x), prior, **kwargs)
+    return VectorFieldBasedPotential(posterior_score_nn()(theta, x), prior, **kwargs)
+
+
+def test_potential_with_1d_prior_gives_one_value_per_theta():
+    """Test the potential for a 1-D prior with batch shape (1,).
+
+    Its log prob has shape (N, 1). Added to the (N,) log likelihood, it would
+    broadcast to (N, N).
+    """
+    theta, x = torch.randn(20, 1), torch.randn(20, 2)
+    prior = Normal(zeros(1), ones(1))
+    independent_prior = Independent(Normal(zeros(1), ones(1)), 1)
+
+    estimator = likelihood_nn("mdn")(theta, x)
+    x_o = zeros(1, 2)
+    potential = LikelihoodBasedPotential(estimator, prior).bind(x_o)
+    reference = LikelihoodBasedPotential(estimator, independent_prior).bind(x_o)
+
+    test_theta = torch.randn(3, 1)
+    values = potential(test_theta)
+    assert values.shape == (3,)
+    assert torch.allclose(values, reference(test_theta))
+
+
+def test_vector_field_potential_keeps_exact_formulas_for_1d_prior():
+    """Test that the stored 1-D prior keeps the exact marginal prior.
+
+    The iid and guidance methods choose exact prior formulas by the prior's type and
+    fall back to a fitted Gaussian mixture for types they do not know.
+    """
+    theta, x = torch.randn(20, 1), torch.randn(20, 2)
+    prior = Normal(zeros(1), ones(1))
+    potential = VectorFieldBasedPotential(posterior_score_nn()(theta, x), prior)
+
+    m, s = torch.tensor(0.7), torch.tensor(0.5)
+    test_theta = torch.randn(3, 1)
+    marginal = marginalize(potential.prior, m, s).log_prob(test_theta)
+    exact = marginalize(prior, m, s).log_prob(test_theta).sum(-1)
+    assert torch.allclose(marginal, exact)
 
 
 @pytest.mark.parametrize("potential_type", ("posterior", "vector_field"))
@@ -236,13 +311,23 @@ def test_vector_field_potential_marginalizes_1d_prior_exactly():
     assert torch.allclose(marginalize(potential.prior, m, s).log_prob(t), exact)
 
 
-@pytest.mark.parametrize("potential_type", ("posterior", "vector_field"))
-def test_potential_with_x_o_at_construction(potential_type: str):
-    """Test that x_o passed to the constructor behaves like a later bind()."""
-    potential = _build_potential(potential_type, x_o=zeros(1, 2))
+def test_x_o_at_construction_warns_and_binds():
+    """Test that deprecated constructor x_o warns and behaves like a later bind()."""
+    with pytest.warns(FutureWarning, match="Passing `x_o`"):
+        potential = _build_potential("posterior", x_o=zeros(1, 2))
 
     assert potential.x_is_iid is False
     assert torch.isfinite(potential(zeros(1, 2))).all()
+
+
+def test_factory_x_o_warns_also_when_none():
+    """An explicit `x_o=None` warns too: it would shift once `x_o` is removed."""
+    prior = BoxUniform(zeros(2), ones(2))
+    net = posterior_nn("mdn")(prior.sample((20,)), torch.randn(20, 2))
+
+    with pytest.warns(FutureWarning, match="Passing `x_o`"):
+        potential_fn, _ = posterior_estimator_based_potential(net, prior, None)
+    assert potential_fn.return_x_o() is None
 
 
 def test_base_bind_default_for_custom_potentials():
@@ -283,7 +368,6 @@ def test_ensemble_bind_and_construction_respect_components():
         potential_fns=components,
         weights=torch.tensor([0.5, 0.5]),
         prior=prior,
-        x_o=None,
     )
 
     bound = ensemble.bind(zeros(1, 2))
@@ -292,14 +376,41 @@ def test_ensemble_bind_and_construction_respect_components():
     bound_iid = ensemble.bind(zeros(1, 2), x_is_iid=True)
     assert all(p.x_is_iid is True for p in bound_iid.potential_fns)
 
-    constructed = EnsemblePotential(
-        potential_fns=components,
-        weights=torch.tensor([0.5, 0.5]),
-        prior=prior,
-        x_o=zeros(1, 2),
-    )
+    with pytest.warns(FutureWarning, match="Passing `x_o`"):
+        constructed = EnsemblePotential(
+            potential_fns=components,
+            weights=torch.tensor([0.5, 0.5]),
+            prior=prior,
+            x_o=zeros(1, 2),
+        )
     assert all(p.return_x_o() is not None for p in constructed.potential_fns)
     assert torch.isfinite(constructed(zeros(1, 2))).all()
+
+
+def test_posterior_warns_when_it_uses_x_of_bound_potential():
+    """A default `x` taken from a bound potential warns when used, not when built:
+    a posterior built from another posterior's (bound) potential is fine."""
+    potential = _build_potential("posterior").bind(zeros(1, 2))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        posterior = MCMCPosterior(potential, proposal=potential.prior)
+        posterior.potential(zeros(1, 2), x=ones(1, 2))
+
+    match = "uses the `x` bound to its potential"
+    with pytest.warns(FutureWarning, match=match):
+        assert torch.equal(posterior.default_x, zeros(1, 2))
+
+    # A VI copy keeps the source's state; `set_default_x()` silences the warning.
+    vi = VIPosterior(potential, prior=potential.prior)
+    with pytest.warns(FutureWarning, match=match):
+        _ = VIPosterior(potential, prior=potential.prior, q=vi).default_x
+    vi.set_default_x(ones(1, 2))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        posterior.set_default_x(ones(1, 2))
+        assert torch.equal(posterior.default_x, ones(1, 2))
+        vi_copy = VIPosterior(potential, prior=potential.prior, q=vi)
+        assert torch.equal(vi_copy.default_x, ones(1, 2))
 
 
 def test_set_x_none_clears_observation():
@@ -323,7 +434,7 @@ def test_potential_counts_iid_trials_against_the_shape_of_one_observation():
         FCEmbedding(2, 8), trial_net_output_dim=8, output_dim=4
     )
     estimator = posterior_nn("mdn", embedding_net=embedding)(theta, x)
-    potential_fn, _ = posterior_estimator_based_potential(estimator, prior, None)
+    potential_fn, _ = posterior_estimator_based_potential(estimator, prior)
 
     theta_o = torch.tensor([[0.5, -0.5], [1.0, 1.0]])
     x_o = torch.stack([zeros(5, 2), ones(5, 2), -ones(5, 2)])
@@ -346,14 +457,48 @@ def test_potential_rejects_x_of_another_shape(estimator: str):
     theta, x = prior.sample((10,)), torch.randn(10, 3)
     if estimator == "posterior":
         net = posterior_nn("mdn")(theta, x)
-        potential_fn, _ = posterior_estimator_based_potential(net, prior, None)
+        potential_fn, _ = posterior_estimator_based_potential(net, prior)
     elif estimator == "likelihood":
         net = likelihood_nn("mdn")(theta, x)
-        potential_fn, _ = likelihood_estimator_based_potential(net, prior, None)
+        potential_fn, _ = likelihood_estimator_based_potential(net, prior)
     else:
         net = classifier_nn("mlp")(theta, x)
-        potential_fn, _ = ratio_estimator_based_potential(net, prior, None)
+        potential_fn, _ = ratio_estimator_based_potential(net, prior)
 
     assert potential_fn.bind(zeros(3)).x_o.shape == (1, 3)
     with pytest.raises(ValueError, match=r"x has shape \(2, 4\), but one observation"):
         potential_fn.bind(zeros(2, 4))
+
+
+@pytest.mark.parametrize("estimator", ("likelihood", "ratio"))
+def test_potential_pairs_one_observation_with_every_theta(estimator: str):
+    """Without iid trials, one observation pairs with every theta, as for NPE, and
+    gives the iid potential of that observation."""
+    prior = BoxUniform(-ones(2), ones(2))
+    theta, x = prior.sample((10,)), torch.randn(10, 3)
+    if estimator == "likelihood":
+        net = likelihood_nn("mdn")(theta, x)
+        potential_fn, _ = likelihood_estimator_based_potential(net, prior)
+    else:
+        net = classifier_nn("mlp")(theta, x)
+        potential_fn, _ = ratio_estimator_based_potential(net, prior)
+
+    theta_o = prior.sample((4,))
+    paired = potential_fn.bind(x[:1], x_is_iid=False)(theta_o, track_gradients=False)
+    iid = potential_fn.bind(x[:1], x_is_iid=True)(theta_o, track_gradients=False)
+    assert paired.shape == (4,)
+    assert torch.allclose(paired, iid)
+
+
+def test_posterior_rejects_theta_of_another_width():
+    """A theta with fewer entries than the prior has parameters used to broadcast and
+    return values without an error."""
+    prior = BoxUniform(-ones(2), ones(2))
+    theta, x = prior.sample((10,)), torch.randn(10, 3)
+    net = likelihood_nn("maf")(theta, x)
+    potential_fn, _ = likelihood_estimator_based_potential(net, prior)
+    posterior = ImportanceSamplingPosterior(potential_fn, proposal=prior)
+
+    match = r"theta has shape \(4, 1\), but the prior has 2 parameter"
+    with pytest.raises(ValueError, match=match):
+        posterior.potential(zeros(4, 1), x=zeros(1, 3))
