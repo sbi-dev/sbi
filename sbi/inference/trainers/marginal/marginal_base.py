@@ -195,6 +195,14 @@ class MarginalTrainer:
         # Select random train and validation splits from (theta, x) pairs.
         num_training_examples = int((1 - validation_fraction) * num_examples)
         num_validation_examples = num_examples - num_training_examples
+        if num_training_examples == 0 or num_validation_examples == 0:
+            raise ValueError(
+                f"Splitting {num_examples} simulations with "
+                f"validation_fraction={validation_fraction} gives "
+                f"{num_training_examples} training and {num_validation_examples} "
+                "validation simulations, but both need at least one. Append more "
+                "simulations or change `validation_fraction`."
+            )
 
         # Separate indices for training and validation
         permuted_indices = torch.randperm(num_examples)
