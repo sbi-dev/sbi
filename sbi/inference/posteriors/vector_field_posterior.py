@@ -126,8 +126,6 @@ class VectorFieldPosterior(NeuralPosterior):
         state_dict.setdefault("_initial_iid_params", potential_fn.iid_params)
         super().__setstate__(state_dict)
 
-    def _check_x(self, x: Tensor) -> None:
-        """Raise if this posterior cannot sample several observations as iid trials.
     def _check_x(
         self, x: Tensor, guidance_method: Optional[str] = None, **kwargs: Any
     ) -> None:
@@ -217,12 +215,10 @@ class VectorFieldPosterior(NeuralPosterior):
                 "auto_gauss" for these reasons. Note that in order to use the iid
                 method, the vector field estimator must support it and have
                 SCORE_DEFINED and MARGINALS_DEFINED class attributes set to True.
+                Iid methods need a posterior built with `sample_with="sde"`.
             iid_params: Additional parameters passed to the iid method. An override
                 applies to this call only; without it, the constructor configuration is
                 used. See the specific `IIDScoreFunction` child class for details.
-                iid methods need a posterior built with `sample_with="sde"`.
-            iid_params: Additional parameters passed to the iid method. See the specific
-                `IIDScoreFunction` child class for details.
             guidance_method: Method to guide the diffusion process. If None, no guidance
                 is used. `affine_classifier_free` scales and shifts the "likelihood" or
                 "prior" score contribution, e.g. to shrink the variance of the
@@ -256,12 +252,6 @@ class VectorFieldPosterior(NeuralPosterior):
         x = self._x_else_default_x(x)
         self._check_x(x, guidance_method=guidance_method)
         is_iid = x.shape[0] > 1
-        # Guidance requires transforming the prior to standardized space.
-        if self.vector_field_estimator.compose_enabled and guidance_method is not None:
-            raise NotImplementedError(
-                "compose_standardization does not yet support guided sampling. "
-                "Disable compose_standardization."
-            )
         effective_iid_method = (
             iid_method if iid_method is not None else self._initial_iid_method
         )
