@@ -886,6 +886,31 @@ def test_pairplot_without_numpy_deprecation_warnings(kwargs):
     close()
 
 
+@pytest.mark.parametrize("spread", (0.0, 1e-4), ids=["spike", "near_spike"])
+@pytest.mark.parametrize("plot", (pairplot, marginal_plot))
+def test_hist_of_a_spike_uses_fallback_bins(plot, spread):
+    """More than half the samples at (nearly) one value give a zero or tiny
+    Freedman-Diaconis bin width, so the histogram uses the fallback bins."""
+    samples = torch.cat([spread * torch.randn(80, 1), torch.randn(20, 1)])
+    _, axes = plot(samples)
+    edges = np.unique(np.ravel(axes)[0].patches[0].get_path().vertices[:, 0])
+    assert len(edges) == plt._FALLBACK_NUM_BINS
+    close()
+
+
+def test_hist_2d_of_a_spike_uses_fallback_bins():
+    """The opt-in Freedman-Diaconis 2D histogram also falls back for a spike."""
+    samples = torch.cat([torch.zeros(80, 2), torch.randn(20, 2)])
+    upper_kwargs = {
+        "bin_heuristic": "Freedman-Diaconis",
+        "np_hist_kwargs": {"bins": None},
+    }
+    _, axes = pairplot(samples, upper_kwargs=upper_kwargs)
+    shape = axes[0, 1].images[0].get_array().shape
+    assert shape == (plt._FALLBACK_NUM_BINS, plt._FALLBACK_NUM_BINS)
+    close()
+
+
 @pytest.mark.parametrize(
     "plot, dims, subset, centers, axes_shape",
     [

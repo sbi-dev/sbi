@@ -358,6 +358,14 @@ def pairplot(
 
 
 # Plotting functions
+
+# For a spike, where more than half the samples (nearly) share one value, the
+# Freedman-Diaconis bin width is zero or tiny. Histograms that would get more bins
+# than `_MAX_NUM_BINS` use `_FALLBACK_NUM_BINS` bins instead.
+_MAX_NUM_BINS = 10_000
+_FALLBACK_NUM_BINS = 50
+
+
 def plt_hist_1d(
     ax: Axes,
     samples: np.ndarray,
@@ -370,7 +378,10 @@ def plt_hist_1d(
         if diag_kwargs["bin_heuristic"] == "Freedman-Diaconis":
             # The Freedman-Diaconis heuristic
             binsize = 2 * iqr(samples) * len(samples) ** (-1 / 3)
-            hist_kwargs["bins"] = np.arange(limits[0], limits[1] + binsize, binsize)
+            if binsize > (limits[1] - limits[0]) / _MAX_NUM_BINS:
+                hist_kwargs["bins"] = np.arange(limits[0], limits[1] + binsize, binsize)
+            else:
+                hist_kwargs["bins"] = _FALLBACK_NUM_BINS
         else:
             # TODO: add more bin heuristics
             pass
@@ -439,11 +450,18 @@ def plt_hist_2d(
     ):
         if hist_kwargs["bin_heuristic"] == "Freedman-Diaconis":
             # The Freedman-Diaconis heuristic applied to each direction
-            binsize_col = 2 * iqr(samples_col) * len(samples_col) ** (-1 / 3)
-            n_bins_col = int((limits_col[1] - limits_col[0]) / binsize_col)
-            binsize_row = 2 * iqr(samples_row) * len(samples_row) ** (-1 / 3)
-            n_bins_row = int((limits_row[1] - limits_row[0]) / binsize_row)
-            hist_kwargs["np_hist_kwargs"]["bins"] = [n_bins_col, n_bins_row]
+            n_bins = []
+            for samples_dim, limits_dim in (
+                (samples_col, limits_col),
+                (samples_row, limits_row),
+            ):
+                binsize = 2 * iqr(samples_dim) * len(samples_dim) ** (-1 / 3)
+                width = limits_dim[1] - limits_dim[0]
+                if binsize > width / _MAX_NUM_BINS:
+                    n_bins.append(int(width / binsize))
+                else:
+                    n_bins.append(_FALLBACK_NUM_BINS)
+            hist_kwargs["np_hist_kwargs"]["bins"] = n_bins
         else:
             # TODO: add more bin heuristics
             pass
