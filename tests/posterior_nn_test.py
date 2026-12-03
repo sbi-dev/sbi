@@ -1125,3 +1125,21 @@ def test_nan_padded_set_of_trials_is_one_observation_for_vi_and_ensembles():
         trainer.build_posterior().set_default_x(x_o) for _ in range(2)
     ])
     assert ensemble.sample((3,), show_progress_bars=False).shape == (3, 2)
+
+
+def test_npe_trained_without_prior_evaluates_log_prob():
+    """An NPE trained without a prior accepts theta with one entry per dimension.
+
+    The prior is then an `ImproperEmpirical` built from the training theta, which
+    has to report one parameter per theta dimension for the shape check.
+    """
+    torch.manual_seed(0)
+    theta = torch.rand(100, 4)
+    x = theta + 0.1 * torch.randn_like(theta)
+    trainer = NPE_C()
+    trainer.append_simulations(theta, x).train(max_num_epochs=1)
+    posterior = trainer.build_posterior()
+
+    log_prob = posterior.log_prob(theta[:10], x=x[0])
+
+    assert log_prob.shape == (10,)

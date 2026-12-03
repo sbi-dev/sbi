@@ -1279,10 +1279,15 @@ class ImproperEmpirical(Distribution):
     for any value that does not **exactly** match one of the samples passed at
     initialization. Thus, all posterior samples would be rejected for not fitting this
     criterion.
+
+    The event shape is taken from `values`, so that one parameter is reported per
+    column of the empirical samples the prior was built from.
     """
 
     def __init__(self, values: Tensor, log_weights: Optional[Tensor] = None):
-        super().__init__()
+        super().__init__(
+            batch_shape=torch.Size(), event_shape=torch.Size(values.shape[1:])
+        )
         # Warn if extremely large to inform about memory/serialization cost.
         self._mean = self._compute_mean(values, log_weights)
         self._variance = self._compute_variance(values, log_weights)
