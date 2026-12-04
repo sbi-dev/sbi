@@ -552,8 +552,8 @@ def test_sbc_rank_plot_hist_gives_each_rank_set_its_own_color():
     for axis in ax:
         bar_colors = {to_hex(bar.get_facecolor()) for bar in axis.patches}
         assert bar_colors == {to_hex("C0"), to_hex("C1")}
-    legend_handles = ax[0].get_legend().legend_handles[:2]
-    legend_colors = [to_hex(handle.get_facecolor()) for handle in legend_handles]
+    legend_patches = ax[0].get_legend().get_patches()[:2]
+    legend_colors = [to_hex(patch.get_facecolor()) for patch in legend_patches]
     assert legend_colors == [to_hex("C0"), to_hex("C1")]
     close()
 
