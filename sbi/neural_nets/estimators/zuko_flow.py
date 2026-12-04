@@ -1,6 +1,7 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
+import math
 from typing import Tuple
 
 import torch
@@ -51,6 +52,18 @@ class ZukoFlow(ConditionalDensityEstimator):
         r"""Return the embedding network."""
         return self._embedding_net
 
+    def _embed_condition(self, condition: Tensor) -> Tensor:
+        """Embed `condition`, flattening leading batch dims for `_embedding_net`."""
+        self._check_condition_shape(condition)
+        condition_dims = len(self.condition_shape)
+        batch_shape = condition.shape[: condition.ndim - condition_dims]
+        condition_flat = condition.reshape(
+            math.prod(batch_shape), *self.condition_shape
+        )
+        emb_cond = self._embedding_net(condition_flat)
+        emb_dim = math.prod(emb_cond.shape[1:])
+        return emb_cond.reshape(*batch_shape, emb_dim)
+
     def inverse_transform(self, input: Tensor, condition: Tensor) -> Tensor:
         r"""Return the inverse flow-transform of the inputs given a condition.
 
@@ -82,17 +95,16 @@ class ZukoFlow(ConditionalDensityEstimator):
             - (batch_size1, input_size) + (batch_size2,1, *condition_shape)
                                                   -> (batch_size2,batch_size1)
         """
-
         self._check_condition_shape(condition)
         condition_dims = len(self.condition_shape)
 
         # PyTorch's automatic broadcasting
         batch_shape_in = input.shape[:-1]
-        batch_shape_cond = condition.shape[:-condition_dims]
+        batch_shape_cond = condition.shape[: condition.ndim - condition_dims]
         batch_shape = torch.broadcast_shapes(batch_shape_in, batch_shape_cond)
-        # Expand the input and condition to the same batch shape
+        # Expand the input and embedded condition to the same batch shape
         input = input.expand(batch_shape + (input.shape[-1],))
-        emb_cond = self._embedding_net(condition)
+        emb_cond = self._embed_condition(condition)
         emb_cond = emb_cond.expand(batch_shape + (emb_cond.shape[-1],))
 
         dists = self.net(emb_cond)
@@ -114,13 +126,8 @@ class ZukoFlow(ConditionalDensityEstimator):
         Returns:
             Sample-wise log probabilities, shape `(sample_dim, batch_dim)`.
         """
-        input, condition, batch_dim = self._broadcast_and_align(input, condition)
-        sample_dim = input.shape[0]
-        condition_flat = condition.reshape(
-            sample_dim * batch_dim, *self.condition_shape
-        )
-        emb_cond = self._embedding_net(condition_flat)
-        emb_cond = emb_cond.reshape(sample_dim, batch_dim, -1)
+        input, condition, _ = self._broadcast_and_align(input, condition)
+        emb_cond = self._embed_condition(condition)
         dists = self.net(emb_cond)
         log_probs = dists.log_prob(input)
 
@@ -145,12 +152,13 @@ class ZukoFlow(ConditionalDensityEstimator):
 
         Args:
             sample_shape: Shape of the samples to return.
-            condition: Conditions of shape `(sample_dim, batch_dim, *event_shape)`.
+            condition: Conditions of shape `(batch_dim, *event_shape)` or
+                `(sample_dim, batch_dim, *event_shape)`.
 
         Returns:
-            Samples of shape `(*sample_shape, condition_batch_dim)`.
+            Samples of shape `(*sample_shape, *condition_batch_shape, *input_shape)`.
         """
-        emb_cond = self._embedding_net(condition)
+        emb_cond = self._embed_condition(condition)
         dists = self.net(emb_cond)
 
         samples = dists.sample(sample_shape)
@@ -164,13 +172,16 @@ class ZukoFlow(ConditionalDensityEstimator):
 
         Args:
             sample_shape: Shape of the samples to return.
-            condition: Conditions of shape (sample_dim, batch_dim, *event_shape).
+            condition: Conditions of shape `(batch_dim, *event_shape)` or
+                `(sample_dim, batch_dim, *event_shape)`.
 
         Returns:
-            Samples of shape `(*sample_shape, condition_batch_dim, *input_event_shape)`
-            and associated log probs of shape `(*sample_shape, condition_batch_dim)`.
+            Samples of shape
+            `(*sample_shape, *condition_batch_shape, *input_event_shape)`
+            and associated log probs of shape
+            `(*sample_shape, *condition_batch_shape)`.
         """
-        emb_cond = self._embedding_net(condition)
+        emb_cond = self._embed_condition(condition)
         dists = self.net(emb_cond)
 
         samples, log_probs = dists.rsample_and_log_prob(sample_shape)
@@ -207,32 +218,12 @@ class ZukoUnconditionalFlow(UnconditionalDensityEstimator):
 
         Args:
             input: Inputs to evaluate the inverse transform on of shape
-                    (*batch_shape1, input_size).
+                `(*batch_shape, *input_shape)`.
 
         Returns:
-            noise: Transformed inputs.
-
-        Note:
-            This function should support PyTorch's automatic broadcasting. This means
-            the function should behave as follows for different input shapes:
-            - (input_size,) + (batch_size,*condition_shape) -> (batch_size,)
-            - (batch_size, input_size) + (*condition_shape) -> (batch_size,)
-            - (batch_size, input_size) + (batch_size, *condition_shape) -> (batch_size,)
-            - (batch_size1, input_size) + (batch_size2, *condition_shape)
-                                                  -> RuntimeError i.e. not broadcastable
-            - (batch_size1,1, input_size) + (batch_size2, *condition_shape)
-                                                  -> (batch_size1,batch_size2)
-            - (batch_size1, input_size) + (batch_size2,1, *condition_shape)
-                                                  -> (batch_size2,batch_size1)
+            noise: Transformed inputs of shape `(*batch_shape, *input_shape)`.
         """
-
-        # PyTorch's automatic broadcasting
-        batch_shape_in = input.shape[:-1]
-        batch_shape = torch.broadcast_shapes(batch_shape_in)
-        # Expand the input to the same batch shape
-        input = input.expand(batch_shape + (input.shape[-1],))
-
-        dists = self.net
+        dists = self.net()
         noise = dists.transform(input)
 
         return noise
