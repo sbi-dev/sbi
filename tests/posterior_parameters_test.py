@@ -23,6 +23,7 @@ from sbi.inference.posteriors.rejection_posterior import RejectionPosterior
 from sbi.inference.posteriors.vector_field_posterior import VectorFieldPosterior
 from sbi.inference.posteriors.vi_posterior import VIPosterior
 from sbi.inference.potentials.vector_field_potential import VectorFieldBasedPotential
+from sbi.utils.sbiutils import ImproperEmpirical
 from sbi.utils.torchutils import BoxUniform
 
 
@@ -431,26 +432,34 @@ def test_if_warning_raised_for_deprecated_build_posterior_parameters(
 
 @pytest.mark.parametrize("inference_class", [NPE, NRE, NLE])
 @pytest.mark.parametrize(
-    "sample_with",
-    ["mcmc", "vi", "rejection", "importance"],
+    "build_kwargs",
+    [
+        {"sample_with": "mcmc"},
+        {"sample_with": "vi"},
+        {"sample_with": "rejection"},
+        {"sample_with": "importance"},
+        {"posterior_parameters": MCMCPosteriorParameters()},
+    ],
 )
-@pytest.mark.xfail(
-    raises=ValueError,
-    reason="Prior required for non-direct sampling methods",
-)
-def test_resolve_prior_missing_prior(inference_class, sample_with):
-    """
-    Test that an error is raised when trying to build a posterior with a sampling method
-    that requires a prior, but no prior is provided to the inference method.
-    """
+def test_resolve_prior_missing_prior(inference_class, build_kwargs):
+    """Samplers that draw from or evaluate the prior raise without one, also when
+    `posterior_parameters` selects them. NPE stores the improper prior when it
+    appends simulations; the check runs before the estimator is needed."""
     inference = inference_class()  # no prior
-
     theta = torch.randn(50, 2)
-    x = theta + 0.1 * torch.randn_like(theta)
+    inference.append_simulations(theta, theta)
 
-    inference.append_simulations(theta, x).train(max_num_epochs=1)
+    with pytest.raises(ValueError, match="No prior was passed.* needs one for"):
+        inference.build_posterior(**build_kwargs)
 
-    inference.build_posterior(sample_with=sample_with)
+
+def test_resolve_prior_rejects_passed_improper_prior_for_mcmc():
+    inference = NPE()
+    theta = torch.randn(50, 2)
+    inference.append_simulations(theta, theta)
+
+    with pytest.raises(ValueError, match="The improper prior does not work for MCMC"):
+        inference.build_posterior(prior=ImproperEmpirical(theta), sample_with="mcmc")
 
 
 VALID_SAMPLE_WITH_AND_INFERENCE_METHOD = [

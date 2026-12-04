@@ -26,7 +26,7 @@ from sbi.neural_nets.estimators.shape_handling import (
 )
 from sbi.samplers.ode_solvers import build_neural_ode
 from sbi.sbi_types import TorchTransform
-from sbi.utils.sbiutils import mcmc_transform, within_support
+from sbi.utils.sbiutils import ImproperEmpirical, mcmc_transform, within_support
 from sbi.utils.torchutils import ensure_theta_batched
 
 
@@ -216,6 +216,19 @@ class VectorFieldBasedPotential(BasePotential):
         x_o = self._prepare_x_o(x_o)
         if x_o is not None and x_o.shape[0] == 1:
             x_is_iid = False
+        improper_prior = isinstance(self.prior, ImproperEmpirical)
+        if improper_prior and x_o is not None and x_is_iid:
+            raise ValueError(
+                "Several iid observations need the prior that the parameters were "
+                "simulated from, not the improper prior. Pass it at initialization "
+                "or to `build_posterior(prior=prior)`."
+            )
+        if improper_prior and guidance_method == "affine_classifier_free":
+            raise ValueError(
+                "Classifier-free guidance needs the prior that the parameters were "
+                "simulated from, not the improper prior. Pass it at initialization "
+                "or to `build_posterior(prior=prior)`."
+            )
         # IID and guidance require transforming the prior to standardized space.
         if self.vector_field_estimator.compose_enabled:
             if x_is_iid:

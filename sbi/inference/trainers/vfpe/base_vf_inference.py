@@ -424,10 +424,7 @@ class VectorFieldTrainer(
         self._proposal_roundwise.append(proposal)
 
         if self._prior is None or isinstance(self._prior, ImproperEmpirical):
-            theta_prior = self.get_simulations()[0].to(self._device)
-            self._prior = ImproperEmpirical(
-                theta_prior, ones(theta_prior.shape[0], device=self._device)
-            )
+            self._set_improper_prior_from_simulations()
 
         return self
 

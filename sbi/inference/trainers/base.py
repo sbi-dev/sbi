@@ -243,6 +243,20 @@ def infer(
     return posterior
 
 
+# Posteriors that sample the estimator itself, so the improper prior suffices.
+_PARAMETERS_ACCEPTING_IMPROPER_PRIOR = (
+    DirectPosteriorParameters,
+    FilteredDirectPosteriorParameters,
+    VectorFieldPosteriorParameters,
+)
+_SAMPLER_NAMES = {
+    MCMCPosteriorParameters: "MCMC",
+    VIPosteriorParameters: "VI",
+    RejectionPosteriorParameters: "rejection sampling",
+    ImportanceSamplingPosteriorParameters: "importance sampling",
+}
+
+
 class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
     "Mixin for NeuralInference objects"
 
@@ -487,40 +501,59 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
     def _resolve_prior(
         self,
         prior: Optional[Distribution],
-        sample_with: Literal[
-            "mcmc", "rejection", "vi", "importance", "direct", "sde", "ode"
-        ],
+        posterior_parameters: PosteriorParameters,
     ) -> Distribution:
-        """
-        Resolves the prior distribution to use.
+        """Return the prior for the posterior: the passed one, else the stored one.
 
-        If a prior is passed, it is validated and returned.
-        If not passed, attempts to use the stored `self._prior`.
-        Raises a ValueError if no valid prior is available.
+        Without a passed prior, NPE and the vector field methods fall back to the
+        improper prior that `append_simulations()` stores, with a warning. Samplers
+        that draw from the prior or evaluate it need a real one.
 
         Args:
-            prior: Optional prior distribution to resolve.
+            prior: Prior passed to `build_posterior()`, if any.
+            posterior_parameters: Parameters of the posterior to build.
 
         Returns:
-            A valid prior distribution.
+            The prior.
+
+        Raises:
+            ValueError: If there is no prior, or only the improper one and the
+                sampler needs a real prior.
         """
-
-        if prior is None:
-            if self._prior is None or (
-                isinstance(self._prior, ImproperEmpirical)
-                and sample_with not in {'direct', 'sde', 'ode'}
-            ):
-                cls_name = self.__class__.__name__
-                raise ValueError(
-                    f"""You did not pass a prior. You have to pass the prior either at
-                    initialization `inference = {cls_name}(prior)` or to `
-                    .build_posterior (prior=prior)` for
-                    sample_with not in {'direct', 'sde', 'ode'}."""
-                )
-            prior = self._prior
-        else:
+        passed = prior is not None
+        if passed:
             check_prior(prior)
+        else:
+            prior = self._prior
 
+        improper_prior_works = isinstance(
+            posterior_parameters, _PARAMETERS_ACCEPTING_IMPROPER_PRIOR
+        )
+        if prior is None or (
+            isinstance(prior, ImproperEmpirical) and not improper_prior_works
+        ):
+            cls_name = self.__class__.__name__
+            sampler = _SAMPLER_NAMES.get(type(posterior_parameters), "this posterior")
+            problem = (
+                f"The improper prior does not work for {sampler}."
+                if passed
+                else f"No prior was passed. {cls_name} needs one for {sampler}."
+            )
+            raise ValueError(
+                f"{problem} Pass the prior you simulated from at initialization, "
+                f"`{cls_name}(prior)`, or to `build_posterior(prior=prior)`."
+            )
+        if not passed and isinstance(prior, ImproperEmpirical):
+            warnings.warn(
+                "No prior was passed, so the posterior uses an improper prior that is "
+                "flat and unbounded. Its samples are not restricted to the bounds of "
+                "the prior you simulated from, and its log_prob is not corrected for "
+                "leakage. That is fine for a prior whose support is all real numbers. "
+                "Otherwise, pass the prior at initialization or to "
+                "`build_posterior(prior=prior)`.",
+                UserWarning,
+                stacklevel=_stacklevel_to_caller(),
+            )
         return prior
 
     def _resolve_estimator(
@@ -1480,6 +1513,13 @@ class NeuralInference(
 
         return theta, x, prior_masks
 
+    def _set_improper_prior_from_simulations(self) -> None:
+        """Use an improper prior built from all simulated parameters."""
+        theta = self.get_simulations()[0].to(self._device)
+        self._prior = ImproperEmpirical(
+            theta, torch.ones(theta.shape[0], device=self._device)
+        )
+
     def build_posterior(
         self,
         estimator: Optional[ConditionalEstimator],
@@ -1515,13 +1555,12 @@ class NeuralInference(
             NeuralPosterior object.
         """
 
-        prior = self._resolve_prior(prior, sample_with)
-        estimator, device = self._resolve_estimator(estimator)
-        estimator = deepcopy(estimator)
-
         posterior_parameters = self._resolve_posterior_parameters(
             sample_with, posterior_parameters, **kwargs
         )
+        prior = self._resolve_prior(prior, posterior_parameters)
+        estimator, device = self._resolve_estimator(estimator)
+        estimator = deepcopy(estimator)
 
         self._posterior = self._create_posterior(
             estimator,
