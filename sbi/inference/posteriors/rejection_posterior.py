@@ -163,8 +163,13 @@ class RejectionPosterior(NeuralPosterior):
         m = self.m if m is None else m
 
         if reject_outside_prior:
+            potential_fn = self.potential_fn
             samples, _ = rejection_sample(
-                self.potential_fn,
+                # Gradients to fit the envelope, none to accept or reject, also for a
+                # custom potential whose default is `track_gradients=False`.
+                lambda theta: potential_fn(
+                    theta, track_gradients=torch.is_grad_enabled()
+                ),
                 proposal=self.proposal,
                 theta_transform=self.theta_transform,
                 num_samples=num_samples,

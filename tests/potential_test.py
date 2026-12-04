@@ -315,9 +315,19 @@ def test_potential_track_gradients_overrides_grad_mode(kind: str):
     assert not potential(theta_o, track_gradients=False).requires_grad
 
 
-def test_rejection_sampling_tracks_gradients_only_to_find_the_max():
+class _NoGradientsByDefault(CustomPotentialWrapper):
+    """A custom potential whose default turns gradients off."""
+
+    def __call__(self, theta, track_gradients=False):
+        return super().__call__(theta, track_gradients=track_gradients)
+
+
+@pytest.mark.parametrize("no_gradients_by_default", [False, True])
+def test_rejection_sampling_tracks_gradients_only_to_find_the_max(
+    no_gradients_by_default: bool,
+):
     """The gradient ascent for the max ratio needs gradients, the accept/reject
-    loop does not."""
+    loop does not, whatever the potential's default."""
     grad_enabled_by_batch_size = []
 
     def potential(theta, x_o):
@@ -325,8 +335,13 @@ def test_rejection_sampling_tracks_gradients_only_to_find_the_max():
         return _quadratic_potential(theta, x_o)
 
     proposal = MultivariateNormal(zeros(2), eye(2))
+    potential_fn = (
+        _NoGradientsByDefault(potential, prior=proposal)
+        if no_gradients_by_default
+        else potential
+    )
     posterior = RejectionPosterior(
-        potential, proposal, num_samples_to_find_max=100, num_iter_to_find_max=5
+        potential_fn, proposal, num_samples_to_find_max=100, num_iter_to_find_max=5
     )
     posterior.sample((7,), x=ones(2), show_progress_bars=False)
 
