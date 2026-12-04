@@ -1129,10 +1129,10 @@ def test_improper_empirical_of_older_sbi_loads(sbi_version):
 
 
 def test_mcmc_transform_keeps_the_scale_of_a_constant_parameter():
-    """A constant parameter has a spread of zero or of float rounding."""
-    theta = torch.rand(100, 2)
+    """The weighted moments of a constant parameter are off by float rounding."""
+    theta = torch.rand(256, 2)
     theta[:, 1] = 0.1
-    transform = mcmc_transform(ImproperEmpirical(theta, torch.ones(100)))
+    transform = mcmc_transform(ImproperEmpirical(theta, torch.ones(256)))
     probe = torch.tensor([[0.5, 0.3]])
 
     assert torch.allclose(transform(probe)[:, 1], probe[:, 1] - 0.1)

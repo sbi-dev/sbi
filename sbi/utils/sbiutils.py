@@ -1205,10 +1205,8 @@ def mcmc_transform(
                 theta = prior.sample(torch.Size((num_prior_samples_for_zscoring,)))
                 prior_mean = theta.mean(dim=0).to(device)
                 prior_std = theta.std(dim=0).to(device)
-            # A spread below the float resolution of the mean is rounding, not data,
-            # as in `z_standardization`: keep the scale of such a parameter.
-            rounding = prior_std <= torch.finfo(prior_std.dtype).eps * prior_mean.abs()
-            scale = torch.where(rounding, torch.ones_like(prior_std), prior_std)
+            # A parameter without spread keeps its scale, so the transform inverts.
+            scale = torch.where(prior_std == 0, torch.ones_like(prior_std), prior_std)
             return torch_tf.AffineTransform(loc=prior_mean, scale=scale)
 
         support_is_bounded = prior_support_is_bounded(prior)
@@ -1269,6 +1267,11 @@ def check_transform(
         transform(theta_unconstrained),  # type: ignore
         atol=atol,
     ), "Original and re-transformed parameters must be close to each other."
+
+
+def _is_constant(values: Tensor) -> Tensor:
+    """Return whether each feature of `values` (batch, features) has one value."""
+    return values.amax(dim=0) == values.amin(dim=0)
 
 
 class ImproperEmpirical(Distribution):
@@ -1339,10 +1342,12 @@ class ImproperEmpirical(Distribution):
             The mean of the empirical distribution.
         """
         if weights is None:
-            return torch.mean(values, dim=0)
+            mean = torch.mean(values, dim=0)
         else:
             normalized_weights = torch.nn.functional.softmax(weights, dim=0)
-            return torch.sum(normalized_weights.unsqueeze(-1) * values, dim=0)
+            mean = torch.sum(normalized_weights.unsqueeze(-1) * values, dim=0)
+        # The float mean of equal values is off by rounding, so take the value itself.
+        return torch.where(_is_constant(values), values[0], mean)
 
     def _compute_variance(
         self, values: Tensor, weights: Optional[Tensor] = None
@@ -1367,7 +1372,7 @@ class ImproperEmpirical(Distribution):
             )
             # bias correction
             variance = variance / (1 - torch.sum(normalized_weights**2))
-        return variance
+        return torch.where(_is_constant(values), torch.zeros_like(variance), variance)
 
     @property
     def mean(self) -> Tensor:
