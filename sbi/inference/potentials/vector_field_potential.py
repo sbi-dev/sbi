@@ -216,17 +216,17 @@ class VectorFieldBasedPotential(BasePotential):
         x_o = self._prepare_x_o(x_o)
         if x_o is not None and x_o.shape[0] == 1:
             x_is_iid = False
-        no_prior = isinstance(self.prior, ImproperEmpirical)
-        if no_prior and x_o is not None and x_is_iid:
+        improper_prior = isinstance(self.prior, ImproperEmpirical)
+        if improper_prior and x_o is not None and x_is_iid:
             raise ValueError(
                 "Several iid observations need the prior that the parameters were "
-                "simulated from, but no prior was passed. Pass it at initialization "
+                "simulated from, not the improper prior. Pass it at initialization "
                 "or to `build_posterior(prior=prior)`."
             )
-        if no_prior and guidance_method == "affine_classifier_free":
+        if improper_prior and guidance_method == "affine_classifier_free":
             raise ValueError(
                 "Classifier-free guidance needs the prior that the parameters were "
-                "simulated from, but no prior was passed. Pass it at initialization "
+                "simulated from, not the improper prior. Pass it at initialization "
                 "or to `build_posterior(prior=prior)`."
             )
         # IID and guidance require transforming the prior to standardized space.

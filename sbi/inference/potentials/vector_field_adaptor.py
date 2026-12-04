@@ -234,8 +234,8 @@ class AffineClassifierFreeGuidance(ScoreAdaptation):
 
         if prior is None:
             raise ValueError(
-                "Prior is required for classifier-free guidance, please"
-                " provide at least an improper empirical prior."
+                "Classifier-free guidance needs the prior that the parameters were "
+                "simulated from."
             )
 
         self.prior_scale = torch.tensor(config.prior_scale, device=device)

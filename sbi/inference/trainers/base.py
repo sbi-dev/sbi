@@ -244,7 +244,7 @@ def infer(
 
 
 # Posteriors that sample the estimator itself, so the improper prior suffices.
-_PARAMETERS_WITHOUT_PRIOR = (
+_PARAMETERS_ACCEPTING_IMPROPER_PRIOR = (
     DirectPosteriorParameters,
     FilteredDirectPosteriorParameters,
     VectorFieldPosteriorParameters,
@@ -501,7 +501,7 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
     def _resolve_prior(
         self,
         prior: Optional[Distribution],
-        posterior_parameters: Optional[PosteriorParameters],
+        posterior_parameters: PosteriorParameters,
     ) -> Distribution:
         """Return the prior for the posterior: the passed one, else the stored one.
 
@@ -511,8 +511,7 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
 
         Args:
             prior: Prior passed to `build_posterior()`, if any.
-            posterior_parameters: Parameters of the posterior to build. `None` for a
-                posterior that samples the estimator directly.
+            posterior_parameters: Parameters of the posterior to build.
 
         Returns:
             The prior.
@@ -527,25 +526,22 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         else:
             prior = self._prior
 
-        improper_prior_works = posterior_parameters is None or isinstance(
-            posterior_parameters, _PARAMETERS_WITHOUT_PRIOR
+        improper_prior_works = isinstance(
+            posterior_parameters, _PARAMETERS_ACCEPTING_IMPROPER_PRIOR
         )
         if prior is None or (
             isinstance(prior, ImproperEmpirical) and not improper_prior_works
         ):
             cls_name = self.__class__.__name__
-            sampler = next(
-                (
-                    name
-                    for parameters_type, name in _SAMPLER_NAMES.items()
-                    if isinstance(posterior_parameters, parameters_type)
-                ),
-                "this posterior",
+            sampler = _SAMPLER_NAMES.get(type(posterior_parameters), "this posterior")
+            problem = (
+                f"The improper prior does not work for {sampler}."
+                if passed
+                else f"No prior was passed. {cls_name} needs one for {sampler}."
             )
             raise ValueError(
-                f"No prior was passed. {cls_name} needs one for {sampler}: pass it "
-                f"at initialization, `{cls_name}(prior)`, or to "
-                "`build_posterior(prior=prior)`."
+                f"{problem} Pass the prior you simulated from at initialization, "
+                f"`{cls_name}(prior)`, or to `build_posterior(prior=prior)`."
             )
         if not passed and isinstance(prior, ImproperEmpirical):
             warnings.warn(

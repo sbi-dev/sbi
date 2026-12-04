@@ -23,6 +23,7 @@ from sbi.inference.posteriors.rejection_posterior import RejectionPosterior
 from sbi.inference.posteriors.vector_field_posterior import VectorFieldPosterior
 from sbi.inference.posteriors.vi_posterior import VIPosterior
 from sbi.inference.potentials.vector_field_potential import VectorFieldBasedPotential
+from sbi.utils.sbiutils import ImproperEmpirical
 from sbi.utils.torchutils import BoxUniform
 
 
@@ -450,6 +451,15 @@ def test_resolve_prior_missing_prior(inference_class, build_kwargs):
 
     with pytest.raises(ValueError, match="No prior was passed.* needs one for"):
         inference.build_posterior(**build_kwargs)
+
+
+def test_resolve_prior_rejects_passed_improper_prior_for_mcmc():
+    inference = NPE()
+    theta = torch.randn(50, 2)
+    inference.append_simulations(theta, theta)
+
+    with pytest.raises(ValueError, match="The improper prior does not work for MCMC"):
+        inference.build_posterior(prior=ImproperEmpirical(theta), sample_with="mcmc")
 
 
 VALID_SAMPLE_WITH_AND_INFERENCE_METHOD = [

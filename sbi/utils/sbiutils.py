@@ -426,6 +426,11 @@ def biject_transform_zuko(
     )
 
 
+def _is_constant(values: Tensor) -> Tensor:
+    """Return whether each feature of `values` (batch, features) has one value."""
+    return values.amax(dim=0) == values.amin(dim=0)
+
+
 def z_standardization(
     batch_t: Tensor,
     structured_dims: bool = False,
@@ -470,7 +475,7 @@ def z_standardization(
         )
         return t_mean, torch.ones_like(t_mean)
 
-    equal = values.amax(dim=0) == values.amin(dim=0)
+    equal = _is_constant(values)
     # The float32 mean of equal values is off by rounding, so take the value itself.
     t_mean = torch.where(equal, values[0], t_mean)
     values.sub_(t_mean)  # `valid_t` is a copy of the batch
@@ -1269,22 +1274,13 @@ def check_transform(
     ), "Original and re-transformed parameters must be close to each other."
 
 
-def _is_constant(values: Tensor) -> Tensor:
-    """Return whether each feature of `values` (batch, features) has one value."""
-    return values.amax(dim=0) == values.amin(dim=0)
-
-
 class ImproperEmpirical(Distribution):
-    """
-    Wrapper around pyro's `Emprirical` distribution that returns constant `log_prob()`.
+    """Improper flat prior over all real vectors, built from simulated parameters.
 
-    This class is used in SNPE when no prior is passed. Having a constant
-    log-probability will lead to no samples being rejected during rejection-sampling.
-
-    The default behavior of `pyro.distributions.Empirical` is that it returns `-inf`
-    for any value that does not **exactly** match one of the samples passed at
-    initialization. Thus, all posterior samples would be rejected for not fitting this
-    criterion.
+    NPE, FMPE, NPSE and NPE_PFN use it when no prior is passed. Its support is all
+    real numbers and its `log_prob()` is zero everywhere, so it rejects no samples
+    and does not correct for leakage. Its event shape, mean and variance come from
+    the parameters it is built from. It cannot be sampled.
     """
 
     @property
@@ -1293,7 +1289,6 @@ class ImproperEmpirical(Distribution):
 
     def __init__(self, values: Tensor, log_weights: Optional[Tensor] = None):
         super().__init__(event_shape=values.shape[1:])
-        # Warn if extremely large to inform about memory/serialization cost.
         self._mean = self._compute_mean(values, log_weights)
         self._variance = self._compute_variance(values, log_weights)
 
@@ -1320,13 +1315,13 @@ class ImproperEmpirical(Distribution):
 
     def log_prob(self, value: Tensor) -> Tensor:
         """
-        Return ones as a constant log-prob(zeros) for each input.
+        Return a log-probability of zero for each parameter set.
 
         Args:
             value: The parameters at which to evaluate the log-probability.
 
         Returns:
-            Tensor of as many ones as there were parameter sets.
+            Zeros, one per parameter set.
         """
         return torch.zeros(value.shape[:-1], device=value.device, dtype=value.dtype)
 
@@ -1353,14 +1348,14 @@ class ImproperEmpirical(Distribution):
         self, values: Tensor, weights: Optional[Tensor] = None
     ) -> Tensor:
         """
-        Return the standard deviation of the empirical distribution.
+        Return the variance of the empirical distribution.
 
         Args:
             values: The empirical samples.
             weights: Optional weights for the samples.
 
         Returns:
-            The standard deviation of the empirical distribution.
+            The variance of the empirical distribution, zero for constant features.
         """
         if weights is None:
             variance = torch.var(values, dim=0)
