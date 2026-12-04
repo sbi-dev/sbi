@@ -13,6 +13,12 @@ from sbi.inference.posteriors.mcmc_posterior import (
     build_from_potential,
 )
 from sbi.inference.posteriors.posterior_parameters import MCMCPosteriorParameters
+from sbi.inference.potentials.base_potential import BasePotential
+from sbi.samplers.mcmc import (
+    IterateParameters,
+    proposal_init,
+    resample_given_potential_fn,
+)
 from sbi.samplers.mcmc.slice_numpy import (
     SliceSampler,
     SliceSamplerSerial,
@@ -395,3 +401,88 @@ def test_direct_mcmc_conditional():
         f"Potential evals have incorrect shape. "
         f"Expected (1, {num_samples}), got {log_p.shape}"
     )
+
+
+@pytest.mark.parametrize("method", ["slice_np", "slice_np_vectorized"])
+def test_mcmc_posterior_zero_samples(method):
+    """Zero-sample requests in sample() and sample_batched() return empty tensors."""
+    prior = BoxUniform(low=-torch.ones(2), high=torch.ones(2))
+
+    def dummy_pot(theta, x):
+        return -(theta**2).sum(-1)
+
+    mcmc_posterior = build_from_potential(dummy_pot, prior, x=torch.tensor([0.5]))
+
+    # Test single-observation sample((0,)) and sample((3, 0))
+    s0 = mcmc_posterior.sample((0,), method=method)
+    assert s0.shape == (0, 2)
+    s_multi = mcmc_posterior.sample((3, 0), method=method)
+    assert s_multi.shape == (3, 0, 2)
+
+    # Test sample_batched with 0 samples
+    if method == "slice_np_vectorized":
+        x_batch = torch.tensor([[0.2], [0.5], [0.8]])
+        sb0 = mcmc_posterior.sample_batched((0,), x=x_batch)
+        assert sb0.shape == (0, 3, 2)
+        sb_multi = mcmc_posterior.sample_batched((4, 0), x=x_batch)
+        assert sb_multi.shape == (4, 0, 3, 2)
+
+
+def test_mcmc_posterior_empty_batch_x_raises():
+    """Passing x with empty batch dimension to sample_batched() raises ValueError."""
+    prior = BoxUniform(low=-torch.ones(2), high=torch.ones(2))
+
+    def dummy_pot(theta, x):
+        return -(theta**2).sum(-1)
+
+    mcmc_posterior = build_from_potential(dummy_pot, prior, x=torch.tensor([0.5]))
+    with pytest.raises(ValueError, match="empty batch dimension"):
+        mcmc_posterior.sample_batched((5,), x=torch.empty(0, 1))
+
+
+def test_mcmc_init_strategy_1d_and_scalar_proposals():
+    """MCMC init strategies handle 1D proposals and scalar potentials without error."""
+    proposal = torch.distributions.Normal(0.0, 1.0)
+    transform = torch.distributions.transforms.identity_transform
+
+    def scalar_potential(theta):
+        # Potential evaluated on candidates of shape (N,)
+        return -0.5 * theta.reshape(-1) ** 2
+
+    # resample strategy
+    init_resample = resample_given_potential_fn(
+        proposal, scalar_potential, transform, num_candidate_samples=20
+    )
+    assert init_resample.shape == (1, 1)
+
+    # proposal_init
+    init_prop = proposal_init(proposal, transform)
+    assert init_prop.shape == (1, 1)
+
+    # IterateParameters with 1D parameter array
+    t_1d = torch.randn(5)
+    iter_params = IterateParameters(t_1d)
+    first = iter_params()
+    assert first.shape == (1, 1)
+
+
+def test_mcmc_posterior_1d_parameter_sampling():
+    """MCMCPosterior draws samples for 1D parameter priors without IndexError."""
+    prior = torch.distributions.Normal(0.0, 1.0)
+
+    class DummyPotential(BasePotential):
+        def __init__(self):
+            super().__init__(prior=prior, x_o=torch.tensor([1.0]))
+
+        def __call__(self, theta, track_gradients=False):
+            return -0.5 * (theta.reshape(-1) ** 2)
+
+    posterior = MCMCPosterior(
+        potential_fn=DummyPotential(),
+        proposal=prior,
+        method="slice_np",
+        warmup_steps=10,
+        num_chains=5,
+    )
+    samples = posterior.sample((15,))
+    assert samples.shape == (15, 1)

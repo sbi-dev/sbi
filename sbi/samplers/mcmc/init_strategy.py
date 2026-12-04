@@ -19,6 +19,8 @@ class IterateParameters:
 
     @staticmethod
     def _make_iterator(t):
+        if t.ndim == 1:
+            t = t.unsqueeze(-1)
         for i in range(t.shape[0]):
             yield t[i, :].reshape(1, -1)
 
@@ -31,6 +33,8 @@ def proposal_init(
 ) -> Tensor:
     """Return a sample from the proposal."""
     prior_samples = proposal.sample((1,)).detach()
+    if prior_samples.ndim == 1:
+        prior_samples = prior_samples.unsqueeze(-1)
     transformed_prior_samples = transform(prior_samples)
     return transformed_prior_samples  # type: ignore
 
@@ -62,6 +66,8 @@ def sir_init(
         num_candidate_samples=num_candidate_samples,
         **kwargs,
     )
+    if sample.ndim == 1:
+        sample = sample.unsqueeze(-1)
     return transform(sample)  # type: ignore
 
 
@@ -99,8 +105,10 @@ def resample_given_potential_fn(
             batch_draws = proposal.sample((num_candidate_samples,)).detach()
             init_param_candidates.append(batch_draws)
             log_weights.append(potential_fn(batch_draws).detach())
-        log_weights = torch.cat(log_weights)
+        log_weights = torch.cat([w.reshape(-1) for w in log_weights])
         init_param_candidates = torch.cat(init_param_candidates)
+        if init_param_candidates.ndim == 1:
+            init_param_candidates = init_param_candidates.unsqueeze(-1)
 
         # Norm weights in log space
         log_weights -= torch.logsumexp(log_weights, dim=0)
