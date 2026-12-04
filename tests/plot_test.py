@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import torch
 from matplotlib.axes import Axes
+from matplotlib.colors import to_hex
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.pyplot import close, subplots
@@ -539,6 +540,27 @@ def test_sbc_rank_plot_legend_names_each_rank_set(plot_type, ranks_labels):
     legend_texts = [text.get_text() for text in ax[0].get_legend().get_texts()]
     assert legend_texts == [*ranks_labels, "expected under uniformity"]
     assert ax[1].get_legend() is None
+    close()
+
+
+def test_sbc_rank_plot_hist_gives_each_rank_set_its_own_color():
+    """Compared rank sets get distinct colors, as in the cdf plots; a single set of
+    ranks keeps the color of Talts et al."""
+    rng = np.random.default_rng(0)
+    ranks = [rng.integers(0, 101, size=(100, 2)) for _ in range(2)]
+    _, ax = sbc_rank_plot(ranks, 100, plot_type="hist")
+    for axis in ax:
+        bar_colors = {to_hex(bar.get_facecolor()) for bar in axis.patches}
+        assert bar_colors == {to_hex("C0"), to_hex("C1")}
+    legend_handles = ax[0].get_legend().legend_handles[:2]
+    legend_colors = [to_hex(handle.get_facecolor()) for handle in legend_handles]
+    assert legend_colors == [to_hex("C0"), to_hex("C1")]
+    close()
+
+    _, ax = sbc_rank_plot(ranks[0], 100, plot_type="hist")
+    for axis in ax:
+        bar_colors = {to_hex(bar.get_facecolor()) for bar in axis.patches}
+        assert bar_colors == {to_hex("firebrick")}
     close()
 
 
