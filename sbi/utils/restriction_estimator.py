@@ -931,10 +931,11 @@ class RestrictedPrior(Distribution):
             # A univariate prior or an `accept_reject_fn` can return shape (N, 1).
             batch_shape = theta.shape[:-1]
             prior_log_prob = self._prior.log_prob(theta).reshape(batch_shape)
-            # The restriction is a mask without a gradient. Without gradients, a
-            # classifier builds no graph and a NumPy function can read `theta`.
+            # The restriction is a mask without a gradient. A classifier needs shape
+            # (N, dim), but the FNPE iid score passes (N, 1, dim).
             with torch.no_grad():
-                accepted = self._accept_reject_fn(theta).bool().reshape(batch_shape)
+                accepted = self._accept_reject_fn(theta.reshape(-1, theta.shape[-1]))
+                accepted = accepted.bool().reshape(batch_shape)
             masked_log_prob = prior_log_prob.masked_fill(~accepted, float("-inf"))
 
             if not norm_restricted_prior:
