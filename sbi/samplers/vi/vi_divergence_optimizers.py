@@ -795,12 +795,28 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
         )
         elbo_particles = self.generate_elbo_particles(x_o)
         _, mean_log_weights = self.get_importance_weight(elbo_particles)
-        surrogate_loss = -torch.exp(mean_log_weights)
+        if self.dreg:
+            unnorm_weights = torch.exp((1 - self.alpha) * elbo_particles.detach())
+            outside = (unnorm_weights == 0) & torch.isneginf(elbo_particles.detach())
+            elbo_particles_masked = torch.where(outside, 0.0, elbo_particles)
+            # DReG cancels the score-function term +(1 - alpha) * E[w * d log q]
+            # via integration by parts, changing -(1 - alpha) to
+            # -(1 - alpha) + (1 - alpha)^2 = -alpha * (1 - alpha).
+            surrogate_loss = (
+                -self.alpha
+                * (1 - self.alpha)
+                * torch.mean(
+                    unnorm_weights
+                    * (elbo_particles_masked - elbo_particles_masked.detach())
+                )
+            )
+        else:
+            surrogate_loss = -torch.exp(mean_log_weights)
         loss = -mean_log_weights / (1 - self.alpha)
         return surrogate_loss, loss.clone().detach()
 
     def loss_alpha(self, x_o: Tensor) -> Tuple[Tensor, Tensor]:
-        """Renjy variation bound (RVB)."""
+        """Rényi variational bound (RVB)."""
         elbo_particles = self.generate_elbo_particles(x_o)
         weights, mean_log_weights = self.get_importance_weight(
             elbo_particles.clone().detach()
@@ -809,7 +825,7 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
         # For alpha >= 1 it is nan there, so the step rolls back.
         outside = (weights == 0) & torch.isneginf(elbo_particles.detach())
         elbo_particles_masked = torch.where(outside, 0.0, elbo_particles)
-        surrogate_loss = -torch.mean(weights * elbo_particles_masked)
+        surrogate_loss = -torch.sum(weights * elbo_particles_masked)
         if self.alpha == 1:  # The bound is the ELBO, where the formula gives 0 / 0.
             loss = -elbo_particles.detach().mean()
         else:
@@ -817,11 +833,14 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
         return surrogate_loss, loss
 
     def get_importance_weight(self, elbo_particles: Tensor) -> Tuple[Tensor, Tensor]:
-        """Computes the importance weights for the gradients"""
+        """Computes normalized importance weights for the RVB gradients."""
         logweights = (1 - self.alpha) * elbo_particles
-        mean_log_weights = torch.logsumexp(logweights, 0) - np.log(self.n_particles)
-        normed_logweights = logweights - mean_log_weights
-        weights = normed_logweights.exp()
+        sum_log_weights = torch.logsumexp(logweights, 0)
+        mean_log_weights = sum_log_weights - np.log(self.n_particles)
+        weights = torch.exp(logweights - sum_log_weights)
         if self.dreg:
-            weights = weights**2
+            # DReG cancels the score-function term -E[w * d log q / d phi] via
+            # integration by parts: w - (1 - alpha) * w * (1 - w)
+            # = alpha * w + (1 - alpha) * w**2 (reduces to w**2 at alpha=0).
+            weights = self.alpha * weights + (1 - self.alpha) * weights**2
         return weights, mean_log_weights
