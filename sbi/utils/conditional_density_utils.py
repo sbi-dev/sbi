@@ -247,7 +247,7 @@ class ConditionedPotential(BasePotential):
 
             # One copy of the `condition` per `theta` (e.g. multi-chain MCMC), with the
             # entries that are sampled replaced by `theta`.
-            theta_condition = self.condition.repeat(theta_.shape[0], 1)
+            theta_condition = self.condition.detach().repeat(theta_.shape[0], 1)
             theta_condition[:, self.dims_to_sample] = theta_
 
             return self.potential_fn(theta_condition, track_gradients=track_gradients)
