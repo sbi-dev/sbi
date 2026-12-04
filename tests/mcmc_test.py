@@ -334,6 +334,32 @@ def test_init_strategy_evaluates_potential_without_gradients(init_strategy: str)
     assert not any(init_calls_grad_enabled)
 
 
+def test_latest_sample_batched_continues_each_x_own_chains():
+    """Each x of `sample_batched` continues its own chains, also with fewer chains."""
+    prior = BoxUniform(low=-2 * ones(2), high=2 * ones(2))
+
+    def potential_fn(theta, x):
+        return -((theta - x) ** 2).sum(axis=-1)
+
+    posterior = build_from_potential(potential_fn, prior, x=zeros(1, 2))
+    x = torch.tensor([[-1.0, -1.0], [1.0, 1.0]])
+    posterior.sample_batched((5,), x=x, num_chains=3, show_progress_bars=False)
+    stored = posterior._mcmc_init_params
+    assert stored.untyped_storage().nbytes() == stored.nbytes  # not the whole trace
+
+    # Rows 0-2 hold the chains of x[0], rows 3-5 those of x[1].
+    initial_params = posterior._get_initial_params_batched(
+        x, "latest_sample", 2, num_workers=1, show_progress_bars=False
+    )
+    assert torch.equal(initial_params, stored[[0, 1, 3, 4]])
+
+    # The stored chains belong to two x; a single x cannot continue them.
+    with pytest.raises(ValueError, match="sampled 2 x"):
+        posterior.sample(
+            (5,), x=x[1], init_strategy="latest_sample", show_progress_bars=False
+        )
+
+
 @pytest.mark.mcmc
 def test_direct_mcmc_unconditional():
     "Test MCMCPosterior from user defined potential (unconditional)"
