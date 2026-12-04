@@ -309,7 +309,7 @@ def test_latest_sample_raises_when_more_chains_than_stored():
 
 @pytest.mark.mcmc
 def test_latest_sample_batched_continues_each_x_own_chains():
-    """Each x of `sample_batched` continues its own chains, not those of the first."""
+    """Each x of `sample_batched` continues its own chains, also with fewer chains."""
     prior = BoxUniform(low=-2 * ones(2), high=2 * ones(2))
 
     def potential_fn(theta, x):
@@ -318,15 +318,19 @@ def test_latest_sample_batched_continues_each_x_own_chains():
     posterior = build_from_potential(potential_fn, prior, x=zeros(1, 2))
     x = torch.tensor([[-1.0, -1.0], [1.0, 1.0]])
     posterior.sample_batched((5,), x=x, num_chains=3, show_progress_bars=False)
+    stored = posterior._mcmc_init_params
 
+    # Rows 0-2 hold the chains of x[0], rows 3-5 those of x[1].
     initial_params = posterior._get_initial_params_batched(
-        x,
-        init_strategy="latest_sample",
-        num_chains_per_x=3,
-        num_workers=1,
-        show_progress_bars=False,
+        x, "latest_sample", 2, num_workers=1, show_progress_bars=False
     )
-    assert torch.equal(initial_params, posterior._mcmc_init_params)
+    assert torch.equal(initial_params, stored[[0, 1, 3, 4]])
+
+    # The stored chains belong to two x; a single x cannot continue them.
+    with pytest.raises(ValueError, match="sampled 2 x"):
+        posterior.sample(
+            (5,), x=x[1], init_strategy="latest_sample", show_progress_bars=False
+        )
 
 
 @pytest.mark.mcmc
