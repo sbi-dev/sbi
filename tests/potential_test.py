@@ -38,6 +38,10 @@ from sbi.inference.potentials.posterior_based_potential import (
     PosteriorBasedPotential,
     posterior_estimator_based_potential,
 )
+from sbi.inference.potentials.vector_field_adaptor import (
+    AffineClassifierFreeGuidance,
+    AffineClassifierFreeGuidanceConfig,
+)
 from sbi.inference.potentials.vector_field_potential import VectorFieldBasedPotential
 from sbi.neural_nets import (
     classifier_nn,
@@ -48,6 +52,7 @@ from sbi.neural_nets import (
 from sbi.neural_nets.embedding_nets import FCEmbedding, PermutationInvariantEmbedding
 from sbi.utils import BoxUniform, RestrictedPrior
 from sbi.utils.conditional_density_utils import ConditionedPotential
+from sbi.utils.sbiutils import ImproperEmpirical
 from sbi.utils.user_input_checks import process_prior
 from sbi.utils.vector_field_utils import marginalize
 
@@ -555,6 +560,12 @@ def test_vector_field_posterior_without_prior_rejects_iid_and_guidance():
         posterior.log_prob(theta[:2], x=x[:3])
     with pytest.raises(ValueError, match="Classifier-free guidance needs the prior"):
         posterior.sample((2,), x=x[0], guidance_method="affine_classifier_free")
+    with pytest.raises(ValueError, match="Classifier-free guidance needs the prior"):
+        AffineClassifierFreeGuidance(
+            inference._neural_net,
+            ImproperEmpirical(theta),
+            AffineClassifierFreeGuidanceConfig(),
+        )
 
 
 def test_npe_pfn_without_prior_builds_its_default_posterior():

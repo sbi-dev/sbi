@@ -15,6 +15,7 @@ from torch import Tensor
 from torch.distributions import Distribution
 
 from sbi.neural_nets.estimators import ConditionalVectorFieldEstimator
+from sbi.utils.sbiutils import ImproperEmpirical
 from sbi.utils.torchutils import ensure_theta_batched
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
 from sbi.utils.vector_field_utils import (
@@ -232,7 +233,7 @@ class AffineClassifierFreeGuidance(ScoreAdaptation):
             device: The device on which to evaluate the potential.
         """
 
-        if prior is None:
+        if prior is None or isinstance(prior, ImproperEmpirical):
             raise ValueError(
                 "Classifier-free guidance needs the prior that the parameters were "
                 "simulated from."
