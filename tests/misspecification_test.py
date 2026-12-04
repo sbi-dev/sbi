@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -278,15 +279,15 @@ def test_unbiased_mmd_raises_for_a_single_observation():
 
 
 def test_unbiased_mmd_leaves_out_the_kernel_diagonal():
-    """For two samples of one distribution the unbiased MMD must average to ~0."""
-    torch.manual_seed(0)
-    mmds = torch.stack([
-        compute_rbf_mmd(torch.randn(10, 2), torch.randn(10, 2), 1.0, mode="unbiased")
-        for _ in range(300)
-    ])
+    """The unbiased MMD averages the within-set kernels over pairs with i != j."""
+    x = torch.tensor([[0.0], [1.0]], dtype=torch.float64)
+    y = torch.tensor([[0.0], [0.0], [1.0]], dtype=torch.float64)
+    e = math.exp(-0.5)
+    expected = e + (2 + 4 * e) / 6 - 2 * (3 + 3 * e) / 6
 
-    # With the diagonal included the mean was 0.2295, about 1/(n-1) + 1/(m-1) = 0.222.
-    assert abs(mmds.mean()) < 0.03
+    mmd = compute_rbf_mmd(x, y, bandwidth=1.0, mode="unbiased")
+
+    assert mmd.item() == pytest.approx(expected, abs=1e-12)
 
 
 def test_mmd_raises_for_non_finite_mmd():
