@@ -235,8 +235,6 @@ class ConditionedPotential(BasePotential):
 
         Args:
             theta: Free parameters $\theta_i$, batch dimension 1.
-            x_o: Unused keyword argument. Only present to match the signature of the
-                `Potential` class.
             track_gradients: Whether to track gradients. `None` keeps the caller's
                 grad mode.
 
@@ -265,9 +263,24 @@ class ConditionedPotential(BasePotential):
         return self.potential_fn.x_embedding_net
 
     @property
+    def x_event_shape(self) -> Optional[torch.Size]:
+        """Delegate to the wrapped potential."""
+        return self.potential_fn.x_event_shape
+
+    @property
+    def warns_on_implicit_iid(self) -> bool:
+        """Delegate to the wrapped potential."""
+        return self.potential_fn.warns_on_implicit_iid
+
+    @property
+    def iid_breaks_normalization(self) -> bool:
+        """Delegate to the wrapped potential."""
+        return self.potential_fn.iid_breaks_normalization
+
+    @property
     def x_is_iid(self) -> bool:
-        """If x has batch dimension greater than 1, whether to intepret the batch as iid
-        samples or batch of data points."""
+        """If x has batch dimension greater than 1, whether to interpret the batch as
+        iid samples or batch of data points."""
         if hasattr(self, "_x_is_iid") and self._x_is_iid is not None:
             return self._x_is_iid
         elif hasattr(self, "potential_fn") and self.potential_fn is not None:
@@ -285,7 +298,7 @@ class ConditionedPotential(BasePotential):
         import warnings
 
         warnings.warn(
-            "set_x() is deprecated, use bind() instead",
+            "`set_x()` is deprecated and will be removed in sbi 0.29. Use `bind()`.",
             FutureWarning,
             stacklevel=2,
         )
@@ -306,10 +319,7 @@ class ConditionedPotential(BasePotential):
     @property
     def x_o(self) -> Tensor:
         """Return the observed data at which the potential is evaluated."""
-        if self.potential_fn._x_o is not None:
-            return self.potential_fn._x_o
-        else:
-            raise ValueError("No observed data is available.")
+        return self.potential_fn.x_o
 
     def return_x_o(self) -> Optional[Tensor]:
         """Return the observed data at which the potential is evaluated.
@@ -317,7 +327,7 @@ class ConditionedPotential(BasePotential):
         Difference to the `x_o` property is that it will not raise an error if
         `self._x_o` is `None`.
         """
-        return self.potential_fn._x_o
+        return self.potential_fn.return_x_o()
 
 
 class RestrictedPriorForConditional:
@@ -326,7 +336,7 @@ class RestrictedPriorForConditional:
 
     The resulting prior samples only from the free dimensions of the conditional.
 
-    This is needed for the the MCMC initialization functions when conditioning. For the
+    This is needed for the MCMC initialization functions when conditioning. For the
     prior init, we could post-hoc select the relevant dimensions. But for SIR, we want
     to evaluate the `potential_fn` of the conditional posterior, which takes only a
     subset of the full parameter vector theta (only the `dims_to_sample`). This subset
@@ -366,7 +376,7 @@ class RestrictedTransformForConditional(torch_tf.Transform):
     case `theta` is a batch of `theta` (e.g. multi-chain MCMC), we have to repeat
     `theta_condition`` to the match the batchsize.
 
-    This is needed for the the MCMC initialization functions when conditioning and when
+    This is needed for the MCMC initialization functions when conditioning and when
     transforming the samples back into the original theta space after sampling.
     """
 

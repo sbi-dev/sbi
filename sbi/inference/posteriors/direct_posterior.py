@@ -5,10 +5,16 @@ import warnings
 from typing import Optional, Union
 
 import torch
-from torch import Tensor, log
+from torch import Tensor
 from torch.distributions import Distribution
 
-from sbi.inference.posteriors.base_posterior import NeuralPosterior
+from sbi.inference.posteriors.base_posterior import (
+    _IID_SAMPLERS,
+    _LEAKAGE_HINT,
+    _ONE_AT_A_TIME,
+    NeuralPosterior,
+    _normalize_by_support_mass,
+)
 from sbi.inference.potentials.posterior_based_potential import (
     posterior_estimator_based_potential,
 )
@@ -20,12 +26,15 @@ from sbi.neural_nets.estimators.shape_handling import (
 from sbi.samplers.rejection import rejection
 from sbi.sbi_types import Shape
 from sbi.utils.sbiutils import warn_if_outside_prior_support, within_support
-from sbi.utils.torchutils import (
-    ensure_theta_batched,
-    process_device,
-    split_leading_dim,
-)
+from sbi.utils.torchutils import reshape_to_sample_shape
 from sbi.utils.user_input_checks import check_prior
+
+_NPE_LEAKAGE_HINT = (
+    f"{_LEAKAGE_HINT} After multi-round training, leakage often grows with every "
+    "round and the estimate becomes poor; truncated proposals (TSNPE) can keep it "
+    "from growing. See "
+    "https://sbi.readthedocs.io/en/latest/faq/question_01_leakage.html"
+)
 
 
 class DirectPosterior(NeuralPosterior):
@@ -46,7 +55,9 @@ class DirectPosterior(NeuralPosterior):
     """
 
     # Suggested in the warning when rejection sampling accepts few samples.
-    _alternative_sampling_method = "build_posterior(..., sample_with='mcmc')"
+    _alternative_sampling_method: Optional[str] = (
+        "build_posterior(..., sample_with='mcmc')"
+    )
 
     def __init__(
         self,
@@ -79,7 +90,6 @@ class DirectPosterior(NeuralPosterior):
         potential_fn, theta_transform = posterior_estimator_based_potential(
             posterior_estimator,
             prior,
-            x_o=None,
             enable_transform=enable_transform,
         )
 
@@ -99,45 +109,15 @@ class DirectPosterior(NeuralPosterior):
         self._purpose = """It samples the posterior network and rejects samples that
             lie outside of the prior bounds."""
 
-    def to(self, device: Union[str, torch.device]) -> None:
-        """Move posterior_estimator, prior and x_o to device.
-
-        Changes the device attribute, reinstanciates the
-        posterior, and resets the default x.
-
-        Args:
-            device: device where to move the posterior to.
-        """
-        device = process_device(device)
-        self.device = device
-        if hasattr(self.prior, "to"):
-            self.prior.to(device)  # type: ignore
-        else:
-            raise ValueError("""Prior has no attribute to(device).""")
-        if hasattr(self.posterior_estimator, "to"):
-            self.posterior_estimator.to(device)
-        else:
-            raise ValueError("""Posterior estimator has no attribute to(device).""")
-
-        potential_fn, theta_transform = posterior_estimator_based_potential(
-            self.posterior_estimator,
-            self.prior,
-            x_o=None,
-            enable_transform=self.enable_transform,
+    @property
+    def _one_observation_hint(self) -> str:
+        return (
+            f"{_ONE_AT_A_TIME}, or use `sample_batched()` and `log_prob_batched()`. "
+            "To combine them as iid trials, use a posterior built with "
+            f"{_IID_SAMPLERS}. For a direct posterior of several trials, train with "
+            "a permutation-invariant embedding net on sets of trials, and pass each "
+            "set as one observation."
         )
-        x_o = None
-        if hasattr(self, "_x") and (self._x is not None):
-            x_o = self._x.to(device)
-
-        super().__init__(
-            potential_fn=potential_fn,
-            theta_transform=theta_transform,
-            device=device,
-            x_shape=self.x_shape,
-        )
-        # super().__init__ erases the self._x, so we need to set it again
-        if x_o is not None:
-            self.set_default_x(x_o)
 
     def sample(
         self,
@@ -165,9 +145,10 @@ class DirectPosterior(NeuralPosterior):
                 directly from the neural density estimator without rejection, which is
                 faster but may include samples outside the prior support.
             max_sampling_time: Optional maximum allowed sampling time in seconds.
-                If exceeded, sampling is aborted and a RuntimeError is raised. Only
-                applies when `reject_outside_prior=True` (no effect otherwise since
-                direct sampling is fast).
+                If exceeded, sampling is aborted and a RuntimeError is raised. The
+                limit is checked between sampling batches, so a running batch is not
+                interrupted. Only applies when `reject_outside_prior=True` (no
+                effect otherwise since direct sampling is fast).
             return_partial_on_timeout: If True and `max_sampling_time` is exceeded,
                 return the samples collected so far instead of raising a RuntimeError.
                 A warning will be issued. Only applies when `reject_outside_prior=True`
@@ -175,16 +156,12 @@ class DirectPosterior(NeuralPosterior):
         """
         num_samples = torch.Size(sample_shape).numel()
         x = self._x_else_default_x(x)
-        x = reshape_to_batch_event(
-            x, event_shape=self.posterior_estimator.condition_shape
-        )
-        if x.shape[0] > 1:
-            raise ValueError(
-                ".sample() supports only `batchsize == 1`. If you intend "
-                "to sample multiple observations, use `.sample_batched()`. "
-                "If you intend to sample i.i.d. observations, set up the "
-                "posterior density estimator with an appropriate permutation "
-                "invariant embedding net."
+        self._check_num_observations(x.shape[0])
+
+        if num_samples == 0:
+            return torch.empty(
+                (*sample_shape, *self.posterior_estimator.input_shape),
+                device=self._device,
             )
 
         max_sampling_batch_size = (
@@ -203,6 +180,7 @@ class DirectPosterior(NeuralPosterior):
                 max_sampling_batch_size=max_sampling_batch_size,
                 proposal_sampling_kwargs={"condition": x},
                 alternative_method=self._alternative_sampling_method,
+                low_acceptance_hint=_NPE_LEAKAGE_HINT,
                 max_sampling_time=max_sampling_time,
                 return_partial_on_timeout=return_partial_on_timeout,
             )[0]
@@ -215,17 +193,7 @@ class DirectPosterior(NeuralPosterior):
             warn_if_outside_prior_support(self.prior, samples[:, 0])
 
         # Remove batch dimension.
-        return self._reshape_to_sample_shape(samples[:, 0], sample_shape)
-
-    @staticmethod
-    def _reshape_to_sample_shape(samples: Tensor, sample_shape: Shape) -> Tensor:
-        """Reshape the leading sample dimension of `samples` into `sample_shape`.
-
-        A partial result on timeout holds fewer samples and stays flat.
-        """
-        if samples.shape[0] != torch.Size(sample_shape).numel():
-            return samples
-        return split_leading_dim(samples, sample_shape)
+        return reshape_to_sample_shape(samples[:, 0], sample_shape)
 
     def sample_batched(
         self,
@@ -255,8 +223,9 @@ class DirectPosterior(NeuralPosterior):
                 directly from the neural density estimator without rejection, which is
                 faster but may include samples outside the prior support.
             max_sampling_time: Optional maximum allowed sampling time in seconds.
-                If exceeded, sampling is aborted and a RuntimeError is raised. Only
-                applies when `reject_outside_prior=True`.
+                If exceeded, sampling is aborted and a RuntimeError is raised. The
+                limit is checked between sampling batches, so a running batch is not
+                interrupted. Only applies when `reject_outside_prior=True`.
             return_partial_on_timeout: If True and `max_sampling_time` is exceeded,
                 return the samples collected so far instead of raising a RuntimeError.
                 A warning will be issued. Only applies when `reject_outside_prior=True`.
@@ -264,11 +233,15 @@ class DirectPosterior(NeuralPosterior):
         Returns:
             Samples from the posteriors of shape (*sample_shape, B, *input_shape)
         """
-        self._assert_finite_x(x)
+        x = self._process_x(x)
         num_samples = torch.Size(sample_shape).numel()
-        condition_shape = self.posterior_estimator.condition_shape
-        x = reshape_to_batch_event(x.to(self._device), event_shape=condition_shape)
         num_xos = x.shape[0]
+
+        if num_samples == 0:
+            return torch.empty(
+                (*sample_shape, num_xos, *self.posterior_estimator.input_shape),
+                device=self._device,
+            )
 
         # throw warning if num_x * num_samples is too large
         if num_xos * num_samples > 2**21:  # 2 million-ish
@@ -306,6 +279,7 @@ class DirectPosterior(NeuralPosterior):
                 max_sampling_batch_size=max_sampling_batch_size,
                 proposal_sampling_kwargs={"condition": x},
                 alternative_method=self._alternative_sampling_method,
+                low_acceptance_hint=_NPE_LEAKAGE_HINT,
                 max_sampling_time=max_sampling_time,
                 return_partial_on_timeout=return_partial_on_timeout,
             )[0]
@@ -317,7 +291,7 @@ class DirectPosterior(NeuralPosterior):
             )
             warn_if_outside_prior_support(self.prior, samples)
 
-        return self._reshape_to_sample_shape(samples, sample_shape)
+        return reshape_to_sample_shape(samples, sample_shape)
 
     def log_prob(
         self,
@@ -343,8 +317,8 @@ class DirectPosterior(NeuralPosterior):
                 consumption.
             leakage_correction_params: A `dict` of keyword arguments to override the
                 default values of `leakage_correction()`. Possible options are:
-                `num_rejection_samples`, `force_update`, `show_progress_bars`, and
-                `rejection_sampling_batch_size`.
+                `num_rejection_samples`, `max_num_draws`, `force_update`,
+                `show_progress_bars`, and `rejection_sampling_batch_size`.
                 These parameters only have an effect if `norm_posterior=True`.
 
         Returns:
@@ -353,28 +327,18 @@ class DirectPosterior(NeuralPosterior):
         """
         x = self._x_else_default_x(x)
 
-        theta = ensure_theta_batched(torch.as_tensor(theta, device=self._device))
+        theta = self._theta_batched(theta).to(self._device)
         theta_density_estimator = reshape_to_sample_batch_event(
             theta, theta.shape[1:], leading_is_sample=True
         )
-        x_density_estimator = reshape_to_batch_event(
-            x, event_shape=self.posterior_estimator.condition_shape
-        )
-        if x_density_estimator.shape[0] > 1:
-            raise ValueError(
-                ".log_prob() supports only `batchsize == 1`. If you intend "
-                "to evaluate given multiple observations, use `.log_prob_batched()`. "
-                "If you intend to evaluate given i.i.d. observations, set up the "
-                "posterior density estimator with an appropriate permutation "
-                "invariant embedding net."
-            )
+        self._check_num_observations(x.shape[0])
 
         self.posterior_estimator.eval()
 
         with torch.set_grad_enabled(track_gradients):
             # Evaluate on device, move back to cpu for comparison with prior.
             unnorm_log_prob = self.posterior_estimator.log_prob(
-                theta_density_estimator, condition=x_density_estimator
+                theta_density_estimator, condition=x
             )
             # `log_prob` supports only a single observation (i.e. `batchsize==1`).
             # We now remove this additional dimension.
@@ -388,16 +352,10 @@ class DirectPosterior(NeuralPosterior):
                 unnorm_log_prob,
                 torch.tensor(float("-inf"), dtype=torch.float32, device=self._device),
             )
-
-            if leakage_correction_params is None:
-                leakage_correction_params = dict()  # use defaults
-            log_factor = (
-                log(self.leakage_correction(x=x, **leakage_correction_params))
-                if norm_posterior
-                else 0
-            )
-
-            return masked_log_prob - log_factor
+            if not norm_posterior:
+                return masked_log_prob
+            mass = self.leakage_correction(x=x, **(leakage_correction_params or {}))
+            return _normalize_by_support_mass(masked_log_prob, mass)
 
     def log_prob_batched(
         self,
@@ -429,8 +387,8 @@ class DirectPosterior(NeuralPosterior):
                 consumption.
             leakage_correction_params: A `dict` of keyword arguments to override the
                 default values of `leakage_correction()`. Possible options are:
-                `num_rejection_samples`, `force_update`, `show_progress_bars`, and
-                `rejection_sampling_batch_size`.
+                `num_rejection_samples`, `max_num_draws`, `force_update`,
+                `show_progress_bars`, and `rejection_sampling_batch_size`.
                 These parameters only have an effect if `norm_posterior=True`.
 
         Returns:
@@ -438,13 +396,21 @@ class DirectPosterior(NeuralPosterior):
             in the support of the prior, -∞ (corresponding to 0 probability) outside.
         """
 
-        self._assert_finite_x(x)
-        theta = ensure_theta_batched(torch.as_tensor(theta, device=self._device))
-        x = x.to(self._device)
+        x = self._process_x(x)
+        theta = self._theta_batched(theta).to(self._device)
         event_shape = self.posterior_estimator.input_shape
         # If theta has 1 leading dim (batch, event), treat it as batch (matching x).
-        # overwise, the leading is sample.
+        # otherwise, the leading is sample.
         num_leading = len(theta.shape) - len(event_shape)
+        if num_leading > 2:
+            flat_theta = theta.reshape(-1, *theta.shape[num_leading - 1 :])
+            return self.log_prob_batched(
+                flat_theta,
+                x,
+                norm_posterior,
+                track_gradients,
+                leakage_correction_params,
+            ).reshape(theta.shape[:num_leading])
         theta_density_estimator = reshape_to_sample_batch_event(
             theta, event_shape, leading_is_sample=(num_leading > 1)
         )
@@ -468,18 +434,11 @@ class DirectPosterior(NeuralPosterior):
                 unnorm_log_prob,
                 torch.tensor(float("-inf"), dtype=torch.float32, device=self._device),
             )
+            if not norm_posterior:
+                return masked_log_prob
+            mass = self.leakage_correction(x=x, **(leakage_correction_params or {}))
+            return _normalize_by_support_mass(masked_log_prob, mass)
 
-            if leakage_correction_params is None:
-                leakage_correction_params = dict()  # use defaults
-            log_factor = (
-                log(self.leakage_correction(x=x, **leakage_correction_params))
-                if norm_posterior
-                else 0
-            )
-
-            return masked_log_prob - log_factor
-
-    @torch.no_grad()
     def leakage_correction(
         self,
         x: Tensor,
@@ -487,42 +446,60 @@ class DirectPosterior(NeuralPosterior):
         force_update: bool = False,
         show_progress_bars: bool = False,
         rejection_sampling_batch_size: int = 10_000,
+        max_num_draws: Optional[int] = None,
     ) -> Tensor:
         r"""Return leakage correction factor for a leaky posterior density estimate.
 
-        The factor is estimated from the acceptance probability during rejection
-        sampling from the posterior. It is saved for the last `x` and re-estimated
-        whenever `x` or `num_rejection_samples` changes. It is 1 for unbounded priors.
+        The factor is the share of posterior draws inside the prior support. For each
+        observation, it draws until `num_rejection_samples` draws are inside or
+        `max_num_draws` draws are made. Without any draw inside, the factor is 0, with
+        a warning, and `log_prob()` is NaN inside the prior support. The factor is
+        saved for the last `x` and re-estimated whenever `x`, `num_rejection_samples`
+        or `max_num_draws` changes. It is 1 for unbounded priors.
 
         Arguments:
             x: Observation at which to estimate the factor.
-            num_rejection_samples: Number of samples used to estimate correction factor.
+            num_rejection_samples: Number of draws inside the prior support after
+                which the estimate stops.
             force_update: Whether to re-estimate the factor even if it is saved.
             show_progress_bars: Whether to show a progress bar during sampling.
-            rejection_sampling_batch_size: Batch size for rejection sampling.
+            rejection_sampling_batch_size: Maximum number of draws at once, over all
+                observations in `x`.
+            max_num_draws: Number of draws per observation after which the estimate
+                stops, whatever it found inside. Defaults to the larger of
+                `num_rejection_samples` and 1_000_000.
 
         Returns:
-            Saved or newly-estimated correction factor (as a scalar `Tensor`).
+            Saved or newly-estimated correction factor, one per observation in `x`.
         """
         x = self._x_else_default_x(x)
+        if max_num_draws is None:
+            max_num_draws = max(num_rejection_samples, 1_000_000)
+        condition = reshape_to_batch_event(
+            x, event_shape=self.posterior_estimator.condition_shape
+        )
 
-        def acceptance() -> Tensor:
-            return rejection.accept_reject_sample(
-                proposal=self.posterior_estimator.sample,
-                accept_reject_fn=lambda theta: within_support(self.prior, theta),
-                num_samples=num_rejection_samples,
-                show_progress_bars=show_progress_bars,
-                sample_for_correction_factor=True,
-                max_sampling_batch_size=rejection_sampling_batch_size,
-                proposal_sampling_kwargs={
-                    "condition": reshape_to_batch_event(
-                        x, event_shape=self.posterior_estimator.condition_shape
-                    )
-                },
-            )[1]
+        def proposal(num_draws: int, indices: Tensor) -> Tensor:
+            return self.posterior_estimator.sample(
+                torch.Size((num_draws,)),
+                condition=condition[indices.to(condition.device)],
+            )
 
         return self._cached_leakage_factor(
-            x, num_rejection_samples, self.prior, acceptance, force_update
+            x,
+            (num_rejection_samples, max_num_draws),
+            self.prior,
+            lambda: rejection.count_accepted(
+                proposal=proposal,
+                accept_reject_fn=lambda theta: within_support(self.prior, theta),
+                num_xos=condition.shape[0],
+                target_accepted=num_rejection_samples,
+                max_num_draws=max_num_draws,
+                max_sampling_batch_size=rejection_sampling_batch_size,
+                show_progress_bars=show_progress_bars,
+            ),
+            _NPE_LEAKAGE_HINT,
+            force_update,
         )
 
     def map(
@@ -553,7 +530,7 @@ class DirectPosterior(NeuralPosterior):
         in unbounded space and transform the result back into bounded space.
 
         Args:
-            x: Deprecated - use `.set_default_x()` prior to `.map()`.
+            x: No longer supported; use `.set_default_x()` before `.map()`.
             num_iter: Number of optimization steps that the algorithm takes
                 to find the MAP.
             learning_rate: Learning rate of the optimizer.

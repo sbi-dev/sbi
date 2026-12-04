@@ -20,8 +20,10 @@ from torch.distributions import (
     MixtureSameFamily,
     MultivariateNormal,
     Normal,
+    Pareto,
     Uniform,
 )
+from torch.testing import assert_close
 
 from sbi.analysis import conditional_potential
 from sbi.inference import NPE_A, NPE_C, simulate_for_sbi
@@ -61,13 +63,14 @@ from sbi.utils.user_input_checks_utils import (
     MultipleIndependent,
     OneDimPriorWrapper,
     PytorchReturnTypeWrapper,
+    move_distribution_to_device,
 )
 
 
 class UserNumpyUniform:
     """User defined numpy uniform prior.
 
-    Used for testing to mimick a user-defined prior with valid .sample and .log_prob
+    Used for testing to mimic a user-defined prior with valid .sample and .log_prob
     methods.
     """
 
@@ -90,7 +93,7 @@ class UserNumpyUniform:
 
 def linear_gaussian_no_batch(theta):
     """Identity simulator throwing assertion error when called on a batch."""
-    assert theta.ndim == 1, "cant handle batches."
+    assert theta.ndim == 1, "can't handle batches."
     return MultivariateNormal(theta, eye(theta.numel())).sample()
 
 
@@ -267,17 +270,11 @@ def test_reinterpreted_batch_dim_prior():
             ),
             Uniform(zeros(1), ones(1)),
         ],  # multiple independent prior with mixed dtypes and event shapes
-        pytest.param(
-            [
-                UserNumpyUniform(zeros(3), ones(3), return_numpy=True),
-                UserNumpyUniform(zeros(3), ones(3), return_numpy=False),
-                Uniform(zeros(1), ones(1)),
-            ],  # combination of multiple independent custom priors
-            marks=pytest.mark.xfail(
-                reason="custom priors cannot be used in MultipleIndependent priors "
-                "(unless they support .to)."
-            ),
-        ),
+        [
+            UserNumpyUniform(zeros(3), ones(3), return_numpy=True),
+            UserNumpyUniform(zeros(3), ones(3), return_numpy=False),
+            Uniform(zeros(1), ones(1)),
+        ],  # combination of multiple independent custom priors
     ),
 )
 def test_process_prior(prior):
@@ -297,11 +294,90 @@ def test_process_prior(prior):
     )
 
 
+def _support_lower_bound(prior):
+    """Return the lower bound of a prior support, unwrapping nested constraints."""
+    support = prior.support
+    while hasattr(support, "base_constraint"):
+        support = support.base_constraint
+    return support.lower_bound
+
+
+@pytest.mark.parametrize(
+    "prior",
+    (
+        pytest.param(
+            Pareto(ones(1, dtype=torch.float64), ones(1, dtype=torch.float64)),
+            id="pareto",
+        ),
+        pytest.param(
+            Independent(
+                Uniform(zeros(2, dtype=torch.float64), ones(2, dtype=torch.float64)),
+                1,
+            ),
+            id="independent-uniform",
+        ),
+    ),
+)
+def test_process_prior_float64_prior_has_float32_support(prior):
+    """A float64 prior comes out with float32 samples and support."""
+    prior, _, _ = process_prior(prior)
+    assert prior.sample().dtype == torch.float32
+    assert _support_lower_bound(prior).dtype == torch.float32
+
+
+def test_rebuild_keeps_constructor_arguments_outside_arg_constraints(monkeypatch):
+    """Float32 conversion and device moves keep `coords`, which has a default."""
+    pytest.importorskip("pyro", minversion="1.9.1")  # adds `StableWithLogProb`
+    import pyro.distributions as pyro_distributions
+
+    def stable(dtype):
+        stability = torch.tensor([1.5], dtype=dtype)
+        skew = torch.tensor([0.9], dtype=dtype)
+        return pyro_distributions.StableWithLogProb(stability, skew, coords="S")
+
+    prior = stable(torch.float64)
+    processed, _, _ = process_prior(prior)
+    theta = torch.tensor([[0.0], [2.0]])
+    expected = prior.log_prob(theta.double()).squeeze(-1).float()
+    assert_close(processed.log_prob(theta), expected)
+
+    # A move to "meta" rebuilds on any machine; argument validation fails there.
+    monkeypatch.setattr(Distribution, "_validate_args", False)
+    assert move_distribution_to_device(stable(torch.float32), "meta").coords == "S"
+
+
+@pytest.mark.parametrize(
+    "prior",
+    (
+        pytest.param(
+            Independent(
+                Bernoulli(logits=torch.tensor([-100.0, 0.0], dtype=torch.float64)), 1
+            ),
+            id="bernoulli-logits",
+        ),
+        pytest.param(
+            MultivariateNormal(
+                zeros(2, dtype=torch.float64),
+                scale_tril=torch.tensor(
+                    [[1.0, 0.0], [1.0, 2.5e-4]], dtype=torch.float64
+                ),
+            ),
+            id="mvn-scale-tril",
+        ),
+    ),
+)
+def test_process_prior_float64_prior_keeps_parametrization(prior):
+    """The float32 rebuild keeps the precision of the prior's parameters."""
+    processed, _, _ = process_prior(prior)
+    theta = torch.tensor([[1.0, 1.0]])
+    assert_close(processed.log_prob(theta), prior.log_prob(theta.double()).float())
+
+
 def test_process_prior_warns_and_keeps_shapes_for_float64_prior():
     prior = MultivariateNormal(
         zeros(3, dtype=torch.float64), eye(3, dtype=torch.float64)
     )
-    with pytest.warns(UserWarning, match="casts the samples and log probs"):
+    with pytest.warns(UserWarning, match="rebuilds the prior in float32"):
         processed, parameter_dim, _ = process_prior(prior)
 
     assert parameter_dim == 3
@@ -330,6 +406,12 @@ def test_process_prior_warns_and_keeps_shapes_for_float64_prior():
 )
 def test_process_x(x, x_shape):
     process_x(x, x_shape)
+
+
+@pytest.mark.parametrize("x_event_shape", (torch.Size([3]), None))
+def test_process_x_rejects_empty_batch(x_event_shape):
+    with pytest.raises(ValueError, match="batch dimension is empty"):
+        process_x(torch.empty(0, 3), x_event_shape)
 
 
 @pytest.fixture(scope="module")
@@ -361,11 +443,12 @@ def test_posterior_rejects_nonfinite_x(trained_npe):
 
 
 def test_nonfinite_x_on_preconditioned_potential(trained_npe):
-    """`x_o` passed to the potential builder (#573) must be checked too."""
+    """`x_o` of a bound potential (deprecated default `x`) must be checked too."""
     prior, _, estimator = trained_npe
     potential_fn, theta_transform = posterior_estimator_based_potential(
-        estimator, prior, x_o=torch.tensor([[0.0, float("nan")]])
+        estimator, prior
     )
+    potential_fn = potential_fn.bind(torch.tensor([[0.0, float("nan")]]))
 
     with pytest.raises(ValueError, match="NaN/Inf"):
         MCMCPosterior(potential_fn, theta_transform=theta_transform, proposal=prior)
@@ -499,13 +582,12 @@ def test_ensemble_derives_nan_tolerance_from_components(trained_nan_tolerant_npe
 def test_conditioned_potential_preserves_nan_tolerance(trained_nan_tolerant_npe):
     """`conditional_potential()` over a NaN-tolerant potential must stay tolerant.
 
-    Constructing the posterior runs the `x_o` guard on the NaN-padded
-    observation carried by the conditioned potential.
+    Setting the default `x` runs the `x_o` guard on the NaN-padded observation.
     """
     prior, inference, x_nan = trained_nan_tolerant_npe
     estimator = inference.build_posterior().posterior_estimator
     potential_fn, theta_transform = posterior_estimator_based_potential(
-        estimator, prior, x_o=x_nan
+        estimator, prior
     )
     conditioned_potential_fn, restricted_tf, restricted_prior = conditional_potential(
         potential_fn,
@@ -519,7 +601,7 @@ def test_conditioned_potential_preserves_nan_tolerance(trained_nan_tolerant_npe)
         conditioned_potential_fn,
         theta_transform=restricted_tf,
         proposal=restricted_prior,
-    )
+    ).set_default_x(x_nan)
 
 
 def test_mnpe_derives_nan_tolerance_from_marked_embedding():
@@ -560,7 +642,7 @@ def test_nan_tolerance_derived_for_ratio_and_categorical(estimator_type):
         estimator = classifier_nn(model="mlp", embedding_net_x=NaNTolerantEmbedding())(
             prior.sample((100,)), x
         )
-        potential_fn, _ = ratio_estimator_based_potential(estimator, prior, x_o=None)
+        potential_fn, _ = ratio_estimator_based_potential(estimator, prior)
         posterior = MCMCPosterior(potential_fn=potential_fn, proposal=prior)
     else:
         prior = BoxUniform(zeros(1), 2 * ones(1))
@@ -670,6 +752,34 @@ def test_process_simulator(simulator: Callable, prior: Distribution, x_shape: Tu
         "Processed simulator must return as many data points as parameters in batch."
     )
     assert x.shape[1:] == x_shape
+
+
+@pytest.mark.parametrize("batched", (True, False))
+def test_process_simulator_passes_numpy_to_numpy_simulator(batched: bool):
+    """A numpy prior's simulator gets ndarrays, also row by row."""
+
+    def numpy_only_simulator(theta):
+        assert isinstance(theta, np.ndarray), f"Expected ndarray, got {type(theta)}."
+        if not batched:
+            assert theta.ndim == 1
+        return np.sin(theta)[..., ::-1]
+
+    prior, _, prior_returns_numpy = process_prior(
+        UserNumpyUniform(zeros(2), ones(2), return_numpy=True)
+    )
+    simulator = process_simulator(numpy_only_simulator, prior, prior_returns_numpy)
+
+    for theta in (prior.sample((5,)), prior.sample((5,)).numpy()[:, ::-1]):
+        x = simulator(theta)
+        assert_close(x, torch.as_tensor(np.sin(np.asarray(theta))[..., ::-1].copy()))
+    check_sbi_inputs(simulator, prior)
+
+
+def test_process_simulator_raises_for_complex_output():
+    prior, _, prior_returns_numpy = process_prior(BoxUniform(zeros(2), ones(2)))
+    simulator = process_simulator(torch.fft.fft, prior, prior_returns_numpy)
+    with pytest.raises(TypeError, match="complex"):
+        simulator(prior.sample((3,)))
 
 
 @pytest.mark.parametrize(
@@ -985,15 +1095,15 @@ def test_simulate_for_sbi(
     likelihood_cov = 0.3 * eye(num_dim)
     prior = BoxUniform(-2.0 * ones(num_dim), 2.0 * ones(num_dim))
 
-    def failing_simulator(theta):
+    def tensor_simulator(theta):
         if isinstance(theta, np.ndarray):
             raise TypeError("This simulator does not support numpy arrays.")
         return linear_gaussian(theta, likelihood_shift, likelihood_cov)
 
     simulator = (
-        failing_simulator
+        tensor_simulator
         if not use_process_simulator
-        else process_simulator(failing_simulator, prior, False)
+        else process_simulator(tensor_simulator, prior, False)
     )
 
     if num_simulations == 0:
@@ -1009,29 +1119,19 @@ def test_simulate_for_sbi(
         )
         assert x.numel() == 0, "x should be an empty tensor when num_simulations=0"
     else:
-        if not use_process_simulator and num_workers > 1:
-            with pytest.raises(TypeError, match="For multiprocessing"):
-                simulate_for_sbi(
-                    simulator=simulator,
-                    proposal=prior,
-                    num_simulations=num_simulations,
-                    simulation_batch_size=simulation_batch_size,
-                    num_workers=num_workers,
-                )
-        else:
-            theta, x = simulate_for_sbi(
-                simulator=simulator,
-                proposal=prior,
-                num_simulations=num_simulations,
-                simulation_batch_size=simulation_batch_size,
-                num_workers=num_workers,
-            )
-            assert theta.shape[0] == num_simulations, (
-                "Theta should have num_simulations rows"
-            )
-            assert x.shape[0] == num_simulations, "x should have num_simulations rows"
-            assert theta.shape[1] == num_dim, "Theta should have num_dim columns"
-            assert x.shape[1] == num_dim, "x should have num_dim columns"
+        theta, x = simulate_for_sbi(
+            simulator=simulator,
+            proposal=prior,
+            num_simulations=num_simulations,
+            simulation_batch_size=simulation_batch_size,
+            num_workers=num_workers,
+        )
+        assert theta.shape[0] == num_simulations, (
+            "Theta should have num_simulations rows"
+        )
+        assert x.shape[0] == num_simulations, "x should have num_simulations rows"
+        assert theta.shape[1] == num_dim, "Theta should have num_dim columns"
+        assert x.shape[1] == num_dim, "x should have num_dim columns"
 
 
 def test_proposal_sharing_weights_with_trainer_raises():

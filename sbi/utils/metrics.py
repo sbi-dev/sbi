@@ -4,11 +4,12 @@
 import inspect
 import warnings
 from functools import partial
-from typing import Any, Callable, Dict, Optional, Sequence, Union
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
 import torch.nn as nn
+from sklearn.base import BaseEstimator, clone, is_classifier
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import KFold, cross_val_score
 from sklearn.neural_network import MLPClassifier
@@ -51,7 +52,27 @@ class MLPClassifierModule(nn.Module):
         Returns:
             Output logits of shape `(batch, output_dim)`.
         """
-        return self.sequential(X.float())
+        return self.sequential(X.to(self.sequential[0].weight.dtype))
+
+
+def _as_2d_samples(x: Tensor, y: Tensor) -> Tuple[Tensor, Tensor]:
+    """Return two sample sets as (num_samples, num_features), 1D input as one feature.
+
+    Raises:
+        ValueError: If an input is not 1D or 2D, or the numbers of features differ.
+    """
+    x = x.unsqueeze(1) if x.ndim == 1 else x
+    y = y.unsqueeze(1) if y.ndim == 1 else y
+    if x.ndim != 2 or y.ndim != 2:
+        raise ValueError(
+            "Expected samples of shape (n,) or (n, d), got shapes "
+            f"{tuple(x.shape)} and {tuple(y.shape)}."
+        )
+    if x.shape[1] != y.shape[1]:
+        raise ValueError(
+            f"Expected the same number of features, got {x.shape[1]} and {y.shape[1]}."
+        )
+    return x, y
 
 
 def c2st(
@@ -60,14 +81,13 @@ def c2st(
     seed: int = 1,
     n_folds: int = 5,
     metric: str = "accuracy",
-    classifier: Union[str, Callable] = "rf",
+    classifier: Union[str, BaseEstimator, Callable] = "rf",
     classifier_kwargs: Optional[Dict[str, Any]] = None,
     z_score: bool = True,
     noise_scale: Optional[float] = None,
     verbosity: int = 0,
 ) -> Tensor:
-    """
-    Return classifier based two-sample test accuracy between X and Y.
+    """Return classifier based two-sample test accuracy between X and Y.
 
     For details on the method, see [1,2]. If the returned accuracy is 0.5, <X>
     and <Y> are considered to be from the same generating PDF, i.e. they can not
@@ -83,20 +103,24 @@ def c2st(
     Note: Both set of samples are normalized (z scored) using the mean and std
     of the samples in <X>. If <z_score> is set to False, no normalization is
     done. If features in <X> are close to constant with std close to zero, the
-    std is set to 1 to avoud division by zero.
-
-    If you need a more flexible interface which is able to take a sklearn
-    compatible classifier and more, see the `c2st_` method in this module.
+    std is set to 1 to avoid division by zero.
 
     Args:
-        X: Samples from one distribution. Y: Samples from another distribution.
-        seed: Seed for the sklearn classifier and the KFold cross-validation
-        n_folds: Number of folds to use metric: sklearn compliant metric to use
-        for the scoring parameter of
-            cross_val_score
-        classifier: classification architecture to use. Defaults to "rf" for a
-            RandomForestClassifier. Should be a sklearn classifier, or a
-            Callable that behaves like one.
+        X: Samples from one distribution, of shape (m, d) or (m,).
+        Y: Samples from another distribution, of shape (n, d) or (n,).
+        seed: Seed for the sklearn classifier and the KFold cross-validation.
+        n_folds: Number of folds to use.
+        metric: sklearn compliant metric to use for the scoring parameter of
+            cross_val_score.
+        classifier: Classifier to use. "rf" (default) for a
+            RandomForestClassifier, "mlp" for an MLPClassifier, a sklearn
+            classifier instance, a sklearn classifier class, or a function that
+            returns a sklearn classifier. An instance is cloned, so it stays
+            unchanged. If the classifier has a `random_state` parameter that is
+            left at None, it is set to `seed`.
+        classifier_kwargs: Keyword arguments for the classifier class or function,
+            or parameters to set on the cloned instance. For "mlp", they replace the
+            default MLP settings instead of updating them.
         z_score: Z-scoring using X, i.e. mean and std deviation of X is
             used to normalize X and Y, i.e. Y=(Y - mean)/std
         noise_scale: If passed, will add Gaussian noise with standard deviation
@@ -118,6 +142,7 @@ def c2st(
         https://scikit-learn.org/stable/modules/cross_validation.html [4]:
         https://github.com/psteinb/c2st/
     """
+    X, Y = _as_2d_samples(X, Y)
 
     # the default configuration
     if classifier == "rf":
@@ -135,6 +160,23 @@ def c2st(
             "early_stopping": True,
             "n_iter_no_change": 50,
         }
+    elif isinstance(classifier, BaseEstimator):
+        clf_class = clone(classifier).set_params  # returns the configured copy
+        clf_kwargs = classifier_kwargs or {}
+    elif callable(classifier) and not isinstance(classifier, str):
+        clf_class = classifier
+        clf_kwargs = classifier_kwargs or {}
+    else:
+        raise ValueError(
+            f"Invalid classifier {classifier!r}. Expected 'rf', 'mlp', a sklearn "
+            "classifier or its class, or a function that returns a sklearn classifier."
+        )
+
+    clf = clf_class(**clf_kwargs)
+    if not (isinstance(clf, BaseEstimator) and is_classifier(clf)):
+        raise ValueError(f"classifier must build a sklearn classifier, got {clf!r}.")
+    if clf.get_params().get("random_state", 0) is None:
+        clf.set_params(random_state=seed)
 
     if z_score:
         X_mean = torch.mean(X, dim=0)
@@ -147,13 +189,11 @@ def c2st(
         Y = (Y - X_mean) / X_std
 
     if noise_scale is not None:
-        X += noise_scale * torch.randn(X.shape)
-        Y += noise_scale * torch.randn(Y.shape)
-
-    clf = clf_class(random_state=seed, **clf_kwargs)
+        X = X + noise_scale * torch.randn_like(X)
+        Y = Y + noise_scale * torch.randn_like(Y)
 
     # prepare data, convert to numpy
-    data = np.concatenate((X.cpu().numpy(), Y.cpu().numpy()))
+    data = np.concatenate((X.detach().cpu().numpy(), Y.detach().cpu().numpy()))
     # labels
     target = np.concatenate((np.zeros((X.shape[0],)), np.ones((Y.shape[0],))))
 
@@ -176,16 +216,38 @@ def check_c2st(x: Tensor, y: Tensor, alg: str, tol: float = 0.1) -> None:
     )
 
 
+def _mmd_lengthscale(
+    scale: Optional[float], *squared_distances: Tensor
+) -> Union[Tensor, float]:
+    """Return `scale`, or the median of the pairwise distances if it is None.
+
+    The median is floored at 1e-8: it is zero when most samples are identical, as
+    in discrete data, and the floor then gives a kernel that is 1 for identical
+    samples and 0 otherwise, instead of NaN.
+
+    Raises:
+        ValueError: If `scale` is zero or negative.
+    """
+    if scale is None:
+        # Square root after the median: its gradient is inf at a zero distance, and
+        # NaN once the median multiplies it by zero.
+        median = torch.median(torch.cat(squared_distances))
+        return torch.sqrt(torch.clamp(median, min=1e-16))
+    if scale <= 0:
+        raise ValueError(f"scale must be positive, got {scale}.")
+    return scale
+
+
 def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
     """Unbiased approximation of the squared maximum-mean discrepancy (MMD) [1].
     The sample-based MMD relies on kernel evaluations between x_i and y_i. This
     implementation only features a Gaussian kernel with lengthscale `scale`.
 
     Args:
-        x: Data of shape (m, d)
-        y: Data of shape (n, d)
-        scale: Lengthscale of the exponential kernel. If not specified,
-            the lengthscale is chosen based on a median heuristic.
+        x: Data of shape (m, d) or (m,)
+        y: Data of shape (n, d) or (n,)
+        scale: Lengthscale of the exponential kernel, must be positive. If not
+            specified, the lengthscale is chosen based on a median heuristic.
 
     Return:
         A single scalar for the squared MMD.
@@ -193,6 +255,7 @@ def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
     References:
         [1] Gretton, A., et al. (2012). A kernel two-sample test.
     """
+    x, y = _as_2d_samples(x, y)
     nx, ny = x.shape[0], y.shape[0]
     assert nx != 1 and ny != 1, (
         "The unbiased MMD estimator is not defined "
@@ -213,9 +276,7 @@ def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
     xy = f(x, y, diag=True)
     yy = f(y, y)
 
-    s = torch.median(torch.sqrt(torch.cat((xx, xy, yy)))) if scale is None else scale
-    # Add small epsilon to prevent division by zero when distributions are identical
-    s = torch.clamp(s, min=1e-8) if isinstance(s, torch.Tensor) else max(s, 1e-8)
+    s = _mmd_lengthscale(scale, xx, xy, yy)
     c = -0.5 / (s**2)
 
     k = lambda a: torch.sum(torch.exp(c * a))
@@ -232,22 +293,24 @@ def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
 
 
 def biased_mmd(x: Tensor, y: Tensor, scale: Optional[float] = None):
-    """Biased approximation of the squared maximum-mean discrepancy (MMD) [1].
+    """Biased approximation of the maximum-mean discrepancy (MMD) [1].
     The sample-based MMD relies on kernel evaluations between x_i and y_i. This
     implementation only features a Gaussian kernel with lengthscale `scale`.
 
     Args:
-        x: Data of shape (m, d)
-        y: Data of shape (n, d)
-        scale: Lengthscale of the exponential kernel. If not specified,
-            the lengthscale is chosen based on a median heuristic.
+        x: Data of shape (m, d) or (m,)
+        y: Data of shape (n, d) or (n,)
+        scale: Lengthscale of the exponential kernel, must be positive. If not
+            specified, the lengthscale is chosen based on a median heuristic.
 
     Return:
-        A single scalar for the squared MMD.
+        A single scalar for the MMD, i.e. the square root of the biased estimate of
+        the squared MMD.
 
     References:
         [1] Gretton, A., et al. (2012). A kernel two-sample test.
     """
+    x, y = _as_2d_samples(x, y)
     nx, ny = x.shape[0], y.shape[0]
 
     def f(a, b):
@@ -257,7 +320,7 @@ def biased_mmd(x: Tensor, y: Tensor, scale: Optional[float] = None):
     xy = f(x, y)
     yy = f(y, y)
 
-    s = torch.median(torch.sqrt(torch.cat((xx, xy, yy)))) if scale is None else scale
+    s = _mmd_lengthscale(scale, xx, xy, yy)
     c = -0.5 / (s**2)
 
     k = lambda a: torch.sum(torch.exp(c * a))
@@ -272,7 +335,9 @@ def biased_mmd(x: Tensor, y: Tensor, scale: Optional[float] = None):
     mmd_square = kxx - 2 * kxy + kyy
     del kxx, kxy, kyy
 
-    return torch.sqrt(mmd_square)
+    # The estimate is non-negative, but rounding can make it slightly negative when the
+    # samples are (almost) the same, which would give a NaN from the square root.
+    return torch.sqrt(torch.clamp(mmd_square, min=0.0))
 
 
 def biased_mmd_hypothesis_test(x: Tensor, y: Tensor, alpha=0.05):
@@ -304,8 +369,8 @@ def wasserstein_2_squared(
     'relative_epsilon' to 0, the squared Wasserstein-2 distance is recovered.
 
     Args:
-        x: Data of shape (B, m, d) or (m, d)
-        y: Data of shape (B, n, d) or (n, d)
+        x: Data of shape (B, m, d), (m, d) or (m,)
+        y: Data of shape (B, n, d), (n, d) or (n,)
         relative_epsilon: Entropic regularization, relative to the mean squared
             distance between the points of x and y. See `regularized_ot_dual`.
         max_iter: Maximum number of Sinkhorn iterations. See `regularized_ot_dual`.
@@ -318,9 +383,16 @@ def wasserstein_2_squared(
         [1] Peyré, G., & Cuturi, M. (2019). Computational optimal transport:
             With applications to data science.
     """
+    x = x.unsqueeze(1) if x.ndim == 1 else x
+    y = y.unsqueeze(1) if y.ndim == 1 else y
     assert x.ndim == y.ndim, (
         "Please make sure that 'x' and 'y' are both either batched or not."
     )
+    if x.dtype != y.dtype or x.dtype not in (torch.float32, torch.float64):
+        raise TypeError(
+            "'x' and 'y' must both be float32 or both float64, got "
+            f"{x.dtype} and {y.dtype}."
+        )
     if x.ndim == 2:
         nx, ny = x.shape[0], y.shape[0]
         a = torch.ones(nx, dtype=x.dtype, device=x.device) / nx
@@ -332,12 +404,22 @@ def wasserstein_2_squared(
         b = torch.ones((batch_size, ny), dtype=x.dtype, device=x.device) / ny
     else:
         raise ValueError(
-            "This implementation of Wasserstein is only implemented, "
-            "if x.ndim=2 or x.ndim=3."
+            "This implementation of Wasserstein is only implemented for inputs of "
+            "shape (m,), (m, d) or (B, m, d)."
         )
+    if x.shape[-1] != y.shape[-1]:
+        raise ValueError(
+            f"'x' and 'y' need the same number of features, got {x.shape[-1]} "
+            f"and {y.shape[-1]}."
+        )
+    if 0 in (x.shape[-2], y.shape[-2], x.shape[-1]):
+        raise ValueError("'x' and 'y' need at least one point and one feature each.")
 
-    # Evaluate the cost matrix based on the default l2 cost
-    cost_matrix = torch.cdist(x, y, 2) ** 2
+    # Squared l2 cost from pairwise differences, since cdist's matmul path cancels
+    # far from the origin; one feature at a time keeps the memory at (B, m, n).
+    cost_matrix = sum(
+        (x[..., :, None, k] - y[..., None, :, k]) ** 2 for k in range(x.shape[-1])
+    )
 
     coupling = regularized_ot_dual(
         a,
@@ -419,7 +501,8 @@ def regularized_ot_dual(
         log_row_marginal = torch.logsumexp(-s(f, g), dim=2)
         err = (log_row_marginal.exp() - a).abs().sum(dim=1)
         if i > 0:
-            terminated = torch.logical_or(terminated, err < tol)
+            # A row with a non-finite cost never converges: stop it, warn below.
+            terminated = terminated | (err < tol) | err.isnan()
         if torch.all(terminated):
             break
         if i == max_iter:
@@ -436,6 +519,13 @@ def regularized_ot_dual(
         )
         f = torch.where(terminated.unsqueeze(-1), f, f_tmp)
         g = torch.where(terminated.unsqueeze(-1), g, g_tmp)
+
+    if err.isnan().any():
+        warnings.warn(
+            "Some optimal transport problems have non-finite costs; their "
+            "couplings are NaN.",
+            stacklevel=2,
+        )
 
     coupling = torch.exp(-s(f, g))
 
@@ -457,9 +547,9 @@ def posterior_shrinkage(
 
     Parameters
     ----------
-    prior_samples : array_like or torch.Tensor [n_samples, n_params]
+    prior_samples : array_like or torch.Tensor [n_samples, n_params] or [n_samples]
         Samples from the prior distribution.
-    post_samples : array-like or torch.Tensor [n_samples, n_params]
+    post_samples : array-like or torch.Tensor [n_samples, n_params] or [n_samples]
         Samples from the posterior distribution.
 
     Returns
@@ -480,6 +570,11 @@ def posterior_shrinkage(
         prior_samples = prior_samples[:, None]
     if post_samples.ndim == 1:
         post_samples = post_samples[:, None]
+    if prior_samples.shape[1:] != post_samples.shape[1:]:
+        raise ValueError(
+            "Expected the same shape per sample, got "
+            f"{tuple(prior_samples.shape[1:])} and {tuple(post_samples.shape[1:])}."
+        )
 
     prior_std = torch.std(prior_samples, dim=0)
     post_std = torch.std(post_samples, dim=0)
@@ -712,7 +807,7 @@ def wasserstein_distance(
     Returns:
         The squared Wasserstein-2 distance.
     """
-    batched_x_o = x_o.repeat((x.shape[0], *[1] * len(x_o.shape)))
+    batched_x_o = x_o.expand(x.shape[0], *x_o.shape)
     return wasserstein_2_squared(
         batched_x_o, x, relative_epsilon=relative_epsilon, max_iter=max_iter, tol=tol
     )

@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 from functools import lru_cache
 from typing import Optional, Tuple, Union
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from sklearn.mixture import GaussianMixture
@@ -21,6 +22,8 @@ from torch.distributions import (
     Uniform,
     constraints,
 )
+
+from sbi.utils.user_input_checks_utils import move_distribution_to_device
 
 
 class VectorFieldNet(nn.Module, ABC):
@@ -40,6 +43,36 @@ class VectorFieldNet(nn.Module, ABC):
 
         Returns:
             Vector field evaluation at the provided points
+        """
+        pass
+
+
+class MaskedVectorFieldNet(nn.Module, ABC):
+    """Abstract base class for vector field networks with masking support.
+
+    Used by models that require conditioning and edge masking, such as Siformer.
+    """
+
+    @abstractmethod
+    def forward(
+        self,
+        inputs: Tensor,
+        t: Tensor,
+        condition_mask: Tensor,
+        edge_mask: Optional[Tensor] = None,
+    ) -> Tensor:
+        """Compute the vector field with support for conditioning and edge masks.
+
+        Args:
+            inputs: Input tensor containing parameters or states.
+            t: Time parameter (scalar or batched).
+            condition_mask: Mask indicating which parts of the input
+            are conditioned (v. latent).
+            edge_mask: Optional mask specifying dependencies between inputs
+            (edges in the DAG). If None, it defaults to a mask of ones.
+
+        Returns:
+            Tensor representing the vector field evaluated at the provided points.
         """
         pass
 
@@ -97,14 +130,8 @@ def _fit_gmm_ratio_impl(
     """Fit a generalized GMM to the prior ratio q(theta) / p(theta)."""
     num_components = int(num_components)
     device = torch.device(device)
-    if hasattr(train_prior, "to"):
-        moved = train_prior.to(device)  # type: ignore
-        if moved is not None:
-            train_prior = moved
-    if hasattr(test_prior, "to"):
-        moved = test_prior.to(device)  # type: ignore
-        if moved is not None:
-            test_prior = moved
+    train_prior = move_distribution_to_device(train_prior, device)
+    test_prior = move_distribution_to_device(test_prior, device)
     with torch.no_grad():
         init_means = test_prior.sample((num_components,)).to(device)
         init_means = init_means.reshape(num_components, -1)
@@ -320,6 +347,11 @@ def denoise_independent(
     Returns:
         The posterior independent distribution.
     """
+    exact_types = (Independent, MixtureSameFamily, Normal, MultivariateNormal, Uniform)
+    if not isinstance(p.base_dist, exact_types):
+        # Fit the whole prior: wrapping a fitted base would fold the batch of x_t
+        # into the event.
+        return denoise_general(p, m, s, x_t)
     denoised_base_dist = denoise(p.base_dist, m, s, x_t)
     batch_shape = denoised_base_dist.batch_shape
     if len(batch_shape) < p.reinterpreted_batch_ndims:
@@ -404,12 +436,12 @@ def denoise_mixture(
     """
     mixture_dist = p.mixture_distribution
     component_dist = p.component_distribution
+    # The component axis goes between the batch of x_t and the event.
+    x_t = x_t.unsqueeze(-1 - len(p.event_shape))
     denoised_components = denoise(component_dist, m, s, x_t)
-    mixture_logits = mixture_dist.logits
     # Update the logits to reflect the new likelihoods
     component_loglikelihood = marginalize(component_dist, m, s).log_prob(x_t)
-    # Update the logits to reflect the new likelihoods
-    denoised_logits = mixture_logits[None, ...] + component_loglikelihood
+    denoised_logits = mixture_dist.logits + component_loglikelihood
     # Normalize the logits
     denoised_logits = denoised_logits - denoised_logits.logsumexp(dim=-1, keepdims=True)
     return MixtureSameFamily(
@@ -457,12 +489,12 @@ def denoise_general(
         m: The scaling factor m.
         s: The standard deviation of the noise s.
         x_t: The observed data.
-        num_particles: Number of particles to sample. Defaults to 5000.
 
     Returns:
         The posterior empirical distribution.
     """
-    gmm = fit_gmm(p)
+    # `fit_gmm` caches by prior; a prior moved in place keeps its key.
+    gmm = move_distribution_to_device(fit_gmm(p), x_t.device)
     return denoise_mixture(gmm, m, s, x_t)
 
 
@@ -623,13 +655,20 @@ def marginalize_empirical(
     Returns:
         The marginal empirical distribution.
     """
-    gmm_approx = fit_gmm(p)
+    # `fit_gmm` caches by prior; a prior moved in place keeps its key.
+    gmm_approx = move_distribution_to_device(fit_gmm(p), torch.as_tensor(m).device)
     return marginalize_mixture(gmm_approx, m, s)
 
 
 # Special distributions:
+_GAUSS_LEGENDRE = np.polynomial.legendre.leggauss(32)
+
+
 class UniformNormalPosterior(Distribution):
     """Posterior distribution for a uniform prior and normal likelihood.
+
+    Only the mean and the variance are implemented: the iid score corrections
+    use nothing else.
 
     Args:
         low: Lower bound of the uniform distribution.
@@ -669,19 +708,30 @@ class UniformNormalPosterior(Distribution):
         self.mu = self.x_t / self.m
         self.sigma = self.s / torch.abs(self.m)
 
-        # Standard Normal Distribution
-        self.standard_normal = Normal(
-            torch.tensor(0.0, device=self.sigma.device), 1.0, validate_args=False
+        # In standard units the box is [alpha, beta]; c is its point closest to the
+        # mode.
+        alpha = (self.low - self.mu) / self.sigma
+        beta = (self.high - self.mu) / self.sigma
+        c = torch.maximum(alpha, beta.clamp(max=0))
+
+        # Moments of y = z - c by quadrature: the density of y is proportional to
+        # exp(-c y - y**2 / 2) <= 1, so no terms of order c**2 cancel, and beyond
+        # `reach` it is below exp(-32) of its peak.
+        reach = 64 / (torch.sqrt(c**2 + 64) + c.abs())
+        y_lo = (alpha - c).clamp(min=-reach)
+        y_hi = (beta - c).clamp(max=reach)
+        nodes, weights = (
+            torch.as_tensor(t, dtype=y_lo.dtype, device=y_lo.device)
+            for t in _GAUSS_LEGENDRE
         )
-
-        # Standardized truncation limits
-        self.alpha = (self.low - self.mu) / self.sigma
-        self.beta = (self.high - self.mu) / self.sigma
-
-        # Compute normalization constant Z
-        self.a = self.standard_normal.cdf(self.alpha)
-        self.b = self.standard_normal.cdf(self.beta)
-        self.Z = torch.clamp(self.b - self.a, min=1e-8)  # Avoid division by zero
+        half = ((y_hi - y_lo) / 2).unsqueeze(-1)
+        y = y_lo.unsqueeze(-1) + half * (nodes + 1)
+        density = weights * torch.exp(-c.unsqueeze(-1) * y - y**2 / 2)
+        prob = density / density.sum(-1, keepdim=True)
+        mean_y = (prob * y).sum(-1)
+        var_y = (prob * (y - mean_y.unsqueeze(-1)) ** 2).sum(-1)
+        self._mean = self.mu + self.sigma * (c + mean_y)
+        self._variance = self.sigma**2 * var_y
 
         batch_shape = torch.broadcast_shapes(
             self.low.shape, self.high.shape, self.m.shape, self.s.shape, self.x_t.shape
@@ -691,36 +741,11 @@ class UniformNormalPosterior(Distribution):
 
     @property
     def mean(self) -> Tensor:
-        # Standard normal pdf values
-        phi_alpha = torch.exp(self.standard_normal.log_prob(self.alpha))
-        phi_beta = torch.exp(self.standard_normal.log_prob(self.beta))
-
-        return self.mu + self.sigma * (phi_alpha - phi_beta) / self.Z
+        return self._mean
 
     @property
     def variance(self) -> Tensor:
-        phi_alpha = torch.exp(self.standard_normal.log_prob(self.alpha))
-        phi_beta = torch.exp(self.standard_normal.log_prob(self.beta))
-
-        term = (phi_alpha - phi_beta) / self.Z
-        variance_adjustment = (
-            1 + (self.alpha * phi_alpha - self.beta * phi_beta) / self.Z - term**2
-        )
-
-        return self.sigma**2 * variance_adjustment
-
-    def sample(self, sample_shape: torch.Size = torch.Size()) -> Tensor:
-        # Inverse CDF sampling for a truncated normal
-        u = torch.rand(sample_shape, device=self.low.device) * self.Z + self.a
-        sample = self.mu + self.sigma * self.standard_normal.icdf(
-            u
-        )  # Using icdf for stability
-        return torch.clamp(sample, min=self.low, max=self.high)
-
-    def log_prob(self, x: Tensor) -> Tensor:
-        normal = Normal(self.mu, self.sigma, validate_args=False)
-        lp = normal.log_prob(x) - torch.log(self.Z)
-        return torch.where((x >= self.low) & (x <= self.high), lp, -torch.inf)
+        return self._variance
 
 
 class UniformNormalConvolution(Distribution):
@@ -757,9 +782,9 @@ class UniformNormalConvolution(Distribution):
         self.scale = torch.as_tensor(scale)
         self.noise = torch.as_tensor(noise)
 
-        # Determine batch_shape from broadcasting low and high (assumes low/high
-        # are tensors or scalars)
-        batch_shape = self.low.shape
+        batch_shape = torch.broadcast_shapes(
+            self.low.shape, self.high.shape, self.scale.shape, self.noise.shape
+        )
 
         event_shape = torch.Size()
         super().__init__(batch_shape, event_shape, validate_args=validate_args)
@@ -821,7 +846,7 @@ def fit_gmm(
         distribution: The distribution to fit the GMM to.
         num_components: Number of GMM components. Defaults to 10.
         num_samples: Number of samples to draw from the distribution.
-            Defaults to 10_000.
+            If None, uses 1000 * d * num_components, where d is the dimension.
         random_state: Random state for reproducibility. Defaults to 0.
 
     Returns:
@@ -847,17 +872,10 @@ def fit_gmm(
         gmm.covariances_, dtype=samples.dtype, device=samples.device
     )
 
-    # Decide on univariate or multivariate based on feature dimension
-    d = means.shape[-1]
-    if d == 1:
-        means = means.squeeze(-1)
-        covariances = covariances.squeeze(-1).squeeze(-1)
-        std = torch.sqrt(covariances)
-        components = Normal(means, std, validate_args=False)
-    else:
-        components = MultivariateNormal(
-            means, covariance_matrix=covariances, validate_args=False
-        )
+    # Multivariate also in one dimension, so that the GMM keeps the event (1,).
+    components = MultivariateNormal(
+        means, covariance_matrix=covariances, validate_args=False
+    )
 
     # Construct and return the MixtureSameFamily distribution
     return MixtureSameFamily(
@@ -929,3 +947,55 @@ def add_diag_or_dense(
         return torch.diag_embed(A_diag_or_dense) + B_diag_or_dense
     else:
         raise ValueError("Incompatible dimensions for addition")
+
+
+class _EigenvalueMap(torch.autograd.Function):
+    r"""Computes :math:`V \operatorname{diag}(\text{values}) V^T`, where `values` map
+    the `eigenvalues` of `matrix`, with eigenvectors `V`.
+
+    The map is piecewise linear: two eigenvalues lie on the same linear piece when
+    their `slopes` agree and the boolean mask `pieces`, which separates parts with a
+    jump between them, agrees. The backward of `torch.linalg.eigh` divides by
+    eigenvalue gaps and is NaN at repeated eigenvalues. This backward uses the divided
+    differences of the map instead (Daleckii-Krein): the slope within a piece, which
+    is finite.
+    """
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(
+        matrix: Tensor,
+        eigenvalues: Tensor,
+        eigenvectors: Tensor,
+        values: Tensor,
+        slopes: Tensor,
+        pieces: Tensor,
+    ) -> Tensor:
+        return (eigenvectors * values[..., None, :]) @ eigenvectors.mT
+
+    @staticmethod
+    def setup_context(ctx, inputs, output) -> None:
+        ctx.save_for_backward(*inputs[1:])
+
+    @staticmethod
+    def backward(ctx, grad_output: Tensor) -> Tuple[Optional[Tensor], ...]:
+        eigenvalues, eigenvectors, values, slopes, pieces = ctx.saved_tensors
+        grad_output = grad_output.to(eigenvectors.dtype)  # autocast in the forward
+        rotated = eigenvectors.mT @ grad_output @ eigenvectors
+        slope = slopes[..., :, None]
+        same_piece = (slope == slopes[..., None, :]) & (
+            pieces[..., :, None] == pieces[..., None, :]
+        )
+        gaps = eigenvalues[..., :, None] - eigenvalues[..., None, :]
+        rises = values[..., :, None] - values[..., None, :]
+        divided_differences = torch.where(
+            same_piece, slope, rises / torch.where(same_piece, 1.0, gaps)
+        )
+        # The diagonal, along the eigenvalues, flows through `values`.
+        divided_differences = divided_differences * (
+            1 - torch.eye(values.shape[-1]).to(values)
+        )
+        symmetric = (rotated + rotated.mT) / 2
+        grad_matrix = eigenvectors @ (divided_differences * symmetric) @ eigenvectors.mT
+        return grad_matrix, None, None, rotated.diagonal(dim1=-2, dim2=-1), None, None

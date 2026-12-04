@@ -3,7 +3,7 @@
 
 from abc import abstractmethod
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Self, Tuple, Union
+from typing import Any, Callable, Dict, Hashable, Optional, Self, Tuple, Union
 from warnings import warn
 
 import torch
@@ -18,6 +18,8 @@ from sbi.inference.potentials.base_potential import (
 )
 from sbi.sbi_types import Array, Shape, TorchTransform
 from sbi.utils.sbiutils import (
+    _apply_to_transform,
+    _stacklevel_to_caller,
     gradient_ascent,
     load_with_version,
     nan_tolerant_input_net,
@@ -29,6 +31,7 @@ from sbi.utils.torchutils import (
     canonical_device,
     ensure_theta_batched,
     infer_tensor_device,
+    move_tensors,
     process_device,
 )
 from sbi.utils.user_input_checks import process_x
@@ -43,6 +46,9 @@ class NeuralPosterior:
     such that one can directly evaluate the (unnormalized) log probability and draw
     samples from the posterior.
     """
+
+    # Deprecated, removed in sbi 0.29: the default `x` was taken from a bound potential.
+    _x_from_potential = False
 
     def __init__(
         self,
@@ -72,7 +78,7 @@ class NeuralPosterior:
         if not isinstance(potential_fn, BasePotential):
             potential_device = "cpu" if device is None else device
             potential_fn = CustomPotentialWrapper(
-                potential_fn, prior=None, x_o=None, device=potential_device
+                potential_fn, prior=None, device=potential_device
             )
 
         self._device = process_device(potential_fn.device if device is None else device)
@@ -87,16 +93,14 @@ class NeuralPosterior:
             self.theta_transform = theta_transform
 
         self._map = None
-        self._leakage_cache: Optional[Tuple[Tensor, int, Tensor]] = None
+        self._leakage_cache: Optional[Tuple[Tensor, Hashable, Any]] = None
         self._purpose = ""
 
-        # If the sampler interface (#573) is used, the user might have passed `x_o`
-        # already to the potential function builder. If so, this `x_o` will be used
-        # as default x.
         x_o = self.potential_fn.return_x_o()
         if x_o is not None:
             self._assert_finite_x(x_o)
         self._x = x_o
+        self._x_from_potential = x_o is not None
 
     def _assert_finite_x(self, x: Tensor) -> None:
         """Raise if `x` contains Inf, or NaN that the net embedding `x` does not
@@ -108,6 +112,47 @@ class NeuralPosterior:
         if validate_nan_input is not None and torch.isnan(x).any():
             validate_nan_input(x)
 
+    def to(self, device: Union[str, torch.device]) -> Self:
+        """Move the posterior to `device` in place and keep its state.
+
+        Moves the potential (with the estimator and the prior), the parameter
+        transform, the default `x`, the cached MAP and the leakage correction cache.
+        A prior or proposal that is the potential's prior keeps pointing to it, and a
+        proposal that is a posterior moves with its own `to()`. A proposal that is
+        neither a posterior nor a torch `Distribution` is left as it is. Subclasses
+        with more state extend this method.
+
+        Args:
+            device: Device to move the posterior to, e.g. `"cpu"` or `"cuda"`.
+
+        Returns:
+            The posterior itself.
+        """
+        device = process_device(device)
+        shared_prior = getattr(self.potential_fn, "prior", None)
+        self.potential_fn.to(device)  # type: ignore[union-attr]
+        for attr in ("prior", "_prior", "proposal"):
+            value = getattr(self, attr, None)
+            if value is None:
+                continue
+            if value is shared_prior:
+                value = self.potential_fn.prior  # type: ignore[union-attr]
+            elif isinstance(value, NeuralPosterior):
+                value = value.to(device)
+            elif isinstance(value, Distribution):
+                value = move_distribution_to_device(value, device)
+            setattr(self, attr, value)
+
+        if self.theta_transform is not None:
+            _apply_to_transform(self.theta_transform, lambda t: t.to(device))
+        self._x, self._map, self._leakage_cache = move_tensors(
+            (self._x, self._map, self._leakage_cache), device
+        )
+
+        self._device = device
+        self.device = device
+        return self
+
     def potential(
         self, theta: Tensor, x: Optional[Tensor] = None, track_gradients: bool = False
     ) -> Tensor:
@@ -117,14 +162,17 @@ class NeuralPosterior:
         posterior.
 
         Args:
-            theta: Parameters $\theta$.
+            theta: Parameters $\theta$, each evaluated given all of `x`.
+            x: Observation. If None, the default `x`. Several observations, of shape
+                `(num_observations, *x_event_shape)`, are combined as iid trials;
+                posteriors that take one observation (e.g. direct) raise.
             track_gradients: Whether the returned tensor supports tracking gradients.
                 This can be helpful for e.g. sensitivity analysis, but increases memory
                 consumption.
         """
-        self.potential_fn = self.potential_fn.bind(self._x_else_default_x(x))
+        self.potential_fn = self._bind_iid(self._x_else_default_x(x))
 
-        theta = ensure_theta_batched(torch.as_tensor(theta))
+        theta = self._theta_batched(theta)
         return self.potential_fn(
             theta.to(self._device), track_gradients=track_gradients
         )
@@ -181,6 +229,16 @@ class NeuralPosterior:
     @property
     def default_x(self) -> Optional[Tensor]:
         """Return default x used by `.sample(), .log_prob` as conditioning context."""
+        # Can warn, so read it once per call.
+        if self._x_from_potential:
+            warn(
+                "This posterior has no default `x`, so it uses the `x` bound to its "
+                "potential (by `bind()` or by an earlier posterior call). sbi 0.29 "
+                "removes this fallback: call `set_default_x(x)` or pass `x` to "
+                "`sample()`.",
+                FutureWarning,
+                stacklevel=_stacklevel_to_caller(),
+            )
         return self._x
 
     @default_x.setter
@@ -194,7 +252,8 @@ class NeuralPosterior:
         Reset the MAP stored for the old default x if applicable.
 
         This is a pure convenience to avoid having to repeatedly specify `x` in calls to
-        `.sample()` and `.log_prob()` - only $\theta$ needs to be passed.
+        `.sample()` and `.log_prob()` - only $\theta$ needs to be passed. The posterior
+        binds its potential to this `x` (with `potential_fn.bind()`) at each call.
 
         This convenience is particularly useful when the posterior is focused, i.e.
         has been trained over multiple rounds to be accurate in the vicinity of a
@@ -202,73 +261,175 @@ class NeuralPosterior:
         printing it).
 
         NOTE: this method is chainable, i.e. will return the NeuralPosterior object so
-        that calls like `posterior.set_default_x(my_x).sample(mytheta)` are possible.
+        that calls like `posterior.set_default_x(my_x).sample((1000,))` are possible.
+
+        Several observations, of shape `(num_observations, *x_event_shape)`, are iid
+        trials (see the how-to guide on iid observations).
 
         Args:
             x: The default observation to set for the posterior $p(\theta|x)$.
         Returns:
             `NeuralPosterior` that will use a default `x` when not explicitly passed.
         """
-        x = process_x(x, x_event_shape=None)
-        self._assert_finite_x(x)
-
-        self._x = x.to(self._device)
+        self._x = self._process_x(x)
+        self._x_from_potential = False
         self._map = None
         return self
+
+    def _process_x(self, x: Optional[Array]) -> Tensor:
+        """Return `x` with shape `(num_observations, *x_event_shape)` on the device.
+
+        Raises if `x` does not match the shape of one observation of the potential,
+        or holds NaN or Inf values that the net embedding `x` does not accept.
+        """
+        if x is None:
+            raise ValueError("x is None. Pass an observation.")
+        x = process_x(x, x_event_shape=self.potential_fn.x_event_shape)
+        self._assert_finite_x(x)
+        return x.to(self._device)
+
+    @property
+    def _one_observation_hint(self) -> Optional[str]:
+        """What to do instead, if this posterior takes exactly one observation `x`.
+
+        `None` (default) means the posterior combines several observations as iid
+        trials. A posterior that evaluates its estimator directly cannot, and
+        returns the alternatives for the error message.
+        """
+        return None
+
+    def _check_num_observations(self, num_observations: int) -> None:
+        """Raise if this posterior takes one observation and gets several."""
+        hint = self._one_observation_hint
+        if hint is not None:
+            _require_one_observation(num_observations, type(self).__name__, hint)
+
+    def _check_x(self, x: Tensor, **kwargs: Any) -> None:
+        """Raise if this posterior cannot answer for the processed `x`.
+
+        The default accepts any `x`. Posteriors with further conditions on `x` override
+        it, so that an ensemble can check all components before it draws one. `kwargs`
+        holds the options of `sample()`.
+        """
+
+    def _bind_iid(
+        self, x: Tensor, check_num_observations: bool = True
+    ) -> BasePotential:
+        """Return the potential bound to `x`, with its observations as iid trials.
+
+        Warns if the potential marks iid trials as possibly unintended (NPE).
+
+        Args:
+            x: Observations, of shape `(num_observations, *x_event_shape)`.
+            check_num_observations: Whether to raise if this posterior takes one
+                observation and `x` holds several. VI `train()` skips the check,
+                because the single-x q it fits combines observations.
+        """
+        bound = self.potential_fn.bind(x, x_is_iid=True)
+        num_observations = bound.x_o.shape[0]
+        if check_num_observations:
+            self._check_num_observations(num_observations)
+        if num_observations > 1 and bound.warns_on_implicit_iid:
+            # One location for all callers: Python's default filter shows it once.
+            warn(
+                f"x holds {num_observations} observations, which are combined as iid "
+                "trials of one parameter set. For a separate posterior of each "
+                "observation, pass one observation at a time, or use "
+                "`sample_batched()` of a posterior that supports it (e.g. direct "
+                "or MCMC). With many observations, the product amplifies errors in "
+                "the tails of the NPE posteriors; prefer NLE or NRE, or train NPE "
+                "with a permutation-invariant embedding net on sets of trials.",
+                stacklevel=1,
+            )
+        return bound
+
+    def _resolve_x(self) -> Optional[Tensor]:
+        """Return the `x` that methods use when they get none: the default `x`."""
+        return self.default_x
+
+    def _theta_batched(self, theta: Array) -> Tensor:
+        """Return `theta` as a tensor with a batch dimension.
+
+        Args:
+            theta: Parameters.
+
+        Raises:
+            ValueError: If the last axis of `theta` does not hold one value per
+                parameter of the prior.
+        """
+        theta = torch.as_tensor(theta)
+        if theta.dim() == 0:
+            theta = theta.reshape(1)
+        prior = self._theta_prior
+        if isinstance(prior, Distribution):
+            # A prior of one parameter can have batch and event shape `()` or `(1,)`.
+            num_parameters = (prior.batch_shape + prior.event_shape).numel()
+            if theta.shape[-1] != num_parameters:
+                raise ValueError(
+                    f"theta has shape {tuple(theta.shape)}, but the prior has "
+                    f"{num_parameters} parameter(s): the last axis of theta must "
+                    f"have size {num_parameters}."
+                )
+        return ensure_theta_batched(theta)
+
+    @property
+    def _theta_prior(self) -> Optional[Distribution]:
+        """The prior that `_theta_batched` checks the width of theta against."""
+        return getattr(self.potential_fn, "prior", None)
 
     def _x_else_default_x(self, x: Optional[Array]) -> Tensor:
         if x is not None:
             # New x, reset posterior sampler.
             self._posterior_sampler = None
-            x = process_x(x, x_event_shape=None)
-            self._assert_finite_x(x)
-
-            return x.to(self._device)
-        elif self.default_x is None:
+            return self._process_x(x)
+        implicit_x = self._resolve_x()
+        if implicit_x is None:
             raise ValueError(
-                "Context `x` needed when a default has not been set."
+                "Context `x` needed when a default has not been set. "
                 "If you'd like to have a default, use the `.set_default_x()` method."
             )
-        else:
-            return self.default_x
+        return implicit_x
 
     def _cached_leakage_factor(
         self,
         x: Tensor,
-        num_samples: int,
+        key: Hashable,
         prior: Any,
-        estimate_fn: Callable[[], Tensor],
+        count_fn: Callable[[], Tuple[Tensor, Tensor]],
+        hint: str,
         force_update: bool = False,
         use_cache: bool = True,
     ) -> Tensor:
-        """Return the leakage correction factor saved for `x`, or estimate it.
+        """Return the leakage correction factor for `x`, from saved or new counts.
 
-        The factor is 1 for priors with unbounded support. Otherwise, one factor is
-        saved, for the last `x` and `num_samples`, unless `use_cache=False`.
+        The factor is the share of the draws of `count_fn` inside the prior support,
+        or 1 for priors with unbounded support. The counts are saved for the last `x`
+        and `key`, unless `use_cache=False`. A low share warns with `hint`.
         """
         if prior_support_is_bounded(prior) is False:
             return torch.ones((), device=self._device)
+        counts = None
         if use_cache and not force_update:
-            factor = self._cached_value(self._leakage_cache, x, num_samples)
-            if factor is not None:
-                return factor
-        factor = estimate_fn()
-        if use_cache:
-            self._leakage_cache = (x.detach().clone(), num_samples, factor)
-        return factor
+            counts = self._cached_value(self._leakage_cache, x, key)
+        if counts is None:
+            counts = count_fn()
+            if use_cache:
+                self._leakage_cache = (x.detach().clone(), key, counts)
+        return _support_mass(*counts, hint).to(self._device)
 
     @staticmethod
     def _cached_value(
-        cache: Optional[Tuple[Tensor, int, Tensor]], x: Tensor, num_samples: int
-    ) -> Optional[Tensor]:
-        """Return the value of an `(x, num_samples, value)` cache for these arguments.
+        cache: Optional[Tuple[Tensor, Hashable, Any]], x: Tensor, key: Hashable
+    ) -> Any:
+        """Return the value of an `(x, key, value)` cache for these arguments.
 
-        `x` matches on any device and with NaN entries. Returns None on a miss.
+        `key` holds the settings of the estimate, e.g. its number of samples. `x`
+        matches on any device and with NaN entries. Returns None on a miss.
         """
         if cache is None:
             return None
-        cached_x, cached_num_samples, value = cache
-        if cached_num_samples != num_samples or cached_x.shape != x.shape:
+        cached_x, cached_key, value = cache
+        if cached_key != key or cached_x.shape != x.shape:
             return None
         same_x = torch.allclose(
             cached_x, x.to(cached_x.device), rtol=0, atol=0, equal_nan=True
@@ -280,6 +441,7 @@ class NeuralPosterior:
         init_method: Union[str, Tensor],
         num_init_samples: int,
         x: Optional[Tensor] = None,
+        show_progress_bars: bool = False,
     ) -> Tensor:
         """Returns the starting points of the MAP optimization.
 
@@ -288,10 +450,13 @@ class NeuralPosterior:
                 `map()` of the child classes.
             num_init_samples: Number of samples to draw for a string `init_method`.
             x: Observation for `posterior` samples. If None, the default `x`.
+            show_progress_bars: Whether to show a progress bar while sampling.
         """
         has_proposal = getattr(self, "proposal", None) is not None
         if init_method == "posterior":
-            return self.sample((num_init_samples,), x=x)
+            return self.sample(
+                (num_init_samples,), x=x, show_progress_bars=show_progress_bars
+            )
         elif init_method == "proposal":
             if not has_proposal:
                 raise ValueError(
@@ -322,7 +487,9 @@ class NeuralPosterior:
         """Calculates the maximum-a-posteriori estimate (MAP).
         See `map()` method of child classes for docstring.
         """
-        inits = self._map_inits(init_method, num_init_samples)
+        inits = self._map_inits(
+            init_method, num_init_samples, show_progress_bars=show_progress_bars
+        )
         # Read after `_map_inits()`, whose `sample()` may rebind the potential.
         return gradient_ascent(
             potential_fn=self.potential_fn,
@@ -361,7 +528,7 @@ class NeuralPosterior:
         in unbounded space and transform the result back into bounded space.
 
         Args:
-            x: Deprecated - use `.set_default_x()` prior to `.map()`.
+            x: No longer supported; use `.set_default_x()` before `.map()`.
             num_iter: Number of optimization steps that the algorithm takes
                 to find the MAP.
             num_to_optimize: From the drawn `num_init_samples`, use the
@@ -389,18 +556,13 @@ class NeuralPosterior:
         """
         if x is not None:
             raise ValueError(
-                "Passing `x` directly to `.map()` has been deprecated."
-                "Use `.self_default_x()` to set `x`, and then run `.map()` "
+                "Passing `x` to `.map()` is no longer supported. "
+                "Use `.set_default_x()` to set `x`, and then run `.map()`."
             )
 
-        if self.default_x is None:
-            raise ValueError(
-                "Default `x` has not been set."
-                "To set the default, use the `.set_default_x()` method."
-            )
-
+        x_o = self._x_else_default_x(None)
         if self._map is None or force_update:
-            self.potential_fn = self.potential_fn.bind(self.default_x)
+            self.potential_fn = self._bind_iid(x_o)
             self._map = self._calculate_map(
                 num_iter=num_iter,
                 num_to_optimize=num_to_optimize,
@@ -464,7 +626,8 @@ class NeuralPosterior:
 
         `torch.load(..., map_location=...)` remaps the tensors but not the stored device
         strings. If the restored tensors live on another device than `_device` claims,
-        the device strings of the posterior, its potential and its prior are updated.
+        the posterior is moved there with `to()`, which updates the device strings of
+        the posterior, its potential and its prior.
 
         Args:
             state_dict: State to be restored.
@@ -480,18 +643,71 @@ class NeuralPosterior:
             self._device
         ):
             return
+        self.to(actual_device)
 
-        # The tensors already live on `actual_device`. Only the device strings, and the
-        # distributions that cache one, must follow.
-        self._device = actual_device
-        if hasattr(self, "device"):
-            self.device = actual_device
-        shared_prior = getattr(self.potential_fn, "prior", None)
-        self.potential_fn.to(actual_device)  # type: ignore[union-attr]
-        for attr in ("prior", "_prior", "proposal"):
-            value = getattr(self, attr, None)
-            if value is shared_prior and value is not None:
-                # The potential moved this object already. Keep sharing it.
-                setattr(self, attr, self.potential_fn.prior)  # type: ignore[union-attr]
-            elif isinstance(value, Distribution):
-                setattr(self, attr, move_distribution_to_device(value, actual_device))
+
+# Explains the low-acceptance warning of rejection sampling within the prior support.
+_LEAKAGE_HINT = (
+    "A low acceptance rate means that most of the posterior estimate lies outside "
+    "the prior bounds (leakage)."
+)
+
+
+def _support_mass(num_accepted: Tensor, num_drawn: Tensor, hint: str) -> Tensor:
+    """Return the share of draws inside the prior support, one per observation.
+
+    Warns for observations with less than 1% of their draws inside, and gives the
+    bound for those without any draw inside, whose mass is then 0.
+    """
+    mass = num_accepted.float() / num_drawn.float()
+    low, empty = mass < 0.01, num_accepted == 0
+    if low.any():
+        message = (
+            f"{int(low.sum())} of {low.numel()} observation(s) have less than 1% of "
+            f"their posterior draws inside the prior support. {hint}"
+        )
+        if empty.any():
+            num_draws = int(num_drawn[empty].min())
+            # Rule of three: with 0 hits in n draws, 3 / n is the 95% upper bound.
+            message += (
+                f" {int(empty.sum())} have none in {num_draws} draws: their mass is "
+                f"below about {3 / num_draws:.1e}, and `log_prob()` returns NaN "
+                "inside the support. Raise `max_num_draws` in "
+                "`leakage_correction_params` to resolve a smaller mass."
+            )
+        warn(message, stacklevel=5)
+    return mass
+
+
+def _normalize_by_support_mass(log_prob: Tensor, mass: Tensor) -> Tensor:
+    """Divide a density that is -inf outside the prior support by its mass inside.
+
+    Where the mass is 0, the result is NaN inside the support and stays -inf
+    outside, instead of +inf and NaN from dividing by 0.
+    """
+    undefined = log_prob.masked_fill(log_prob > float("-inf"), float("nan"))
+    return torch.where(mass > 0, log_prob - mass.log(), undefined)
+
+
+_ONE_AT_A_TIME = (
+    "For a separate posterior of each observation, pass one observation at a time"
+)
+_IID_SAMPLERS = (
+    "`sample_with='mcmc'`, `'importance'`, `'rejection'` or `'vi'` (trained with "
+    "`train()`)"
+)
+
+
+def _require_one_observation(num_observations: int, subject: str, hint: str) -> None:
+    """Raise a ValueError if `subject`, which takes one observation, gets another
+    number of observations.
+
+    Args:
+        num_observations: Number of observations in `x`.
+        subject: What takes one observation, e.g. a posterior class or a method.
+        hint: What to do instead.
+    """
+    if num_observations != 1:
+        raise ValueError(
+            f"{subject} takes one observation, but x holds {num_observations}. {hint}"
+        )
