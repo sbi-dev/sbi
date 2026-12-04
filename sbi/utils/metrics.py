@@ -80,7 +80,7 @@ def c2st(
     Y: Tensor,
     seed: int = 1,
     n_folds: int = 5,
-    metric: str = "balanced_accuracy",
+    metric: str = "accuracy",
     classifier: Union[str, BaseEstimator, Callable] = "rf",
     classifier_kwargs: Optional[Dict[str, Any]] = None,
     z_score: bool = True,
@@ -100,6 +100,9 @@ def c2st(
     (<classifier> = 'mlp'). For a small study on the pros and cons for this
     choice see [4].
 
+    If <X> and <Y> differ in size, the larger set is randomly subsampled to the size
+    of the smaller one, so that the classifier does not favour the larger set.
+
     Note: Both set of samples are normalized (z scored) using the mean and std
     of the samples in <X>. If <z_score> is set to False, no normalization is
     done. If features in <X> are close to constant with std close to zero, the
@@ -111,8 +114,7 @@ def c2st(
         seed: Seed for the sklearn classifier and the KFold cross-validation.
         n_folds: Number of folds to use.
         metric: sklearn compliant metric to use for the scoring parameter of
-            cross_val_score. The default, balanced accuracy, has its chance level
-            at 0.5 also for unequal sample counts.
+            cross_val_score.
         classifier: Classifier to use. "rf" (default) for a
             RandomForestClassifier, "mlp" for an MLPClassifier, a sklearn
             classifier instance, a sklearn classifier class, or a function that
@@ -144,12 +146,18 @@ def c2st(
         https://github.com/psteinb/c2st/
     """
     X, Y = _as_2d_samples(X, Y)
-    if max(len(X), len(Y)) > 2 * min(len(X), len(Y)):
+    n = min(len(X), len(Y))
+    if max(len(X), len(Y)) > 2 * n:
         warnings.warn(
-            f"c2st got {len(X)} and {len(Y)} samples. Strongly unbalanced counts make "
-            "the score noisy; pass equally many samples from both distributions.",
+            f"c2st got {len(X)} and {len(Y)} samples; it uses {n} random samples of "
+            "the larger set.",
             stacklevel=2,
         )
+    generator = torch.Generator().manual_seed(seed)
+    X, Y = (
+        s[torch.randperm(len(s), generator=generator)[:n]] if len(s) > n else s
+        for s in (X, Y)
+    )
     # Integer samples, e.g. Categorical draws, need floats for z-scoring and noise.
     X, Y = (s if s.is_floating_point() else s.float() for s in (X, Y))
 

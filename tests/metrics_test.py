@@ -152,8 +152,8 @@ def test_c2st_invalid_classifier_raises(classifier):
 
 
 def test_c2st_chance_level_with_unequal_sample_counts():
-    with pytest.warns(UserWarning, match="unbalanced"):
-        assert c2st(torch.zeros(100, 1), torch.zeros(1000, 1)) == 0.5
+    with pytest.warns(UserWarning, match="random samples"):
+        assert 0.4 < c2st(torch.zeros(100, 1), torch.zeros(1000, 1)) < 0.6
 
 
 def test_c2st_with_integer_samples():
