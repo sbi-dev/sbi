@@ -15,6 +15,7 @@ import pickle
 import warnings
 from copy import deepcopy
 from dataclasses import asdict
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
@@ -22,7 +23,15 @@ import pytest
 import torch
 import torch.distributions.transforms as torch_tf
 from torch import eye, ones, zeros
-from torch.distributions import Beta, Binomial, Gamma, Independent, MultivariateNormal
+from torch.distributions import (
+    Beta,
+    Binomial,
+    Gamma,
+    Independent,
+    MultivariateNormal,
+    Normal,
+    Uniform,
+)
 
 from sbi.inference import (
     NLE,
@@ -49,6 +58,7 @@ from sbi.samplers.vi.vi_quality_control import (
     _METRIC_MESSAGE,
     _QUALITY_METRIC,
     QualityControlError,
+    psis_diagnostics,
 )
 from sbi.samplers.vi.vi_utils import AdaptedVariationalDistribution, LearnableGaussian
 from sbi.simulators.linear_gaussian import (
@@ -731,6 +741,58 @@ def _count_train_calls(monkeypatch) -> list:
     return calls
 
 
+def _gaussian_log_prob(theta, std=1.0, log_scale=0.0):
+    return MultivariateNormal(zeros(2), std**2 * eye(2)).log_prob(theta) + log_scale
+
+
+@pytest.mark.parametrize(
+    "N, potential_fn",
+    [
+        (4, _gaussian_log_prob),
+        (100, partial(_gaussian_log_prob, log_scale=float("-inf"))),
+        (1000, partial(_gaussian_log_prob, std=1e-4)),
+    ],
+    ids=["four-weights", "none-finite", "underflowing-weights"],
+)
+def test_psis_rejects_unusable_weights(N, potential_fn):
+    """Too few finite weights raised a cryptic error, and weights that underflow far
+    below the largest scored as good."""
+    torch.manual_seed(0)
+    q = MultivariateNormal(zeros(2), eye(2))
+
+    with pytest.raises(QualityControlError, match="PSIS diagnostic"):
+        psis_diagnostics(potential_fn, q, N=N)
+
+
+def test_psis_recovers_a_known_pareto_tail():
+    """Weights theta**-0.9 under a uniform proposal have Pareto shape 0.9; the fit to
+    the raw weights instead of their excesses over the cutoff gave about 0.4."""
+    torch.manual_seed(0)
+    q = Independent(Uniform(zeros(1), ones(1)), 1)
+
+    k = psis_diagnostics(lambda theta: -0.9 * torch.log(theta).squeeze(-1), q, N=50_000)
+
+    assert abs(k - 0.9) < 0.2
+
+
+@pytest.mark.parametrize(
+    "potential_fn",
+    [
+        Independent(Normal(zeros(2), ones(2)), 1).log_prob,
+        partial(_gaussian_log_prob, std=1.003, log_scale=-1e5),
+        partial(_gaussian_log_prob, std=0.99, log_scale=-1e4),
+    ],
+    ids=["rounding", "large-potential", "wider-q-large-potential"],
+)
+def test_psis_scores_q_close_to_the_target_as_good(potential_fn):
+    """Weights tied by rounding, also the coarse rounding of a large potential, left
+    the Pareto fit undefined."""
+    torch.manual_seed(0)
+    q = MultivariateNormal(zeros(2), eye(2))
+
+    assert psis_diagnostics(potential_fn, q, N=50_000) < 0.5
+
+
 def test_quality_control_checks_the_trained_observation():
     """The checks sampled at the default x, which differs from an `x` passed to
     `train`, and the failure retrained `q` on the default x instead."""
@@ -878,10 +940,6 @@ def test_elbo_differentiates_a_vector_field_potential():
     estimator = posterior_flow_nn(hidden_features=8, num_layers=1)(
         theta, theta + 0.1 * torch.randn_like(theta)
     )
-    potentials = {
-        "vector field": VectorFieldPosterior(estimator, prior).potential_fn,
-        "zero": _ZeroPotential(prior),
-    }
 
     def location_gradient(potential_fn):
         torch.manual_seed(0)
@@ -898,8 +956,8 @@ def test_elbo_differentiates_a_vector_field_potential():
         return torch.autograd.grad(surrogate, next(q.parameters()))[0]
 
     assert not torch.allclose(
-        location_gradient(potentials["vector field"]),
-        location_gradient(potentials["zero"]),
+        location_gradient(VectorFieldPosterior(estimator, prior).potential_fn),
+        location_gradient(_ZeroPotential(prior)),
     )
 
 
@@ -1558,7 +1616,7 @@ def _fast_amortized_posterior():
     posterior = VIPosterior(FakePotential(prior=prior), prior=prior)
     posterior.train_amortized(
         theta=theta,
-        x=theta + 0.1 * torch.randn_like(theta),
+        x=theta,
         max_num_iters=3,
         show_progress_bar=False,
         num_transforms=1,
@@ -1590,7 +1648,7 @@ def test_failed_amortized_fit_raises_and_keeps_the_trained_q(monkeypatch, invali
 
 
 def test_amortized_vi_takes_one_observation():
-    """Amortized q, like a direct posterior, takes one observation in `sample()`,
+    """Amortized q, alone or in an ensemble, takes one observation in `sample()`,
     `log_prob()` and `potential()`, instead of one posterior per observation or iid
     trials."""
     posterior, _ = _fast_amortized_posterior()
@@ -1601,6 +1659,8 @@ def test_amortized_vi_takes_one_observation():
         posterior.log_prob(zeros(3, 2), x=x_3)
     with pytest.raises(ValueError, match="takes one observation, but x holds 3"):
         posterior.potential(zeros(4, 2), x=x_3)
+    with pytest.raises(ValueError, match="takes one observation, but x holds 3"):
+        EnsemblePosterior([posterior, posterior]).log_prob(zeros(3, 2), x=x_3)
 
 
 def test_amortized_vi_checks_a_default_x_set_before_training():
@@ -1638,7 +1698,7 @@ def test_amortized_vi_log_prob_batched_matches_log_prob():
 
 def test_amortized_vi_ignores_the_x_of_an_earlier_single_x_fit():
     """Amortized q(theta|x) needs an x; it ignores the x and the MAP of a stale
-    single-x fit."""
+    single-x fit, and a later single-x fit takes several observations again."""
     prior = MultivariateNormal(zeros(2), eye(2))
     theta = prior.sample((100,))
     posterior = VIPosterior(FakePotential(prior=prior), prior, q="gaussian")
@@ -1655,22 +1715,6 @@ def test_amortized_vi_ignores_the_x_of_an_earlier_single_x_fit():
     assert posterior._map is None
     with pytest.raises(ValueError, match="Context `x` needed"):
         posterior.sample((5,))
-
-
-def test_single_x_fit_after_an_amortized_fit_takes_several_observations():
-    """While an amortized q is in place, the posterior takes one observation, but
-    `train(x)` fits a single-x q to all observations in x."""
-    prior = MultivariateNormal(zeros(2), eye(2))
-    theta = prior.sample((100,))
-    posterior = VIPosterior(FakePotential(prior=prior), prior, q="gaussian")
-    posterior.train_amortized(
-        theta=theta,
-        x=theta,
-        max_num_iters=3,
-        show_progress_bar=False,
-        num_transforms=1,
-        hidden_features=8,
-    )
     posterior.train(x=zeros(3, 2), **TRAIN_KWARGS)
     assert posterior.sample((5,)).shape == (5, 2)
 
@@ -1845,7 +1889,10 @@ def test_npe_vi_posterior_fits_several_observations(vi_method):
     trainer = NPE(prior, show_progress_bars=False)
     trainer.append_simulations(theta, theta + 0.3 * torch.randn_like(theta))
     trainer.train(max_num_epochs=1)
-    posterior = trainer.build_posterior(sample_with="vi", vi_method=vi_method)
+    posterior = trainer.build_posterior(
+        sample_with="vi",
+        posterior_parameters=VIPosteriorParameters(vi_method=vi_method),
+    )
 
     with pytest.warns(UserWarning, match="combined as iid trials"):
         posterior.train(x=zeros(3, 2), **TRAIN_KWARGS)
@@ -1882,25 +1929,6 @@ def test_ensemble_of_vi_fits_to_different_x_raises():
     weighted = EnsemblePosterior(fits, weights=[1.0, 0.0])
     with pytest.raises(ValueError, match="not fit on the specified observation"):
         weighted.sample((5,), x=2 * ones(1, 2))
-
-
-def test_ensemble_of_amortized_vi_takes_one_observation_in_log_prob():
-    """`log_prob()` of the ensemble raises like `sample()`, instead of pairing each
-    theta with one observation."""
-    prior = MultivariateNormal(zeros(2), eye(2))
-    theta = prior.sample((100,))
-    posterior = VIPosterior(FakePotential(prior=prior), prior, q="gaussian")
-    posterior.train_amortized(
-        theta=theta,
-        x=theta,
-        max_num_iters=3,
-        show_progress_bar=False,
-        num_transforms=1,
-        hidden_features=8,
-    )
-    ensemble = EnsemblePosterior([posterior, posterior])
-    with pytest.raises(ValueError, match="takes one observation, but x holds 3"):
-        ensemble.log_prob(zeros(3, 2), x=zeros(3, 2))
 
 
 def test_evaluate_scores_q_at_the_x_it_was_fit_to(capsys):

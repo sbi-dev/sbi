@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Dict,
     Iterable,
@@ -129,7 +130,7 @@ class VIPosterior(NeuralPosterior):
         theta_transform: Optional[TorchTransform] = None,
         vi_method: Optional[Literal["rKL", "fKL", "IW", "alpha"]] = None,
         device: Union[str, torch.device] = "cpu",
-        x_shape: Optional[torch.Size] = None,
+        *,
         parameters: Optional[Iterable] = None,
         modules: Optional[Iterable] = None,
         num_transforms: int = 5,
@@ -178,7 +179,6 @@ class VIPosterior(NeuralPosterior):
                 change it with `set_vi_method()`.
             device: Training device, e.g., `cpu`, `cuda` or `cuda:0`. We will ensure
                 that all other objects are also on this device.
-            x_shape: Deprecated, should not be passed.
             parameters: List of parameters of the variational posterior. This is only
                 required for user-defined q i.e. if q does not have a `parameters`
                 attribute.
@@ -198,11 +198,10 @@ class VIPosterior(NeuralPosterior):
                 "none", "independent", "structured". Only used for amortized VI
                 (train_amortized). Use "structured" for structured data like images.
         """
-        super().__init__(potential_fn, theta_transform, device, x_shape=x_shape)
+        super().__init__(potential_fn, theta_transform, device)
 
         # Especially the prior may be on another device -> move it...
         device = self._device
-        self.x_shape = x_shape
         self.potential_fn.device = device
         self.potential_fn.to(device)
 
@@ -653,7 +652,7 @@ class VIPosterior(NeuralPosterior):
         self._optimizer_builder = get_VI_method(method)
         return self
 
-    def _check_x(self, x: Tensor) -> None:
+    def _check_x(self, x: Tensor, **kwargs: Any) -> None:
         """Raise if `x` is not the one observation this q answers for."""
         if self._mode == "amortized":
             self._check_num_observations(x.shape[0])
@@ -1512,6 +1511,11 @@ class VIPosterior(NeuralPosterior):
             quality_control_metric: The metric of choice, we currently support [psis,
                 prop, prop_prior].
             N: Number of samples which is used to evaluate the metric.
+
+        Raises:
+            QualityControlError: If `q` fails a basic check, or if the metric cannot
+                be computed, e.g. for too few finite or very uneven importance
+                weights.
         """
         quality_control_fn, quality_control_msg = get_quality_metric(
             quality_control_metric
@@ -1527,11 +1531,14 @@ class VIPosterior(NeuralPosterior):
         init_method: Union[str, TorchTensor],
         num_init_samples: int,
         x: Optional[TorchTensor] = None,
+        show_progress_bars: bool = False,
     ) -> Tensor:
         # Amortized training leaves `q` untouched, so draw from q(θ|x).
         if self._mode == "amortized" and init_method in ("posterior", "proposal"):
-            return self.sample((num_init_samples,), x=x)
-        return super()._map_inits(init_method, num_init_samples, x)
+            return self.sample(
+                (num_init_samples,), x=x, show_progress_bars=show_progress_bars
+            )
+        return super()._map_inits(init_method, num_init_samples, x, show_progress_bars)
 
     def map(
         self,

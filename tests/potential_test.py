@@ -41,7 +41,7 @@ from sbi.neural_nets import (
     posterior_score_nn,
 )
 from sbi.neural_nets.embedding_nets import FCEmbedding, PermutationInvariantEmbedding
-from sbi.utils import BoxUniform
+from sbi.utils import BoxUniform, RestrictedPrior
 from sbi.utils.conditional_density_utils import ConditionedPotential
 from sbi.utils.user_input_checks import process_prior
 from sbi.utils.vector_field_utils import marginalize
@@ -161,6 +161,39 @@ def _quadratic_potential(theta, x_o):
     return -((theta - x_o) ** 2).sum(-1)
 
 
+def _broadcasting_potential(theta, x_o=None):
+    # (N, 1) against (N,) broadcasts to (N, N).
+    return MultivariateNormal(zeros(2), eye(2)).log_prob(theta) + theta[:, :1]
+
+
+def _sample_axis_summed_potential(theta, x_o=None):
+    # One value per parameter, (1, 2), instead of one per sample.
+    return -(theta**2).sum(0, keepdim=True)
+
+
+_GAUSS2 = MultivariateNormal(zeros(2), eye(2))
+
+
+@pytest.mark.parametrize(
+    "method, potential, proposal, num_samples",
+    [
+        ("importance", _quadratic_potential, Normal(zeros(2), ones(2)), 10),
+        ("importance", _broadcasting_potential, _GAUSS2, 10),
+        ("importance", _sample_axis_summed_potential, _GAUSS2, 2),
+        ("importance", _quadratic_potential, _GAUSS2, 0),
+        ("sir", _quadratic_potential, _GAUSS2, 0),
+    ],
+)
+def test_importance_posterior_rejects_invalid_inputs(
+    method, potential, proposal, num_samples
+):
+    """An unwrapped multi-dimensional proposal or a broadcasting potential gave
+    wrong weights or a cryptic reshape error, and zero samples a cryptic error."""
+    posterior = ImportanceSamplingPosterior(potential, proposal=proposal)
+    with pytest.raises(ValueError, match="one log-probability|must be positive"):
+        posterior.sample((num_samples,), x=zeros(1, 2), method=method)
+
+
 def test_importance_posterior_pickled_before_log_space_cache():
     """Posteriors pickled by sbi 0.27 saved Z as `_normalization_constant`."""
     proposal = MultivariateNormal(zeros(2), eye(2))
@@ -224,6 +257,19 @@ def test_potential_with_1d_prior_gives_one_value_per_theta():
     values = potential(test_theta)
     assert values.shape == (3,)
     assert torch.allclose(values, reference(test_theta))
+
+
+def test_potential_with_1d_restricted_prior_gives_one_value_per_theta():
+    """Test that a theta outside a 1-D restriction does not affect the others."""
+    theta, x = torch.randn(20, 1), torch.randn(20, 2)
+    prior = RestrictedPrior(Normal(zeros(1), ones(1)), lambda theta: theta > 0.0)
+    assert prior.event_shape == (1,)  # VI reads the parameter dimension from it.
+
+    estimator = likelihood_nn("mdn")(theta, x)
+    potential = LikelihoodBasedPotential(estimator, prior).bind(zeros(1, 2))
+
+    values = potential(torch.tensor([[-1.0], [0.5], [1.0]]))
+    assert values[0] == float("-inf") and values[1:].isfinite().all()
 
 
 def test_vector_field_potential_keeps_exact_formulas_for_1d_prior():
