@@ -1530,12 +1530,14 @@ def gradient_ascent(
     try:
         while iter_ < num_iter:
             optimizer.zero_grad()
-            probs = potential_fn(theta_transform.inv(optimize_inits)).squeeze()
-            loss = -probs.sum()
-            # Only theta gets a gradient, not the parameters of the potential.
-            (optimize_inits.grad,) = torch.autograd.grad(
-                loss, [optimize_inits], allow_unused=True
-            )
+            # Also when the caller runs inside `torch.no_grad()`.
+            with torch.enable_grad():
+                probs = potential_fn(theta_transform.inv(optimize_inits)).squeeze()
+                loss = -probs.sum()
+                # Only theta gets a gradient, not the parameters of the potential.
+                (optimize_inits.grad,) = torch.autograd.grad(
+                    loss, [optimize_inits], allow_unused=True
+                )
             optimizer.step()
 
             with torch.no_grad():
