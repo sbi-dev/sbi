@@ -153,11 +153,8 @@ def c2st(
             "the larger set.",
             stacklevel=2,
         )
-    generator = torch.Generator().manual_seed(seed)
-    X, Y = (
-        s[torch.randperm(len(s), generator=generator)[:n]] if len(s) > n else s
-        for s in (X, Y)
-    )
+    rng = np.random.default_rng(seed)
+    X, Y = (s[rng.permutation(len(s))[:n]] if len(s) > n else s for s in (X, Y))
     # Integer samples, e.g. Categorical draws, need floats for z-scoring and noise.
     X, Y = (s if s.is_floating_point() else s.float() for s in (X, Y))
 
