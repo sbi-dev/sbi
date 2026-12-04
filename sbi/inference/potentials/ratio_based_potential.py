@@ -122,15 +122,13 @@ class RatioBasedPotential(BasePotential):
         Returns:
             The potential.
         """
-        track_gradients = resolve_track_gradients(track_gradients)
-        with torch.set_grad_enabled(track_gradients):
+        with torch.set_grad_enabled(resolve_track_gradients(track_gradients)):
             if self.x_is_iid:
                 # For each theta, calculate likelihood ratio sum over all x in batch.
                 log_ratio_trial_sum = _log_ratios_over_trials(
                     x=self.x_o,
                     theta=theta.to(self.device),
                     net=self.ratio_estimator,
-                    track_gradients=track_gradients,
                 )
 
                 # Move to cpu for comparison with prior.
@@ -147,9 +145,7 @@ class RatioBasedPotential(BasePotential):
                 return log_ratio_batches + self.prior.log_prob(theta)  # type: ignore
 
 
-def _log_ratios_over_trials(
-    x: Tensor, theta: Tensor, net: nn.Module, track_gradients: bool = False
-) -> Tensor:
+def _log_ratios_over_trials(x: Tensor, theta: Tensor, net: nn.Module) -> Tensor:
     r"""Return log ratios summed over iid trials of `x`.
 
     Note: `x` can be a batch with batch size larger 1. Batches in x are assumed to
@@ -162,7 +158,6 @@ def _log_ratios_over_trials(
         x: Batch of iid data of shape `(iid_dim, *event_shape)`.
         theta: Batch of parameters of shape `(batch_dim, *event_shape)`.
         net: neural net representing the classifier to approximate the ratio.
-        track_gradients: Whether to track gradients.
 
     Returns:
         log_ratio_trial_sum: log ratio for each parameter, summed over all
@@ -179,10 +174,6 @@ def _log_ratios_over_trials(
     ), f"""device mismatch: net, x, theta: {next(net.parameters()).device}, {x.device},
         {theta.device}."""
 
-    # Calculate ratios in one batch.
-    with torch.set_grad_enabled(track_gradients):
-        log_ratio_trial_batch = net(theta_repeated, x_repeated)
-        # Reshape to (x-trials x parameters), sum over trial-log likelihoods.
-        log_ratio_trial_sum = log_ratio_trial_batch.reshape(x.shape[0], -1).sum(0)
-
-    return log_ratio_trial_sum
+    # Calculate ratios in one batch, then sum over trial-log ratios.
+    log_ratio_trial_batch = net(theta_repeated, x_repeated)
+    return log_ratio_trial_batch.reshape(x.shape[0], -1).sum(0)

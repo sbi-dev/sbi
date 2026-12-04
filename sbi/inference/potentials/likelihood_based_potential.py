@@ -138,8 +138,7 @@ class LikelihoodBasedPotential(BasePotential):
         Returns:
             The potential $\log(p(x_o|\theta)p(\theta))$.
         """
-        track_gradients = resolve_track_gradients(track_gradients)
-        with torch.set_grad_enabled(track_gradients):
+        with torch.set_grad_enabled(resolve_track_gradients(track_gradients)):
             log_prior = self.prior.log_prob(theta)  # type: ignore
             if self.x_is_iid:
                 # For each theta, calculate the likelihood sum over all x in batch.
@@ -147,7 +146,6 @@ class LikelihoodBasedPotential(BasePotential):
                     x=self.x_o,
                     theta=theta.to(self.device),
                     estimator=self.likelihood_estimator,
-                    track_gradients=track_gradients,
                 )
                 return log_likelihood_trial_sum + log_prior
             else:
@@ -212,8 +210,7 @@ class LikelihoodBasedPotential(BasePotential):
             track_gradients: Optional[bool] = None,
         ) -> Tensor:
             nonlocal global_prior, global_prior_device
-            track_gradients = resolve_track_gradients(track_gradients)
-            with torch.set_grad_enabled(track_gradients):
+            with torch.set_grad_enabled(resolve_track_gradients(track_gradients)):
                 assert len(dims_global_theta) == theta.shape[-1], (
                     "dims_global_theta must match the number of parameters to sample."
                 )
@@ -235,7 +232,6 @@ class LikelihoodBasedPotential(BasePotential):
                     global_theta=global_theta,
                     local_theta=local_theta.to(self.device),
                     estimator=self.likelihood_estimator,
-                    track_gradients=track_gradients,
                 )
                 # Follow the device of this potential, also after `.to()`.
                 if global_prior_device != self.device:
@@ -291,7 +287,6 @@ def _log_likelihoods_over_trials(
     x: Tensor,
     theta: Tensor,
     estimator: ConditionalDensityEstimator,
-    track_gradients: bool = False,
 ) -> Tensor:
     r"""Return log likelihoods summed over iid trials of `x`.
 
@@ -305,7 +300,6 @@ def _log_likelihoods_over_trials(
         x: Batch of iid data of shape `(iid_dim, *event_shape)`.
         theta: Batch of parameters of shape `(batch_dim, *event_shape)`.
         estimator: DensityEstimator.
-        track_gradients: Whether to track gradients.
 
     Returns:
         log_likelihood_trial_sum: log likelihood for each parameter, summed over all
@@ -334,13 +328,8 @@ def _log_likelihoods_over_trials(
     # `DensityEstimator.log_prob`.
     theta = reshape_to_batch_event(theta, event_shape=theta.shape[1:])
 
-    # Calculate likelihood in one batch.
-    with torch.set_grad_enabled(track_gradients):
-        log_likelihood_trial_batch = estimator.log_prob(x, condition=theta)
-        # Sum over trial-log likelihoods.
-        log_likelihood_trial_sum = log_likelihood_trial_batch.sum(0)
-
-    return log_likelihood_trial_sum
+    # Calculate likelihood in one batch, then sum over trial-log likelihoods.
+    return estimator.log_prob(x, condition=theta).sum(0)
 
 
 def _log_likelihood_over_iid_trials_and_local_theta(
@@ -348,7 +337,6 @@ def _log_likelihood_over_iid_trials_and_local_theta(
     global_theta: Tensor,
     local_theta: Tensor,
     estimator: ConditionalDensityEstimator,
-    track_gradients: bool = False,
 ) -> Tensor:
     """Returns $\\prod_{i=1}^N \\log(p(x_i|\theta, local_theta_i)$.
 
@@ -371,7 +359,6 @@ def _log_likelihood_over_iid_trials_and_local_theta(
         local_theta: Batch of conditions of shape `(sample_dim, num_local_thetas)`, must
             match x's `sample_dim`.
         estimator: DensityEstimator.
-        track_gradients: Whether to track gradients.
 
     Returns:
         log_likelihood: log likelihood for each x in x_batch_dim, for each theta in
@@ -405,15 +392,14 @@ def _log_likelihood_over_iid_trials_and_local_theta(
         dim=-1,
     )
 
-    with torch.set_grad_enabled(track_gradients):
-        # Calculate likelihood in one batch. Returns (1, num_trials * num_theta)
-        log_likelihood_trial_batch = estimator.log_prob(
-            x_repeated, condition=theta_with_condition
-        )
-        # Reshape to (x-trials x parameters), sum over trial-log likelihoods.
-        log_likelihood_trial_sum = log_likelihood_trial_batch.reshape(
-            num_xs, num_trials, num_thetas
-        ).sum(1)
+    # Calculate likelihood in one batch. Returns (1, num_trials * num_theta)
+    log_likelihood_trial_batch = estimator.log_prob(
+        x_repeated, condition=theta_with_condition
+    )
+    # Reshape to (x-trials x parameters), sum over trial-log likelihoods.
+    log_likelihood_trial_sum = log_likelihood_trial_batch.reshape(
+        num_xs, num_trials, num_thetas
+    ).sum(1)
 
     # remove xs batch dimension
     return log_likelihood_trial_sum.squeeze(0)
