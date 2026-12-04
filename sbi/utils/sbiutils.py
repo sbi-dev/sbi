@@ -1470,7 +1470,8 @@ def gradient_ascent(
     else:
         theta_transform = theta_transform
 
-    init_probs = potential_fn(inits).detach()
+    with torch.no_grad():
+        init_probs = potential_fn(inits).detach()
     inits = inits.to(init_probs.device)
 
     # Pick the `num_to_optimize` best init locations.
@@ -1506,7 +1507,10 @@ def gradient_ascent(
             optimizer.zero_grad()
             probs = potential_fn(theta_transform.inv(optimize_inits)).squeeze()
             loss = -probs.sum()
-            loss.backward()
+            # Only theta gets a gradient, not the parameters of the potential.
+            (optimize_inits.grad,) = torch.autograd.grad(
+                loss, [optimize_inits], allow_unused=True
+            )
             optimizer.step()
 
             with torch.no_grad():
@@ -1569,3 +1573,39 @@ def seed_all_backends(seed: Optional[Union[int, Tensor]] = None) -> None:
     torch.cuda.manual_seed(seed)
     torch.backends.cudnn.deterministic = True  # type: ignore
     torch.backends.cudnn.benchmark = False  # type: ignore
+
+
+def log_prob_or_potential(
+    density: Any, theta: Tensor, track_gradients: bool = False
+) -> Tensor:
+    """Returns the log-density of `theta`, up to a constant for some posteriors.
+
+    Samplers and analysis tools take any object with a `log_prob()`, such as a prior
+    or an sbi posterior. MCMC and rejection posteriors only know their density up to
+    a constant, so their `log_prob()` is deprecated; this uses their `potential()`,
+    also for an ensemble of them.
+
+    Args:
+        density: Object with a `log_prob()`, or an MCMC or rejection posterior or an
+            ensemble of them.
+        theta: Parameters to evaluate.
+        track_gradients: Whether the result of an sbi posterior supports gradients.
+            Other densities, such as a prior, track gradients anyway.
+
+    Returns:
+        Log-density of `theta`, up to a constant for MCMC and rejection posteriors.
+    """
+    from sbi.inference.posteriors.base_posterior import NeuralPosterior
+    from sbi.inference.posteriors.ensemble_posterior import EnsemblePosterior
+    from sbi.inference.posteriors.mcmc_posterior import MCMCPosterior
+    from sbi.inference.posteriors.rejection_posterior import RejectionPosterior
+
+    unnormalized = (MCMCPosterior, RejectionPosterior)
+    if isinstance(density, unnormalized) or (
+        isinstance(density, EnsemblePosterior)
+        and all(isinstance(p, unnormalized) for p in density.posteriors)
+    ):
+        return density.potential(theta, track_gradients=track_gradients)
+    if isinstance(density, NeuralPosterior):
+        return density.log_prob(theta, track_gradients=track_gradients)
+    return density.log_prob(theta)
