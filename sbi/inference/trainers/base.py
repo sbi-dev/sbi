@@ -253,9 +253,6 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
     _tracker: Tracker
     _summary: Dict[str, list]
 
-    # Overridden by subclasses when needed (e.g., LikelihoodEstimatorTrainer).
-    _INPUT_IS_THETA: ClassVar[bool] = True
-
     def __init__(
         self,
         prior: Optional[Distribution] = None,
@@ -1376,6 +1373,9 @@ class NeuralInference(
         self._theta_roundwise = []
         self._x_roundwise = []
         self._x_shape = None
+
+    # Overridden by subclasses when needed (e.g., LikelihoodEstimatorTrainer).
+    _INPUT_IS_THETA: ClassVar[bool] = True
 
     @classmethod
     def _wrap_builder(
