@@ -1,7 +1,6 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
-from copy import deepcopy
 from typing import Callable, List, Optional, Tuple, Union
 
 import torch
@@ -246,13 +245,9 @@ class ConditionedPotential(BasePotential):
         with torch.set_grad_enabled(track_gradients):
             theta_ = ensure_theta_batched(torch.as_tensor(theta, dtype=torch.float32))
 
-            # `theta_condition`` will first have all entries of the `condition` and then
-            # override the entries that should be sampled with `theta` (see below).
-            theta_condition = deepcopy(self.condition)
-
-            # In case `theta` is a batch of theta (e.g. multi-chain MCMC), we have to
-            # repeat `theta_condition`` to the same batchsize.
-            theta_condition = theta_condition.repeat(theta_.shape[0], 1)
+            # One copy of the `condition` per `theta` (e.g. multi-chain MCMC), with the
+            # entries that are sampled replaced by `theta`.
+            theta_condition = self.condition.repeat(theta_.shape[0], 1)
             theta_condition[:, self.dims_to_sample] = theta_
 
             return self.potential_fn(theta_condition, track_gradients=track_gradients)
