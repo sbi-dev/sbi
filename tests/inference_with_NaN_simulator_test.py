@@ -510,3 +510,13 @@ def test_restricted_prior_sir_ignores_rejected_candidates_at_zero_draw(monkeypat
     samples = restricted_prior.sample((100,), oversampling_factor=8)
 
     assert torch.all(samples[:, 0] > 0.0)
+
+
+def test_restriction_estimator_rejects_empty_split():
+    """One simulation leaves the training split empty and raises a clear error."""
+    prior = utils.BoxUniform(-ones(2), ones(2))
+    theta = prior.sample((1,))
+    restriction_estimator = RestrictionEstimator(prior=prior)
+    restriction_estimator.append_simulations(theta, theta.clone())
+    with pytest.raises(ValueError, match="validation_fraction"):
+        restriction_estimator.train(max_num_epochs=1)

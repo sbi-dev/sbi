@@ -154,3 +154,10 @@ def test_marginal_trainer_exhausted_epoch_budget_returns_the_best_weights():
     assert all(
         torch.equal(final[k], v) for k, v in trainer._best_model_state_dict.items()
     )
+
+
+def test_marginal_trainer_rejects_empty_split():
+    """One sample leaves the training split empty and raises a clear error."""
+    trainer = MarginalTrainer().append_samples(torch.zeros(1, 2))
+    with pytest.raises(ValueError, match="validation_fraction"):
+        trainer.get_dataloaders()

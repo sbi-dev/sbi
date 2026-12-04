@@ -432,6 +432,14 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
                 )
         num_training_examples = len(self.train_indices)
         num_validation_examples = len(self.val_indices)
+        if num_training_examples == 0 or num_validation_examples == 0:
+            raise ValueError(
+                f"Splitting {num_examples} simulations with "
+                f"validation_fraction={validation_fraction} gives "
+                f"{num_training_examples} training and {num_validation_examples} "
+                "validation simulations, but both need at least one. Append more "
+                "simulations or change `validation_fraction`."
+            )
 
         # Create training and validation loaders using a subset sampler.
         # Intentionally use dicts to define the default dataloader args
