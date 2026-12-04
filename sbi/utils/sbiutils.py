@@ -1441,6 +1441,11 @@ def mog_log_prob(
     return torch.logsumexp(weights + constant + log_det + exponent, dim=-1)
 
 
+def _nan_to_neg_inf(values: Tensor) -> Tensor:
+    """Return `values` with NaN replaced by -inf, so that NaN ranks lowest."""
+    return torch.where(torch.isnan(values), float("-inf"), values)
+
+
 def gradient_ascent(
     potential_fn: Callable,
     inits: Tensor,
@@ -1459,7 +1464,8 @@ def gradient_ascent(
 
     The maximum is obtained by running gradient ascent from given starting parameters.
     After the optimization is done, we select the parameter set that has the highest
-    `potential_fn` value after the optimization.
+    `potential_fn` value after the optimization. Locations where `potential_fn` is
+    NaN rank lowest, like -inf, so they are never selected as the maximum.
 
     Warning: The default values used by this function are not well-tested. They might
     require hand-tuning for the problem at hand.
@@ -1497,9 +1503,18 @@ def gradient_ascent(
 
     with torch.no_grad():
         init_probs = potential_fn(inits).detach()
+    if torch.isnan(init_probs).all():
+        raise ValueError(
+            f"The potential is NaN at every initial location ({inits.shape[0]} "
+            "checked), so its maximum cannot be searched from them. Check the "
+            "potential, or use initial locations where it is defined."
+        )
+    init_probs = _nan_to_neg_inf(init_probs)
     inits = inits.to(init_probs.device)
 
-    # Pick the `num_to_optimize` best init locations.
+    # Pick the `num_to_optimize` best init locations. NaN counts as -inf: `argsort`
+    # and `argmax` treat NaN as the largest value, which would select a NaN point
+    # and, since nothing compares greater than NaN, return it as the MAP.
     sort_indices = torch.argsort(init_probs, dim=0)
     sorted_inits = inits[sort_indices]
     optimize_inits = sorted_inits[-num_to_optimize:]
@@ -1541,14 +1556,16 @@ def gradient_ascent(
             with torch.no_grad():
                 if iter_ % save_best_every == 0 or iter_ == num_iter - 1:
                     # Evaluate the optimized locations and pick the best one.
-                    log_probs_of_optimized = potential_fn(
-                        theta_transform.inv(optimize_inits)
+                    # NaN as -inf, so that a particle that reached a NaN region
+                    # does not block the others from improving the MAP.
+                    log_probs_of_optimized = _nan_to_neg_inf(
+                        potential_fn(theta_transform.inv(optimize_inits))
                     )
                     best_theta_iter = optimize_inits[  # type: ignore
                         torch.argmax(log_probs_of_optimized)
                     ].unsqueeze(0)  # add batch dim
-                    best_log_prob_iter = potential_fn(
-                        theta_transform.inv(best_theta_iter)
+                    best_log_prob_iter = _nan_to_neg_inf(
+                        potential_fn(theta_transform.inv(best_theta_iter))
                     )
                     if best_log_prob_iter > best_log_prob_overall:
                         best_theta_overall = best_theta_iter.detach().clone()
