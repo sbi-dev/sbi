@@ -164,7 +164,7 @@ def calculate_p_misspecification(
             "The MMD is not finite, so the misspecification test has no valid "
             "p-value. This happens when the median distance between samples is zero "
             "(for example, when most samples are identical, as in sparse discrete "
-            "data), or with mmd_mode='unbiased' and a single sample in either set."
+            "data)."
         )
     # The observed MMD counts as one draw under H_0, so the p-value is never 0.
     p_val = (1 + (mmds_baseline >= mmd).sum().item()) / (1 + n_shuffle)
