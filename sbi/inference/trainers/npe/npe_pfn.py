@@ -5,7 +5,7 @@ from copy import deepcopy
 from dataclasses import asdict
 from typing import Any, Dict, Literal, Optional, Self, Sequence, Tuple, Union
 
-from torch import Tensor, ones
+from torch import Tensor
 from torch.distributions import Distribution
 
 from sbi import utils as utils
@@ -201,10 +201,7 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
         self._proposal_roundwise.append(proposal)
 
         if self._prior is None or isinstance(self._prior, ImproperEmpirical):
-            theta_prior = self.get_simulations()[0].to(self._device)
-            self._prior = ImproperEmpirical(
-                theta_prior, ones(theta_prior.shape[0], device=self._device)
-            )
+            self._set_improper_prior_from_simulations()
 
         return self
 
@@ -306,9 +303,6 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
         if sample_with == "filtered_direct":
             full_context_input, full_context_condition = full_theta, full_x
 
-            prior = self._resolve_prior(prior, sample_with)
-            estimator = deepcopy(estimator)
-
             resolved_params = self._resolve_posterior_parameters(
                 sample_with,
                 posterior_parameters,
@@ -317,6 +311,8 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
                 rejection_sampling_parameters=rejection_sampling_parameters,
                 importance_sampling_parameters=importance_sampling_parameters,
             )
+            prior = self._resolve_prior(prior, resolved_params)
+            estimator = deepcopy(estimator)
 
             self._posterior = FilteredDirectPosterior(
                 estimator=estimator,

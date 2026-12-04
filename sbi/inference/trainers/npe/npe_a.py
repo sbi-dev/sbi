@@ -11,6 +11,7 @@ from torch import Tensor
 from torch.distributions import Distribution, MultivariateNormal
 
 from sbi.inference.posteriors.npe_a_posterior import NPE_A_Posterior
+from sbi.inference.posteriors.posterior_parameters import DirectPosteriorParameters
 from sbi.inference.trainers.npe.npe_base import (
     PosteriorEstimatorTrainer,
     _z_scored_prior_mog,
@@ -421,13 +422,7 @@ class NPE_A(PosteriorEstimatorTrainer):
                 "importance sampling do not provide benefits over direct MoG sampling."
             )
 
-        if prior is None:
-            assert self._prior is not None, (
-                "You did not pass a prior. You have to pass the prior either at "
-                "initialization `inference = NPE_A(prior)` or to "
-                "`.build_posterior(prior=prior)`."
-            )
-            prior = self._prior
+        prior = self._resolve_prior(prior, DirectPosteriorParameters())
 
         # Resolve and validate density estimator
         if density_estimator is None:

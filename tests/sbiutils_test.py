@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import torch
 from nflows.transforms import PointwiseAffineTransform
+from pyro.distributions import Empirical
 from sklearn.model_selection import GridSearchCV
 from sklearn.neighbors import KernelDensity
 from torch import Tensor, ones, zeros
@@ -32,6 +33,7 @@ from sbi.neural_nets.net_builders.vector_field_nets import (
 )
 from sbi.utils import BoxUniform, get_kde
 from sbi.utils.sbiutils import (
+    ImproperEmpirical,
     Standardize,
     clamp_and_warn,
     gradient_ascent,
@@ -1172,3 +1174,29 @@ def test_flows_load_z_scoring_of_older_sbi():
 
     assert torch.allclose(nflows(x)[0], old_nflows(x)[0], atol=1e-5)
     assert torch.allclose(zuko_t()(x), old_zuko()(x), atol=1e-5)
+
+
+@pytest.mark.parametrize("sbi_version", ("0.25", "0.27"))
+def test_improper_empirical_of_older_sbi_loads(sbi_version):
+    """sbi 0.25 pickled a Pyro `Empirical`, sbi 0.26 and 0.27 an empty event shape."""
+    samples = torch.rand(20, 3)
+    if sbi_version == "0.25":
+        state = dict(Empirical(samples, torch.zeros(20)).__dict__)
+    else:
+        state = dict(ImproperEmpirical(samples).__dict__, _event_shape=torch.Size([]))
+    prior = ImproperEmpirical.__new__(ImproperEmpirical)
+    prior.__setstate__(state)
+
+    assert prior.event_shape == (3,)
+    assert torch.allclose(prior.mean, samples.mean(dim=0))
+    assert torch.allclose(prior.variance, samples.var(dim=0))
+
+
+def test_mcmc_transform_keeps_the_scale_of_a_constant_parameter():
+    """The weighted moments of a constant parameter are off by float rounding."""
+    theta = torch.rand(256, 2)
+    theta[:, 1] = 0.1
+    transform = mcmc_transform(ImproperEmpirical(theta, torch.ones(256)))
+    probe = torch.tensor([[0.5, 0.3]])
+
+    assert torch.allclose(transform(probe)[:, 1], probe[:, 1] - 0.1)
