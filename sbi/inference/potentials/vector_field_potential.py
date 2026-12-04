@@ -220,7 +220,7 @@ class VectorFieldBasedPotential(BasePotential):
             raise ValueError(
                 "Several iid observations need the prior that the parameters were "
                 "simulated from, but no prior was passed. Pass it at initialization "
-                "or to `build_posterior()`."
+                "or to `build_posterior(prior=prior)`."
             )
         # IID and guidance require transforming the prior to standardized space.
         if self.vector_field_estimator.compose_enabled:

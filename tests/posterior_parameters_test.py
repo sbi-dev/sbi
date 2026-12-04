@@ -431,18 +431,18 @@ def test_if_warning_raised_for_deprecated_build_posterior_parameters(
 
 @pytest.mark.parametrize("inference_class", [NPE, NRE, NLE])
 @pytest.mark.parametrize(
-    "sample_with",
-    ["mcmc", "vi", "rejection", "importance"],
+    "build_kwargs",
+    [
+        {"sample_with": "mcmc"},
+        {"sample_with": "vi"},
+        {"sample_with": "rejection"},
+        {"sample_with": "importance"},
+        {"posterior_parameters": MCMCPosteriorParameters()},
+    ],
 )
-@pytest.mark.xfail(
-    raises=ValueError,
-    reason="Prior required for non-direct sampling methods",
-)
-def test_resolve_prior_missing_prior(inference_class, sample_with):
-    """
-    Test that an error is raised when trying to build a posterior with a sampling method
-    that requires a prior, but no prior is provided to the inference method.
-    """
+def test_resolve_prior_missing_prior(inference_class, build_kwargs):
+    """Samplers that draw from or evaluate the prior raise without one, also when
+    `posterior_parameters` selects them."""
     inference = inference_class()  # no prior
 
     theta = torch.randn(50, 2)
@@ -450,7 +450,8 @@ def test_resolve_prior_missing_prior(inference_class, sample_with):
 
     inference.append_simulations(theta, x).train(max_num_epochs=1)
 
-    inference.build_posterior(sample_with=sample_with)
+    with pytest.raises(ValueError, match="No prior was passed"):
+        inference.build_posterior(**build_kwargs)
 
 
 VALID_SAMPLE_WITH_AND_INFERENCE_METHOD = [

@@ -15,6 +15,7 @@ from torch.distributions import Independent, MultivariateNormal, Normal
 from sbi.inference import (
     FMPE,
     NPE,
+    NPE_A,
     NPE_PFN,
     ImportanceSamplingPosterior,
     MCMCPosterior,
@@ -508,44 +509,47 @@ def test_posterior_rejects_theta_of_another_width():
         posterior.potential(zeros(4, 1), x=zeros(1, 3))
 
 
-def test_posterior_of_npe_without_prior_accepts_theta_of_every_parameter():
-    """NPE without a prior warns once and falls back to `ImproperEmpirical`, whose
-    event shape must give the number of parameters, else the theta check rejects any
-    theta of more than one parameter."""
+@pytest.mark.parametrize("trainer", (NPE, NPE_A))
+def test_posterior_of_npe_without_prior_accepts_theta_of_every_parameter(trainer):
+    """NPE without a prior trains silently, warns when it builds the posterior on
+    `ImproperEmpirical`, whose event shape must give the number of parameters, else
+    the theta check rejects any theta of more than one parameter."""
     theta = torch.rand(100, 3)
     x = theta + 0.1 * torch.randn_like(theta)
-    inference = NPE()
-    with pytest.warns(UserWarning, match="No prior was passed"):
-        inference.append_simulations(theta[:50], x[:50])
+    inference = trainer(show_progress_bars=False)
     with warnings.catch_warnings():
         warnings.filterwarnings("error", message="No prior was passed")
-        inference.append_simulations(theta[50:], x[50:]).train(max_num_epochs=1)
-    posterior = inference.build_posterior()
+        inference.append_simulations(theta, x).train(max_num_epochs=1)
+    with pytest.warns(UserWarning, match="No prior was passed"):
+        posterior = inference.build_posterior()
 
     assert posterior.prior.event_shape == (3,)
     assert posterior.log_prob(theta[:4], x=x[0]).shape == (4,)
 
 
-def test_vector_field_posterior_without_prior_rejects_iid_observations():
-    """The iid combination subtracts the prior, which the improper prior cannot give."""
+def test_vector_field_posterior_without_prior_rejects_iid_and_guidance():
+    """The iid combination and classifier-free guidance use the prior, which the
+    improper prior cannot give."""
     theta = torch.rand(100, 2)
     x = theta + 0.1 * torch.randn_like(theta)
     inference = FMPE(show_progress_bars=False)
+    inference.append_simulations(theta, x).train(max_num_epochs=1)
     with pytest.warns(UserWarning, match="No prior was passed"):
-        inference.append_simulations(theta, x)
-    inference.train(max_num_epochs=1)
-    posterior = inference.build_posterior()
+        posterior = inference.build_posterior(sample_with="sde")
 
     assert posterior.log_prob(theta[:2], x=x[0]).shape == (2,)
     with pytest.raises(ValueError, match="Several iid observations need the prior"):
         posterior.log_prob(theta[:2], x=x[:3])
+    with pytest.raises(ValueError, match="Classifier-free guidance needs the prior"):
+        posterior.sample((2,), x=x[0], guidance_method="affine_classifier_free")
 
 
 def test_npe_pfn_without_prior_builds_its_default_posterior():
     pytest.importorskip("tabpfn")
     theta = torch.rand(20, 2)
     inference = NPE_PFN(show_progress_bars=False)
+    inference.append_simulations(theta, theta)
     with pytest.warns(UserWarning, match="No prior was passed"):
-        inference.append_simulations(theta, theta)
+        posterior = inference.build_posterior()
 
-    assert isinstance(inference.build_posterior(), FilteredDirectPosterior)
+    assert isinstance(posterior, FilteredDirectPosterior)
