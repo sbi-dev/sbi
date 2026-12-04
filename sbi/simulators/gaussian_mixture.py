@@ -109,7 +109,7 @@ def samples_true_posterior_gaussian_mixture_uniform_prior(
     [1]: https://github.com/sbi-benchmark/sbibm/blob/main/sbibm/tasks/gaussian_mixture/task.py
 
     Args:
-        x_o: The observation, of shape (,dim_x).
+        x_o: The observation, of shape (dim_x,) or (1, dim_x).
         mixture_locs_factor: Factor for the mean of the Gaussian mixture components,
             of length (dim_x).
         mixture_scales: Scales of the Gaussian mixture components,
