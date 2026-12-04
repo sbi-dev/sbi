@@ -548,8 +548,9 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
                 "No prior was passed, so the posterior uses an improper prior that is "
                 "flat and unbounded. Its samples are not restricted to the bounds of "
                 "the prior you simulated from, and its log_prob is not corrected for "
-                "leakage. That is fine for an unbounded prior. Otherwise, pass the "
-                "prior at initialization or to `build_posterior(prior=prior)`.",
+                "leakage. That is fine for a prior whose support is all real numbers. "
+                "Otherwise, pass the prior at initialization or to "
+                "`build_posterior(prior=prior)`.",
                 UserWarning,
                 stacklevel=_stacklevel_to_caller(),
             )

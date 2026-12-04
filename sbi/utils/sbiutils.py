@@ -1210,9 +1210,13 @@ def mcmc_transform(
                 theta = prior.sample(torch.Size((num_prior_samples_for_zscoring,)))
                 prior_mean = theta.mean(dim=0).to(device)
                 prior_std = theta.std(dim=0).to(device)
-            # A parameter without spread keeps its scale, so the transform inverts.
-            scale = torch.where(prior_std == 0, torch.ones_like(prior_std), prior_std)
-            return torch_tf.AffineTransform(loc=prior_mean, scale=scale)
+            if isinstance(prior, ImproperEmpirical):
+                # A parameter constant in all simulations keeps its scale, so the
+                # transform inverts. A real prior without spread is a point mass.
+                prior_std = torch.where(
+                    prior_std == 0, torch.ones_like(prior_std), prior_std
+                )
+            return torch_tf.AffineTransform(loc=prior_mean, scale=prior_std)
 
         support_is_bounded = prior_support_is_bounded(prior)
         if support_is_bounded is None:
