@@ -547,20 +547,32 @@ class MCMCPosterior(NeuralPosterior):
                 f"Init strategy {init_strategy} is not implemented."
             )
 
-    def _check_latest_sample_supply(self, init_strategy: str, num_needed: int) -> None:
+    def _check_latest_sample_supply(
+        self, init_strategy: str, num_needed: int, num_xos: int = 1
+    ) -> None:
         """Fail before sampling if `latest_sample` cannot supply enough chain states.
 
         Args:
             init_strategy: The requested init strategy.
             num_needed: Number of initial parameters this call draws.
+            num_xos: Number of observations this call samples for.
 
         Raises:
-            ValueError: If the last run stored fewer states than this call needs.
+            ValueError: If the last run sampled another number of observations, or
+                stored fewer states than this call needs.
         """
         stored_params = getattr(self, "_mcmc_init_params", None)
         if init_strategy != "latest_sample" or stored_params is None:
             return
 
+        stored_num_xos = getattr(self, "_mcmc_init_num_xos", 1)
+        if stored_num_xos != num_xos:
+            raise ValueError(
+                "`init_strategy='latest_sample'` continues the chains of each x "
+                f"from the last run, which sampled {stored_num_xos} x, but this "
+                f"call samples {num_xos}. Pass the same batch of x, or use another "
+                "init strategy."
+            )
         stored = len(stored_params)
         if num_needed > stored:
             raise ValueError(
@@ -668,8 +680,16 @@ class MCMCPosterior(NeuralPosterior):
             Tensor: initial parameters, one for each chain
         """
 
-        # One init per chain per observation, all drawn from the same iterator.
-        self._check_latest_sample_supply(init_strategy, len(x) * num_chains_per_x)
+        self._check_latest_sample_supply(
+            init_strategy, len(x) * num_chains_per_x, num_xos=len(x)
+        )
+
+        stored = getattr(self, "_mcmc_init_params", None)
+        if init_strategy == "latest_sample" and stored is not None:
+            # The last run stored its chains grouped by x; each x continues its own.
+            stored = stored.reshape(len(x), -1, stored.shape[-1])
+            return stored[:, :num_chains_per_x].reshape(-1, stored.shape[-1])
+        # Without stored states, `_build_mcmc_init_fn` raises for `latest_sample`.
 
         potential_ = self.potential_fn
         initial_params = []
@@ -792,7 +812,9 @@ class MCMCPosterior(NeuralPosterior):
         self._posterior_sampler = posterior_sampler
 
         # Save sample as potential next init (if init_strategy == 'latest_sample').
-        self._mcmc_init_params = samples[:, -1, :].reshape(num_chains, dim_samples)
+        # A float32 copy: a view would keep the whole trace alive and in pickles.
+        self._mcmc_init_params = samples[:, -1, :].to(torch.float32, copy=True)
+        self._mcmc_init_num_xos = num_xos
 
         # Update: If chains are interchangeable, return concatenated samples. Otherwise
         # return samples per chain.
