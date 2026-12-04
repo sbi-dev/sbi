@@ -1205,8 +1205,10 @@ def mcmc_transform(
                 theta = prior.sample(torch.Size((num_prior_samples_for_zscoring,)))
                 prior_mean = theta.mean(dim=0).to(device)
                 prior_std = theta.std(dim=0).to(device)
-            # A parameter without spread keeps its scale, so the transform inverts.
-            scale = torch.where(prior_std == 0, torch.ones_like(prior_std), prior_std)
+            # A spread below the float resolution of the mean is rounding, not data,
+            # as in `z_standardization`: keep the scale of such a parameter.
+            rounding = prior_std <= torch.finfo(prior_std.dtype).eps * prior_mean.abs()
+            scale = torch.where(rounding, torch.ones_like(prior_std), prior_std)
             return torch_tf.AffineTransform(loc=prior_mean, scale=scale)
 
         support_is_bounded = prior_support_is_bounded(prior)
@@ -1294,8 +1296,16 @@ class ImproperEmpirical(Distribution):
 
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
-        # Pickles of sbi 0.26 and 0.27 have an empty event shape.
-        if "_mean" in state and not self._event_shape:
+        if "_mean" not in state:
+            # sbi 0.25 and older pickled a Pyro `Empirical` of the samples.
+            samples = self.__dict__.pop("_samples")
+            log_weights = self.__dict__.pop("_log_weights")
+            for key in ("_categorical", "_aggregation_dim"):
+                self.__dict__.pop(key, None)
+            self._mean = self._compute_mean(samples, log_weights)
+            self._variance = self._compute_variance(samples, log_weights)
+        elif not self._event_shape:
+            # sbi 0.26 and 0.27 pickled an empty event shape.
             self._event_shape = self._mean.shape
 
     def sample(self, sample_shape=torch.Size()):

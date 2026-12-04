@@ -442,15 +442,13 @@ def test_if_warning_raised_for_deprecated_build_posterior_parameters(
 )
 def test_resolve_prior_missing_prior(inference_class, build_kwargs):
     """Samplers that draw from or evaluate the prior raise without one, also when
-    `posterior_parameters` selects them."""
+    `posterior_parameters` selects them. NPE stores the improper prior when it
+    appends simulations; the check runs before the estimator is needed."""
     inference = inference_class()  # no prior
-
     theta = torch.randn(50, 2)
-    x = theta + 0.1 * torch.randn_like(theta)
+    inference.append_simulations(theta, theta)
 
-    inference.append_simulations(theta, x).train(max_num_epochs=1)
-
-    with pytest.raises(ValueError, match="No prior was passed"):
+    with pytest.raises(ValueError, match="No prior was passed.* needs one for"):
         inference.build_posterior(**build_kwargs)
 
 

@@ -515,24 +515,33 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
             ValueError: If there is no prior, or only the improper one and the
                 sampler needs a real prior.
         """
-        if prior is not None:
+        passed = prior is not None
+        if passed:
             check_prior(prior)
-            return prior
+        else:
+            prior = self._prior
 
         improper_prior_works = posterior_parameters is None or isinstance(
             posterior_parameters, _PARAMETERS_WITHOUT_PRIOR
         )
-        if self._prior is None or (
-            isinstance(self._prior, ImproperEmpirical) and not improper_prior_works
+        if prior is None or (
+            isinstance(prior, ImproperEmpirical) and not improper_prior_works
         ):
             cls_name = self.__class__.__name__
-            sampler = _SAMPLER_NAMES.get(type(posterior_parameters), "this posterior")
+            sampler = next(
+                (
+                    name
+                    for parameters_type, name in _SAMPLER_NAMES.items()
+                    if isinstance(posterior_parameters, parameters_type)
+                ),
+                "this posterior",
+            )
             raise ValueError(
                 f"No prior was passed. {cls_name} needs one for {sampler}: pass it "
                 f"at initialization, `{cls_name}(prior)`, or to "
                 "`build_posterior(prior=prior)`."
             )
-        if isinstance(self._prior, ImproperEmpirical):
+        if not passed and isinstance(prior, ImproperEmpirical):
             warnings.warn(
                 "No prior was passed, so the posterior uses an improper prior that is "
                 "flat and unbounded. Its samples are not restricted to the bounds of "
@@ -542,7 +551,7 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
                 UserWarning,
                 stacklevel=_stacklevel_to_caller(),
             )
-        return self._prior
+        return prior
 
     def _resolve_estimator(
         self, estimator: Optional[ConditionalEstimator | MaskedConditionalEstimator]

@@ -2,7 +2,6 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 import logging
-import pickle
 import warnings
 from typing import Tuple
 
@@ -11,6 +10,7 @@ import numpy as np
 import pytest
 import torch
 from nflows.transforms import PointwiseAffineTransform
+from pyro.distributions import Empirical
 from sklearn.model_selection import GridSearchCV
 from sklearn.neighbors import KernelDensity
 from torch import Tensor, ones, zeros
@@ -1113,20 +1113,26 @@ def test_flows_load_z_scoring_of_older_sbi():
 
 
 @pytest.mark.parametrize("sbi_version", ("0.25", "0.27"))
-def test_improper_empirical_of_older_sbi_loads_with_its_event_shape(sbi_version):
-    """sbi 0.26 and 0.27 pickle an empty event shape, sbi 0.25 no `_mean`."""
-    prior = ImproperEmpirical(torch.rand(20, 3))
+def test_improper_empirical_of_older_sbi_loads(sbi_version):
+    """sbi 0.25 pickled a Pyro `Empirical`, sbi 0.26 and 0.27 an empty event shape."""
+    samples = torch.rand(20, 3)
     if sbi_version == "0.25":
-        del prior._mean
+        state = dict(Empirical(samples, torch.zeros(20)).__dict__)
     else:
-        prior._event_shape = torch.Size([])
+        state = dict(ImproperEmpirical(samples).__dict__, _event_shape=torch.Size([]))
+    prior = ImproperEmpirical.__new__(ImproperEmpirical)
+    prior.__setstate__(state)
 
-    assert pickle.loads(pickle.dumps(prior)).event_shape == (3,)
+    assert prior.event_shape == (3,)
+    assert torch.allclose(prior.mean, samples.mean(dim=0))
+    assert torch.allclose(prior.variance, samples.var(dim=0))
 
 
-def test_mcmc_transform_of_a_prior_with_a_constant_parameter():
-    theta = torch.rand(64, 2)
-    theta[:, 1] = 0.5
-    transform = mcmc_transform(ImproperEmpirical(theta))
+def test_mcmc_transform_keeps_the_scale_of_a_constant_parameter():
+    """A constant parameter has a spread of zero or of float rounding."""
+    theta = torch.rand(100, 2)
+    theta[:, 1] = 0.1
+    transform = mcmc_transform(ImproperEmpirical(theta, torch.ones(100)))
+    probe = torch.tensor([[0.5, 0.3]])
 
-    assert torch.allclose(transform.inv(transform(theta)), theta)
+    assert torch.allclose(transform(probe)[:, 1], probe[:, 1] - 0.1)
