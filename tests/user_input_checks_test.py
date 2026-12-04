@@ -754,6 +754,20 @@ def test_process_simulator(simulator: Callable, prior: Distribution, x_shape: Tu
     assert x.shape[1:] == x_shape
 
 
+def test_process_simulator_adds_feature_dim_for_1d_batched_output():
+    """A batched simulator returning one value per parameter gets a feature dim."""
+
+    def simulator(theta):
+        return theta.sum(dim=1)
+
+    prior, _, prior_returns_numpy = process_prior(BoxUniform(zeros(2), ones(2)))
+    simulator = process_simulator(simulator, prior, prior_returns_numpy)
+
+    x = simulator(prior.sample((5,)))
+
+    assert x.shape == (5, 1)
+
+
 @pytest.mark.parametrize("batched", (True, False))
 def test_process_simulator_passes_numpy_to_numpy_simulator(batched: bool):
     """A numpy prior's simulator gets ndarrays, also row by row."""
@@ -773,6 +787,18 @@ def test_process_simulator_passes_numpy_to_numpy_simulator(batched: bool):
         x = simulator(theta)
         assert_close(x, torch.as_tensor(np.sin(np.asarray(theta))[..., ::-1].copy()))
     check_sbi_inputs(simulator, prior)
+
+
+def test_process_simulator_propagates_simulator_type_error():
+    """A genuine simulator TypeError must not be treated as a batching failure."""
+
+    def simulator(theta):
+        raise TypeError("intentional simulator error")
+
+    prior, _, prior_returns_numpy = process_prior(BoxUniform(zeros(2), ones(2)))
+
+    with pytest.raises(TypeError, match="intentional simulator error"):
+        process_simulator(simulator, prior, prior_returns_numpy)
 
 
 def test_process_simulator_raises_for_complex_output():
