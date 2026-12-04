@@ -22,6 +22,7 @@ from sbi.utils.sbiutils import (
     build_z_scored_embedding_net,
     get_simulations_since_round,
     handle_invalid_x,
+    log_prob_or_potential,
 )
 from sbi.utils.torchutils import (
     ensure_theta_batched,
@@ -497,7 +498,7 @@ class DensityThresholder:
         self._log_prob_threshold = log_prob_threshold
 
     def __call__(self, theta: Tensor) -> Tensor:
-        log_probs = self._dist.log_prob(theta)
+        log_probs = log_prob_or_potential(self._dist, theta)
         # Inclusive, since a flat density puts every sample at the threshold, but
         # never at zero density: float rounding can make the threshold -inf.
         return (log_probs >= self._log_prob_threshold) & (log_probs > float("-inf"))
@@ -528,7 +529,7 @@ def get_density_thresholder(
 
     Args:
         dist: Probability distribution to be thresholded, must have `.sample()` and
-            `.log_prob()`.
+            `.log_prob()`, or an MCMC or rejection posterior, whose potential is used.
         quantile: The returned function will be `True` for $\theta$ within the
             `1-quantile` high-probability region of the distribution. In other words:
             `quantile` is the fraction of mass that is excluded from `dist`.
@@ -552,7 +553,7 @@ def get_density_thresholder(
             f"least 1, got {quantile} and {num_samples_to_estimate_support}."
         )
     samples = dist.sample((num_samples_to_estimate_support,))
-    log_probs = dist.log_prob(samples)
+    log_probs = log_prob_or_potential(dist, samples)
     if log_probs.numel() != num_samples_to_estimate_support:
         raise ValueError(
             "`dist.log_prob()` must return one value per sample, got shape "
@@ -724,9 +725,9 @@ class RestrictedPrior(Distribution):
         self.acceptance_rate = None  # Only defined for rejection sampling.
         if device is not None:
             warnings.warn(
-                "The `device` argument of `RestrictedPrior` is deprecated and ignored. "
-                "The restricted prior uses the device of its prior; move it with "
-                "`.to(device)`.",
+                "The `device` argument of `RestrictedPrior` is ignored and will be "
+                "removed in sbi v0.29.0. The restricted prior uses the device of its "
+                "prior; move it with `.to(device)`.",
                 FutureWarning,
                 stacklevel=2,
             )
@@ -738,13 +739,16 @@ class RestrictedPrior(Distribution):
 
     @property
     def batch_shape(self) -> torch.Size:
-        """Batch shape of the prior."""
-        return getattr(self._prior, "batch_shape", torch.Size())
+        """Empty, since `log_prob()` returns one value per parameter vector."""
+        return torch.Size()
 
     @property
     def event_shape(self) -> torch.Size:
-        """Event shape of the prior."""
-        return getattr(self._prior, "event_shape", torch.Size())
+        """Shape of one sample: the prior's batch and event shape, flattened."""
+        shape = getattr(self._prior, "batch_shape", torch.Size()) + getattr(
+            self._prior, "event_shape", torch.Size()
+        )
+        return torch.Size([shape.numel()]) if shape else shape
 
     def to(self, device: Union[str, torch.device]) -> Self:
         """Move the restricted prior to `device` in place.
