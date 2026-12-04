@@ -61,7 +61,7 @@ class BinomialGammaPotential(BasePotential):
         ).log_prob(self.x_o[:, :1].reshape(1, num_trials, -1))
 
         # sum across parameter dimensions.
-        joint_likelihood = torch.sum(logprob_choices, dim=-1) + logprob_rts.squeeze()
+        joint_likelihood = torch.sum(logprob_choices, dim=-1) + logprob_rts.squeeze(-1)
 
         assert joint_likelihood.shape == torch.Size([theta.shape[0], self.x_o.shape[0]])
         assert joint_likelihood.isfinite().all(), (
