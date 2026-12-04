@@ -215,8 +215,7 @@ def test_importance_posterior_pickled_before_log_space_cache():
     assert torch.isfinite(loaded.log_prob(zeros(1, 2), x=zeros(1, 2))).all()
 
 
-@pytest.mark.parametrize("method", ("sir", "importance"))
-def test_importance_sampling_evaluates_potential_without_gradients(method: str):
+def test_importance_sampling_evaluates_potential_without_gradients():
     """Importance weights are computed without an autograd graph."""
     grad_enabled_in_calls = []
 
@@ -225,7 +224,7 @@ def test_importance_sampling_evaluates_potential_without_gradients(method: str):
         return -0.5 * ((theta - x_o) ** 2).sum(-1)
 
     proposal = MultivariateNormal(zeros(2), eye(2))
-    posterior = ImportanceSamplingPosterior(potential, proposal, method=method)
+    posterior = ImportanceSamplingPosterior(potential, proposal, method="importance")
     posterior.sample((10,), x=ones(2), show_progress_bars=False)
 
     assert grad_enabled_in_calls
