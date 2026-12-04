@@ -527,6 +527,64 @@ class VectorFieldPosterior(NeuralPosterior):
             log_prob = _normalize_by_support_mass(log_prob, mass)
         return log_prob
 
+    def log_prob_batched(
+        self,
+        theta: Tensor,
+        x: Optional[Tensor] = None,
+        norm_posterior: bool = True,
+        track_gradients: bool = False,
+        leakage_correction_params: Optional[dict] = None,
+        ode_kwargs: Optional[Dict] = None,
+    ) -> Tensor:
+        r"""Given a batch of observations [x_1, ..., x_B] and a batch of parameters \
+            [$\theta_1$, ..., $\theta_B$] evaluates the log-probabilities \
+            of the posteriors $p(\theta_1|x_1)$, ..., $p(\theta_B|x_B)$ in a batched \
+            (i.e. vectorized) manner.
+
+        Each value is normalized by the mass of its own posterior inside the prior \
+        support, estimated with ODE samples.
+
+        Args:
+            theta: Batch of parameters $\theta$ of shape \
+                `(*sample_shape, batch_dim, *theta_shape)`.
+            x: Batch of observations $x$ of shape \
+                `(batch_dim, *condition_shape)`.
+            norm_posterior: Whether to enforce a normalized posterior density.
+            track_gradients: Whether the returned tensor supports tracking gradients.
+            leakage_correction_params: A `dict` of keyword arguments to override the
+                default values of `leakage_correction()`.
+            ode_kwargs: Additional keyword arguments for the ODE solver.
+
+        Returns:
+            `(*sample_shape, batch_dim)`-shaped log posterior probability.
+        """
+        x = self._x_else_default_x(x)
+        if self.vector_field_estimator.compose_enabled:
+            raise NotImplementedError(
+                "compose_standardization does not yet support log_prob_batched "
+                "(batched / multi-observation evaluation). Use a single observation "
+                "via log_prob(), or disable compose_standardization."
+            )
+        theta = self._theta_batched(theta).to(self._device)
+        if theta.numel() == 0:
+            return torch.empty(theta.shape[:-1], device=self._device, dtype=theta.dtype)
+        self.potential_fn = self.potential_fn.bind(
+            x, x_is_iid=False, **(ode_kwargs or {})
+        )
+        batch_potential_fn = self.potential_fn
+
+        log_prob = self.potential_fn(theta, track_gradients=track_gradients)
+
+        if leakage_correction_params is None:
+            leakage_correction_params = dict()
+        if norm_posterior:
+            mass = self.leakage_correction(
+                x=x, ode_kwargs=ode_kwargs, **leakage_correction_params
+            )
+            self.potential_fn = batch_potential_fn
+            log_prob = _normalize_by_support_mass(log_prob, mass)
+        return log_prob
+
     def leakage_correction(
         self,
         x: Tensor,
@@ -560,28 +618,29 @@ class VectorFieldPosterior(NeuralPosterior):
             Saved or newly-estimated correction factor (as a scalar `Tensor`).
         """
         x = self._x_else_default_x(x)
-        _require_one_observation(
-            x.shape[0],
-            "`leakage_correction()` of a vector field posterior",
-            "Pass one observation.",
-        )
         if max_num_draws is None:
             max_num_draws = max(num_rejection_samples, 10_000)
+        num_observations = x.shape[0]
 
         def counts() -> Tuple[Tensor, Tensor]:
             self.potential_fn = self.potential_fn.bind(x, **(ode_kwargs or {}))
+
+            def proposal(num_draws, indices):
+                self.potential_fn = self.potential_fn.bind(
+                    x[indices], **(ode_kwargs or {})
+                )
+                return self.sample_via_ode((num_draws,), **(ode_kwargs or {}))
+
             return rejection.count_accepted(
-                proposal=lambda num_draws, _: self.sample_via_ode(
-                    (num_draws,), **(ode_kwargs or {})
-                ),
+                proposal=proposal,
                 accept_reject_fn=lambda theta: within_support(self.prior, theta),
-                num_xos=1,
+                num_xos=num_observations,
                 target_accepted=num_rejection_samples,
                 max_num_draws=max_num_draws,
                 max_sampling_batch_size=self.max_sampling_batch_size,
             )
 
-        return self._cached_leakage_factor(
+        result = self._cached_leakage_factor(
             x,
             (num_rejection_samples, max_num_draws),
             self.prior,
@@ -589,7 +648,10 @@ class VectorFieldPosterior(NeuralPosterior):
             _LEAKAGE_HINT,
             force_update,
             use_cache=not ode_kwargs,
-        ).reshape(())
+        )
+        if num_observations == 1:
+            return result.reshape(())
+        return result
 
     def sample_batched(
         self,
