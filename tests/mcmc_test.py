@@ -319,6 +319,7 @@ def test_latest_sample_batched_continues_each_x_own_chains():
     x = torch.tensor([[-1.0, -1.0], [1.0, 1.0]])
     posterior.sample_batched((5,), x=x, num_chains=3, show_progress_bars=False)
     stored = posterior._mcmc_init_params
+    assert stored.untyped_storage().nbytes() == stored.nbytes  # not the whole trace
 
     # Rows 0-2 hold the chains of x[0], rows 3-5 those of x[1].
     initial_params = posterior._get_initial_params_batched(

@@ -820,7 +820,8 @@ class MCMCPosterior(NeuralPosterior):
         self._posterior_sampler = posterior_sampler
 
         # Save sample as potential next init (if init_strategy == 'latest_sample').
-        self._mcmc_init_params = samples[:, -1, :].reshape(num_chains, dim_samples)
+        # A float32 copy: a view would keep the whole trace alive and in pickles.
+        self._mcmc_init_params = samples[:, -1, :].to(torch.float32, copy=True)
         self._mcmc_init_num_xos = num_xos
 
         # Update: If chains are interchangeable, return concatenated samples. Otherwise
