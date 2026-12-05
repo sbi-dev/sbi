@@ -204,9 +204,6 @@ class ConditionalScoreEstimator(ConditionalVectorFieldEstimator):
         # Time dependent z-scoring! Keeps input at similar scales
         input_enc = (input - mean) / std
 
-        # Approximate score becoming exact for t -> t_max, "skip connection"
-        score_gaussian = (input - mean) / std**2
-
         # Score prediction by the network
         # NOTE: To simplify usage of external networks, we will flatten the tensors
         # batch_shape to a single batch dimension.
@@ -218,14 +215,50 @@ class ConditionalScoreEstimator(ConditionalVectorFieldEstimator):
         score_pred = self.net(input_enc, condition_emb, time_enc)
         score_pred = score_pred.reshape(*batch_shape, *score_pred.shape[1:])
 
-        # Output pre-conditioned score
-        # The learnable part will be largely scaled at the beginning of the diffusion
-        # and the gaussian part (where it should end up) will dominate at the end of
-        # the diffusion.
-        scale = self.mean_t_fn(time) / self.std_fn(time)
-        output_score = -scale * score_pred - score_gaussian
+        # Combine the network output with the analytic Gaussian score through the
+        # preconditioning hook. Subclasses (e.g. EDMScoreEstimator) can override
+        # `_precondition_score` to use different coefficients; the default reproduces
+        # the behaviour of the VP, SubVP and VE estimators.
+        return self._precondition_score(score_pred, input, mean, std, time)
 
-        return output_score
+    def _precondition_score(
+        self,
+        net_output: Tensor,
+        input: Tensor,
+        mean: Tensor,
+        std: Tensor,
+        time: Tensor,
+    ) -> Tensor:
+        r"""Combine the raw network output with the analytic Gaussian score.
+
+        The network predicts a residual that is combined with the closed-form
+        Gaussian score ``(input - mean) / std**2`` (which becomes exact as
+        ``t -> t_max``) through a skip connection. The residual is scaled by
+        ``mean_t_fn(t) / std_fn(t)`` so that the learned part dominates at the start
+        of the diffusion and the Gaussian part dominates at the end.
+
+        This method is the seam for alternative preconditioning schemes. Subclasses
+        such as ``EDMScoreEstimator`` can override it to supply their own
+        coefficients; the default implementation reproduces the behaviour of the VP,
+        SubVP and VE estimators exactly.
+
+        Args:
+            net_output: Raw output of the score network.
+            input: The (noised) input the score is evaluated at.
+            mean: Approximate marginal mean at ``time`` (``approx_marginal_mean``).
+            std: Approximate marginal standard deviation at ``time``
+                (``approx_marginal_std``).
+            time: Diffusion time.
+
+        Returns:
+            Preconditioned score estimate, matching the shape of ``input``.
+        """
+        # Approximate score becoming exact for t -> t_max, "skip connection".
+        score_gaussian = (input - mean) / std**2
+        # The learnable part is largely scaled at the beginning of the diffusion,
+        # while the Gaussian part dominates at the end.
+        scale = self.mean_t_fn(time) / self.std_fn(time)
+        return -scale * net_output - score_gaussian
 
     def score(self, input: Tensor, condition: Tensor, t: Tensor) -> Tensor:
         """Score function of the score estimator.
