@@ -1782,6 +1782,8 @@ def sbc_rank_plot(
         parameter_labels: list of labels for each parameter dimension.
         ranks_labels: list of labels for each set of ranks.
         colors: list of colors for each parameter dimension, or each set of ranks.
+            Defaults to the matplotlib color cycle; histograms of a single set of
+            ranks are firebrick, as in Talts et al.
         fig: figure object to plot in, defaults to the figure of `ax`.
         ax: Axes to plot in: a single Axes, or an array with at least as many
             subplots as parameters when they are plotted in separate subplots.
@@ -1982,12 +1984,19 @@ def _sbc_rank_plot(
                             diff=diff,
                         )
                 else:
+                    if colors is not None:
+                        hist_color = colors[ii]
+                    elif num_ranks > 1:
+                        # Compared rank sets need distinct colors, as in the cdf plots.
+                        hist_color = f"C{ii}"
+                    else:
+                        hist_color = "firebrick"
                     _plot_ranks_as_hist(
                         ranki[:, jj],  # type: ignore
                         num_bins,
                         num_posterior_samples,
                         ranks_label=ranks_labels[ii],
-                        color="firebrick" if colors is None else colors[ii],
+                        color=hist_color,
                         xlabel=f"posterior rank {parameter_labels[jj]}",
                         show_ylabel=show_ylabel,
                         alpha=line_alpha,
