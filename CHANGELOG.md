@@ -40,7 +40,7 @@ Thanks to everyone who contributed to this release: @AndreIsraelAO, @Abhinav3499
 * **`LC2ST` and `LC2ST_NF` no longer take `thetas`, and their `get_scores()` and `get_statistics_under_null_hypothesis()` no longer take `return_probs`** ([#2249](https://github.com/sbi-dev/sbi/pull/2249) by @janfb): use `prior_samples` and the returned `LC2STScores`.
 * **Posteriors no longer take `x_shape`** ([#2249](https://github.com/sbi-dev/sbi/pull/2249) by @janfb)
 * **`potential.x_o = ...` no longer works** ([#1989](https://github.com/sbi-dev/sbi/pull/1989)): use `potential = potential.bind(x_o)`.
-* **NPE-A no longer accepts an arbitrary object with `get_mog_params()` as a proposal** ([#2103](https://github.com/sbi-dev/sbi/pull/2103) by @janfb): use an `NPE_A_Posterior`, a `MoG` or a `MultivariateNormal`.
+* **NPE-A no longer accepts an arbitrary object with `get_mog_params()` as a proposal** ([#2103](https://github.com/sbi-dev/sbi/pull/2103) by @janfb): use an `NPE_A_Posterior`, a one-component `MoG` or a `MultivariateNormal`.
 
 #### Changed results and behaviour
 
