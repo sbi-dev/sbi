@@ -112,21 +112,28 @@ def test_smcabc_performance(prior_type: str, algorithm_variant: str, kernel: str
         kernel=kernel,
     )
 
-    phat = infer(
+    phat, summary = infer(
         x_o,
         num_particles=1000,
         num_initial_pop=5000,
         epsilon_decay=0.5,
         num_simulations=num_simulations,
         distance_based_decay=True,
-        return_summary=False,
+        return_summary=True,
     )
 
     if not isinstance(phat, Tensor):
         raise TypeError("Expected phat to be a Tensor, got: {}".format(type(phat)))
 
+    # The C2ST comparison uses the weighted final population rather than the
+    # returned samples: the returned samples are resampled with replacement
+    # by their importance weights, and the duplicated particles leak across
+    # the classifier's train/test split, inflating the C2ST score even for
+    # samples drawn from the true posterior. The correctness of the returned
+    # samples themselves is covered by
+    # `test_smcabc_returned_samples_are_resampled_by_final_weights`.
     check_c2st(
-        phat[:num_samples],
+        summary["particles"][-1][:num_samples],
         target_samples,
         alg=f"SMCABC-{prior_type}-{algorithm_variant}",
     )
