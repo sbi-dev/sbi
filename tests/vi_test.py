@@ -36,6 +36,7 @@ from torch.distributions import (
 from sbi.inference import (
     NLE,
     NPE,
+    NRE,
     EnsemblePosterior,
     VectorFieldPosterior,
     likelihood_estimator_based_potential,
@@ -1477,15 +1478,16 @@ def test_amortized_vi_batched_sampling(linear_gaussian_setup):
     ],
     ids=["box_outside", "gamma_edge"],
 )
-def test_vi_with_bounded_prior(mode, make_prior, impossible):
+@pytest.mark.parametrize("trainer_cls", [NLE, NRE], ids=["nle", "nre"])
+def test_vi_with_bounded_prior(mode, make_prior, impossible, trainer_cls):
     """Samples stay in the support, and θ of density zero gets `-inf`, not a value or
     NaN, also on a `q=` copy whose source moved to another device."""
     prior = make_prior()  # one per case: moving the posterior moves it in place
     theta = prior.sample((300,))
     x = theta + 0.3 * torch.randn_like(theta)
-    nle = NLE(prior, show_progress_bars=False)
-    nle.append_simulations(theta, x).train(max_num_epochs=3)
-    posterior = nle.build_posterior(sample_with="vi")
+    trainer = trainer_cls(prior, show_progress_bars=False)
+    trainer.append_simulations(theta, x).train(max_num_epochs=3)
+    posterior = trainer.build_posterior(sample_with="vi")
     x_o = x[:1]
     if mode == "amortized":
         posterior.train_amortized(theta, x, max_num_iters=5, show_progress_bar=False)
