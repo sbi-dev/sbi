@@ -1461,6 +1461,12 @@ class NeuralInference(
             NeuralInference object (returned so that this function is chainable).
         """
 
+        if data_device is None:
+            data_device = self._device
+        theta, x = validate_theta_and_x(
+            theta, x, data_device=data_device, training_device=self._device
+        )
+
         is_valid_x, num_nans, num_infs = handle_invalid_x(x, exclude_invalid_x)
 
         x = x[is_valid_x]
@@ -1470,12 +1476,6 @@ class NeuralInference(
         warn_if_invalid_for_zscoring(x)
         nle_nre_apt_msg_on_invalid_x(
             num_nans, num_infs, exclude_invalid_x, algorithm or type(self).__name__
-        )
-
-        if data_device is None:
-            data_device = self._device
-        theta, x = validate_theta_and_x(
-            theta, x, data_device=data_device, training_device=self._device
         )
 
         prior_masks = mask_sims_from_prior(int(from_round), theta.size(0))
