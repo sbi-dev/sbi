@@ -151,6 +151,11 @@ class LikelihoodBasedPotential(BasePotential):
             else:
                 # Calculate likelihood for each (theta,x) pair separately. A single x
                 # pairs with every theta.
+                if theta.dim() <= len(self.likelihood_estimator.condition_shape):
+                    raise ValueError(
+                        f"`theta` must have a batch dimension, got shape "
+                        f"{tuple(theta.shape)}."
+                    )
                 theta_batch_size = theta.shape[0]
                 x_batch_size = self.x_o.shape[0]
                 if x_batch_size not in (1, theta_batch_size):
@@ -326,6 +331,10 @@ def _log_likelihoods_over_trials(
     # Shape of `theta` is (batch_dim, *event_shape). Therefore, the call below should
     # not change anything, and we just have it as "best practice" before calling
     # `DensityEstimator.log_prob`.
+    if theta.dim() <= len(estimator.condition_shape):
+        raise ValueError(
+            f"`theta` must have a batch dimension, got shape {tuple(theta.shape)}."
+        )
     theta = reshape_to_batch_event(theta, event_shape=theta.shape[1:])
 
     # Calculate likelihood in one batch, then sum over trial-log likelihoods.
