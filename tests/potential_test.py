@@ -733,3 +733,49 @@ def test_npe_pfn_without_prior_builds_its_default_posterior():
         posterior = inference.build_posterior()
 
     assert isinstance(posterior, FilteredDirectPosterior)
+
+
+@pytest.mark.parametrize("sample_shape", [(), (5,), (2, 3)])
+def test_importance_sampling_preserves_sample_shape(sample_shape):
+    """Importance sampling reshapes both samples and log-weights to sample_shape."""
+    proposal = MultivariateNormal(zeros(2), eye(2))
+    posterior = ImportanceSamplingPosterior(
+        lambda theta, x_o: proposal.log_prob(theta),
+        proposal,
+        method="importance",
+    )
+
+    samples, log_weights = posterior.sample(sample_shape, x=ones(2))
+
+    assert samples.shape == (*sample_shape, 2)
+    assert log_weights.shape == torch.Size(sample_shape)
+
+
+def test_importance_sampling_forwards_show_progress_bars():
+    """Importance sampling forwards show_progress_bars to the sampler."""
+    from sbi.utils.pbar import is_nested
+
+    nested_states = []
+
+    class _TrackingProposal:
+        def __init__(self, base):
+            self._base = base
+
+        def sample(self, sample_shape=torch.Size()):
+            nested_states.append(is_nested())
+            return self._base.sample(sample_shape)
+
+        def log_prob(self, value):
+            return self._base.log_prob(value)
+
+    proposal = _TrackingProposal(MultivariateNormal(zeros(2), eye(2)))
+    posterior = ImportanceSamplingPosterior(
+        lambda theta, x_o: MultivariateNormal(zeros(2), eye(2)).log_prob(theta),
+        proposal,
+        method="importance",
+    )
+
+    posterior.sample((4,), x=ones(2), show_progress_bars=False)
+    posterior.sample((4,), x=ones(2), show_progress_bars=True)
+
+    assert nested_states == [True, False]
