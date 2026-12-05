@@ -59,6 +59,10 @@ def run_sbc(
 
     Returns:
         ranks: Ranks of the ground truth parameters under the inferred posterior.
+            Ties with the ground truth (discrete parameters) are broken at random:
+            a uniformly drawn number of the tied samples counts as below it, so
+            that ranks stay uniform under calibration (Smith 1985). Such ranks vary
+            between calls unless the torch seed is fixed.
         dap_samples: Samples from the data-averaged posterior.
     """
     # Remove NaNs and infinities from the input data.
@@ -175,14 +179,17 @@ def _run_sbc(
         # For each reduce_fn (e.g., per marginal for SBC)
         for dim_idx, reduce_fn in enumerate(reduce_fns):
             # Rank posterior samples against true parameter, reduced to 1D
-            ranks[sbc_idx, dim_idx] = (
-                (
-                    reduce_fn(posterior_samples[:, sbc_idx, :], x_i)
-                    < reduce_fn(true_theta.unsqueeze(0), x_i)
-                )
-                .sum()
-                .item()
-            )
+            values = reduce_fn(posterior_samples[:, sbc_idx, :], x_i)
+            # Compare at the samples' precision, else an upcast truth misses ties.
+            reference = reduce_fn(true_theta.unsqueeze(0), x_i)
+            if values.is_floating_point():
+                reference = reference.to(values.dtype)
+            num_below = int((values < reference).sum())
+            num_tied = int((values == reference).sum())
+            # Break ties uniformly, so that discrete posteriors get uniform ranks.
+            # Without ties, no random number is drawn.
+            tie_offset = int(torch.randint(num_tied + 1, ())) if num_tied else 0
+            ranks[sbc_idx, dim_idx] = num_below + tie_offset
 
     return ranks
 
