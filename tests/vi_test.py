@@ -36,7 +36,6 @@ from torch.distributions import (
 from sbi.inference import (
     NLE,
     NPE,
-    NRE,
     EnsemblePosterior,
     VectorFieldPosterior,
     likelihood_estimator_based_potential,
@@ -73,7 +72,11 @@ from sbi.utils.sbiutils import (
     within_support,
 )
 from sbi.utils.user_input_checks import process_x
-from tests.test_utils import zuko_hidden_layer_widths
+from tests.test_utils import (
+    ExactLinearGaussianLikelihood,
+    exact_linear_gaussian_ratio_estimator,
+    zuko_hidden_layer_widths,
+)
 
 # Supported variational families for VI
 FLOWS = ["maf", "nsf", "naf", "unaf", "nice", "sospf", "gaussian", "gaussian_diag"]
@@ -132,19 +135,21 @@ def make_tractable_potential(target_distribution, prior):
 # =============================================================================
 
 
-def _build_linear_gaussian_setup(trainer_type: str = "nle"):
-    """Helper to build linear Gaussian setup with specified trainer type.
+def _build_linear_gaussian_setup(estimator_type: str = "likelihood"):
+    """Helper to build a linear Gaussian setup with an exact estimator.
+
+    The estimator computes the true likelihood, so tests measure VI, not training.
 
     Args:
-        trainer_type: Either "nle" or "nre".
+        estimator_type: Either "likelihood" or "ratio".
 
     Returns a dict with:
     - prior: MultivariateNormal prior
-    - potential_fn: Trained potential function (NLE or NRE based)
+    - potential_fn: Potential function of the exact estimator
     - theta, x: Simulation data
     - likelihood_shift, likelihood_cov: Likelihood parameters
     - num_dim: Dimensionality
-    - trainer_type: The trainer type used
+    - estimator_type: The estimator type used
     """
     torch.manual_seed(42)
 
@@ -154,32 +159,22 @@ def _build_linear_gaussian_setup(trainer_type: str = "nle"):
     likelihood_shift = -1.0 * ones(num_dim)
     likelihood_cov = 0.25 * eye(num_dim)
 
-    def simulator(theta):
-        return linear_gaussian(theta, likelihood_shift, likelihood_cov)
-
-    # Generate simulation data
     theta = prior.sample((num_simulations,))
-    x = simulator(theta)
+    x = linear_gaussian(theta, likelihood_shift, likelihood_cov)
 
-    # Train estimator and create potential based on trainer type
-    if trainer_type == "nle":
-        trainer = NLE(prior=prior, show_progress_bars=False, density_estimator="nsf")
-        trainer.append_simulations(theta, x)
-        estimator = trainer.train()
+    exact = dict(scale=1.0, shift=likelihood_shift, sigma=0.5)
+    if estimator_type == "likelihood":
         potential_fn, _ = likelihood_estimator_based_potential(
-            likelihood_estimator=estimator,
+            likelihood_estimator=ExactLinearGaussianLikelihood(num_dim, **exact),
             prior=prior,
         )
-    elif trainer_type == "nre":
-        trainer = NRE(prior=prior, show_progress_bars=False, classifier="mlp")
-        trainer.append_simulations(theta, x)
-        estimator = trainer.train()
+    elif estimator_type == "ratio":
         potential_fn, _ = ratio_estimator_based_potential(
-            ratio_estimator=estimator,
+            ratio_estimator=exact_linear_gaussian_ratio_estimator(num_dim, **exact),
             prior=prior,
         )
     else:
-        raise ValueError(f"Unknown trainer_type: {trainer_type}")
+        raise ValueError(f"Unknown estimator_type: {estimator_type}")
 
     return {
         "prior": prior,
@@ -189,19 +184,19 @@ def _build_linear_gaussian_setup(trainer_type: str = "nle"):
         "likelihood_shift": likelihood_shift,
         "likelihood_cov": likelihood_cov,
         "num_dim": num_dim,
-        "trainer_type": trainer_type,
+        "estimator_type": estimator_type,
     }
 
 
 @pytest.fixture
 def linear_gaussian_setup():
-    """Setup for linear Gaussian test problem with trained NLE."""
-    return _build_linear_gaussian_setup("nle")
+    """Setup for the linear Gaussian test problem with the exact likelihood."""
+    return _build_linear_gaussian_setup("likelihood")
 
 
-@pytest.fixture(params=["nle", "nre"])
-def linear_gaussian_setup_trainers(request):
-    """Parametrized setup for linear Gaussian with NLE or NRE."""
+@pytest.fixture(params=["likelihood", "ratio"])
+def linear_gaussian_setup_estimators(request):
+    """Parametrized setup with the exact likelihood or the exact ratio."""
     return _build_linear_gaussian_setup(request.param)
 
 
@@ -1378,9 +1373,9 @@ def test_vi_flow_builders(num_dim: int, q_type: str):
 
 
 @pytest.mark.slow
-def test_amortized_vi_accuracy(linear_gaussian_setup_trainers):
-    """Test that amortized VI produces accurate posteriors (NLE and NRE)."""
-    setup = linear_gaussian_setup_trainers
+def test_amortized_vi_accuracy(linear_gaussian_setup_estimators):
+    """Test that amortized VI produces accurate posteriors (likelihood and ratio)."""
+    setup = linear_gaussian_setup_estimators
 
     posterior = VIPosterior(
         potential_fn=setup["potential_fn"],
@@ -1420,7 +1415,7 @@ def test_amortized_vi_accuracy(linear_gaussian_setup_trainers):
 
         c2st_score = c2st(true_samples, vi_samples).item()
         assert c2st_score < 0.65, (
-            f"C2ST too high for {setup['trainer_type']}, "
+            f"C2ST too high for {setup['estimator_type']}, "
             f"x_o={x_o.squeeze().tolist()}: {c2st_score:.3f}"
         )
 

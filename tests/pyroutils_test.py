@@ -10,14 +10,16 @@ from pyro.infer.predictive import Predictive
 from torch.distributions import constraints
 
 from sbi.inference import NLE, NPE, NRE
-from sbi.neural_nets.estimators import ConditionalDensityEstimator
-from sbi.neural_nets.ratio_estimators import RatioEstimator
 from sbi.utils.metrics import check_c2st
 from sbi.utils.pyroutils import (
     ConditionalDensityEstimatorDistribution,
     RatioEstimatorDistribution,
     get_transforms,
     to_pyro_distribution,
+)
+from tests.test_utils import (
+    ExactLinearGaussianLikelihood,
+    exact_linear_gaussian_ratio_estimator,
 )
 
 
@@ -238,53 +240,10 @@ def test_estimator_distribution_basic_properties(
     assert estimator_dist_expanded.estimator == estimator_dist.estimator
 
 
-# Linear Gaussian likelihood x ~ N(SCALE * theta, SIGMA_X^2 I). SCALE != 1 makes the
-# likelihood asymmetric in theta and x, so swapped arguments change the posterior.
+# SCALE != 1 makes the likelihood asymmetric in theta and x, so a wrapper that swaps
+# them gives a different posterior.
 SCALE = 2.0
 SIGMA_X = 0.5
-
-
-def exact_gaussian_log_likelihood(theta, x):
-    return dist.Normal(SCALE * theta, SIGMA_X).log_prob(x).sum(-1)
-
-
-class ExactGaussianLikelihood(ConditionalDensityEstimator):
-    """The exact linear Gaussian likelihood, as a density estimator."""
-
-    def __init__(self, num_dim: int):
-        shape = torch.Size([num_dim])
-        super().__init__(torch.nn.Identity(), input_shape=shape, condition_shape=shape)
-
-    def log_prob(self, input, condition, **kwargs):
-        # Same contract as trained estimators: no broadcasting of a missing axis.
-        assert input.dim() == 3 and condition.dim() == 2
-        assert input.shape[1] == condition.shape[0]
-        return exact_gaussian_log_likelihood(condition, input)
-
-    def sample(self, sample_shape, condition, **kwargs):
-        assert condition.dim() == 2
-        return dist.Normal(SCALE * condition, SIGMA_X).sample(sample_shape)
-
-    def loss(self, input, condition, **kwargs):
-        raise NotImplementedError
-
-
-class ExactGaussianLogRatio(torch.nn.Module):
-    """The exact linear Gaussian log likelihood plus a term in x alone.
-
-    A trained ratio estimator is only defined up to such a term, so the posterior
-    must not depend on it.
-    """
-
-    def __init__(self, num_dim: int):
-        super().__init__()
-        self.num_dim = num_dim
-
-    def forward(self, theta_and_x):
-        theta = theta_and_x[..., : self.num_dim]
-        x = theta_and_x[..., self.num_dim :]
-        log_ratio = exact_gaussian_log_likelihood(theta, x) + x.square().sum(-1)
-        return log_ratio.unsqueeze(-1)
 
 
 @pytest.mark.slow
@@ -300,11 +259,11 @@ def test_pyro_gaussian_model(distribution_cls, num_dim, num_trials):
     The estimators compute the true likelihood, so a failure points at the wrapper
     or its use in a Pyro model, not at training.
     """
+    exact = dict(scale=SCALE, shift=0.0, sigma=SIGMA_X)
     if distribution_cls is RatioEstimatorDistribution:
-        shape = torch.Size([num_dim])
-        likelihood = RatioEstimator(ExactGaussianLogRatio(num_dim), shape, shape)
+        likelihood = exact_linear_gaussian_ratio_estimator(num_dim, **exact)
     else:
-        likelihood = ExactGaussianLikelihood(num_dim)
+        likelihood = ExactLinearGaussianLikelihood(num_dim, **exact)
 
     def sbi_pyro_model(likelihood, x_o=None):
         theta = pyro.sample("theta", single_level_prior_theta(num_dim))
@@ -312,7 +271,7 @@ def test_pyro_gaussian_model(distribution_cls, num_dim, num_trials):
             return pyro.sample("x", distribution_cls(likelihood, theta), obs=x_o)
 
     theta_o = single_level_prior_theta(num_dim).sample()
-    x_o = dist.Normal(SCALE * theta_o, SIGMA_X).sample((num_trials,))
+    x_o = likelihood.net.likelihood(theta_o).sample((num_trials,))
     if distribution_cls is ConditionalDensityEstimatorDistribution:
         assert sbi_pyro_model(likelihood).shape == x_o.shape
 
