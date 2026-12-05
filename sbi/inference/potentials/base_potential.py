@@ -109,6 +109,16 @@ class BasePotential(metaclass=ABCMeta):
         return False
 
     @property
+    def potential_is_normalized(self) -> bool:
+        """Whether the potential is a normalized density over `theta`.
+
+        Likelihood and ratio potentials are known only up to a normalizing constant
+        that depends on `x_o` and return False, so that an ensemble can divide it out
+        before it mixes their components with weights.
+        """
+        return True
+
+    @property
     def x_event_shape(self) -> Optional[torch.Size]:
         """Shape of one observation `x`, without batch dimension.
 
