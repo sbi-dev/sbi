@@ -92,7 +92,7 @@ These changes alter networks built with this version. Networks saved with `save(
 * **`ConditionalEstimatorBuilder` is renamed `ConditionalEstimatorBuildFn`** ([#1957](https://github.com/sbi-dev/sbi/pull/1957), [#2249](https://github.com/sbi-dev/sbi/pull/2249) by @janfb): the old name goes in v0.29.0.
 * **A `ZukoFlowType` as `density_estimator` of `MarginalTrainer` goes in v0.29.0, a string in v0.30.0** ([#1975](https://github.com/sbi-dev/sbi/pull/1975), [#2249](https://github.com/sbi-dev/sbi/pull/2249)): use a marginal config, e.g. `MarginalNSFConfig()`.
 * **Passing a string as `density_estimator`, `classifier` or `vf_estimator` goes in v0.30.0** ([#1957](https://github.com/sbi-dev/sbi/pull/1957), [#1921](https://github.com/sbi-dev/sbi/pull/1921), [#2249](https://github.com/sbi-dev/sbi/pull/2249)): use a per-model config, e.g. `MAFConfig()`.
-* **Old-style `pairplot` and `marginal_plot` keyword arguments warn visibly and go in v0.29.0** ([#2160](https://github.com/sbi-dev/sbi/pull/2160) by @dgedon): pass them in `fig_kwargs` or in the `*_kwargs` that the warning names.
+* **Old-style `pairplot` and `marginal_plot` keyword arguments warn visibly and go in v0.29.0** ([#2160](https://github.com/sbi-dev/sbi/pull/2160) by @dgedon): pass them in `fig_kwargs` or in the `*_kwargs` that the warning names, and `offdiag` as `upper`.
 * **The per-call `effective_t_max` argument of the flow matching SDE functions goes in v0.29.0** ([#2111](https://github.com/sbi-dev/sbi/pull/2111) by @janfb): set `effective_t_max` on the estimator instead.
 * **`unbiased=True` of alpha VI warns and goes in v0.30.0** ([#2207](https://github.com/sbi-dev/sbi/pull/2207) by @janfb): use `unbiased=False`.
 
