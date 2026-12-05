@@ -157,12 +157,13 @@ def _build_linear_gaussian_setup(estimator_type: str = "likelihood"):
     num_simulations = 7000
     prior = MultivariateNormal(zeros(num_dim), eye(num_dim))
     likelihood_shift = -1.0 * ones(num_dim)
-    likelihood_cov = 0.25 * eye(num_dim)
+    sigma = 0.5
+    likelihood_cov = sigma**2 * eye(num_dim)
 
     theta = prior.sample((num_simulations,))
     x = linear_gaussian(theta, likelihood_shift, likelihood_cov)
 
-    exact = dict(scale=1.0, shift=likelihood_shift, sigma=0.5)
+    exact = dict(scale=1.0, shift=likelihood_shift, sigma=sigma)
     if estimator_type == "likelihood":
         potential_fn, _ = likelihood_estimator_based_potential(
             likelihood_estimator=ExactLinearGaussianLikelihood(num_dim, **exact),

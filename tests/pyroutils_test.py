@@ -224,8 +224,12 @@ def test_estimator_distribution_basic_properties(
             estimator_dist.sample(torch.Size([3]))
         x_samples = torch.distributions.Normal(theta, 1.0).sample(torch.Size([3]))
 
-    # Test log_prob method
-    assert estimator_dist.log_prob(x).shape == torch.Size([num_simulations])
+    # Test log_prob method: each row is scored under its own condition
+    if trainer_cls is NRE:
+        expected = density_estimator.unnormalized_log_ratio(theta, x)
+    else:
+        expected = density_estimator.log_prob(x.unsqueeze(0), condition=theta)[0]
+    torch.testing.assert_close(estimator_dist.log_prob(x), expected)
     assert estimator_dist.log_prob(x_samples).shape == torch.Size([3, num_simulations])
 
     # Test expand method
@@ -271,7 +275,7 @@ def test_pyro_gaussian_model(distribution_cls, num_dim, num_trials):
             return pyro.sample("x", distribution_cls(likelihood, theta), obs=x_o)
 
     theta_o = single_level_prior_theta(num_dim).sample()
-    x_o = likelihood.net.likelihood(theta_o).sample((num_trials,))
+    x_o = dist.Normal(SCALE * theta_o, SIGMA_X).sample((num_trials,))
     if distribution_cls is ConditionalDensityEstimatorDistribution:
         assert sbi_pyro_model(likelihood).shape == x_o.shape
 
