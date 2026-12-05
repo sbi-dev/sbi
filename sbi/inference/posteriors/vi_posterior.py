@@ -387,8 +387,16 @@ class VIPosterior(NeuralPosterior):
             assert spec.flow_type is not None
             return self._build_unconditional_flow(spec.flow_type)
         if spec.kind == "gaussian":
+            if not self._prior.event_shape and self._prior.batch_shape.numel() > 1:
+                raise ValueError(
+                    f"Prior has batch_shape={tuple(self._prior.batch_shape)} with "
+                    "empty event_shape. For multi-parameter priors, wrap the "
+                    "distribution in `torch.distributions.Independent` so batch "
+                    "dimensions are reinterpreted as event dimensions."
+                )
+            dim = self._prior.event_shape[0] if self._prior.event_shape else 1
             return LearnableGaussian(
-                dim=self._prior.event_shape[0],
+                dim=dim,
                 full_covariance=bool(spec.full_covariance),
                 link_transform=self.link_transform,
                 device=self._device,
@@ -764,6 +772,13 @@ class VIPosterior(NeuralPosterior):
                 return self.log_prob_batched(
                     theta.unsqueeze(-2), x, track_gradients=track_gradients
                 ).squeeze(-1)
+            if theta.numel() == 0:
+                dtype = (
+                    next(self.q.parameters()).dtype
+                    if hasattr(self.q, "parameters") and list(self.q.parameters())
+                    else theta.dtype
+                )
+                return theta.to(dtype).sum(-1)
             log_probs = self.q.log_prob(theta)
             # The inverse link clamps θ outside the support onto its boundary, which
             # would give such θ a finite density.
@@ -1483,7 +1498,8 @@ class VIPosterior(NeuralPosterior):
         if self._mode == "single_x" and self._trained_on is not None:
             # Score q against the x it was fit to, not the x bound last.
             self.potential_fn = self._bind_iid(self._trained_on)
-        metric = round(float(quality_control_fn(self, N=N)), 3)
+        score = quality_control_fn(self, N=N)
+        metric = round(float(score.detach() if isinstance(score, Tensor) else score), 3)
         print(f"Quality Score: {metric} " + quality_control_msg)
 
     def _map_inits(
