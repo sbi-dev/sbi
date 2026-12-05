@@ -466,6 +466,86 @@ def test_smcabc_resampling_keeps_particles_paired_with_simulations():
         assert torch.allclose(distances, smcabc.distance(zeros(1, 2), xs))
 
 
+def test_smcabc_returned_samples_are_resampled_by_final_weights():
+    """Returned samples must follow the ABC posterior, not the raw population.
+
+    Regression test: `SMCABC.__call__` used to return the final population
+    without resampling by its importance weights, which shifted the samples
+    by ~0.25 posterior standard deviations and made them too narrow. In this
+    conjugate Gaussian example the exact posterior is known, so the sample
+    moments can be compared against it directly.
+    """
+    torch.manual_seed(0)
+    num_dim, noise_std = 2, 0.5
+    prior = MultivariateNormal(zeros(num_dim), eye(num_dim))
+    simulator = lambda theta: theta + noise_std * torch.randn_like(theta)  # noqa: E731
+    x_o = torch.tensor([[1.0, -0.5]])
+    exact_mean = x_o[0] / (1 + noise_std**2)
+    exact_std = (noise_std**2 / (1 + noise_std**2)) ** 0.5
+
+    samples = SMCABC(simulator, prior)(
+        x_o,
+        num_particles=1000,
+        num_initial_pop=2500,
+        num_simulations=30_000,
+        epsilon_decay=0.7,
+    )
+
+    assert samples.shape == (1000, num_dim)
+    # The Monte Carlo error is ~0.02; the unresampled return was off by ~0.11
+    # in the mean and ~0.04 in the std.
+    assert torch.allclose(samples.mean(0), exact_mean, atol=0.06)
+    assert torch.allclose(samples.std(0), torch.full((num_dim,), exact_std), atol=0.05)
+
+
+def test_smcabc_summary_final_weights_after_resampling():
+    """After resampling, `final_weights` are uniform and match the return.
+
+    The weighted final population remains available in the summary under
+    `particles` and `weights`.
+    """
+    prior = BoxUniform(-ones(2), ones(2))
+    samples, summary = SMCABC(
+        lambda theta: theta + 0.01 * torch.randn_like(theta), prior
+    )(
+        zeros(1, 2),
+        num_particles=200,
+        num_initial_pop=500,
+        num_simulations=3000,
+        epsilon_decay=0.5,
+        return_summary=True,
+    )
+
+    assert torch.equal(summary["final_particles"], samples)
+    final_log_weights = summary["final_weights"]
+    assert torch.allclose(
+        final_log_weights, final_log_weights[0].expand_as(final_log_weights)
+    )
+    assert torch.isclose(final_log_weights.exp().sum(), torch.tensor(1.0))
+    # The weighted final population is still in the summary.
+    assert summary["particles"][-1].shape == samples.shape
+    assert torch.isclose(summary["weights"][-1].exp().sum(), torch.tensor(1.0))
+
+
+@pytest.mark.parametrize("kde_sample_weights", [False, True])
+def test_smcabc_kde_returns_fitted_kde(kde_sample_weights: bool):
+    """`kde=True` must return a KDE fitted on the final particles."""
+    prior = BoxUniform(-ones(2), ones(2))
+    kde_dist = SMCABC(lambda theta: theta + 0.01 * torch.randn_like(theta), prior)(
+        zeros(1, 2),
+        num_particles=200,
+        num_initial_pop=500,
+        num_simulations=3000,
+        epsilon_decay=0.5,
+        kde=True,
+        kde_kwargs=dict(bandwidth=0.5),
+        kde_sample_weights=kde_sample_weights,
+    )
+
+    assert isinstance(kde_dist, KDEWrapper)
+    assert kde_dist.sample((10,)).shape == (10, 2)
+
+
 @pytest.mark.parametrize("first_call_sass", [False, True])
 def test_smcabc_second_call_matches_a_fresh_instance(first_call_sass: bool):
     """A second call must not reuse the budget or the SASS simulator of the first."""

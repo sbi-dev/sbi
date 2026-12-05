@@ -179,8 +179,9 @@ class SMCABC(ABCBASE):
                 'transform': transform applied to the parameters before doing KDE.
                 'sample_weights': weights associated with samples. See 'get_kde' for
                 more details
-            kde_sample_weights: Whether perform weighted KDE with SMC weights or on raw
-                particles.
+            kde_sample_weights: Whether to perform a weighted KDE with the SMC
+                weights. If False (default), the KDE is fitted on the final
+                particles after resampling them by their SMC weights.
             return_summary: Whether to return a dictionary with all accepted particles,
                 weights, etc. at the end.
             num_iid_samples: Number of simulations per parameter. Choose
@@ -189,13 +190,20 @@ class SMCABC(ABCBASE):
                 instead of a single data-point comparison.
 
         Returns:
-            theta (if kde False): accepted parameters of the last population.
+            theta (if kde False): accepted parameters of the last population,
+                resampled according to their importance weights, so they can be
+                treated as samples from the ABC posterior.
             kde (if kde True): KDE object fitted on accepted parameters, from which one
                 can .sample() and .log_prob().
             summary (if return_summary True): dictionary containing the accepted
                 parameters (if kde True), distances and simulated data x of all
                 populations, and under `final_particles` and `final_weights` the
                 returned parameters (after LRA, if used) and their log weights.
+                Unless a weighted KDE is fitted (`kde=True` and
+                `kde_sample_weights=True`), the returned parameters are resampled
+                by their SMC weights and their log weights are then uniform; the
+                weighted final population is stored under `particles` and
+                `weights`.
 
         Examples:
             >>> from sbi.inference import SMCABC
@@ -341,6 +349,31 @@ class SMCABC(ABCBASE):
             final_log_weights = final_log_weights[is_within]
             final_log_weights -= torch.logsumexp(final_log_weights, dim=0)
             kde_kwargs = self._mask_kde_sample_weights(kde_kwargs, is_within)
+
+        # Resample the final particles according to their importance weights.
+        # Only the weighted particles approximate the ABC posterior, so
+        # returning the raw final population would bias the samples. After
+        # resampling, the returned particles carry uniform weights; the
+        # weighted final population remains available in the summary under
+        # `particles` and `weights`. With `kde=True` and
+        # `kde_sample_weights=True`, the KDE is fitted with the SMC weights
+        # instead, so the weighted particles are passed on unchanged.
+        if not (kde and kde_sample_weights):
+            num_final_particles = final_particles.shape[0]
+            resample_indices = self._sample_indices_with_weights(
+                torch.exp(final_log_weights), num_final_particles
+            )
+            final_particles = final_particles[resample_indices]
+            final_log_weights = torch.log(
+                1 / num_final_particles * torch.ones(num_final_particles)
+            )
+            # Keep user-provided KDE sample weights paired with their
+            # particles.
+            if "sample_weights" in kde_kwargs:
+                kde_kwargs = dict(
+                    kde_kwargs,
+                    sample_weights=kde_kwargs["sample_weights"][resample_indices],
+                )
 
         if kde:
             self.logger.info(
