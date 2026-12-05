@@ -408,6 +408,12 @@ def test_process_x(x, x_shape):
     process_x(x, x_shape)
 
 
+@pytest.mark.parametrize("x_event_shape", (torch.Size([3]), None))
+def test_process_x_rejects_empty_batch(x_event_shape):
+    with pytest.raises(ValueError, match="batch dimension is empty"):
+        process_x(torch.empty(0, 3), x_event_shape)
+
+
 @pytest.fixture(scope="module")
 def trained_npe():
     """A minimally trained NPE, shared by the non-finite `x_o` tests."""
@@ -746,6 +752,34 @@ def test_process_simulator(simulator: Callable, prior: Distribution, x_shape: Tu
         "Processed simulator must return as many data points as parameters in batch."
     )
     assert x.shape[1:] == x_shape
+
+
+@pytest.mark.parametrize("batched", (True, False))
+def test_process_simulator_passes_numpy_to_numpy_simulator(batched: bool):
+    """A numpy prior's simulator gets ndarrays, also row by row."""
+
+    def numpy_only_simulator(theta):
+        assert isinstance(theta, np.ndarray), f"Expected ndarray, got {type(theta)}."
+        if not batched:
+            assert theta.ndim == 1
+        return np.sin(theta)[..., ::-1]
+
+    prior, _, prior_returns_numpy = process_prior(
+        UserNumpyUniform(zeros(2), ones(2), return_numpy=True)
+    )
+    simulator = process_simulator(numpy_only_simulator, prior, prior_returns_numpy)
+
+    for theta in (prior.sample((5,)), prior.sample((5,)).numpy()[:, ::-1]):
+        x = simulator(theta)
+        assert_close(x, torch.as_tensor(np.sin(np.asarray(theta))[..., ::-1].copy()))
+    check_sbi_inputs(simulator, prior)
+
+
+def test_process_simulator_raises_for_complex_output():
+    prior, _, prior_returns_numpy = process_prior(BoxUniform(zeros(2), ones(2)))
+    simulator = process_simulator(torch.fft.fft, prior, prior_returns_numpy)
+    with pytest.raises(TypeError, match="complex"):
+        simulator(prior.sample((3,)))
 
 
 @pytest.mark.parametrize(

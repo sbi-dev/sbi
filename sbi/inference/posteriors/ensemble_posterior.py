@@ -19,6 +19,7 @@ from sbi.inference.potentials.base_potential import (
     _UNSET,
     BasePotential,
     _DeprecatedXo,
+    resolve_track_gradients,
 )
 from sbi.samplers.importance.importance_sampling import importance_sample
 from sbi.sbi_types import Shape, TorchTransform
@@ -863,26 +864,28 @@ class EnsemblePotential(BasePotential):
         )
         return normalizers
 
-    def __call__(self, theta: Tensor, track_gradients: bool = True) -> Tensor:
+    def __call__(self, theta: Tensor, track_gradients: Optional[bool] = None) -> Tensor:
         r"""Returns the potential for posterior-based methods.
 
         Args:
             theta: The parameter set at which to evaluate the potential function.
-            track_gradients: Whether to track the gradients.
+            track_gradients: Whether to track the gradients. `None` keeps the
+                caller's grad mode.
 
         Returns:
             The potential.
         """
-        theta = ensure_theta_batched(torch.as_tensor(theta))
-        theta = theta.to(self.device)
-
-        log_probs = [
-            fn(theta, track_gradients=track_gradients) for fn in self.potential_fns
-        ]
-        log_probs = torch.vstack(log_probs)
-        log_probs = log_probs - self.log_normalizers().reshape(-1, 1)
-        ensemble_log_probs = torch.logsumexp(
-            torch.log(self._weights.reshape(-1, 1)).expand_as(log_probs) + log_probs,
-            dim=0,
-        )
-        return ensemble_log_probs
+        track_gradients = resolve_track_gradients(track_gradients)
+        with torch.set_grad_enabled(track_gradients):
+            theta = ensure_theta_batched(torch.as_tensor(theta))
+            theta = theta.to(self.device)
+            log_probs = [
+                fn(theta, track_gradients=track_gradients) for fn in self.potential_fns
+            ]
+            log_probs = torch.vstack(log_probs)
+            log_probs = log_probs - self.log_normalizers().reshape(-1, 1)
+            return torch.logsumexp(
+                torch.log(self._weights.reshape(-1, 1)).expand_as(log_probs)
+                + log_probs,
+                dim=0,
+            )
