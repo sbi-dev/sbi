@@ -54,7 +54,7 @@ Thanks to everyone who contributed to this release: @AndreIsraelAO, @Abhinav3499
 * **`sample()` raises for ODE sampling with iid data or guidance** ([#2111](https://github.com/sbi-dev/sbi/pull/2111) by @janfb): build the posterior with `sample_with="sde"`.
 * **`simulate_for_sbi` runs on `simulate_from_theta`** ([#1738](https://github.com/sbi-dev/sbi/pull/1738) by @bmalezieux): with `num_workers > 1`, simulators receive CPU tensors.
 * **A prior that returns numpy arrays passes numpy arrays to the simulator** ([#2224](https://github.com/sbi-dev/sbi/pull/2224) by @BHARATH0153)
-* **`sample_batched()` and `log_prob_batched()` raise for NaN or Inf in `x`** ([#1988](https://github.com/sbi-dev/sbi/pull/1988) by @janfb)
+* **`sample_batched()` and `log_prob_batched()` raise for NaN or Inf in `x`** ([#1988](https://github.com/sbi-dev/sbi/pull/1988) by @janfb): unless the embedding net accepts NaN padding.
 * **The `log_prob()` normalizer of NPE always stops, and FMPE and NPSE get one** ([#2239](https://github.com/sbi-dev/sbi/pull/2239) by @janfb, [#2015](https://github.com/sbi-dev/sbi/pull/2015) by @janfb, [#2216](https://github.com/sbi-dev/sbi/pull/2216) by @BHARATH0153)
 * **`RestrictedPrior` uses the device of its prior, and its `device` argument is deprecated** ([#2234](https://github.com/sbi-dev/sbi/pull/2234) by @janfb)
 * **`RestrictedPrior.log_prob()` follows the caller's grad mode** ([#2298](https://github.com/sbi-dev/sbi/pull/2298) by @dgedon)
@@ -68,7 +68,7 @@ These changes alter networks built with this version. Networks saved with `save(
 * **Unconditional zuko flows z-score their input before the flow transforms** ([#2105](https://github.com/sbi-dev/sbi/pull/2105) by @aniketpandey05)
 * **Marginal NSF and NCSF flows use the `num_bins` you set** ([#1975](https://github.com/sbi-dev/sbi/pull/1975) by @satwiksps): the default is now 10 bins instead of 8.
 * **Embedding nets end in a linear layer** ([#2118](https://github.com/sbi-dev/sbi/pull/2118) by @janfb)
-* **`PermutationInvariantEmbedding` passes log(1 + N) instead of the trial count N** ([#2113](https://github.com/sbi-dev/sbi/pull/2113) by @janfb)
+* **`PermutationInvariantEmbedding` passes log(1 + N) instead of the trial count N** ([#2113](https://github.com/sbi-dev/sbi/pull/2113) by @janfb): this also changes networks saved with older sbi; retrain them.
 * **Structured z-scoring uses the std over all values** ([#2240](https://github.com/sbi-dev/sbi/pull/2240) by @janfb, [#2171](https://github.com/sbi-dev/sbi/pull/2171) by @G26karthik)
 * **z-scoring leaves constant features unscaled** ([#2240](https://github.com/sbi-dev/sbi/pull/2240) by @janfb)
 * **z-scoring keeps float32 precision for data with a large mean and a small spread** ([#2246](https://github.com/sbi-dev/sbi/pull/2246) by @janfb)
@@ -77,7 +77,7 @@ These changes alter networks built with this version. Networks saved with `save(
 #### Changed diagnostics and metrics
 
 * **`check_tarp` returns a p-value that tests calibration, and needs `num_tarp_samples` for it** ([#2156](https://github.com/sbi-dev/sbi/pull/2156) by @janfb): pass `num_tarp_samples`.
-* **`wasserstein_2_squared` and ABC's `Distance("wasserstein")` converge by default, and `epsilon` becomes `relative_epsilon`** ([#2078](https://github.com/sbi-dev/sbi/pull/2078) by @G26karthik): rename `epsilon` to `relative_epsilon`.
+* **`wasserstein_2_squared` and ABC's `Distance("wasserstein")` converge by default, and `epsilon` becomes `relative_epsilon`** ([#2078](https://github.com/sbi-dev/sbi/pull/2078) by @G26karthik): `relative_epsilon` is relative to the mean cost (default `1e-2`), so choose a new value.
 * **`sbi.utils.metrics.l1` is the sum of absolute differences** ([#1998](https://github.com/sbi-dev/sbi/pull/1998) by @SahilKumar75): scale ABC's `eps` by the number of features for the old behaviour.
 * **`c2st` subsamples unequal sample counts and accepts integer samples** ([#2263](https://github.com/sbi-dev/sbi/pull/2263) by @janfb)
 
@@ -100,7 +100,7 @@ These changes alter networks built with this version. Networks saved with `save(
 * **`LabeledSamples` carries plot labels and limits with the samples** ([#2016](https://github.com/sbi-dev/sbi/pull/2016) by @BHARATH0153)
 * **`sbc_rank_plot(plot_type="cdf-diff")`** ([#1951](https://github.com/sbi-dev/sbi/pull/1951) by @BHARATH0153, [#2173](https://github.com/sbi-dev/sbi/pull/2173) by @janfb)
 * **`summary["converged"]` records whether training converged** ([#2018](https://github.com/sbi-dev/sbi/pull/2018) by @CaptainAni187)
-* **`TQDM_DISABLE=1` turns off all of sbi's progress output** ([#2164](https://github.com/sbi-dev/sbi/pull/2164) by @dgedon)
+* **`TQDM_DISABLE=1` turns off sbi's progress bars and epoch counter** ([#2164](https://github.com/sbi-dev/sbi/pull/2164) by @dgedon)
 * **Sampling progress bars share one description** ([#2023](https://github.com/sbi-dev/sbi/pull/2023) by @janfb)
 * **`NPE_PFN.build_posterior` picks the posterior from a typed `posterior_parameters`** ([#2249](https://github.com/sbi-dev/sbi/pull/2249) by @janfb)
 * **`EnsemblePosterior.map()` takes `force_update`** ([#2123](https://github.com/sbi-dev/sbi/pull/2123) by @BHARATH0153)
