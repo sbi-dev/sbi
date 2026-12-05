@@ -84,6 +84,15 @@ class PosteriorParameters(ABC):
             annotation = field.type
             target_type = cast(type, annotation)
 
+            # `Optional[Literal[...]]` allows None or one of the literal values.
+            union_args = get_args(annotation) if get_origin(annotation) is Union else ()
+            if len(union_args) == 2 and type(None) in union_args:
+                inner = next(arg for arg in union_args if arg is not type(None))
+                if get_origin(inner) is Literal:
+                    if raw_value is None:
+                        continue
+                    annotation = inner
+
             # Check if the value is among the valid choices
             # defined by a Literal annotation
             if get_origin(annotation) is Literal:
@@ -390,7 +399,8 @@ class VIPosteriorParameters(PosteriorParameters):
             [rKL, fKL, IW, alpha]. Some are "mode seeking" (rKL, alpha > 1) and
             some are "mass covering" (fKL, IW, alpha < 1). Amortized VI
             supports only rKL; `train_amortized` raises `NotImplementedError`
-            for the others.
+            for the others. Defaults to the method of `q` if `q` is a
+            `VIPosterior`, else rKL.
         num_transforms: Number of transforms in the normalizing flow. Used for
             both single-x VI (via set_q/train) and amortized VI (via
             train_amortized).
@@ -427,7 +437,7 @@ class VIPosteriorParameters(PosteriorParameters):
         "VIPosterior",
         Callable,
     ] = "maf"
-    vi_method: Literal["rKL", "fKL", "IW", "alpha"] = "rKL"
+    vi_method: Optional[Literal["rKL", "fKL", "IW", "alpha"]] = None
     num_transforms: int = 5
     hidden_features: Union[int, Sequence[int]] = 50
     z_score_theta: Literal["none", "independent", "structured"] = "independent"

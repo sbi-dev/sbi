@@ -531,6 +531,40 @@ def test_multi_round_q_is_an_independent_warm_start():
     )
 
 
+def test_copied_posterior_rebuilds_q_like_its_source():
+    """A `q=` copy trains with the source's VI method, and `retrain_from_scratch`
+    builds the source's flow and link, not the copy's defaults."""
+    num_dim = 2
+    prior = MultivariateNormal(ones(num_dim), 4 * eye(num_dim))
+    source = VIPosterior(
+        FakePotential(prior=prior),
+        prior,
+        q="maf",
+        theta_transform=torch_tf.identity_transform,
+        num_transforms=1,
+        hidden_features=4,
+        vi_method="fKL",
+    )
+    copy = VIPosterior(FakePotential(prior=prior), prior, q=source)
+    assert copy.vi_method == "fKL"
+    with pytest.warns(UserWarning, match="vi_method='rKL' is ignored"):
+        assert (
+            VIPosterior(
+                FakePotential(prior=prior), prior, q=source, vi_method="rKL"
+            ).vi_method
+            == "fKL"
+        )
+    copy.set_default_x(zeros(1, num_dim))
+
+    copy.train(**TRAIN_KWARGS, retrain_from_scratch=True)
+
+    theta = prior.sample((10,))
+    assert torch.equal(copy.link_transform(theta), theta)
+    assert sum(p.numel() for p in copy.q.parameters()) == sum(
+        p.numel() for p in source.q.parameters()
+    )
+
+
 def test_amortized_posterior_survives_roundtrip():
     """Pickling, deepcopy and `q=` cloning keep the trained amortized flow."""
     num_dim = 2
@@ -1589,6 +1623,28 @@ def _fast_amortized_posterior():
         hidden_features=8,
     )
     return posterior, prior
+
+
+@pytest.mark.parametrize("invalid", [-torch.inf, torch.inf])
+def test_failed_amortized_fit_raises_and_keeps_the_trained_q(monkeypatch, invalid):
+    """A fit whose validation loss is never finite has no weights to keep: it must
+    raise rather than hand back the initial weights as a trained q."""
+    posterior, prior = _fast_amortized_posterior()
+    trained_q = posterior._amortized_q
+
+    def finite_only_with_grad(self, theta, **kwargs):
+        log_prob = self.prior.log_prob(theta)
+        return (
+            log_prob if torch.is_grad_enabled() else torch.full_like(log_prob, invalid)
+        )
+
+    monkeypatch.setattr(FakePotential, "__call__", finite_only_with_grad)
+    theta = prior.sample((100,))
+    with pytest.raises(RuntimeError, match="validation loss was not finite"):
+        posterior.train_amortized(
+            theta, theta, max_num_iters=3, retrain_from_scratch=True
+        )
+    assert posterior._amortized_q is trained_q
 
 
 def test_amortized_vi_takes_one_observation():
