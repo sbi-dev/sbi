@@ -35,38 +35,6 @@ def single_level_prior_theta(num_dim=10):
     return dist.MultivariateNormal(mu_0, torch.diag(sigma_0))
 
 
-def pyro_gaussian_model(x_o=None, num_dim=None, num_trials=1, sigma_x=0.5):
-    """
-    Pyro model for Bayesian inference with Gaussian likelihoods.
-
-    Args:
-        x_o (torch.Tensor, optional): Observed data (N, D), if available.
-
-    Returns:
-        Pyro model for inference.
-    """
-    if num_dim is None:
-        if x_o is not None:
-            num_dim = x_o.shape[-1]
-        else:
-            raise ValueError("num_dim must be provided if x_o is not provided")
-
-    theta = pyro.sample("theta", single_level_prior_theta(num_dim))  # Shape: (D,)
-
-    # Sample observations (batch shape: N, event shape: D)
-    with pyro.plate("trials", num_trials):
-        x = pyro.sample(
-            "x",
-            dist.MultivariateNormal(theta, sigma_x**2 * torch.eye(num_dim)),
-            obs=x_o,
-        )
-
-    if x_o is None:
-        return theta, x
-    else:
-        return x_o
-
-
 def hierarchical_gaussian_model(
     x_o=None,
     num_subjects=None,
@@ -270,41 +238,53 @@ def test_estimator_distribution_basic_properties(
     assert estimator_dist_expanded.estimator == estimator_dist.estimator
 
 
-class ExactGaussianLikelihood(ConditionalDensityEstimator):
-    """The true likelihood of `pyro_gaussian_model`, as a density estimator."""
+# Linear Gaussian likelihood x ~ N(SCALE * theta, SIGMA_X^2 I). SCALE != 1 makes the
+# likelihood asymmetric in theta and x, so swapped arguments change the posterior.
+SCALE = 2.0
+SIGMA_X = 0.5
 
-    def __init__(self, num_dim: int, sigma_x: float = 0.5):
+
+def exact_gaussian_log_likelihood(theta, x):
+    return dist.Normal(SCALE * theta, SIGMA_X).log_prob(x).sum(-1)
+
+
+class ExactGaussianLikelihood(ConditionalDensityEstimator):
+    """The exact linear Gaussian likelihood, as a density estimator."""
+
+    def __init__(self, num_dim: int):
         shape = torch.Size([num_dim])
         super().__init__(torch.nn.Identity(), input_shape=shape, condition_shape=shape)
-        self.sigma_x = sigma_x
 
     def log_prob(self, input, condition, **kwargs):
-        return dist.Normal(condition, self.sigma_x).log_prob(input).sum(-1)
+        # Same contract as trained estimators: no broadcasting of a missing axis.
+        assert input.dim() == 3 and condition.dim() == 2
+        assert input.shape[1] == condition.shape[0]
+        return exact_gaussian_log_likelihood(condition, input)
 
     def sample(self, sample_shape, condition, **kwargs):
-        return dist.Normal(condition, self.sigma_x).sample(sample_shape)
+        assert condition.dim() == 2
+        return dist.Normal(SCALE * condition, SIGMA_X).sample(sample_shape)
 
     def loss(self, input, condition, **kwargs):
         raise NotImplementedError
 
 
 class ExactGaussianLogRatio(torch.nn.Module):
-    """Log likelihood of `pyro_gaussian_model` plus a term in x alone.
+    """The exact linear Gaussian log likelihood plus a term in x alone.
 
     A trained ratio estimator is only defined up to such a term, so the posterior
     must not depend on it.
     """
 
-    def __init__(self, num_dim: int, sigma_x: float = 0.5):
+    def __init__(self, num_dim: int):
         super().__init__()
         self.num_dim = num_dim
-        self.sigma_x = sigma_x
 
     def forward(self, theta_and_x):
         theta = theta_and_x[..., : self.num_dim]
         x = theta_and_x[..., self.num_dim :]
-        log_likelihood = dist.Normal(theta, self.sigma_x).log_prob(x).sum(-1)
-        return (log_likelihood + x.square().sum(-1)).unsqueeze(-1)
+        log_ratio = exact_gaussian_log_likelihood(theta, x) + x.square().sum(-1)
+        return log_ratio.unsqueeze(-1)
 
 
 @pytest.mark.slow
@@ -314,7 +294,7 @@ class ExactGaussianLogRatio(torch.nn.Module):
     "distribution_cls",
     [ConditionalDensityEstimatorDistribution, RatioEstimatorDistribution],
 )
-def test_pyro_gaussian_model(distribution_cls, num_dim, num_trials, sigma_x=0.5):
+def test_pyro_gaussian_model(distribution_cls, num_dim, num_trials):
     """NUTS through an estimator wrapper recovers the exact Gaussian posterior.
 
     The estimators compute the true likelihood, so a failure points at the wrapper
@@ -322,18 +302,17 @@ def test_pyro_gaussian_model(distribution_cls, num_dim, num_trials, sigma_x=0.5)
     """
     if distribution_cls is RatioEstimatorDistribution:
         shape = torch.Size([num_dim])
-        likelihood = RatioEstimator(
-            ExactGaussianLogRatio(num_dim, sigma_x), shape, shape
-        )
+        likelihood = RatioEstimator(ExactGaussianLogRatio(num_dim), shape, shape)
     else:
-        likelihood = ExactGaussianLikelihood(num_dim, sigma_x)
+        likelihood = ExactGaussianLikelihood(num_dim)
 
     def sbi_pyro_model(likelihood, x_o=None):
         theta = pyro.sample("theta", single_level_prior_theta(num_dim))
         with pyro.plate("trials", num_trials):
             return pyro.sample("x", distribution_cls(likelihood, theta), obs=x_o)
 
-    _, x_o = pyro_gaussian_model(num_trials=num_trials, num_dim=num_dim)
+    theta_o = single_level_prior_theta(num_dim).sample()
+    x_o = dist.Normal(SCALE * theta_o, SIGMA_X).sample((num_trials,))
     if distribution_cls is ConditionalDensityEstimatorDistribution:
         assert sbi_pyro_model(likelihood).shape == x_o.shape
 
@@ -341,9 +320,9 @@ def test_pyro_gaussian_model(distribution_cls, num_dim, num_trials, sigma_x=0.5)
     mcmc.run(likelihood=likelihood, x_o=x_o)
     samples = mcmc.get_samples()["theta"]
 
-    # Standard normal prior and Gaussian likelihood: the posterior is Gaussian.
-    precision = 1 + num_trials / sigma_x**2
-    posterior_mean = x_o.sum(0) / sigma_x**2 / precision
+    # Standard normal prior and linear Gaussian likelihood: the posterior is Gaussian.
+    precision = 1 + num_trials * SCALE**2 / SIGMA_X**2
+    posterior_mean = SCALE * x_o.sum(0) / SIGMA_X**2 / precision
     exact_samples = posterior_mean + precision**-0.5 * torch.randn(1_000, num_dim)
 
     check_c2st(samples, exact_samples, alg=f"NUTS with {distribution_cls.__name__}")
