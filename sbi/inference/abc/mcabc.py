@@ -142,6 +142,14 @@ class MCABC(ABCBASE):
         assert (eps is not None) ^ (quantile is not None), (
             "Eps or quantile must be passed, but not both."
         )
+        if quantile is not None:
+            if not 0 < quantile <= 1:
+                raise ValueError(f"quantile must be in (0, 1], got {quantile}.")
+            if int(num_simulations * quantile) < 1:
+                raise ValueError(
+                    f"num_simulations ({num_simulations}) * quantile ({quantile}) "
+                    "must be at least 1 so at least one sample is accepted."
+                )
         if kde_kwargs is None:
             kde_kwargs = {}
 
