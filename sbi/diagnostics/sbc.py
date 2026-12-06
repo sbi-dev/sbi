@@ -51,7 +51,8 @@ def run_sbc(
         reduce_fns: Function used to reduce the parameter space into 1D.
             Simulation-based calibration can be recovered by setting this to the
             string `"marginals"`. Sample-based expected coverage can be recovered
-            by setting it to `posterior.log_prob` (as a Callable).
+            by setting it to `posterior.log_prob` (as a Callable), or to
+            `posterior.potential` for MCMC and rejection posteriors.
         num_workers: Number of CPU cores to use in parallel.
         show_progress_bar: Whether to display a progress bar over SBC runs.
         use_batched_sampling: Whether to use batched sampling for posterior samples.
@@ -410,13 +411,13 @@ def check_uniformity_c2st(
     c2st_scores = torch.tensor([
         [
             c2st(
-                rks.unsqueeze(1).float(),
+                rks.unsqueeze(1),
                 torch.randint(
                     0,
                     num_posterior_samples + 1,
                     (ranks.shape[0], 1),
                     device=ranks.device,
-                ).float(),
+                ),
             )
             for rks in ranks.T
         ]

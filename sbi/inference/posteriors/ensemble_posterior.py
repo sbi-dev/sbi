@@ -2,7 +2,7 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 import warnings
-from typing import List, Optional, Self, Tuple, Union
+from typing import Any, List, Optional, Self, Tuple, Union
 
 import torch
 from torch import Tensor
@@ -18,6 +18,7 @@ from sbi.inference.potentials.base_potential import (
     _UNSET,
     BasePotential,
     _DeprecatedXo,
+    resolve_track_gradients,
 )
 from sbi.sbi_types import Shape, TorchTransform
 from sbi.utils.sbiutils import gradient_ascent, mcmc_transform
@@ -274,7 +275,7 @@ class EnsemblePosterior(NeuralPosterior):
         # depend on the draw.
         x = self._x_else_default_x(x)
         self._check_num_observations(x.shape[0])
-        self._check_x(x)
+        self._check_x(x, **kwargs)
         num_samples = torch.Size(sample_shape).numel()
         posterior_indizes = torch.multinomial(
             self._weights, num_samples, replacement=True
@@ -410,10 +411,10 @@ class EnsemblePosterior(NeuralPosterior):
 
         return self
 
-    def _check_x(self, x: Tensor) -> None:
+    def _check_x(self, x: Tensor, **kwargs: Any) -> None:
         """Raise unless every component, including nested ensembles, can take `x`."""
         for posterior in self.posteriors:
-            posterior._check_x(posterior._process_x(x))
+            posterior._check_x(posterior._process_x(x), **kwargs)
 
     def _check_mixture_observations(self, num_observations: int, method: str) -> None:
         """Raise if a weighted mixture of NPE or vector field components gets several
@@ -565,7 +566,9 @@ class EnsemblePosterior(NeuralPosterior):
 
         else:
             x = self._bind_mixture(None, "map")
-            inits = self._map_inits(init_method, num_init_samples, x)
+            inits = self._map_inits(
+                init_method, num_init_samples, x, show_progress_bars
+            )
             # Read after `_map_inits()`, whose `sample()` may rebind the potential.
             return gradient_ascent(
                 potential_fn=self.potential_fn,
@@ -733,25 +736,27 @@ class EnsemblePotential(BasePotential):
         bound._x_o = x_o
         return bound
 
-    def __call__(self, theta: Tensor, track_gradients: bool = True) -> Tensor:
+    def __call__(self, theta: Tensor, track_gradients: Optional[bool] = None) -> Tensor:
         r"""Returns the potential for posterior-based methods.
 
         Args:
             theta: The parameter set at which to evaluate the potential function.
-            track_gradients: Whether to track the gradients.
+            track_gradients: Whether to track the gradients. `None` keeps the
+                caller's grad mode.
 
         Returns:
             The potential.
         """
-        theta = ensure_theta_batched(torch.as_tensor(theta))
-        theta = theta.to(self.device)
-
-        log_probs = [
-            fn(theta, track_gradients=track_gradients) for fn in self.potential_fns
-        ]
-        log_probs = torch.vstack(log_probs)
-        ensemble_log_probs = torch.logsumexp(
-            torch.log(self._weights.reshape(-1, 1)).expand_as(log_probs) + log_probs,
-            dim=0,
-        )
-        return ensemble_log_probs
+        track_gradients = resolve_track_gradients(track_gradients)
+        with torch.set_grad_enabled(track_gradients):
+            theta = ensure_theta_batched(torch.as_tensor(theta))
+            theta = theta.to(self.device)
+            log_probs = [
+                fn(theta, track_gradients=track_gradients) for fn in self.potential_fns
+            ]
+            log_probs = torch.vstack(log_probs)
+            return torch.logsumexp(
+                torch.log(self._weights.reshape(-1, 1)).expand_as(log_probs)
+                + log_probs,
+                dim=0,
+            )
