@@ -62,6 +62,41 @@ def test_base_recursor_processes_aliased_containers():
     deepcopy(root)
 
 
+class _AddsToOwnerWhenProbed:
+    """A lazy attribute: looking up any missing name, `__dict__` included, adds an
+    attribute to its owner."""
+
+    __slots__ = ("owner",)
+
+    def __init__(self, owner):
+        self.owner = owner
+
+    def __getattr__(self, name):
+        self.owner.added = torch.ones(1)
+        raise AttributeError(name)
+
+
+def test_tensor_walks_stay_inside_the_object():
+    """A task object that holds its array module (FaIR's `xp = numpy`) reached every
+    loaded module through `sys`, and a dict that grew while it was walked raised."""
+
+    class Holder:
+        pass
+
+    def make_holder():
+        holder = Holder()
+        holder.loc = zeros(2)
+        holder.xp = np
+        holder.lazy = _AddsToOwnerWhenProbed(holder)
+        return holder
+
+    holder = make_holder()
+    assert [id(t) for t in torchutils._iter_tensors(holder)] == [id(holder.loc)]
+    holder = make_holder()
+    torchutils.move_all_tensor_to_device(holder, "cpu")
+    assert holder.xp is np
+
+
 # XXX move to pytest? - investigate how to derive from TorchTestCase
 class TorchUtilsTest(torchtestcase.TorchTestCase):
     def test_split_leading_dim(self):
