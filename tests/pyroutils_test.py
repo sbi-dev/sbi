@@ -231,7 +231,8 @@ def test_estimator_distribution_basic_properties(
     else:
         expected = density_estimator.log_prob(x.unsqueeze(0), condition=theta)[0]
     torch.testing.assert_close(estimator_dist.log_prob(x), expected)
-    assert estimator_dist.log_prob(x_samples).shape == torch.Size([3, num_simulations])
+    expected = torch.stack([estimator_dist.log_prob(xs) for xs in x_samples])
+    torch.testing.assert_close(estimator_dist.log_prob(x_samples), expected)
 
     # Test expand method
     estimator_dist_expanded = estimator_dist.expand(torch.Size([2, num_simulations]))
@@ -271,12 +272,14 @@ def test_pyro_gaussian_model(distribution_cls, num_dim, num_trials):
     else:
         likelihood = ExactLinearGaussianLikelihood(num_dim, **exact)
 
+    prior = single_level_prior_theta(num_dim)
+
     def sbi_pyro_model(likelihood, x_o=None):
-        theta = pyro.sample("theta", single_level_prior_theta(num_dim))
+        theta = pyro.sample("theta", prior)
         with pyro.plate("trials", num_trials):
             return pyro.sample("x", distribution_cls(likelihood, theta), obs=x_o)
 
-    theta_o = single_level_prior_theta(num_dim).sample()
+    theta_o = prior.sample()
     x_o = dist.Normal(SCALE * theta_o + SHIFT, SIGMA_X).sample((num_trials,))
     if distribution_cls is ConditionalDensityEstimatorDistribution:
         assert sbi_pyro_model(likelihood).shape == x_o.shape
@@ -290,8 +293,8 @@ def test_pyro_gaussian_model(distribution_cls, num_dim, num_trials):
         (x_o - SHIFT) / SCALE,
         torch.zeros(num_dim),
         (SIGMA_X / SCALE) ** 2 * torch.eye(num_dim),
-        torch.zeros(num_dim),
-        torch.eye(num_dim),
+        prior.mean,
+        prior.covariance_matrix,
     )
     exact_samples = exact_posterior.sample((1_000,))
 

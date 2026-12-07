@@ -1397,10 +1397,10 @@ def test_amortized_vi_accuracy(linear_gaussian_setup_estimators):
     # Verify training completed successfully
     assert posterior._mode == "amortized"
 
-    # Test on multiple observations
+    # Test on multiple observations; unequal coordinates catch a swapped x.
     test_x_os = [
         zeros(1, setup["num_dim"]),
-        ones(1, setup["num_dim"]),
+        torch.linspace(-1.0, 1.0, setup["num_dim"]).unsqueeze(0),
         -ones(1, setup["num_dim"]),
     ]
 
