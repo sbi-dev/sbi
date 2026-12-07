@@ -15,6 +15,7 @@ from sbi.inference.posteriors import (
 )
 from sbi.inference.potentials import likelihood_estimator_based_potential
 from sbi.neural_nets import likelihood_nn, posterior_flow_nn, posterior_nn
+from sbi.utils import BoxUniform
 
 MAP_KWARGS = dict(num_init_samples=20, num_to_optimize=5, num_iter=2)
 
@@ -85,3 +86,19 @@ def test_amortized_vi_map_starts_from_amortized_q(toy):
     theta_map = posterior.map(init_method="proposal", **MAP_KWARGS)
     assert theta_map.abs().max() < 10
     assert posterior._map_inits("proposal", num_init_samples=21).shape == (21, 2)
+
+
+def test_vi_map_stays_in_a_bounded_prior_without_theta_transform():
+    """Without a `theta_transform`, VI MAP must still optimize in the prior's
+    unconstrained space, else it steps out of the box and keeps its init."""
+    prior = BoxUniform(torch.zeros(2), torch.ones(2))
+
+    def potential(theta, x_o):  # rises towards the corner (1, 1)
+        return prior.log_prob(theta) + theta.sum(-1)
+
+    posterior = VIPosterior(potential, prior).set_default_x(torch.zeros(1, 2))
+    init = torch.full((1, 2), 0.95)
+    theta_map = posterior.map(
+        init_method=init, num_to_optimize=1, learning_rate=0.2, num_iter=5
+    )
+    assert ((theta_map > 0.95) & (theta_map < 1.0)).all()

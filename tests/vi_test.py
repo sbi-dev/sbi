@@ -531,6 +531,57 @@ def test_multi_round_q_is_an_independent_warm_start():
     )
 
 
+def test_copied_posterior_rebuilds_q_like_its_source():
+    """A `q=` copy trains with the source's VI method, and `retrain_from_scratch`
+    builds the source's flow and link, not the copy's defaults."""
+    num_dim = 2
+    prior = MultivariateNormal(ones(num_dim), 4 * eye(num_dim))
+    source = VIPosterior(
+        FakePotential(prior=prior),
+        prior,
+        q="maf",
+        theta_transform=torch_tf.identity_transform,
+        num_transforms=1,
+        hidden_features=4,
+        vi_method="fKL",
+    )
+    copy = VIPosterior(FakePotential(prior=prior), prior, q=source)
+    assert copy.vi_method == "fKL"
+    with pytest.warns(UserWarning, match="vi_method='rKL' is ignored"):
+        assert (
+            VIPosterior(
+                FakePotential(prior=prior), prior, q=source, vi_method="rKL"
+            ).vi_method
+            == "fKL"
+        )
+    copy.set_default_x(zeros(1, num_dim))
+
+    copy.train(**TRAIN_KWARGS, retrain_from_scratch=True)
+
+    theta = prior.sample((10,))
+    assert torch.equal(copy.link_transform(theta), theta)
+    assert sum(p.numel() for p in copy.q.parameters()) == sum(
+        p.numel() for p in source.q.parameters()
+    )
+
+
+def test_copy_with_an_explicit_theta_transform_keeps_it_for_map():
+    """A copy rebuilds q with the source's link, but an explicit `theta_transform`
+    still sets the space in which `map()` optimizes."""
+    prior = BoxUniform(zeros(2), ones(2))
+    source = VIPosterior(FakePotential(prior=prior), prior)
+    copy = VIPosterior(
+        FakePotential(prior=prior),
+        prior,
+        q=source,
+        theta_transform=torch_tf.identity_transform,
+    )
+
+    theta = prior.sample((10,))
+    assert torch.equal(copy.theta_transform(theta), theta)
+    assert torch.allclose(copy.link_transform.inv(theta), source.theta_transform(theta))
+
+
 def test_amortized_posterior_survives_roundtrip():
     """Pickling, deepcopy and `q=` cloning keep the trained amortized flow."""
     num_dim = 2
@@ -1589,6 +1640,106 @@ def _fast_amortized_posterior():
         hidden_features=8,
     )
     return posterior, prior
+
+
+@pytest.mark.parametrize("retrain_from_scratch", [True, False])
+@pytest.mark.parametrize("invalid", [-torch.inf, torch.inf])
+def test_failed_amortized_fit_raises_and_keeps_the_trained_q(
+    monkeypatch, invalid, retrain_from_scratch
+):
+    """A fit whose validation loss is never finite has no weights to keep: it must
+    raise, and leave the trained q and its weights as they were."""
+    posterior, prior = _fast_amortized_posterior()
+    trained_q = posterior._amortized_q
+    trained_weights = deepcopy(trained_q.state_dict())
+
+    def finite_only_with_grad(self, theta, **kwargs):
+        log_prob = self.prior.log_prob(theta)
+        return (
+            log_prob if torch.is_grad_enabled() else torch.full_like(log_prob, invalid)
+        )
+
+    monkeypatch.setattr(FakePotential, "__call__", finite_only_with_grad)
+    theta = prior.sample((100,))
+    with pytest.raises(RuntimeError, match="validation loss was not finite"):
+        posterior.train_amortized(
+            theta, theta, max_num_iters=3, retrain_from_scratch=retrain_from_scratch
+        )
+    assert posterior._amortized_q is trained_q
+    for name, weights in trained_q.state_dict().items():
+        assert torch.equal(weights, trained_weights[name])
+
+
+def test_amortized_vi_validates_on_fixed_observations(monkeypatch):
+    """Every iteration's validation loss is computed on the same observations, so
+    early stopping compares q, not which observations a new subset happened to hold."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    theta = prior.sample((200,))
+    validation_x = []
+    elbo_loss = VIPosterior._compute_amortized_elbo_loss
+
+    def record_validation_x(self, q, x_batch, n_particles):
+        if not torch.is_grad_enabled():
+            validation_x.append(x_batch.clone())
+        return elbo_loss(self, q, x_batch, n_particles)
+
+    monkeypatch.setattr(
+        VIPosterior, "_compute_amortized_elbo_loss", record_validation_x
+    )
+    VIPosterior(FakePotential(prior=prior), prior=prior).train_amortized(
+        theta,
+        theta,
+        max_num_iters=3,
+        validation_batch_size=5,
+        show_progress_bar=False,
+        num_transforms=1,
+        hidden_features=8,
+    )
+    assert len(validation_x) == 3 and validation_x[0].shape[0] == 5
+    assert all(torch.equal(x, validation_x[0]) for x in validation_x)
+
+
+@pytest.mark.parametrize("amortized", [False, True])
+def test_vi_leaves_the_gradients_of_the_potential_untouched(amortized):
+    """VI trains q only; a potential with its own parameters, such as a likelihood
+    estimator, keeps no gradients from it."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    shift = torch.nn.Parameter(zeros(2))
+
+    def potential(theta, x_o):
+        return prior.log_prob(theta - shift) - ((theta - x_o) ** 2).sum(-1)
+
+    posterior = VIPosterior(potential, prior=prior)
+    if amortized:
+        theta = prior.sample((100,))
+        posterior.train_amortized(
+            theta, theta, max_num_iters=2, show_progress_bar=False
+        )
+    else:
+        posterior.set_default_x(zeros(1, 2))
+        posterior.train(
+            max_num_iters=2,
+            warm_up_rounds=0,
+            quality_control=False,
+            show_progress_bar=False,
+        )
+    assert shift.grad is None
+
+
+@pytest.mark.parametrize(
+    "arg", ["clip_value", "learning_rate", "gamma", "stop_after_iters"]
+)
+def test_amortized_vi_rejects_a_nonpositive_step_size(arg):
+    """A zero `clip_value`, `learning_rate`, decay `gamma` or patience
+    `stop_after_iters` stops updating q at once or after one step, so the fit would
+    return an untrained q as trained."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    theta = prior.sample((100,))
+    posterior = VIPosterior(FakePotential(prior=prior), prior=prior)
+    with pytest.raises(ValueError, match=f"{arg} must be"):
+        posterior.train_amortized(
+            theta, theta, max_num_iters=2, show_progress_bar=False, **{arg: 0}
+        )
 
 
 def test_amortized_vi_takes_one_observation():
