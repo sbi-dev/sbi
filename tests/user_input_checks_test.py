@@ -1114,10 +1114,14 @@ def test_simulate_for_sbi(
             simulation_batch_size=simulation_batch_size,
             num_workers=num_workers,
         )
-        assert theta.numel() == 0, (
-            "Theta should be an empty tensor when num_simulations=0"
+        assert theta.shape == (0, num_dim), (
+            "An empty run keeps the parameter shape, so theta is (0, num_dim)"
         )
-        assert x.numel() == 0, "x should be an empty tensor when num_simulations=0"
+        assert x.shape == (0,), (
+            "The simulator is not called, so x has no known width and is (0,)"
+        )
+        assert theta.device == prior.sample((1,)).device
+        assert x.device == theta.device
     else:
         theta, x = simulate_for_sbi(
             simulator=simulator,
@@ -1132,6 +1136,29 @@ def test_simulate_for_sbi(
         assert x.shape[0] == num_simulations, "x should have num_simulations rows"
         assert theta.shape[1] == num_dim, "Theta should have num_dim columns"
         assert x.shape[1] == num_dim, "x should have num_dim columns"
+
+
+def test_append_simulations_rejects_an_empty_batch():
+    """Zero simulations are refused before training tries to reshape them.
+
+    `simulate_for_sbi(..., num_simulations=0)` returns no rows. Appending that
+    batch used to fail inside `reshape` with an ambiguous `-1` dimension.
+    """
+    prior = BoxUniform(zeros(2), ones(2))
+
+    def simulator(theta):
+        return theta[:, :1]
+
+    theta, x = simulate_for_sbi(
+        simulator, prior, num_simulations=0, show_progress_bar=False
+    )
+    with pytest.raises(ValueError, match="No simulations to append"):
+        NPE_C(prior=prior).append_simulations(theta, x)
+
+    theta = prior.sample((0,))
+    x = torch.zeros(0, 1)
+    with pytest.raises(ValueError, match="No simulations to append"):
+        NPE_C(prior=prior).append_simulations(theta, x)
 
 
 def test_proposal_sharing_weights_with_trainer_raises():

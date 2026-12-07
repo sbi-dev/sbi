@@ -223,6 +223,11 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
                 the training is happening. If training a large dataset on a GPU with not
                 much VRAM can set to 'cpu' to store data on system memory instead.
 
+        Raises:
+            ValueError: If `theta` has no rows. An empty batch, for example from
+                `simulate_for_sbi` with `num_simulations=0`, cannot be stored for
+                training.
+
         Returns:
             NeuralInference object (returned so that this function is chainable).
         """
@@ -254,6 +259,12 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
         theta, x = validate_theta_and_x(
             theta, x, data_device=data_device, training_device=self._device
         )
+        if theta.shape[0] == 0:
+            raise ValueError(
+                "No simulations to append. An empty batch, for example from "
+                "`simulate_for_sbi(..., num_simulations=0)`, cannot be used for "
+                "training."
+            )
 
         is_valid_x, num_nans, num_infs = handle_invalid_x(
             x, exclude_invalid_x=exclude_invalid_x
