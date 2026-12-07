@@ -571,7 +571,6 @@ class VectorFieldPosterior(NeuralPosterior):
         self.potential_fn = self.potential_fn.bind(
             x, x_is_iid=False, **(ode_kwargs or {})
         )
-        batch_potential_fn = self.potential_fn
 
         log_prob = self.potential_fn(theta, track_gradients=track_gradients)
 
@@ -581,7 +580,6 @@ class VectorFieldPosterior(NeuralPosterior):
             mass = self.leakage_correction(
                 x=x, ode_kwargs=ode_kwargs, **leakage_correction_params
             )
-            self.potential_fn = batch_potential_fn
             log_prob = _normalize_by_support_mass(log_prob, mass)
         return log_prob
 
@@ -599,12 +597,14 @@ class VectorFieldPosterior(NeuralPosterior):
         support. It draws until `num_rejection_samples` samples are inside or
         `max_num_draws` samples are drawn. Without any sample inside, the mass is 0,
         with a warning, and `log_prob()` is NaN inside the prior support. It is 1 for
-        unbounded priors. The factor is saved for the last `x` and re-estimated
-        whenever `x`, `num_rejection_samples` or `max_num_draws` changes, or for any
-        call with `ode_kwargs`.
+        unbounded priors. For several observations, each gets its own mass: the
+        share of its own ODE samples inside the prior support. The factors are saved
+        for the last `x` and re-estimated whenever `x`, `num_rejection_samples` or
+        `max_num_draws` changes, or for any call with `ode_kwargs`.
 
         Args:
-            x: A single observation.
+            x: Observations of shape `(num_observations, *condition_shape)`, or a
+                single observation.
             num_rejection_samples: Number of ODE samples inside the prior support
                 after which the estimate stops.
             force_update: Whether to re-estimate the factor even if it is saved.
@@ -615,7 +615,8 @@ class VectorFieldPosterior(NeuralPosterior):
                 `num_rejection_samples` and 10_000.
 
         Returns:
-            Saved or newly-estimated correction factor (as a scalar `Tensor`).
+            Saved or newly-estimated correction factor: a scalar `Tensor` for one
+            observation, a `Tensor` of shape `(num_observations,)` for several.
         """
         x = self._x_else_default_x(x)
         if max_num_draws is None:
@@ -623,22 +624,26 @@ class VectorFieldPosterior(NeuralPosterior):
         num_observations = x.shape[0]
 
         def counts() -> Tuple[Tensor, Tensor]:
-            self.potential_fn = self.potential_fn.bind(x, **(ode_kwargs or {}))
+            all_observations = self.potential_fn.bind(x, **(ode_kwargs or {}))
 
             def proposal(num_draws, indices):
-                self.potential_fn = self.potential_fn.bind(
+                self.potential_fn = all_observations.bind(
                     x[indices], **(ode_kwargs or {})
                 )
                 return self.sample_via_ode((num_draws,), **(ode_kwargs or {}))
 
-            return rejection.count_accepted(
-                proposal=proposal,
-                accept_reject_fn=lambda theta: within_support(self.prior, theta),
-                num_xos=num_observations,
-                target_accepted=num_rejection_samples,
-                max_num_draws=max_num_draws,
-                max_sampling_batch_size=self.max_sampling_batch_size,
-            )
+            try:
+                return rejection.count_accepted(
+                    proposal=proposal,
+                    accept_reject_fn=lambda theta: within_support(self.prior, theta),
+                    num_xos=num_observations,
+                    target_accepted=num_rejection_samples,
+                    max_num_draws=max_num_draws,
+                    max_sampling_batch_size=self.max_sampling_batch_size,
+                )
+            finally:
+                # The count binds chunks of observations; leave all of them bound.
+                self.potential_fn = all_observations
 
         result = self._cached_leakage_factor(
             x,
@@ -651,7 +656,7 @@ class VectorFieldPosterior(NeuralPosterior):
         )
         if num_observations == 1:
             return result.reshape(())
-        return result
+        return result.expand(num_observations).clone()
 
     def sample_batched(
         self,

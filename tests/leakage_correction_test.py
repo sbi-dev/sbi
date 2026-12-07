@@ -7,6 +7,7 @@ import pickle
 
 import pytest
 import torch
+from torch.distributions import MultivariateNormal
 
 from sbi.inference import DirectPosterior, VectorFieldPosterior
 from sbi.inference.posteriors.npe_a_posterior import NPE_A_Posterior
@@ -274,6 +275,8 @@ def test_vector_field_leakage_correction_counts_each_observation(trained_posteri
     assert reference.max() - reference.min() > 0.5, "The masses must differ clearly."
 
     mass = posterior.leakage_correction(OBSERVATIONS, **PARAMS)
+    # The count binds chunks of observations; sampling afterwards uses all of them.
+    assert posterior.sample_via_ode((3,)).shape == (3, 4, 2)
     alone = torch.stack([
         posterior.leakage_correction(x[None], **PARAMS) for x in OBSERVATIONS
     ])
@@ -306,3 +309,12 @@ def test_vector_field_log_prob_batched_pairs_theta_with_observations(trained_pos
     torch.testing.assert_close(unnormalized, expected, rtol=1e-3, atol=1e-3)
     torch.testing.assert_close(one_row_each, expected[0], rtol=1e-3, atol=1e-3)
     torch.testing.assert_close(normalized, unnormalized - mass.log())
+
+
+def test_vector_field_leakage_correction_is_one_per_observation_if_unbounded(
+    trained_estimator,
+):
+    prior = MultivariateNormal(torch.zeros(2), torch.eye(2))
+    posterior = VectorFieldPosterior(trained_estimator, prior)
+
+    assert torch.equal(posterior.leakage_correction(OBSERVATIONS), torch.ones(4))
