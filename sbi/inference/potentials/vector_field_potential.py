@@ -14,6 +14,7 @@ from sbi.inference.potentials.base_potential import (
     BasePotential,
     _DeprecatedXo,
     resolve_track_gradients,
+    unpaired_batch_error,
 )
 from sbi.inference.potentials.vector_field_adaptor import (
     CombinedIIDScore,
@@ -294,15 +295,12 @@ class VectorFieldBasedPotential(BasePotential):
                     theta, theta.shape[1:], leading_is_sample=True
                 )
             else:
-                num_observations = self._x_o.shape[0] if self._x_o is not None else 1
-                if (
-                    theta.dim() == 2
-                    and num_observations > 1
-                    and theta.shape[0] == num_observations
-                ):
-                    theta_density_estimator = theta.unsqueeze(0)
-                else:
-                    theta_density_estimator = theta
+                # The flow is batched over the observations: theta of shape
+                # `(*sample_shape, num_observations, d)` pairs each row with its own
+                # observation.
+                if x_o.shape[0] != 1 and theta.shape[-2] != x_o.shape[0]:
+                    raise unpaired_batch_error(theta.shape[-2], x_o.shape[0])
+                theta_density_estimator = theta
             self.vector_field_estimator.eval()
 
             compose = self.vector_field_estimator.compose_enabled
@@ -334,15 +332,6 @@ class VectorFieldBasedPotential(BasePotential):
                 ).squeeze(-1)
             else:
                 log_probs = self.flow.log_prob(flow_input)
-                if (
-                    not self.x_is_iid
-                    and theta.dim() == 2
-                    and num_observations > 1
-                    and theta.shape[0] == num_observations
-                ):
-                    log_probs = log_probs.squeeze(0)
-                if theta.dim() == 2:
-                    log_probs = log_probs.squeeze(-1)
                 if compose:
                     log_probs = log_probs - log_abs_det
             # Force probability to be zero outside prior support.

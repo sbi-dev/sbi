@@ -318,3 +318,26 @@ def test_vector_field_leakage_correction_is_one_per_observation_if_unbounded(
     posterior = VectorFieldPosterior(trained_estimator, prior)
 
     assert torch.equal(posterior.leakage_correction(OBSERVATIONS), torch.ones(4))
+
+
+@pytest.mark.parametrize(
+    ("theta_shape", "num_observations"),
+    [((1, 2), 1), ((3, 1, 2), 1), ((4, 2), 4), ((0, 4, 2), 4)],
+)
+def test_vector_field_log_prob_batched_output_shape(
+    trained_posterior, theta_shape, num_observations
+):
+    x = OBSERVATIONS[:num_observations]
+    log_prob = trained_posterior.log_prob_batched(
+        torch.ones(theta_shape), x, norm_posterior=False
+    )
+
+    assert log_prob.shape == theta_shape[:-1]
+
+
+@pytest.mark.parametrize("shape", [(2,), (1, 2), (3, 2), (2, 3, 2)])
+def test_vector_field_log_prob_batched_rejects_wrong_observation_axis(
+    trained_posterior, shape
+):
+    with pytest.raises(ValueError, match="as many as theta has rows"):
+        trained_posterior.log_prob_batched(torch.ones(shape), OBSERVATIONS)
