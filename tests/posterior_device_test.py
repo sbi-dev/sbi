@@ -280,17 +280,18 @@ def _quadratic_potential(theta, x_o):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("prior_in_copy", [False, True])
-def test_vi_copy_on_another_device_leaves_the_source_prior(prior_in_copy):
+@pytest.mark.parametrize("potential_holds_prior", [False, True])
+def test_vi_copy_on_another_device_leaves_the_source_prior(potential_holds_prior):
     """A copy on another device leaves the source's prior in place, also when the
-    copy gets that prior in `prior` and its potential, as from `build_posterior()`."""
+    source's potential holds it, as from `build_posterior()`."""
     prior = BoxUniform(torch.zeros(NUM_DIM), torch.ones(NUM_DIM))
-    source = VIPosterior(_quadratic_potential, prior, q="gaussian")
-    potential, copy_prior = _quadratic_potential, None
-    if prior_in_copy:
+    potential = _quadratic_potential
+    if potential_holds_prior:
         potential = CustomPotentialWrapper(_quadratic_potential, prior=prior)
-        copy_prior = prior
+    source = VIPosterior(potential, prior, q="gaussian")
 
-    VIPosterior(potential, copy_prior, q=source, device=process_device("gpu"))
+    VIPosterior(source.potential_fn, prior, q=source, device=process_device("gpu"))
 
     assert prior.base_dist.low.device.type == "cpu"
+    if potential_holds_prior:
+        assert source.potential_fn.prior is prior
