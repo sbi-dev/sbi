@@ -566,19 +566,18 @@ class VectorFieldPosterior(NeuralPosterior):
                 "via log_prob(), or disable compose_standardization."
             )
         theta = self._theta_batched(theta).to(self._device)
+        if theta.ndim == 2:
+            # One row per observation without a sample axis, as in `DirectPosterior`.
+            theta = theta[None]
         if theta.numel() == 0:
             return torch.empty(theta.shape[:-1], device=self._device, dtype=theta.dtype)
-        self.potential_fn = self.potential_fn.bind(
-            x, x_is_iid=False, **(ode_kwargs or {})
-        )
+        self.potential_fn = self.potential_fn.bind(x, **(ode_kwargs or {}))
 
         log_prob = self.potential_fn(theta, track_gradients=track_gradients)
 
-        if leakage_correction_params is None:
-            leakage_correction_params = dict()
         if norm_posterior:
             mass = self.leakage_correction(
-                x=x, ode_kwargs=ode_kwargs, **leakage_correction_params
+                x=x, ode_kwargs=ode_kwargs, **(leakage_correction_params or {})
             )
             log_prob = _normalize_by_support_mass(log_prob, mass)
         return log_prob
@@ -654,9 +653,7 @@ class VectorFieldPosterior(NeuralPosterior):
             force_update,
             use_cache=not ode_kwargs,
         )
-        if num_observations == 1:
-            return result.reshape(())
-        return result.expand(num_observations).clone()
+        return result.expand(num_observations).squeeze(0)
 
     def sample_batched(
         self,

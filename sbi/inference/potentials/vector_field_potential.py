@@ -295,9 +295,7 @@ class VectorFieldBasedPotential(BasePotential):
                     theta, theta.shape[1:], leading_is_sample=True
                 )
             else:
-                # The flow is batched over the observations: theta of shape
-                # `(*sample_shape, num_observations, d)` pairs each row with its own
-                # observation.
+                # theta `(*sample_shape, num_observations, d)` pairs rows with x_o.
                 if x_o.shape[0] != 1 and theta.shape[-2] != x_o.shape[0]:
                     raise unpaired_batch_error(theta.shape[-2], x_o.shape[0])
                 theta_density_estimator = theta
