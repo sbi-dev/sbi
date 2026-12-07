@@ -123,11 +123,8 @@ def test_count_accepted_stops_at_target_or_cap_within_batch_size():
 
 
 @pytest.mark.parametrize("estimator_type", ["flow", "score"])
-def test_vector_field_leakage_correction_and_map_take_one_observation(
-    estimator_type,
-):
-    """Several observations raise: the leakage factor would add up their masses above
-    one, and `map()` binds its ODE flow to one observation."""
+def test_vector_field_map_takes_one_observation(estimator_type):
+    """Several observations raise: `map()` binds its ODE flow to one observation."""
     prior = BoxUniform(torch.zeros(2), 3 * torch.ones(2))
     posterior = _posterior(estimator_type, prior)
     with pytest.raises(ValueError, match="`map\\(\\)` of a vector field posterior"):
@@ -232,44 +229,80 @@ def test_explicit_cpu_x_for_posterior_on_gpu(estimator_type):
     posterior.log_prob(theta, x=x, norm_posterior=False)
     posterior.log_prob(theta, x=x, leakage_correction_params=params)
     posterior.sample((2,), x=x, show_progress_bars=False)
+    posterior.log_prob_batched(theta, x=x, leakage_correction_params=params)
     if isinstance(posterior, DirectPosterior):
-        posterior.log_prob_batched(theta, x=x, leakage_correction_params=params)
         posterior.sample_batched((2,), x=x, show_progress_bars=False)
 
 
-@pytest.mark.parametrize("estimator_type", ["flow", "score"])
-def test_vector_field_log_prob_batched(estimator_type):
+@pytest.fixture(scope="module", params=["flow", "score"])
+def trained_estimator(request):
+    """An estimator whose mass inside the prior box depends on `x`."""
     torch.manual_seed(0)
-    prior = BoxUniform(torch.zeros(2), 3 * torch.ones(2))
-    theta = 3 * torch.rand(500, 2)
+    theta = 3 * torch.rand(1000, 2)
     x = theta + 0.3 * torch.randn_like(theta) + 0.5 * torch.sin(theta)
-    build = posterior_flow_nn if estimator_type == "flow" else posterior_score_nn
+    build = posterior_flow_nn if request.param == "flow" else posterior_score_nn
     estimator = build(hidden_features=32, num_layers=3)(theta, x)
-    posterior = VectorFieldPosterior(estimator, prior, max_sampling_batch_size=7)
+    optimizer = torch.optim.Adam(estimator.parameters(), lr=3e-3)
+    for _ in range(300):
+        batch = torch.randint(0, 1000, (256,))
+        loss = estimator.loss(theta[batch], x[batch]).mean()
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+    return estimator.eval()
 
-    xs = torch.tensor(
-        [[1.5, 1.5], [0.0, 1.5], [0.0, 0.0], [4.0, 4.0]], dtype=torch.float32
-    )
-    params = {"num_rejection_samples": 50, "max_num_draws": 200}
-    mass = posterior.leakage_correction(xs, **params)
+
+# The masses inside the box [0, 3]^2 differ clearly between these observations.
+OBSERVATIONS = torch.tensor([[1.5, 1.5], [0.0, 1.5], [0.0, 0.0], [4.0, 4.0]])
+PARAMS = {"num_rejection_samples": 50, "max_num_draws": 200}
+
+
+@pytest.fixture
+def trained_posterior(trained_estimator):
+    prior = BoxUniform(torch.zeros(2), 3 * torch.ones(2))
+    # 130 draws per call put two observations into one chunk of the count.
+    return VectorFieldPosterior(trained_estimator, prior, max_sampling_batch_size=130)
+
+
+def test_vector_field_leakage_correction_counts_each_observation(trained_posterior):
+    """Each mass matches the one estimated for its observation alone and a Monte Carlo
+    reference without ODE samples: the box volume times the mean density."""
+    posterior = trained_posterior
+    uniform = 3 * torch.rand(1500, 1, 2).expand(-1, 4, -1)
+    density = posterior.log_prob_batched(uniform, OBSERVATIONS, norm_posterior=False)
+    reference = 3.0**2 * density.exp().mean(dim=0)
+    assert reference.max() - reference.min() > 0.5, "The masses must differ clearly."
+
+    mass = posterior.leakage_correction(OBSERVATIONS, **PARAMS)
+    alone = torch.stack([
+        posterior.leakage_correction(x[None], **PARAMS) for x in OBSERVATIONS
+    ])
+
     assert mass.shape == (4,)
+    assert torch.allclose(mass, alone, atol=0.25)
+    assert torch.allclose(mass, reference, atol=0.3)  # a corner density is noisy
 
-    mc_theta = 3 * torch.rand(2000, 2)
-    theta_batched = mc_theta.unsqueeze(1).expand(-1, 4, -1).contiguous()
-    unnormalized = posterior.log_prob_batched(theta_batched, x=xs, norm_posterior=False)
-    volume = 3.0**2
-    ref_mass = volume * unnormalized.exp().mean(dim=0)
-    assert torch.allclose(mass, ref_mass, rtol=0.25, atol=0.05)
 
-    test_theta = torch.tensor(
-        [[1.0, 1.0], [0.5, 2.0], [2.5, 0.5], [1.5, 1.5]], dtype=torch.float32
+def test_vector_field_log_prob_batched_pairs_theta_with_observations(trained_posterior):
+    """Each value equals `log_prob()` of its own pair, for `(B, d)` and `(S, B, d)`
+    parameters, and is normalized by the mass of its own observation."""
+    posterior = trained_posterior
+    mass = posterior.leakage_correction(OBSERVATIONS, **PARAMS)
+    theta = 3 * torch.rand(3, 4, 2)
+    pairs = zip(theta.reshape(-1, 2), OBSERVATIONS.repeat(3, 1), strict=True)
+    expected = torch.stack([
+        posterior.log_prob(t[None], x=x[None], norm_posterior=False)[0]
+        for t, x in pairs
+    ]).reshape(3, 4)
+
+    unnormalized = posterior.log_prob_batched(theta, OBSERVATIONS, norm_posterior=False)
+    normalized = posterior.log_prob_batched(
+        theta, OBSERVATIONS, leakage_correction_params=PARAMS
     )
-    test_theta_batched = test_theta.unsqueeze(1).expand(-1, 4, -1).contiguous()
-    lp = posterior.log_prob_batched(
-        test_theta_batched, x=xs, leakage_correction_params=params
+    one_row_each = posterior.log_prob_batched(
+        theta[0], OBSERVATIONS, norm_posterior=False
     )
-    ref_lp = posterior.log_prob_batched(
-        test_theta_batched, x=xs, norm_posterior=False
-    ) - ref_mass.log().unsqueeze(0)
-    assert torch.allclose(lp, ref_lp, rtol=0.25, atol=0.1)
-    assert lp.shape == (4, 4)
+
+    torch.testing.assert_close(unnormalized, expected, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(one_row_each, expected[0], rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(normalized, unnormalized - mass.log())
