@@ -260,17 +260,11 @@ and how to compare runs.
 
 Most of the documentation for `sbi` is written in reStructuredText and the website is
 generated using `Sphinx`. The tutorials and examples are Jupyter notebooks that are
-automatically converted during the build process. To work on improvements of the
-documentation, you should first install the `doc` dependencies:
+automatically converted during the build process. To build and serve the website
+locally, run this from the repository root:
 
 ```bash
-uv sync --extra doc
-```
-
-Then, you can build and serve the website locally by executing in the `docs` folder
-
-```bash
-sphinx-autobuild . _build/html
+uv run --extra doc sphinx-autobuild docs docs/_build/html
 ```
 
 This command will automatically build the website and start a local development server with
