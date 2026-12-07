@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### 🐛 Bug Fixes
+
+* **Priors and posteriors that hold a Python module work with VI and device moves** ([#2326](https://github.com/sbi-dev/sbi/pull/2326) by @janfb): the tensor walks behind device detection and device moves no longer enter Python modules, so a prior with, e.g., an array namespace `xp = numpy` no longer fails.
+
 ## v0.28.0
 
 sbi 0.28 brings the Simformer, typed per-model configs for every network, `save()` and `load()` for trainers and posteriors, parallel simulation with `simulate_from_theta`, and the `bind()` API for potentials. Most of the release is a large correctness sweep: about 100 bug-fix PRs across training, sampling, diagnostics and plotting, many of them found and fixed by 25 new contributors. It also removes the aliases deprecated in v0.27.0 (`SNPE`, `SNLE`, `SNRE` and friends) and the deprecations due in this release, and requires Python 3.11, torch 2.5 and zuko 1.3. Please read the breaking changes before you upgrade: several fixes change numbers you may have saved, e.g. z-scoring, the default zuko networks, the TARP p-value and multi-round NPE-A.
