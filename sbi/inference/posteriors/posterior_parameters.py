@@ -436,7 +436,7 @@ class VIPosteriorParameters(PosteriorParameters):
         Distribution,
         "VIPosterior",
         Callable,
-    ] = "maf"
+    ] = "nsf"
     vi_method: Optional[Literal["rKL", "fKL", "IW", "alpha"]] = None
     num_transforms: int = 5
     hidden_features: Union[int, Sequence[int]] = 50

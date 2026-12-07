@@ -126,7 +126,7 @@ class VIPosterior(NeuralPosterior):
         self,
         potential_fn: Union[BasePotential, CustomPotential],
         prior: Optional[TorchDistribution] = None,  # type: ignore
-        q: QType = "maf",
+        q: QType = "nsf",
         theta_transform: Optional[TorchTransform] = None,
         vi_method: Optional[Literal["rKL", "fKL", "IW", "alpha"]] = None,
         device: Union[str, torch.device] = "cpu",
@@ -153,7 +153,8 @@ class VIPosterior(NeuralPosterior):
                 string input, we support normalizing flows [maf, nsf, naf, unaf, nice,
                 sospf, gf] via Zuko, and Gaussian families [gaussian, gaussian_diag].
                 Note: For 1D problems, prefer "gf" (mixture of Gaussians) or "gaussian"
-                as autoregressive flows may be unstable.
+                as autoregressive flows may be unstable. A flow given here is also
+                the flow that `train_amortized()` builds.
                 You can also specify your own variational family by passing a
                 `torch.distributions.Distribution`. Additionally, we allow a `Callable`
                 with signature `(event_shape: torch.Size, link_transform:
@@ -1132,13 +1133,13 @@ class VIPosterior(NeuralPosterior):
         n_particles: int = 128,
         learning_rate: float = 1e-3,
         gamma: float = 0.999,
-        max_num_iters: int = 500,
+        max_num_iters: int = 5000,
         clip_value: float = 5.0,
         batch_size: int = 64,
         validation_fraction: float = 0.1,
         validation_batch_size: Optional[int] = None,
         validation_n_particles: Optional[int] = None,
-        stop_after_iters: int = 20,
+        stop_after_iters: int = 100,
         show_progress_bar: bool = True,
         retrain_from_scratch: bool = False,
         flow_type: Optional[Union[ZukoFlowType, str]] = None,
@@ -1175,7 +1176,8 @@ class VIPosterior(NeuralPosterior):
             retrain_from_scratch: If True, rebuild the flow from scratch.
             flow_type: Flow architecture for the variational distribution.
                 Use ZukoFlowType.NSF, ZukoFlowType.MAF, etc., or a string.
-                If None, uses `params.q`, else NSF.
+                If None, uses `params.q`, else the flow passed as `q` to the
+                posterior, else NSF (for a Gaussian or custom `q`).
             num_transforms: Number of transforms in the flow. If None, uses value
                 from params or instance default.
             hidden_features: Hidden-layer widths of each transform's network (an
@@ -1191,6 +1193,8 @@ class VIPosterior(NeuralPosterior):
             params: Optional VIPosteriorParameters dataclass. Values are used as
                 fallbacks when explicit arguments are None. Priority order:
                 explicit args > params > instance attributes (from __init__).
+                So `params.q`, also at its default "nsf", replaces the posterior's
+                `q` as the flow to build.
 
         Returns:
             self for method chaining.
@@ -1235,7 +1239,9 @@ class VIPosterior(NeuralPosterior):
 
         # Fall back to instance attributes (set in __init__ from VIPosteriorParameters)
         if flow_type is None:
-            flow_type = ZukoFlowType.NSF
+            spec = self._q_spec
+            is_flow = spec.kind == "flow"
+            flow_type = spec.flow_type if is_flow else ZukoFlowType.NSF
         if num_transforms is None:
             num_transforms = self._num_transforms
         if hidden_features is None:

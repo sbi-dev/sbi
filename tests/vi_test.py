@@ -1309,10 +1309,11 @@ def test_vi_posterior_interface():
     potential_fn = FakePotential(prior=prior)
     theta_transform = torch_tf.identity_transform
 
-    posterior = VIPosterior(potential_fn, theta_transform=theta_transform)
+    # MAF trains faster than the default NSF.
+    posterior = VIPosterior(potential_fn, q="maf", theta_transform=theta_transform)
     posterior.set_default_x(torch.zeros((1, num_dim)))
 
-    posterior2 = VIPosterior(potential_fn)
+    posterior2 = VIPosterior(potential_fn, q="maf")
 
     # Check support compatibility (if available)
     if hasattr(posterior.q, "support") and hasattr(posterior2.q, "support"):
@@ -1697,6 +1698,24 @@ def test_amortized_vi_validates_on_fixed_observations(monkeypatch):
     )
     assert len(validation_x) == 3 and validation_x[0].shape[0] == 5
     assert all(torch.equal(x, validation_x[0]) for x in validation_x)
+
+
+def test_amortized_vi_builds_the_flow_given_as_q(monkeypatch):
+    """`train_amortized()` builds the flow family that `q` names."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    theta = prior.sample((100,))
+    built = []
+    build = VIPosterior._build_conditional_flow
+
+    def record_flow_type(self, *args, flow_type, **kwargs):
+        built.append(flow_type)
+        return build(self, *args, flow_type=flow_type, **kwargs)
+
+    monkeypatch.setattr(VIPosterior, "_build_conditional_flow", record_flow_type)
+    VIPosterior(FakePotential(prior=prior), prior=prior, q="maf").train_amortized(
+        theta, theta, max_num_iters=1, show_progress_bar=False
+    )
+    assert built == [ZukoFlowType.MAF]
 
 
 @pytest.mark.parametrize("amortized", [False, True])

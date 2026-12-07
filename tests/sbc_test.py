@@ -112,7 +112,8 @@ def test_running_sbc(
         posterior_kwargs = {
             "posterior_parameters": mcmc_params_fast
             if sampler == "mcmc"
-            else VIPosteriorParameters()
+            # MAF trains faster than the default NSF.
+            else VIPosteriorParameters(q="maf")
         }
 
     posterior = train_inference_method(
