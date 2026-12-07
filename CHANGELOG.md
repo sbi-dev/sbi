@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### ⚠️ Breaking Changes
+
+* **VI trains an NSF by default, and `train_amortized()` trains longer** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): for the old behavior, pass `q="maf"`, and `max_num_iters=500, stop_after_iters=20` to `train_amortized()`.
+
+### 🐛 Bug Fixes
+
+* **`VIPosterior` copies, `map()` on bounded priors and amortized VI training** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb)
+
 ## v0.28.0
 
 sbi 0.28 brings the Simformer, typed per-model configs for every network, `save()` and `load()` for trainers and posteriors, parallel simulation with `simulate_from_theta`, and the `bind()` API for potentials. Most of the release is a large correctness sweep: about 100 bug-fix PRs across training, sampling, diagnostics and plotting, many of them found and fixed by 25 new contributors. It also removes the aliases deprecated in v0.27.0 (`SNPE`, `SNLE`, `SNRE` and friends) and the deprecations due in this release, and requires Python 3.11, torch 2.5 and zuko 1.3. Please read the breaking changes before you upgrade: several fixes change numbers you may have saved, e.g. z-scoring, the default zuko networks, the TARP p-value and multi-round NPE-A.

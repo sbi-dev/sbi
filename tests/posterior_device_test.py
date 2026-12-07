@@ -27,6 +27,7 @@ from sbi.inference.posteriors.posterior_parameters import (
     VIPosteriorParameters,
     VectorFieldPosteriorParameters,
 )
+from sbi.inference.potentials.base_potential import CustomPotentialWrapper
 from sbi.utils import BoxUniform
 from sbi.utils.torchutils import process_device
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
@@ -279,11 +280,17 @@ def _quadratic_potential(theta, x_o):
 
 
 @pytest.mark.gpu
-def test_vi_copy_on_another_device_leaves_the_source_prior():
-    """A copy that takes its prior from the source must not move the source's prior."""
+@pytest.mark.parametrize("prior_in_copy", [False, True])
+def test_vi_copy_on_another_device_leaves_the_source_prior(prior_in_copy):
+    """A copy on another device leaves the source's prior in place, also when the
+    copy gets that prior in `prior` and its potential, as from `build_posterior()`."""
     prior = BoxUniform(torch.zeros(NUM_DIM), torch.ones(NUM_DIM))
     source = VIPosterior(_quadratic_potential, prior, q="gaussian")
+    potential, copy_prior = _quadratic_potential, None
+    if prior_in_copy:
+        potential = CustomPotentialWrapper(_quadratic_potential, prior=prior)
+        copy_prior = prior
 
-    VIPosterior(_quadratic_potential, q=source, device=process_device("gpu"))
+    VIPosterior(potential, copy_prior, q=source, device=process_device("gpu"))
 
     assert prior.base_dist.low.device.type == "cpu"

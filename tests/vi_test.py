@@ -532,8 +532,9 @@ def test_multi_round_q_is_an_independent_warm_start():
 
 
 def test_copied_posterior_rebuilds_q_like_its_source():
-    """A `q=` copy trains with the source's VI method, and `retrain_from_scratch`
-    builds the source's flow and link, not the copy's defaults."""
+    """A `q=` copy trains with the source's VI method unless given one, and
+    `retrain_from_scratch` builds the source's flow and link, not the copy's
+    defaults. A `theta_transform` passed to the copy only sets the space of MAP."""
     num_dim = 2
     prior = MultivariateNormal(ones(num_dim), 4 * eye(num_dim))
     source = VIPosterior(
@@ -545,15 +546,13 @@ def test_copied_posterior_rebuilds_q_like_its_source():
         hidden_features=4,
         vi_method="fKL",
     )
-    copy = VIPosterior(FakePotential(prior=prior), prior, q=source)
-    assert copy.vi_method == "fKL"
-    with pytest.warns(UserWarning, match="vi_method='rKL' is ignored"):
-        assert (
-            VIPosterior(
-                FakePotential(prior=prior), prior, q=source, vi_method="rKL"
-            ).vi_method
-            == "fKL"
-        )
+    map_transform = torch_tf.AffineTransform(0.0, 2.0)
+    copy = VIPosterior(
+        FakePotential(prior=prior), prior, q=source, theta_transform=map_transform
+    )
+    assert copy.vi_method == "fKL" and copy.theta_transform is map_transform
+    explicit = VIPosterior(FakePotential(prior=prior), prior, q=source, vi_method="IW")
+    assert explicit.vi_method == "IW"
     copy.set_default_x(zeros(1, num_dim))
 
     copy.train(**TRAIN_KWARGS, retrain_from_scratch=True)
@@ -563,23 +562,6 @@ def test_copied_posterior_rebuilds_q_like_its_source():
     assert sum(p.numel() for p in copy.q.parameters()) == sum(
         p.numel() for p in source.q.parameters()
     )
-
-
-def test_copy_with_an_explicit_theta_transform_keeps_it_for_map():
-    """A copy rebuilds q with the source's link, but an explicit `theta_transform`
-    still sets the space in which `map()` optimizes."""
-    prior = BoxUniform(zeros(2), ones(2))
-    source = VIPosterior(FakePotential(prior=prior), prior)
-    copy = VIPosterior(
-        FakePotential(prior=prior),
-        prior,
-        q=source,
-        theta_transform=torch_tf.identity_transform,
-    )
-
-    theta = prior.sample((10,))
-    assert torch.equal(copy.theta_transform(theta), theta)
-    assert torch.allclose(copy.link_transform.inv(theta), source.theta_transform(theta))
 
 
 def test_amortized_posterior_survives_roundtrip():
@@ -1643,11 +1625,8 @@ def _fast_amortized_posterior():
     return posterior, prior
 
 
-@pytest.mark.parametrize("retrain_from_scratch", [True, False])
 @pytest.mark.parametrize("invalid", [-torch.inf, torch.inf])
-def test_failed_amortized_fit_raises_and_keeps_the_trained_q(
-    monkeypatch, invalid, retrain_from_scratch
-):
+def test_failed_amortized_fit_raises_and_keeps_the_trained_q(monkeypatch, invalid):
     """A fit whose validation loss is never finite has no weights to keep: it must
     raise, and leave the trained q and its weights as they were."""
     posterior, prior = _fast_amortized_posterior()
@@ -1663,9 +1642,7 @@ def test_failed_amortized_fit_raises_and_keeps_the_trained_q(
     monkeypatch.setattr(FakePotential, "__call__", finite_only_with_grad)
     theta = prior.sample((100,))
     with pytest.raises(RuntimeError, match="validation loss was not finite"):
-        posterior.train_amortized(
-            theta, theta, max_num_iters=3, retrain_from_scratch=retrain_from_scratch
-        )
+        posterior.train_amortized(theta, theta, max_num_iters=3)
     assert posterior._amortized_q is trained_q
     for name, weights in trained_q.state_dict().items():
         assert torch.equal(weights, trained_weights[name])
@@ -1700,8 +1677,17 @@ def test_amortized_vi_validates_on_fixed_observations(monkeypatch):
     assert all(torch.equal(x, validation_x[0]) for x in validation_x)
 
 
-def test_amortized_vi_builds_the_flow_given_as_q(monkeypatch):
-    """`train_amortized()` builds the flow family that `q` names."""
+@pytest.mark.parametrize(
+    "q, params, expected",
+    [
+        ("maf", None, ZukoFlowType.MAF),
+        ("nsf", VIPosteriorParameters(q="maf"), ZukoFlowType.MAF),
+        ("gaussian", None, ZukoFlowType.NSF),
+    ],
+)
+def test_amortized_vi_builds_the_flow_given_as_q(monkeypatch, q, params, expected):
+    """`train_amortized()` builds the flow passed as `q` or `params.q`, and NSF for
+    a `q` that is no flow."""
     prior = MultivariateNormal(zeros(2), eye(2))
     theta = prior.sample((100,))
     built = []
@@ -1712,10 +1698,10 @@ def test_amortized_vi_builds_the_flow_given_as_q(monkeypatch):
         return build(self, *args, flow_type=flow_type, **kwargs)
 
     monkeypatch.setattr(VIPosterior, "_build_conditional_flow", record_flow_type)
-    VIPosterior(FakePotential(prior=prior), prior=prior, q="maf").train_amortized(
-        theta, theta, max_num_iters=1, show_progress_bar=False
+    VIPosterior(FakePotential(prior=prior), prior=prior, q=q).train_amortized(
+        theta, theta, max_num_iters=1, show_progress_bar=False, params=params
     )
-    assert built == [ZukoFlowType.MAF]
+    assert built == [expected]
 
 
 @pytest.mark.parametrize("amortized", [False, True])

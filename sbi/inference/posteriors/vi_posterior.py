@@ -176,9 +176,7 @@ class VIPosterior(NeuralPosterior):
                 1) and some are `mass covering` i.e. they overestimate variance but
                 typically cover all modes (`fKL`, `IW`, `alpha` for alpha < 1).
                 Amortized training (train_amortized) supports only `rKL`. Defaults
-                to the method of `q` if `q` is a `VIPosterior`, else `rKL`. A copy
-                keeps the method of its source and warns if `vi_method` differs;
-                change it with `set_vi_method()`.
+                to the method of `q` if `q` is a `VIPosterior`, else `rKL`.
             device: Training device, e.g., `cpu`, `cuda` or `cuda:0`. We will ensure
                 that all other objects are also on this device.
             parameters: List of parameters of the variational posterior. This is only
@@ -204,6 +202,16 @@ class VIPosterior(NeuralPosterior):
 
         # Especially the prior may be on another device -> move it...
         device = self._device
+        if isinstance(q, VIPosterior):
+            # The source's prior can come in `prior` or the potential (as from
+            # `build_posterior()`), and moving it to `device` moves it in place.
+            potential_prior = getattr(self.potential_fn, "prior", None)
+            if isinstance(potential_prior, Distribution):
+                self.potential_fn.prior = detach_and_deepcopy(potential_prior)
+            if prior is potential_prior:
+                prior = getattr(self.potential_fn, "prior", None)
+            elif prior is not None:
+                prior = detach_and_deepcopy(prior)
         self.potential_fn.device = device
         self.potential_fn.to(device)
 
@@ -239,38 +247,27 @@ class VIPosterior(NeuralPosterior):
         )
         self._z_score_x: Literal["none", "independent", "structured"] = z_score_x
 
-        # MAP optimizes in the unconstrained space in which q is learned.
-        explicit_theta_transform = theta_transform
-        if theta_transform is None:
-            theta_transform = mcmc_transform(self._prior, device=device)
-        self.theta_transform = theta_transform
         # In contrast to MCMC we want to project into constrained space.
-        self.link_transform = theta_transform.inv
+        if theta_transform is None:
+            self.link_transform = mcmc_transform(self._prior, device=device).inv
+        else:
+            self.link_transform = theta_transform.inv
 
         if parameters is None:
             parameters = []
         if modules is None:
             modules = []
-        if vi_method is None:
-            vi_method = "rKL"
-        elif isinstance(q, VIPosterior) and vi_method != q.vi_method:
-            warnings.warn(
-                f"q is a VIPosterior with vi_method='{q.vi_method}', which the copy "
-                f"keeps, so vi_method='{vi_method}' is ignored. Call "
-                "`set_vi_method()` on the copy to change it.",
-                UserWarning,
-                stacklevel=2,
-            )
-        # A `VIPosterior` as q overrides the VI method with its own.
-        self.set_vi_method(vi_method)
+        default_method = q.vi_method if isinstance(q, VIPosterior) else "rKL"
         self.set_q(
             q,
             parameters=parameters,
             modules=modules,
         )
-        # A copy takes the source's link for q; an explicit transform still sets MAP.
-        if explicit_theta_transform is not None:
-            self.theta_transform = explicit_theta_transform
+        self.set_vi_method(vi_method if vi_method is not None else default_method)
+        # MAP optimizes in the unconstrained space in which q is learned.
+        if theta_transform is None:
+            theta_transform = self.link_transform.inv
+        self.theta_transform = theta_transform
 
         self._purpose = (
             "It provides Variational inference to .sample() from the posterior and "
@@ -618,7 +615,6 @@ class VIPosterior(NeuralPosterior):
             self._z_score_x = q._z_score_x
             self.link_transform = detach_and_deepcopy(q.link_transform)
             _apply_to_transform(self.link_transform, lambda t: t.to(self._device))
-            self.theta_transform = self.link_transform.inv
             q = detach_and_deepcopy(q.q)
             # Move copied q to self's device (source may be on a different device).
             if hasattr(q, "to"):
@@ -1501,9 +1497,7 @@ class VIPosterior(NeuralPosterior):
 
         # Set x_o for batched evaluation (x_is_iid=False: each θ paired with its x)
         potential_fn = self.potential_fn.bind(x_expanded, x_is_iid=False)
-        log_potential_flat = potential_fn(
-            theta_flat, track_gradients=torch.is_grad_enabled()
-        )
+        log_potential_flat = potential_fn(theta_flat)
 
         # Reshape: (n_particles * batch_size,) -> (n_particles, batch_size)
         log_potential = log_potential_flat.reshape(n_particles, batch_size)
