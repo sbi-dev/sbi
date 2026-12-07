@@ -19,6 +19,35 @@ from sbi.utils.sbiutils import within_support
 from sbi.utils.torchutils import BoxUniform
 
 
+@pytest.mark.parametrize("num_valid", [0, 2])
+def test_mcabc_quantile_rejects_nonfinite_distances(num_valid: int):
+    """Failed simulations cannot be returned as posterior samples."""
+
+    def simulator(theta):
+        return torch.cat((
+            theta[:num_valid],
+            torch.full_like(theta[num_valid:], torch.nan),
+        ))
+
+    inference = MCABC(
+        simulator,
+        BoxUniform(zeros(1), ones(1)),
+        simulation_batch_size=4,
+        show_progress_bars=False,
+    )
+    if num_valid == 0:
+        with pytest.raises(ValueError, match="No finite distances"):
+            inference(zeros(1), num_simulations=4, quantile=1.0)
+    else:
+        with pytest.warns(UserWarning, match="Only 2 finite distances"):
+            samples, summary = inference(
+                zeros(1), num_simulations=4, quantile=1.0, return_summary=True
+            )
+        assert samples.shape == (num_valid, 1)
+        torch.testing.assert_close(summary["x"], samples)
+        torch.testing.assert_close(summary["distances"], samples[:, 0])
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("num_dim", (1, 2))
 @pytest.mark.parametrize("distance", ("l1", lambda x, xo: norm((x - xo), dim=-1)))
