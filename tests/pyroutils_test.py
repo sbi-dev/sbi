@@ -10,6 +10,7 @@ from pyro.infer.predictive import Predictive
 from torch.distributions import constraints
 
 from sbi.inference import NLE, NPE, NRE
+from sbi.simulators.linear_gaussian import true_posterior_linear_gaussian_mvn_prior
 from sbi.utils.metrics import check_c2st
 from sbi.utils.pyroutils import (
     ConditionalDensityEstimatorDistribution,
@@ -100,8 +101,8 @@ def data_and_pyro_hierarchical_gaussian_mcmc_samples(
 
 
 @pytest.fixture
-def num_simulations(trainer_cls, num_trials, num_dim, num_subjects):
-    num_simulations = num_dim * num_subjects * num_trials * 400
+def num_simulations(trainer_cls, num_trials, num_subjects):
+    num_simulations = num_subjects * num_trials * 400
     if trainer_cls is NRE:
         num_simulations *= 6
     return num_simulations
@@ -247,6 +248,7 @@ def test_estimator_distribution_basic_properties(
 # SCALE != 1 makes the likelihood asymmetric in theta and x, so a wrapper that swaps
 # them gives a different posterior.
 SCALE = 2.0
+SHIFT = 0.0
 SIGMA_X = 0.5
 
 
@@ -263,7 +265,7 @@ def test_pyro_gaussian_model(distribution_cls, num_dim, num_trials):
     The estimators compute the true likelihood, so a failure points at the wrapper
     or its use in a Pyro model, not at training.
     """
-    exact = dict(scale=SCALE, shift=0.0, sigma=SIGMA_X)
+    exact = dict(scale=SCALE, shift=SHIFT, sigma=SIGMA_X)
     if distribution_cls is RatioEstimatorDistribution:
         likelihood = exact_linear_gaussian_ratio_estimator(num_dim, **exact)
     else:
@@ -275,7 +277,7 @@ def test_pyro_gaussian_model(distribution_cls, num_dim, num_trials):
             return pyro.sample("x", distribution_cls(likelihood, theta), obs=x_o)
 
     theta_o = single_level_prior_theta(num_dim).sample()
-    x_o = dist.Normal(SCALE * theta_o, SIGMA_X).sample((num_trials,))
+    x_o = dist.Normal(SCALE * theta_o + SHIFT, SIGMA_X).sample((num_trials,))
     if distribution_cls is ConditionalDensityEstimatorDistribution:
         assert sbi_pyro_model(likelihood).shape == x_o.shape
 
@@ -283,16 +285,20 @@ def test_pyro_gaussian_model(distribution_cls, num_dim, num_trials):
     mcmc.run(likelihood=likelihood, x_o=x_o)
     samples = mcmc.get_samples()["theta"]
 
-    # Standard normal prior and linear Gaussian likelihood: the posterior is Gaussian.
-    precision = 1 + num_trials * SCALE**2 / SIGMA_X**2
-    posterior_mean = SCALE * x_o.sum(0) / SIGMA_X**2 / precision
-    exact_samples = posterior_mean + precision**-0.5 * torch.randn(1_000, num_dim)
+    # (x - SHIFT) / SCALE ~ N(theta, (SIGMA_X / SCALE)^2 I): a shift-only likelihood.
+    exact_posterior = true_posterior_linear_gaussian_mvn_prior(
+        (x_o - SHIFT) / SCALE,
+        torch.zeros(num_dim),
+        (SIGMA_X / SCALE) ** 2 * torch.eye(num_dim),
+        torch.zeros(num_dim),
+        torch.eye(num_dim),
+    )
+    exact_samples = exact_posterior.sample((1_000,))
 
     check_c2st(samples, exact_samples, alg=f"NUTS with {distribution_cls.__name__}")
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("num_dim", [1])  # unused, required by fixture
 @pytest.mark.parametrize("num_samples", [1_000])
 @pytest.mark.parametrize("warmup_steps", [500])
 @pytest.mark.parametrize("num_trials", [1, 3])

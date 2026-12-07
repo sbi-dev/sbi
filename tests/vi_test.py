@@ -1558,7 +1558,6 @@ def test_amortized_vi_default_x(linear_gaussian_setup):
     assert samples.shape == (100, setup["num_dim"])
 
 
-@pytest.mark.slow
 def test_amortized_vi_requires_training(linear_gaussian_setup):
     """Test that sampling before training raises an error."""
     setup = linear_gaussian_setup
