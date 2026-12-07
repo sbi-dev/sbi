@@ -2,7 +2,7 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 import warnings
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from typing import (
     TYPE_CHECKING,
@@ -146,7 +146,8 @@ class VIPosterior(NeuralPosterior):
                 used to check/construct the variational distribution or within some
                 quality metrics. Please make sure that this matches with the prior
                 within the potential_fn. If `None` is given, we will try to infer it
-                from potential_fn or q, if this fails we raise an Error.
+                from potential_fn or q, if this fails we raise an Error. A copy
+                (q is a `VIPosterior`) takes the prior of its source.
             q: Variational distribution, either string, `Distribution`, or a
                 `VIPosterior` object. This specifies a parametric class of distribution
                 over which the best possible posterior approximation is searched. For
@@ -203,15 +204,14 @@ class VIPosterior(NeuralPosterior):
         # Especially the prior may be on another device -> move it...
         device = self._device
         if isinstance(q, VIPosterior):
-            # The source's prior can come in `prior` or the potential (as from
-            # `build_posterior()`), and moving it to `device` moves it in place.
+            # A copy takes its source's prior in `set_q()`. Its potential may hold
+            # that prior (as from `build_posterior()`), and moving the potential to
+            # `device` moves its prior in place, so the copy's potential gets its own.
+            self.potential_fn = copy(self.potential_fn)
             potential_prior = getattr(self.potential_fn, "prior", None)
             if isinstance(potential_prior, Distribution):
                 self.potential_fn.prior = detach_and_deepcopy(potential_prior)
-            if prior is potential_prior:
-                prior = getattr(self.potential_fn, "prior", None)
-            elif prior is not None:
-                prior = detach_and_deepcopy(prior)
+            prior = None
         self.potential_fn.device = device
         self.potential_fn.to(device)
 

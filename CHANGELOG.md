@@ -4,7 +4,7 @@
 
 ### ⚠️ Breaking Changes
 
-* **VI trains an NSF by default, and `train_amortized()` trains longer** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): for the old behavior, pass `q="maf"`, and `max_num_iters=500, stop_after_iters=20` to `train_amortized()`.
+* **VI trains an NSF by default, and `train_amortized()` trains longer and builds the flow named in `q`** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): for the old behavior of `train()`, pass `q="maf"`; for that of `train_amortized()`, which built an NSF for every `q`, keep `q="nsf"` and pass `max_num_iters=500, stop_after_iters=20`.
 
 ### 🐛 Bug Fixes
 
