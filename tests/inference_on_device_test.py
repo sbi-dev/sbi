@@ -824,6 +824,8 @@ def test_ensemble_posterior_on_gpu(move_with_to: bool):
     assert ensemble.log_prob(theta_o).device.type == device_type
     map_ = ensemble.map(num_iter=5, num_init_samples=20, num_to_optimize=5)
     assert map_.device.type == device_type
+    samples = ensemble.sample_batched((2,), torch.zeros(3, 2, device=device))
+    assert samples.device.type == device_type
 
 
 @pytest.fixture(

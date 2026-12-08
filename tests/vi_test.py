@@ -1868,7 +1868,9 @@ def test_ensemble_of_vi_fits_to_different_x_raises():
 
     with pytest.raises(ValueError, match="do not all use the same observation"):
         EnsemblePosterior(fits).sample((5,))
-    assert EnsemblePosterior([fits[0], fits[0]]).sample((5,)).shape == (5, 2)
+    shared = EnsemblePosterior([fits[0], fits[0]])
+    assert shared.sample((5,)).shape == (5, 2)
+    assert torch.equal(shared.default_x, 2 * ones(1, 2))
 
     weighted = EnsemblePosterior(fits, weights=[1.0, 0.0])
     with pytest.raises(ValueError, match="not fit on the specified observation"):

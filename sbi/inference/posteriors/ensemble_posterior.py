@@ -202,12 +202,14 @@ class EnsemblePosterior(NeuralPosterior):
 
     @property
     def default_x(self) -> Optional[Tensor]:
-        """The default `x` that all posteriors of the ensemble share, or None.
+        """The `x` that all posteriors of the ensemble use when they get none (their
+        default `x`, or for VI the `x` q was fit to), or None.
 
         Raises:
-            ValueError: If the posteriors have different default `x`.
+            ValueError: If the posteriors do not all use the same observation,
+                since their mixture would mix posteriors of different observations.
         """
-        return _shared_x([posterior.default_x for posterior in self.posteriors])
+        return _shared_x([posterior._resolve_x() for posterior in self.posteriors])
 
     @default_x.setter
     def default_x(self, x: Tensor) -> None:
@@ -248,15 +250,6 @@ class EnsemblePosterior(NeuralPosterior):
         for posterior in self.posteriors:
             posterior._process_x(x)
         return x.to(self.device)
-
-    def _resolve_x(self) -> Optional[Tensor]:
-        """Return the `x` that all posteriors use when they get none, else None.
-
-        Raises:
-            ValueError: If the posteriors do not all use the same observation,
-                since their mixture would mix posteriors of different observations.
-        """
-        return _shared_x([posterior._resolve_x() for posterior in self.posteriors])
 
     def to(self, device: Union[str, torch.device]) -> Self:
         """Move the posteriors of the ensemble to `device` in place.

@@ -4,7 +4,7 @@
 
 ### ⚠️ Breaking Changes
 
-* **`EnsemblePosterior` has no potential and raises for unnormalized posteriors** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb): `ensemble.potential_fn` and `EnsemblePotential` are removed, use `ensemble.potential()` or `ensemble.log_prob()`. Both raise for MCMC and rejection posteriors, whose mixture had wrong weights; build NLE or NRE posteriors with `sample_with="importance"` for a mixture density. Ensembles saved with sbi 0.28 do not load: load them with 0.28 and save their posteriors.
+* **`EnsemblePosterior` has no potential and raises for unnormalized posteriors** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb): `ensemble.potential_fn` and `EnsemblePotential` are removed; `ensemble.potential()` returns `ensemble.log_prob()`, the mixture of the posteriors' `log_prob()`. Both and the joint `map()` raise for MCMC and rejection posteriors, whose mixture had wrong weights, also where the ensemble is a proposal; build NLE or NRE posteriors with `sample_with="importance"` for a mixture density. Ensembles saved with sbi 0.28 do not load: load them with 0.28 and save their posteriors.
 * **`EnsemblePosterior` has no default `x` of its own** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb): it uses the one its posteriors share and raises when they differ; set it with `ensemble.set_default_x(x)`.
 
 ### ⭐ New Features

@@ -97,7 +97,6 @@ def test_c2st_posterior_ensemble_on_linearGaussian(
         )
     else:
         samples = posterior.sample((num_samples,))
-    _ = posterior.potential(samples)
 
     # Compute the c2st and assert it is near chance level of 0.5.
     check_c2st(
@@ -106,13 +105,14 @@ def test_c2st_posterior_ensemble_on_linearGaussian(
         alg="{} posterior ensemble".format(inference_method.__name__),
     )
 
-    map_ = posterior.map(init_method=samples, show_progress_bars=False)
-    assert ((map_ - gt_posterior.mean) ** 2).sum() < 0.5
+    # The mixture density needs normalized posteriors, which MCMC posteriors of NLE
+    # and NRE are not.
+    if isinstance(inferer, NPE_C):
+        map_ = posterior.map(init_method=samples, show_progress_bars=False)
+        assert ((map_ - gt_posterior.mean) ** 2).sum() < 0.5
 
-    # Checks for log_prob()
-    # For the Gaussian prior, we compute the KLd between ground truth and posterior.
-    # This step is skipped for NLE since the probabilities are not normalised.
-    if isinstance(inferer, (NPE_C, NRE_A)):
+        # For the Gaussian prior, we compute the KLd between ground truth and
+        # posterior.
         dkl = get_dkl_gaussian_prior(
             posterior,
             x_o[0],
@@ -510,6 +510,7 @@ def test_ensemble_inherits_only_known_members_of_neural_posterior():
         "_check_x",
         "_map_inits",
         "_one_observation_hint",
+        "_resolve_x",
         "_theta_batched",
         "_x_else_default_x",
         "_x_from_potential",

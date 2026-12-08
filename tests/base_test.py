@@ -27,7 +27,6 @@ from sbi.inference.posteriors import EnsemblePosterior
 from sbi.inference.trainers import nle, npe, nre
 from sbi.neural_nets import FlowMatchingConfig, posterior_nn
 from sbi.utils.removed_names import REMOVED_MODULES, REMOVED_NAMES, RENAMED_METHODS
-from sbi.utils.sbiutils import log_prob_or_potential
 
 
 def test_infer():
@@ -412,19 +411,6 @@ def test_log_prob_of_unnormalized_posteriors_warns_and_returns_the_potential(
         log_prob = posterior.log_prob(theta)
 
     assert torch.equal(log_prob, posterior.potential(theta))
-
-
-def test_sbi_does_not_score_an_ensemble_of_unnormalized_posteriors():
-    """Samplers and the density thresholder need the mixture density, which an
-    ensemble of MCMC posteriors does not have."""
-    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
-    members = [
-        MCMCPosterior(lambda theta, x_o: prior.log_prob(theta), prior) for _ in range(2)
-    ]
-    ensemble = EnsemblePosterior(members).set_default_x(torch.zeros(1, 2))
-
-    with pytest.raises(ValueError, match="know their density only up to a constant"):
-        log_prob_or_potential(ensemble, prior.sample((3,)))
 
 
 def test_logging_level_warns():
