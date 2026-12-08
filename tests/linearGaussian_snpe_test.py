@@ -1233,8 +1233,8 @@ def test_npe_a_keeps_the_trained_round_after_a_failed_train():
     assert not isinstance(estimator, ProposalCorrectedMDN)
 
 
-def test_npe_a_keeps_the_single_gaussian_after_a_failed_final_round():
-    """A failed final round leaves the network as it was, so training can go on."""
+def test_npe_a_trains_the_mixture_after_a_failed_final_round():
+    """After a final round fails, the error names the way to train the mixture."""
     prior = MultivariateNormal(zeros(2), 4 * eye(2))
     inference = NPE_A(prior, num_components=3, show_progress_bars=False)
     theta = prior.sample((100,))
@@ -1244,12 +1244,14 @@ def test_npe_a_keeps_the_single_gaussian_after_a_failed_final_round():
     proposal = MultivariateNormal(ones(2), 4 * eye(2))
     theta = proposal.sample((100,))
     inference.append_simulations(theta, theta, proposal=proposal)
-
     with pytest.raises(TypeError, match="bogus"):
         inference.train(final_round=True, dataloader_kwargs={"bogus": 1})
 
-    assert inference._neural_net.net.num_components == 1
+    with pytest.raises(ValueError, match="final_round=True"):
+        inference.train(max_num_epochs=1)
     inference.train(max_num_epochs=1, final_round=True)
+    estimator = inference.build_posterior().posterior_estimator
+    assert estimator.net.net.num_components == 3
 
 
 def test_npe_a_builds_a_posterior_from_an_estimator_on_a_fresh_trainer():
