@@ -51,7 +51,8 @@ def run_sbc(
         reduce_fns: Function used to reduce the parameter space into 1D.
             Simulation-based calibration can be recovered by setting this to the
             string `"marginals"`. Sample-based expected coverage can be recovered
-            by setting it to `posterior.log_prob` (as a Callable).
+            by setting it to `posterior.log_prob` (as a Callable), or to
+            `posterior.potential` for MCMC and rejection posteriors.
         num_workers: Number of CPU cores to use in parallel.
         show_progress_bar: Whether to display a progress bar over SBC runs.
         use_batched_sampling: Whether to use batched sampling for posterior samples.
@@ -233,7 +234,10 @@ def get_nltp(thetas: Tensor, xs: Tensor, posterior: NeuralPosterior) -> Tensor:
     and NPSE.
     With a bounded prior, `log_prob()` estimates a leakage correction for each `x`.
     For vector field posteriors (FMPE, NPSE), this needs ODE sampling for each `x`
-    and can be slow.
+    and can be slow. When no posterior draw for an `x` falls inside the prior, its
+    NLTP is NaN: drop these rows and report how many there are. With 95% confidence,
+    such a row has a mass below about 3e-6 for NPE, but below about 3e-4 for FMPE and
+    NPSE, because their default `max_num_draws` differ (see `leakage_correction()`).
 
     Args:
         thetas: Parameters (sampled from the prior) for which to calculate NLTP values.
@@ -276,9 +280,11 @@ def check_sbc(
 
     Args:
         ranks: Ranks for each SBC run and for each model parameter,
-            shape (N, dim_parameters)
-        prior_samples: N samples from the prior
-        dap_samples: N samples from the data-averaged posterior
+            shape (N, dim_parameters), or (N,) for a single parameter.
+        prior_samples: N samples from the prior, shape (N, dim_parameters), or
+            (N,) for a single parameter.
+        dap_samples: N samples from the data-averaged posterior, shape
+            (N, dim_parameters), or (N,) for a single parameter.
         num_posterior_samples: Number of posterior samples used for SBC ranking.
         num_c2st_repetitions: Number of times C2ST is repeated to estimate robustness.
 
@@ -289,7 +295,8 @@ def check_sbc(
           seed is fixed, see `check_uniformity_frequentist`.
         - c2st_ranks: C2ST accuracy between ranks and the discrete uniform baseline,
           one for each dim_parameters.
-        - c2st_dap: C2ST accuracy between prior and DAP samples, single value.
+        - c2st_dap: C2ST accuracy between prior and DAP samples,
+          one for each dim_parameters.
     """
     if ranks.shape[0] < 100:
         warnings.warn(
@@ -298,6 +305,13 @@ def check_sbc(
             "recommend using at least 100.",
             stacklevel=2,
         )
+
+    if ranks.ndim == 1:
+        ranks = ranks.unsqueeze(1)
+    if prior_samples.ndim == 1:
+        prior_samples = prior_samples.unsqueeze(1)
+    if dap_samples.ndim == 1:
+        dap_samples = dap_samples.unsqueeze(1)
 
     # Run uniformity checks
     ks_pvals = check_uniformity_frequentist(ranks, num_posterior_samples)
@@ -397,13 +411,13 @@ def check_uniformity_c2st(
     c2st_scores = torch.tensor([
         [
             c2st(
-                rks.unsqueeze(1).float(),
+                rks.unsqueeze(1),
                 torch.randint(
                     0,
                     num_posterior_samples + 1,
                     (ranks.shape[0], 1),
                     device=ranks.device,
-                ).float(),
+                ),
             )
             for rks in ranks.T
         ]

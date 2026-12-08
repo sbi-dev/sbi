@@ -1,14 +1,12 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
-import os
 import time
 import warnings
 from abc import ABC, abstractmethod
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime
-from inspect import currentframe
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -24,7 +22,6 @@ from typing import (
     Sequence,
     Tuple,
     Union,
-    overload,
 )
 from warnings import warn
 
@@ -60,12 +57,16 @@ from sbi.inference.posteriors.rejection_posterior import RejectionPosterior
 from sbi.inference.posteriors.vector_field_posterior import VectorFieldPosterior
 from sbi.inference.posteriors.vi_posterior import VIPosterior
 from sbi.inference.potentials.base_potential import BasePotential
-from sbi.inference.trainers._contracts import LossArgs, StartIndexContext, TrainConfig
+from sbi.inference.trainers._contracts import LossArgs, TrainConfig
 from sbi.neural_nets.estimators.base import (
+    BaseConditionalEstimatorType,
     ConditionalDensityEstimator,
     ConditionalEstimator,
     ConditionalEstimatorType,
     ConditionalVectorFieldEstimator,
+    MaskedConditionalEstimator,
+    MaskedConditionalEstimatorType,
+    MaskedConditionalVectorFieldEstimator,
 )
 from sbi.sbi_types import TorchTransform, Tracker
 from sbi.utils import (
@@ -81,6 +82,7 @@ from sbi.utils.pbar import end_progress_line, print_progress
 from sbi.utils.removed_names import RENAMED_METHODS
 from sbi.utils.sbiutils import (
     ImproperEmpirical,
+    _stacklevel_to_caller,
     get_simulations_since_round,
     load_with_version,
     save_with_version,
@@ -98,33 +100,6 @@ from sbi.utils.user_input_checks import (
     process_simulator,
 )
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
-
-_SBI_ROOT = str(Path(__file__).parents[2]) + os.sep
-
-
-def _stacklevel_to_caller(default: int = 2) -> int:
-    """Return the `warnings.warn` stacklevel of the first frame outside sbi.
-
-    Trainers reach the training loop through a different number of internal frames
-    each, so no constant is right for all of them. A constant also makes Python's
-    "once per location" filter collapse every training run in a process into one
-    warning. (`warn(skip_file_prefixes=...)` would do this, but needs Python 3.12.)
-
-    Args:
-        default: Stacklevel to fall back to if every frame is inside sbi.
-
-    Returns:
-        Stacklevel that attributes the warning to the caller's own code.
-    """
-    frame = currentframe()
-    frame = frame.f_back if frame is not None else None
-    level = 1
-    while frame is not None:
-        if not frame.f_code.co_filename.startswith(_SBI_ROOT):
-            return level
-        frame = frame.f_back
-        level += 1
-    return default
 
 
 def infer(
@@ -159,9 +134,10 @@ def infer(
             distribution) can be used.
         method: What inference method to use, case-insensitively: any neural
             trainer `sbi.inference` exports, for example 'npe', 'nle', 'nre',
-            'npe_a', 'fmpe' or 'npse'. The ABC methods are not supported, because
-            they take the simulator at construction; call `MCABC`/`SMCABC`
-            directly.
+            'npe_a', 'fmpe', 'npse' or 'simformer'. For the Simformer, `theta`
+            and `x` are concatenated into one joint input (theta first). The ABC
+            methods are not supported, because they take the simulator at
+            construction; call `MCABC`/`SMCABC` directly.
         num_simulations: Number of simulation calls. More simulations means a longer
             runtime, but a better posterior estimate.
         num_workers: Number of parallel workers to use for simulations.
@@ -196,8 +172,12 @@ def infer(
             f"Use method='{renamed.lower()}' instead."
         )
 
+    # Exported names are mixed case (e.g. `Simformer`), so match case-insensitively.
+    exported = {
+        exported_name.upper(): exported_name for exported_name in sbi.inference.__all__
+    }
     try:
-        method_fun: Callable = getattr(sbi.inference, resolved)
+        method_fun: Callable = getattr(sbi.inference, exported.get(resolved, resolved))
     except AttributeError as err:
         raise NameError(
             f"Method '{method}' not available. `method` must name a neural trainer "
@@ -229,21 +209,63 @@ def infer(
     simulator = process_simulator(simulator, prior, prior_returns_numpy)
     check_sbi_inputs(simulator, prior)
 
-    inference = method_fun(prior=prior, **init_kwargs)
     theta, x = simulate_for_sbi(
         simulator=simulator,
         proposal=prior,
         num_simulations=num_simulations,
         num_workers=num_workers,
     )
-    _ = inference.append_simulations(theta, x).train(**train_kwargs)
+    if isinstance(method_fun, type) and issubclass(method_fun, MaskedNeuralInference):
+        # Masked trainers learn the joint of all variables: theta first, then x.
+        if theta.dim() != 2 or x.dim() != 2:
+            raise ValueError(
+                f"`infer` with method='{method}' needs one-dimensional parameters "
+                f"and simulator outputs, but got theta of shape "
+                f"{tuple(theta.shape[1:])} and x of shape {tuple(x.shape[1:])} per "
+                f"simulation. Flatten them, or use {method_fun.__name__} directly "
+                "with joint inputs of shape (batch, num_variables, num_features)."
+            )
+        num_theta, num_x = theta.shape[1], x.shape[1]
+        init_kwargs = {
+            "posterior_latent_idx": list(range(num_theta)),
+            "posterior_observed_idx": list(range(num_theta, num_theta + num_x)),
+            **init_kwargs,
+        }
+        inference = method_fun(prior=prior, **init_kwargs)
+        _ = inference.append_simulations(torch.cat([theta, x], dim=1)).train(
+            **train_kwargs
+        )
+    else:
+        inference = method_fun(prior=prior, **init_kwargs)
+        _ = inference.append_simulations(theta, x).train(**train_kwargs)
     posterior = inference.build_posterior(**build_posterior_kwargs)
 
     return posterior
 
 
-class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
-    """Abstract base class for neural inference methods."""
+# Posteriors that sample the estimator itself, so the improper prior suffices.
+_PARAMETERS_ACCEPTING_IMPROPER_PRIOR = (
+    DirectPosteriorParameters,
+    FilteredDirectPosteriorParameters,
+    VectorFieldPosteriorParameters,
+)
+_SAMPLER_NAMES = {
+    MCMCPosteriorParameters: "MCMC",
+    VIPosteriorParameters: "VI",
+    RejectionPosteriorParameters: "rejection sampling",
+    ImportanceSamplingPosteriorParameters: "importance sampling",
+}
+
+
+class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
+    "Mixin for NeuralInference objects"
+
+    _train_loss: float
+    _val_loss: float
+    _prior: Distribution
+    _device: str
+    _tracker: Tracker
+    _summary: Dict[str, list]
 
     # Overridden by subclasses when needed (e.g., LikelihoodEstimatorTrainer).
     _INPUT_IS_THETA: ClassVar[bool] = True
@@ -252,8 +274,9 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
         self,
         prior: Optional[Distribution] = None,
         device: str = "cpu",
-        logging_level: Union[int, str] = "WARNING",
-        summary_writer: Optional[SummaryWriter] = None,
+        logging_level: Optional[Union[int, str]] = None,
+        *,
+        summary_writer: None = None,
         tracker: Optional[Tracker] = None,
         show_progress_bars: bool = True,
     ):
@@ -265,10 +288,10 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
                 distribution, see FAQ for details on how to use custom distributions.
             device: torch device on which to train the neural net and on which to
                 perform all posterior operations, e.g. gpu or cpu.
-            logging_level: Minimum severity of messages to log. One of the strings
-               "INFO", "WARNING", "DEBUG", "ERROR" and "CRITICAL".
-            summary_writer: Deprecated alias for the TensorBoard summary writer.
-                Use ``tracker`` instead.
+            logging_level: Deprecated, it has no effect and goes in sbi v0.29.0.
+                Use `logging.getLogger("sbi").setLevel(...)` instead.
+            summary_writer: Removed in sbi v0.28.0; passing it raises a `TypeError`.
+                Use `tracker=TensorBoardTracker(summary_writer)` instead.
             tracker: Tracking adapter used to log training metrics. If None, a
                 TensorBoard tracker is used with a default log directory.
             show_progress_bars: Whether to show a progressbar during simulation and
@@ -282,14 +305,11 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
 
         self._posterior = None
         self._neural_net = None
-        self._x_shape = None
 
         self._show_progress_bars = show_progress_bars
 
-        # Initialize roundwise (theta, x, prior_masks) for storage of parameters,
-        # simulations and masks indicating if simulations came from prior.
-        self._theta_roundwise = []
-        self._x_roundwise = []
+        # Initialize roundwise prior_masks for storage of masks
+        # indicating if simulations came from prior.
         self._prior_masks = []
 
         # Initialize list that indicates the round from which simulations were drawn.
@@ -301,15 +321,20 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
         self._best_model_state_dict = None
         self._epochs_since_last_improvement = 0
 
-        if summary_writer is not None:
+        if logging_level is not None:
             warn(
-                "summary_writer is deprecated. Use tracker instead.",
+                "`logging_level` has no effect and will be removed in sbi v0.29.0. "
+                "Set the level of sbi's loggers instead, e.g. "
+                '`logging.getLogger("sbi").setLevel("INFO")`.',
                 FutureWarning,
-                stacklevel=2,
+                stacklevel=_stacklevel_to_caller(),
             )
-            if tracker is not None:
-                raise ValueError("Pass only one of summary_writer or tracker.")
-            tracker = TensorBoardTracker(summary_writer)
+        if summary_writer is not None:
+            raise TypeError(
+                "`summary_writer` was removed in sbi v0.28.0. Pass "
+                "`tracker=TensorBoardTracker(summary_writer)` instead, with "
+                "`from sbi.utils.tracking import TensorBoardTracker`."
+            )
 
         self._tracker = self._default_tracker() if tracker is None else tracker
 
@@ -322,16 +347,6 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
             training_loss=[],
             epoch_durations_sec=[],
         )
-
-    @property
-    def summary(self):
-        """Training statistics, keyed by name.
-
-        `converged` holds one entry per `train()` call: True if validation loss
-        stopped improving, False if `max_num_epochs` ran out first, and None for calls
-        made by an sbi version that did not record it.
-        """
-        return self._summary
 
     @classmethod
     def _wrap_builder(
@@ -350,156 +365,24 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
     @abstractmethod
     def append_simulations(
         self,
-        theta: Tensor,
-        x: Tensor,
-        exclude_invalid_x: bool = False,
-        from_round: int = 0,
-        algorithm: Optional[str] = None,
-        data_device: Optional[str] = None,
+        *args,
+        **kwargs,
     ) -> Self:
-        r"""Store parameters and simulation outputs to use them for later training.
-
-        Data are stored as entries in lists for each type of variable (parameter/data).
-
-        Stores $\theta$, $x$, prior_masks (indicating if simulations are coming from the
-        prior or not) and an index indicating which round the batch of simulations came
-        from.
-
-        Args:
-            theta: Parameter sets.
-            x: Simulation outputs.
-            exclude_invalid_x: Whether invalid simulations are discarded during
-                training. If `False`, The inference algorithm raises an error when
-                invalid simulations are found. If `True`, invalid simulations are
-                discarded and training can proceed, but this gives systematically wrong
-                results.
-            from_round: Which round the data stemmed from. Round 0 means from the prior.
-                With default settings, this is not used at all for the inference
-                algorithm. Only when the user later on requests
-                `.train(discard_prior_samples=True)`, we use these indices to find which
-                training data stemmed from the prior.
-            algorithm: Which algorithm is used. This is used to give a more informative
-                warning or error message when invalid simulations are found.
-            data_device: Where to store the data, default is on the same device where
-                the training is happening. If training a large dataset on a GPU with not
-                much VRAM can set to 'cpu' to store data on system memory instead.
-        Returns:
-            NeuralInference object (returned so that this function is chainable).
-        """
-
-        is_valid_x, num_nans, num_infs = handle_invalid_x(x, exclude_invalid_x)
-
-        x = x[is_valid_x]
-        theta = theta[is_valid_x]
-
-        # Check for problematic z-scoring
-        warn_if_invalid_for_zscoring(x)
-        nle_nre_apt_msg_on_invalid_x(
-            num_nans, num_infs, exclude_invalid_x, algorithm or type(self).__name__
-        )
-
-        if data_device is None:
-            data_device = self._device
-        theta, x = validate_theta_and_x(
-            theta, x, data_device=data_device, training_device=self._device
-        )
-
-        prior_masks = mask_sims_from_prior(int(from_round), theta.size(0))
-
-        self._theta_roundwise.append(theta)
-        self._x_roundwise.append(x)
-        self._prior_masks.append(prior_masks)
-
-        self._data_round_index.append(int(from_round))
-
-        return self
-
-    @abstractmethod
-    def train(
-        self,
-        training_batch_size: int = 200,
-        learning_rate: float = 5e-4,
-        validation_fraction: float = 0.1,
-        stop_after_epochs: int = 20,
-        max_num_epochs: Optional[int] = None,
-        clip_max_norm: Optional[float] = 5.0,
-        calibration_kernel: Optional[Callable] = None,
-        exclude_invalid_x: bool = True,
-        discard_prior_samples: bool = False,
-        retrain_from_scratch: bool = False,
-        show_train_summary: bool = False,
-    ) -> ConditionalEstimatorType: ...
-
-    @abstractmethod
-    def _initialize_neural_network(
-        self, retrain_from_scratch: bool, start_idx: int
-    ) -> None:
-        """Initialize (or reinitialize) the neural network for the current round."""
+        "Abstract definition to append simulations"
         ...
 
     @abstractmethod
-    def _get_start_index(self, context: StartIndexContext) -> int:
-        """Get the starting index for the current round."""
-        ...
-
-    @overload
-    def _get_losses(self, batch: Sequence[Tensor]) -> Tensor:
-        """
-        Called when the trainer does not require additional loss arguments
-        (e.g., NLE).
-        """
-        ...
-
-    @overload
-    def _get_losses(self, batch: Sequence[Tensor], loss_args: LossArgs) -> Tensor:
-        """Called when the trainer requires additional loss parameters via loss_args."""
-        ...
-
-    @abstractmethod
-    def _get_losses(
-        self, batch: Sequence[Tensor], loss_args: LossArgs | None = None
-    ) -> Tensor:
-        """Return per-sample loss tensor for a training/validation batch."""
-        ...
-
-    @abstractmethod
-    def _get_potential_function(
-        self,
-        prior: Distribution,
-        estimator: ConditionalEstimator,
-    ) -> Tuple[BasePotential, TorchTransform]:
-        """Subclass-specific potential creation"""
-        ...
-
-    @abstractmethod
-    def _loss(self, *args, **kwargs) -> Tensor:
-        """Compute scalar loss given subclass-specific inputs."""
-        ...
-
     def get_simulations(
         self,
-        starting_round: int = 0,
-    ) -> Tuple[Tensor, Tensor, Tensor]:
-        r"""Returns all $\theta$, $x$, and prior_masks from rounds >= `starting_round`.
-
-        Args:
-            starting_round: The earliest round to return samples from (we start counting
-                from zero).
-
-        Returns: Parameters, simulation outputs, prior masks.
-        """
-
-        theta = get_simulations_since_round(
-            self._theta_roundwise, self._data_round_index, starting_round
-        )
-        x = get_simulations_since_round(
-            self._x_roundwise, self._data_round_index, starting_round
-        )
-        prior_masks = get_simulations_since_round(
-            self._prior_masks, self._data_round_index, starting_round
-        )
-
-        return theta, x, prior_masks
+        *args,
+        **kwargs,
+    ) -> Tuple[Tensor, Tensor] | Tuple[Tensor, Tensor, Tensor]:
+        "Abstract definition to get appended simulations"
+        # TODO: this could be improved using TypeVarTuple from python >=3.11
+        # where one can enforce child classes to take either the tuple of 2
+        # (maskedNuerualInference) or tuple of 3 (NeuralInference)
+        # at the moment any child can return both
+        ...
 
     def get_dataloaders(
         self,
@@ -509,7 +392,7 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
         resume_training: bool = False,
         dataloader_kwargs: Optional[dict] = None,
     ) -> Tuple[data.DataLoader, data.DataLoader]:
-        """Return dataloaders for training and validation.
+        r"""Return dataloaders for training and validation.
 
         Args:
             starting_round: The earliest round to return samples from (we start counting
@@ -524,26 +407,45 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
         Returns:
             Tuple of dataloaders for training and validation.
 
+        Raises:
+            ValueError: If `resume_training` is True but the samples differ from those
+                of the last call.
         """
 
         #
-        theta, x, prior_masks = self.get_simulations(starting_round)
+        simulation_data = self.get_simulations(starting_round)
 
-        dataset = data.TensorDataset(theta, x, prior_masks)
+        dataset = data.TensorDataset(*simulation_data)
 
         # Get total number of training examples.
-        num_examples = theta.size(0)
-        # Select random train and validation splits from (theta, x) pairs.
-        num_training_examples = int((1 - validation_fraction) * num_examples)
-        num_validation_examples = num_examples - num_training_examples
+        num_examples = simulation_data[0].size(0)
 
         if not resume_training:
             # Separate indices for training and validation
+            num_training_examples = int((1 - validation_fraction) * num_examples)
             permuted_indices = torch.randperm(num_examples)
             self.train_indices, self.val_indices = (
                 permuted_indices[:num_training_examples],
                 permuted_indices[num_training_examples:],
             )
+            self._split_starting_round = starting_round
+        else:
+            # The saved split indexes the same rows only for the same starting round
+            # and number of rows (objects pickled by an earlier sbi store no round).
+            saved_rows = len(getattr(self, "train_indices", ())) + len(
+                getattr(self, "val_indices", ())
+            )
+            saved_round = getattr(self, "_split_starting_round", starting_round)
+            if saved_rows != num_examples or saved_round != starting_round:
+                raise ValueError(
+                    "`resume_training=True` continues training on the samples of the "
+                    "last `train()` call, but there was no earlier call or the "
+                    "samples changed, for example after appending simulations or "
+                    "changing `discard_prior_samples`. Call `train()` without "
+                    "`resume_training` to train on the current samples."
+                )
+        num_training_examples = len(self.train_indices)
+        num_validation_examples = len(self.val_indices)
 
         # Create training and validation loaders using a subset sampler.
         # Intentionally use dicts to define the default dataloader args
@@ -569,109 +471,94 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
 
         return train_loader, val_loader
 
-    def build_posterior(
+    @abstractmethod
+    def _get_potential_function(
         self,
-        estimator: Optional[ConditionalEstimator],
-        prior: Optional[Distribution],
-        sample_with: Literal[
-            "mcmc",
-            "rejection",
-            "vi",
-            "importance",
-            "direct",
-            "sde",
-            "ode",
-        ],
-        posterior_parameters: Optional[PosteriorParameters],
-        **kwargs,
+        prior: Distribution,
+        estimator: ConditionalEstimator | MaskedConditionalEstimator,
+    ) -> Tuple[BasePotential, TorchTransform]:
+        """Abstract definition for subclass-specific potential creation"""
+        ...
+
+    @abstractmethod
+    def train(
+        self,
+        training_batch_size: int = 200,
+        learning_rate: float = 5e-4,
+        validation_fraction: float = 0.1,
+        stop_after_epochs: int = 20,
+        max_num_epochs: Optional[int] = None,
+        clip_max_norm: Optional[float] = 5.0,
+        calibration_kernel: Optional[Callable] = None,
+        exclude_invalid_x: bool = True,
+        discard_prior_samples: bool = False,
+        retrain_from_scratch: bool = False,
+        show_train_summary: bool = False,
     ) -> NeuralPosterior:
-        r"""Method for building posteriors.
-
-        This method serves as a base method for constructing a posterior based
-        on a given estimator and prior. The posterior can be sampled using one of
-        several inference methods specified by `sample_with`.
-
-        Args:
-            estimator: The estimator that the posterior is based on.
-            prior: A probability distribution that expresses prior knowledge about the
-                parameters, e.g. which ranges are meaningful for them. Must be a PyTorch
-                distribution, see FAQ for details on how to use custom distributions.
-            sample_with: The inference method to use. Must be one of:
-                - "mcmc"
-                - "rejection"
-                - "vi"
-                - "importance"
-                - "direct"
-                - "sde"
-                - "ode"
-            posterior_parameters: Configuration passed to the init method for the
-                posterior. Must be of type PosteriorParameters.
-            **kwargs: Additional method-specific parameters.
-
-        Returns:
-            NeuralPosterior object.
-        """
-
-        prior = self._resolve_prior(prior, sample_with)
-        estimator, device = self._resolve_estimator(estimator)
-        estimator = deepcopy(estimator)
-
-        posterior_parameters = self._resolve_posterior_parameters(
-            sample_with, posterior_parameters, **kwargs
-        )
-
-        self._posterior = self._create_posterior(
-            estimator,
-            prior,
-            sample_with,
-            device,
-            posterior_parameters,
-        )
-
-        return self._posterior
+        "Abstract definition for estimator training"
+        ...
 
     def _resolve_prior(
         self,
         prior: Optional[Distribution],
-        sample_with: Literal[
-            "mcmc", "rejection", "vi", "importance", "direct", "sde", "ode"
-        ],
+        posterior_parameters: PosteriorParameters,
     ) -> Distribution:
-        """
-        Resolves the prior distribution to use.
+        """Return the prior for the posterior: the passed one, else the stored one.
 
-        If a prior is passed, it is validated and returned.
-        If not passed, attempts to use the stored `self._prior`.
-        Raises a ValueError if no valid prior is available.
+        Without a passed prior, NPE and the vector field methods fall back to the
+        improper prior that `append_simulations()` stores, with a warning. Samplers
+        that draw from the prior or evaluate it need a real one.
 
         Args:
-            prior: Optional prior distribution to resolve.
+            prior: Prior passed to `build_posterior()`, if any.
+            posterior_parameters: Parameters of the posterior to build.
 
         Returns:
-            A valid prior distribution.
+            The prior.
+
+        Raises:
+            ValueError: If there is no prior, or only the improper one and the
+                sampler needs a real prior.
         """
-
-        if prior is None:
-            if self._prior is None or (
-                isinstance(self._prior, ImproperEmpirical)
-                and sample_with not in {'direct', 'sde', 'ode'}
-            ):
-                cls_name = self.__class__.__name__
-                raise ValueError(
-                    f"""You did not pass a prior. You have to pass the prior either at
-                    initialization `inference = {cls_name}(prior)` or to `
-                    .build_posterior (prior=prior)` for
-                    sample_with not in {'direct', 'sde', 'ode'}."""
-                )
-            prior = self._prior
-        else:
+        passed = prior is not None
+        if passed:
             check_prior(prior)
+        else:
+            prior = self._prior
 
+        improper_prior_works = isinstance(
+            posterior_parameters, _PARAMETERS_ACCEPTING_IMPROPER_PRIOR
+        )
+        if prior is None or (
+            isinstance(prior, ImproperEmpirical) and not improper_prior_works
+        ):
+            cls_name = self.__class__.__name__
+            sampler = _SAMPLER_NAMES.get(type(posterior_parameters), "this posterior")
+            problem = (
+                f"The improper prior does not work for {sampler}."
+                if passed
+                else f"No prior was passed. {cls_name} needs one for {sampler}."
+            )
+            raise ValueError(
+                f"{problem} Pass the prior you simulated from at initialization, "
+                f"`{cls_name}(prior)`, or to `build_posterior(prior=prior)`."
+            )
+        if not passed and isinstance(prior, ImproperEmpirical):
+            warnings.warn(
+                "No prior was passed, so the posterior uses an improper prior that is "
+                "flat and unbounded. Its samples are not restricted to the bounds of "
+                "the prior you simulated from, and its log_prob is not corrected for "
+                "leakage. That is fine for a prior whose support is all real numbers. "
+                "Otherwise, pass the prior at initialization or to "
+                "`build_posterior(prior=prior)`.",
+                UserWarning,
+                stacklevel=_stacklevel_to_caller(),
+            )
         return prior
 
     def _resolve_estimator(
-        self, estimator: Optional[ConditionalEstimator]
-    ) -> Tuple[ConditionalEstimator, str]:
+        self, estimator: Optional[ConditionalEstimator | MaskedConditionalEstimator]
+    ) -> Tuple[ConditionalEstimator | MaskedConditionalEstimator, str]:
         """
         Resolves the estimator and determines its device.
 
@@ -691,10 +578,12 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
                 "Provide an estimator or initialize self._neural_net."
             )
             estimator = self._neural_net
-            # If internal net is used device is defined.
+            # If internal net is used device is defined
             device = self._device
         else:
-            if not isinstance(estimator, ConditionalEstimator):
+            if not isinstance(
+                estimator, (ConditionalEstimator, MaskedConditionalEstimator)
+            ):
                 raise TypeError(
                     "estimator must be ConditionalEstimator,"
                     f" got {type(estimator).__name__}",
@@ -750,8 +639,8 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
             self._validate_posterior_parameters_consistency(
                 posterior_parameters, **kwargs
             )
-        else:
-            self._raise_deprecation_warning(deprecated_params, **kwargs)
+        self._raise_deprecation_warning(deprecated_params, **kwargs)
+        if posterior_parameters is None:
             posterior_parameters = self._build_posterior_parameters(
                 sample_with, **kwargs
             )
@@ -792,8 +681,9 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
             posterior_parameters = FilteredDirectPosteriorParameters(**params)
         elif sample_with == "mcmc":
             params = kwargs.get("mcmc_parameters", {}) or {}
+            method = kwargs.get("mcmc_method")
             posterior_parameters = MCMCPosteriorParameters(
-                method=kwargs.get("mcmc_method", "slice_np_vectorized"), **params
+                **params, **({} if method is None else {"method": method})
             )
         elif sample_with in ("ode", "sde"):
             params = kwargs.get("vectorfield_sampling_parameters", {}) or {}
@@ -803,8 +693,9 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
             posterior_parameters = RejectionPosteriorParameters(**params)
         elif sample_with == "vi":
             params = kwargs.get("vi_parameters", {}) or {}
+            vi_method = kwargs.get("vi_method")
             posterior_parameters = VIPosteriorParameters(
-                vi_method=kwargs.get("vi_method", "rKL"), **params
+                **params, **({} if vi_method is None else {"vi_method": vi_method})
             )
         elif sample_with == "importance":
             params = kwargs.get("importance_sampling_parameters", {}) or {}
@@ -850,39 +741,31 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
         self, deprecated_params: List[str], **kwargs
     ) -> None:
         """
-        Raise a deprecation warning if a deprecated posterior parameters or
-        non-default arguments are used.
+        Raise a deprecation warning if deprecated posterior parameters are used.
+
+        `mcmc_method` and `vi_method` count as used whenever they are set, also to
+        their old default values.
 
         Args:
             deprecated_params: List of deprecated posterior parameter names provided.
             **kwargs: Additional keyword arguments.
         """
 
-        deprecated_params = deprecated_params.copy()
-        default_mcmc_method = "slice_np_vectorized"
-        default_vi_method = "rKL"
-
-        # Check if deprecated parameters are used
-        if (
-            kwargs.get("mcmc_method") is not None
-            and kwargs.get("mcmc_method") != default_mcmc_method
-        ):
-            deprecated_params.append("mcmc_method")
-        if (
-            kwargs.get("vi_method") is not None
-            and kwargs.get("vi_method") != default_vi_method
-        ):
-            deprecated_params.append("vi_method")
+        deprecated_params = deprecated_params + [
+            name
+            for name in ("mcmc_method", "vi_method")
+            if kwargs.get(name) is not None
+        ]
 
         if deprecated_params:
             warnings.warn(
                 f"The following arguments are deprecated and"
-                " will be removed in a future version: "
+                " will be removed in sbi v0.29.0: "
                 f"{', '.join(deprecated_params)}. Please use `posterior_parameters`"
                 " instead. Refer to this guide for details:\n"
                 "https://sbi.readthedocs.io/en/latest/how_to_guide/19_posterior_parameters.html#",
                 FutureWarning,
-                stacklevel=2,
+                stacklevel=_stacklevel_to_caller(),
             )
 
     def _validate_no_duplicate_parameters(self, deprecated_params: List[str]) -> None:
@@ -925,27 +808,24 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
             )
         elif isinstance(posterior_parameters, MCMCPosteriorParameters):
             mcmc_method = kwargs.get("mcmc_method")
-            if (
-                mcmc_method != "slice_np_vectorized"
-                and posterior_parameters.method != mcmc_method
-            ):
+            if mcmc_method is not None and posterior_parameters.method != mcmc_method:
                 warnings.warn(
                     f"Conflicting mcmc_method='{mcmc_method}' ignored in favor of "
                     f"posterior_parameters.method='{posterior_parameters.method}'",
-                    stacklevel=2,
+                    stacklevel=_stacklevel_to_caller(),
                 )
         elif isinstance(posterior_parameters, VIPosteriorParameters):
             vi_method = kwargs.get("vi_method")
-            if vi_method != "rKL" and posterior_parameters.vi_method != vi_method:
+            if vi_method is not None and posterior_parameters.vi_method != vi_method:
                 warnings.warn(
                     f"Conflicting vi_method='{vi_method}' ignored in favor of "
                     f"posterior_parameters.vi_method='{posterior_parameters.vi_method}'",
-                    stacklevel=2,
+                    stacklevel=_stacklevel_to_caller(),
                 )
 
     def _create_posterior(
         self,
-        estimator: ConditionalEstimator,
+        estimator: ConditionalEstimator | MaskedConditionalEstimator,
         prior: Distribution,
         sample_with: Literal[
             "mcmc",
@@ -1074,7 +954,7 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
         train_config: TrainConfig,
         loss_args: LossArgs | None = None,
         summarization_kwargs: Optional[Dict[str, Any]] = None,
-    ) -> ConditionalEstimatorType:
+    ) -> BaseConditionalEstimatorType:
         """
         Run the main training loop for the neural network, including epoch-wise
         training, validation, and convergence checking.
@@ -1091,7 +971,7 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
         if summarization_kwargs is None:
             summarization_kwargs = {}
 
-        assert self._neural_net is not None
+        assert self._neural_net is not None, "Initialize self._neural_net."
 
         # Move entire net to device for training.
         self._neural_net.to(self._device)
@@ -1179,7 +1059,7 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
             The average training loss over all samples in the epoch.
         """
 
-        assert self._neural_net is not None
+        assert self._neural_net is not None, "Initialize self._neural_net."
 
         train_loss_sum = 0
         for batch in train_loader:
@@ -1204,6 +1084,10 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
         )
 
         return train_loss_average
+
+    @abstractmethod
+    def _get_losses(self, batch: Sequence[Tensor], loss_args=None) -> Tensor:
+        pass
 
     def _validate_epoch(
         self,
@@ -1328,6 +1212,16 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
                 stacklevel=_stacklevel_to_caller(),
             )
         return converged
+
+    @property
+    def summary(self):
+        """Training statistics, keyed by name.
+
+        `converged` holds one entry per `train()` call: True if validation loss
+        stopped improving, False if `max_num_epochs` ran out first, and None for calls
+        made by an sbi version that did not record it.
+        """
+        return self._summary
 
     def _summarize(
         self,
@@ -1499,6 +1393,699 @@ class NeuralInference(ABC, Generic[ConditionalEstimatorType]):
         vars(self).update(state_dict)
 
 
+class NeuralInference(
+    BaseNeuralInference[ConditionalEstimatorType], Generic[ConditionalEstimatorType]
+):
+    """Abstract base class for neural inference methods."""
+
+    def __init__(
+        self,
+        prior: Optional[Distribution] = None,
+        device: str = "cpu",
+        logging_level: Optional[Union[int, str]] = None,
+        *,
+        summary_writer: None = None,
+        tracker: Optional[Tracker] = None,
+        show_progress_bars: bool = True,
+    ):
+        # Initialize roundwise (theta, x) for storage of parameters,
+        # and simulations.
+        super().__init__(
+            prior=prior,
+            device=device,
+            logging_level=logging_level,
+            summary_writer=summary_writer,
+            tracker=tracker,
+            show_progress_bars=show_progress_bars,
+        )
+        self._theta_roundwise = []
+        self._x_roundwise = []
+        self._x_shape = None
+
+    def append_simulations(
+        self,
+        theta: Tensor,
+        x: Tensor,
+        exclude_invalid_x: bool = False,
+        from_round: int = 0,
+        algorithm: Optional[str] = None,
+        data_device: Optional[str] = None,
+    ) -> Self:
+        r"""Store parameters and simulation outputs to use them for later training.
+
+        Data are stored as entries in lists for each type of variable (parameter/data).
+
+        Stores $\theta$, $x$, prior_masks (indicating if simulations are coming from the
+        prior or not) and an index indicating which round the batch of simulations came
+        from.
+
+        Args:
+            theta: Parameter sets.
+            x: Simulation outputs.
+            exclude_invalid_x: Whether invalid simulations are discarded during
+                training. If `False`, The inference algorithm raises an error when
+                invalid simulations are found. If `True`, invalid simulations are
+                discarded and training can proceed, but this gives systematically wrong
+                results.
+            from_round: Which round the data stemmed from. Round 0 means from the prior.
+                With default settings, this is not used at all for the inference
+                algorithm. Only when the user later on requests
+                `.train(discard_prior_samples=True)`, we use these indices to find which
+                training data stemmed from the prior.
+            algorithm: Which algorithm is used. This is used to give a more informative
+                warning or error message when invalid simulations are found.
+            data_device: Where to store the data, default is on the same device where
+                the training is happening. If training a large dataset on a GPU with not
+                much VRAM can set to 'cpu' to store data on system memory instead.
+        Returns:
+            NeuralInference object (returned so that this function is chainable).
+        """
+
+        is_valid_x, num_nans, num_infs = handle_invalid_x(x, exclude_invalid_x)
+
+        x = x[is_valid_x]
+        theta = theta[is_valid_x]
+
+        # Check for problematic z-scoring
+        warn_if_invalid_for_zscoring(x)
+        nle_nre_apt_msg_on_invalid_x(
+            num_nans, num_infs, exclude_invalid_x, algorithm or type(self).__name__
+        )
+
+        if data_device is None:
+            data_device = self._device
+        theta, x = validate_theta_and_x(
+            theta, x, data_device=data_device, training_device=self._device
+        )
+
+        prior_masks = mask_sims_from_prior(int(from_round), theta.size(0))
+
+        self._theta_roundwise.append(theta)
+        self._x_roundwise.append(x)
+        self._prior_masks.append(prior_masks)
+
+        self._data_round_index.append(int(from_round))
+
+        return self
+
+    def get_simulations(
+        self,
+        starting_round: int = 0,
+    ) -> Tuple[Tensor, Tensor, Tensor]:
+        r"""Returns all $\theta$, $x$, and prior_masks from rounds >= `starting_round`.
+
+        Args:
+            starting_round: The earliest round to return samples from (we start counting
+                from zero).
+
+        Returns: Parameters, simulation outputs, prior masks.
+        """
+
+        theta = get_simulations_since_round(
+            self._theta_roundwise, self._data_round_index, starting_round
+        )
+        x = get_simulations_since_round(
+            self._x_roundwise, self._data_round_index, starting_round
+        )
+        prior_masks = get_simulations_since_round(
+            self._prior_masks, self._data_round_index, starting_round
+        )
+
+        return theta, x, prior_masks
+
+    def _set_improper_prior_from_simulations(self) -> None:
+        """Use an improper prior built from all simulated parameters."""
+        theta = self.get_simulations()[0].to(self._device)
+        self._prior = ImproperEmpirical(
+            theta, torch.ones(theta.shape[0], device=self._device)
+        )
+
+    def build_posterior(
+        self,
+        estimator: Optional[ConditionalEstimator],
+        prior: Optional[Distribution],
+        sample_with: Literal[
+            "mcmc", "rejection", "vi", "importance", "direct", "sde", "ode"
+        ],
+        posterior_parameters: Optional[PosteriorParameters],
+        **kwargs,
+    ) -> NeuralPosterior:
+        r"""Method for building posteriors.
+
+        This method serves as a base method for constructing a posterior based
+        on a given estimator and prior. The posterior can be sampled using one of
+        several inference methods specified by `sample_with`.
+
+        Args:
+            estimator: The estimator that the posterior is based on.
+            prior: A probability distribution that expresses prior knowledge about the
+                parameters, e.g. which ranges are meaningful for them. Must be a PyTorch
+                distribution, see FAQ for details on how to use custom distributions.
+            sample_with: The inference method to use. Must be one of:
+                - "mcmc"
+                - "rejection"
+                - "vi"
+                - "importance"
+                - "direct"
+                - "sde"
+                - "ode"
+            **kwargs: Additional method-specific parameters.
+
+        Returns:
+            NeuralPosterior object.
+        """
+
+        posterior_parameters = self._resolve_posterior_parameters(
+            sample_with, posterior_parameters, **kwargs
+        )
+        prior = self._resolve_prior(prior, posterior_parameters)
+        estimator, device = self._resolve_estimator(estimator)
+        estimator = deepcopy(estimator)
+
+        self._posterior = self._create_posterior(
+            estimator,
+            prior,
+            sample_with,
+            device,
+            posterior_parameters,
+        )
+
+        return self._posterior
+
+    def _resolve_estimator(
+        self, estimator: Optional[ConditionalEstimator]
+    ) -> Tuple[ConditionalEstimator, str]:
+        """
+        Resolves the estimator and determines its device.
+
+        If no estimator is provided, the internal neural net (`self._neural_net`)
+        is used and the device is taken from `self._device`. Otherwise, validates
+        the passed estimator and infers its device.
+
+        Args:
+            estimator: Optional estimator to use.
+
+        Returns:
+            A tuple of (estimator, device).
+        """
+        resolved_estimator, device = super()._resolve_estimator(estimator)
+        assert isinstance(resolved_estimator, (ConditionalEstimator)), (
+            f"Expected `estimator` to be a RatioEstimator, ConditionalEstimator "
+            f"or None but got {type(resolved_estimator).__name__}. "
+            "Ensure that the estimator passed to NeuralInference is of the "
+            "correct type. "
+        )
+        return resolved_estimator, device
+
+
+class MaskedNeuralInference(
+    BaseNeuralInference[MaskedConditionalEstimatorType],
+    Generic[MaskedConditionalEstimatorType],
+):
+    """Abstract base class for masked neural inference methods."""
+
+    _neural_net: Optional[MaskedConditionalEstimatorType]
+
+    _DEFAULT_SAMPLE_WITH: ClassVar[Literal["ode", "sde"]] = "sde"
+    """Sampler used when `sample_with` is not given, overridden by subclasses."""
+
+    def __init__(
+        self,
+        posterior_latent_idx: Optional[list | Tensor] = None,
+        posterior_observed_idx: Optional[list | Tensor] = None,
+        prior: Optional[Distribution] = None,
+        device: str = "cpu",
+        logging_level: Optional[Union[int, str]] = None,
+        *,
+        summary_writer: None = None,
+        tracker: Optional[Tracker] = None,
+        show_progress_bars: bool = True,
+    ):
+        r"""Base class for masked inference methods.
+
+        Args:
+            posterior_latent_idx: Indices of the variables that are latent in the
+                posterior, i.e., those that correspond to $\theta$.
+            posterior_observed_idx: Indices of the variables that are observed in the
+                posterior, i.e., those that correspond to $x$.
+            prior: Optional distribution over the posterior latent variables (those
+                in `posterior_latent_idx`). It is the default prior of
+                `build_posterior`, where it is used to reject samples outside its
+                support and by the iid sampling methods. Training does not use it.
+            device: torch device on which to train the neural net and on which to
+                perform all posterior operations, e.g. gpu or cpu.
+            logging_level: Deprecated, it has no effect and goes in sbi v0.29.0.
+                Use `logging.getLogger("sbi").setLevel(...)` instead.
+            summary_writer: Removed in sbi v0.28.0; passing it raises a `TypeError`.
+                Use `tracker=TensorBoardTracker(summary_writer)` instead.
+            show_progress_bars: Whether to show a progressbar during simulation and
+                sampling.
+        """
+
+        super().__init__(
+            prior=prior,
+            device=device,
+            logging_level=logging_level,
+            summary_writer=summary_writer,
+            tracker=tracker,
+            show_progress_bars=show_progress_bars,
+        )
+
+        # Initialize roundwise inputs for storage of parameters and
+        # simulations.
+        self._inputs_roundwise = []
+        self._inputs_shape = None
+
+        # Initialize condition and edge mask generators
+        self._condition_mask_generator = self._default_condition_masks_generator
+        self._edge_mask_generator = self._default_edge_masks_generator
+
+        # Initialize default posterior idxs, validated early when both are given.
+        if posterior_latent_idx is not None and posterior_observed_idx is not None:
+            self.generate_condition_mask_from_idx(
+                posterior_latent_idx, posterior_observed_idx
+            )
+        self.posterior_latent_idx = (
+            torch.as_tensor(posterior_latent_idx, dtype=torch.long)
+            if posterior_latent_idx is not None
+            else None
+        )
+        self.posterior_observed_idx = (
+            torch.as_tensor(posterior_observed_idx, dtype=torch.long)
+            if posterior_observed_idx is not None
+            else None
+        )
+
+    def get_simulations(
+        self,
+        starting_round: int = 0,
+    ) -> Tuple[Tensor, Tensor]:
+        r"""Returns all inputs and prior_masks from rounds >= `starting_round`.
+
+        Args:
+            starting_round: The earliest round to return samples from (we start counting
+                from zero).
+
+        Returns: Simulation inputs, prior masks.
+        """
+
+        inputs = get_simulations_since_round(
+            self._inputs_roundwise, self._data_round_index, starting_round
+        )
+        prior_masks = get_simulations_since_round(
+            self._prior_masks, self._data_round_index, starting_round
+        )
+
+        return inputs, prior_masks
+
+    def set_condition_masks_generator(
+        self,
+        condition_mask_generator: Union[Callable[[Tensor], Tensor], Tensor, list, set],
+    ):
+        """Set the condition mask generator.
+
+        The condition mask generator is a callable that generates the condition masks
+        that will be employed at training time. It can otherwise also accept a fixed
+        condition mask or a collection of condition masks which will be drawn
+        uniformly for every sample.
+
+        If a callable is passed it must accept as parameter the `inputs` batch of
+        shape `(batch_size, num_variables, ...)` and return either a batch of masks
+        of shape `(batch_size, num_variables)` or one mask of shape
+        `(num_variables,)` that is used for the whole batch. A callable must be
+        defined at module level (not a lambda or a local function) for the trainer
+        to remain picklable, e.g. for `save()`.
+
+        Args:
+            condition_mask_generator: Callable that takes `inputs` and returns a
+                boolean tensor, or a fixed boolean tensor of shape
+                `(num_variables,)`, or a list/tuple/set of such tensors from which to
+                randomly sample. A set is sorted by its mask values, so that the draws
+                do not depend on the iteration order of the set.
+
+        Returns:
+            MaskedNeuralInference object (returned so that this function is chainable).
+        """
+        self._condition_mask_generator = _as_mask_generator(
+            condition_mask_generator, "condition_mask_generator"
+        )
+        return self  # Chainable
+
+    def set_edge_masks_generator(
+        self, edge_mask_generator: Union[Callable[[Tensor], Tensor], Tensor, list, set]
+    ):
+        """Set the edge mask generator.
+
+        The edge mask generator is a callable that generates the edge masks
+        that will be employed at training time. It can otherwise also accept a fixed
+        edge mask or a collection of edge masks which will be drawn uniformly for
+        every sample.
+
+        `edge_mask[i, j] = True` means that variable `i` depends on (attends to)
+        variable `j`; for a DAG edge `j -> i`, set `edge_mask[i, j] = True`.
+
+        If a callable is passed it must accept the batch of condition masks of shape
+        `(batch_size, num_variables)` and return either a batch of edge masks of shape
+        `(batch_size, num_variables, num_variables)`, one edge mask of shape
+        `(num_variables, num_variables)` for the whole batch, or `None` for full
+        attention. A callable must be defined at module level (not a lambda or a
+        local function) for the trainer to remain picklable.
+
+        The edge mask generator is also used by `build_conditional`,
+        `build_posterior` and `build_likelihood` when no `edge_mask` is passed:
+        it is called with the fixed condition mask, so it should be deterministic
+        given the condition mask. If several fixed edge masks are drawn at random,
+        the `edge_mask` must be passed explicitly when building a conditional.
+
+        Args:
+            edge_mask_generator: Callable that takes `condition_mask` and returns a
+                boolean tensor (or `None`), or a fixed boolean tensor of shape
+                `(num_variables, num_variables)`, or a list/tuple/set of such tensors
+                from which to randomly sample. A set is sorted by its mask values.
+
+        Returns:
+            MaskedNeuralInference object (returned so that this function is chainable).
+        """
+        self._edge_mask_generator = _as_mask_generator(
+            edge_mask_generator, "edge_mask_generator"
+        )
+        return self  # Chainable
+
+    def _default_condition_masks_generator(self, inputs):
+        """The default condition mask generator employed
+        if none is specified by the user. It consists on batch-wise
+        Bernoulli masks at p=0.5, with an extra check that ensures
+        that the full observed (full True) degenerate case is avoided
+        setting a random variable to latent.
+        """
+
+        if inputs.dim() <= 2:
+            batch_dims = inputs.shape[:-1]
+            num_nodes = inputs.shape[-1]
+        else:
+            batch_dims = inputs.shape[:-2]
+            num_nodes = inputs.shape[-2]
+
+        # Generate masks with Bernoulli
+        condition_masks = torch.bernoulli(
+            torch.full((*batch_dims, num_nodes), 0.5, device=inputs.device)
+        ).bool()
+
+        # Find rows that are all True (all observed)
+        all_observed = condition_masks.all(dim=-1)
+
+        # If there are any such rows, flip a random element to ensure
+        # there's at least one True and one False
+        if all_observed.any():
+            invalid_indices = torch.where(all_observed)
+
+            # For each invalid row, select a random column to flip
+            cols_to_flip = torch.randint(
+                num_nodes, (invalid_indices[0].shape[0],), device=inputs.device
+            )
+
+            # Create full indices for flipping and apply the flip
+            indices_to_flip = invalid_indices + (cols_to_flip,)
+            condition_masks[indices_to_flip] = ~condition_masks[indices_to_flip]
+        return condition_masks
+
+    def _default_edge_masks_generator(self, condition_mask):
+        """The default edge mask generator employed
+        if none is specified by the user. It simply pass
+        None as a full-attention masks (equivalent to a
+        full ones) in order to save memory. `input` is specified
+        for compatibility although ignored."""
+
+        return None
+
+    def set_condition_indexes(
+        self,
+        new_posterior_latent_idx: Union[list, Tensor],
+        new_posterior_observed_idx: Union[list, Tensor],
+    ):
+        """Set the latent and observed condition indexes for posterior inference
+        if not passed at init time, or if an update is desired."""
+
+        # Validate early (disjoint, complete, ascending, no duplicates).
+        self.generate_condition_mask_from_idx(
+            new_posterior_latent_idx, new_posterior_observed_idx
+        )
+        self.posterior_latent_idx = torch.as_tensor(
+            new_posterior_latent_idx, dtype=torch.long
+        )
+        self.posterior_observed_idx = torch.as_tensor(
+            new_posterior_observed_idx, dtype=torch.long
+        )
+
+    def _generate_posterior_condition_mask(self):
+        if self.posterior_latent_idx is None or self.posterior_observed_idx is None:
+            raise ValueError(
+                "You did not pass latent and observed variable indexes. "
+                "sbi cannot build a posterior or likelihood without knowing "
+                "which variables are latent and which are observed. Pass "
+                "`posterior_latent_idx` and `posterior_observed_idx` at "
+                "initialization, or set them with `set_condition_indexes()`."
+            )
+        return self.generate_condition_mask_from_idx(
+            self.posterior_latent_idx, self.posterior_observed_idx
+        )
+
+    def generate_condition_mask_from_idx(
+        self,
+        latent_idx: Union[list, Tensor],
+        observed_idx: Union[list, Tensor],
+    ) -> Tensor:
+        """Generates a condition mask from the idexes passed as parameters. Can be used
+        as a static method for any latent and observed index passed as parameters."""
+
+        # Index checks run on the CPU, whatever the device of the passed indices.
+        latent_idx = torch.as_tensor(latent_idx, dtype=torch.long).cpu()
+        observed_idx = torch.as_tensor(observed_idx, dtype=torch.long).cpu()
+
+        # The condition mask keeps no order: latent and observed variables are
+        # always laid out in ascending node order (also the order of `x_o` and of
+        # the samples), so other orders and duplicates would be silently ignored.
+        for name, idx in (("latent_idx", latent_idx), ("observed_idx", observed_idx)):
+            if idx.dim() != 1:
+                raise ValueError(f"{name} must be one-dimensional, got {idx=}.")
+            if torch.unique(idx).numel() != idx.numel():
+                raise ValueError(f"{name} contains duplicate indices: {idx=}.")
+            if idx.numel() > 1 and not bool((idx[1:] > idx[:-1]).all()):
+                raise ValueError(
+                    f"{name} must be in ascending order, got {idx=}. Samples and "
+                    "observations follow the node order of the inputs, so pass "
+                    f"{name}={sorted(idx.tolist())} and order `x_o` accordingly."
+                )
+
+        # Check for overlap
+        if torch.any(torch.isin(latent_idx, observed_idx)):
+            raise ValueError(
+                f"latent_idx and observed_idx must be disjoint, "
+                f"but you provided {latent_idx=} and {observed_idx=}."
+            )
+
+        all_idx = torch.cat([latent_idx, observed_idx])
+        unique_idx = torch.unique(all_idx)
+        num_nodes = unique_idx.numel()
+        # Check for completeness
+        if not torch.equal(torch.sort(unique_idx).values, torch.arange(num_nodes)):
+            raise ValueError(
+                f"latent_idx and observed_idx together must cover a complete range of "
+                f"integers from 0 to N-1 without gaps."
+                f"but you provided {latent_idx=} and {observed_idx=}."
+            )
+
+        # If checks pass we can generate the condition mask
+        condition_mask = torch.zeros(num_nodes, dtype=torch.bool)
+        condition_mask[observed_idx] = True
+        return condition_mask.to(self._device)
+
+    def build_conditional(
+        self,
+        condition_mask: Union[Tensor, list],
+        edge_mask: Optional[Tensor] = None,
+        vector_field_estimator: Optional[MaskedConditionalVectorFieldEstimator] = None,
+        prior: Optional[Distribution] = None,
+        sample_with: Optional[Literal['ode', 'sde']] = None,
+        conditional_parameters: Optional[PosteriorParameters] = None,
+        **kwargs,
+    ) -> NeuralPosterior:
+        r"""Method for building an arbitrary conditional.
+
+        This method serves as a base method for constructing a conditional based
+        on a given estimator and prior. The conditional can be sampled using one of
+        several inference methods specified by `sample_with`.
+
+        This method serves the NeuralPosterior object to provide the final conditional,
+        despite the name, the returned object will not (necessarely) represent a
+        posterior but the appropriate conditional defined by the fixed condition
+        mask passed.
+
+        Args:
+            condition_mask: A boolean mask indicating the role of each variable.
+                Expected shape: `(num_variables,)`, used for all samples.
+
+                - `True` (or `1`): The variable at this position is observed and its
+                  features will be used for conditioning.
+                - `False` (or `0`): The variable at this position is latent and its
+                  features are subject to inference.
+
+            edge_mask: A boolean mask of shape `(num_variables, num_variables)`
+                defining which variables attend to which (`edge_mask[i, j] = True`
+                means that `i` depends on `j`). If `None`, the edge mask generator
+                used in training is evaluated at `condition_mask` (full attention
+                by default).
+            vector_field_estimator: The estimator that the conditional is based on.
+                If `None`, the trained network is used.
+            prior: A probability distribution that expresses prior knowledge about the
+                parameters, e.g. which ranges are meaningful for them. Must be a PyTorch
+                distribution, see FAQ for details on how to use custom distributions.
+            sample_with: The inference method to use, "sde" or "ode". Defaults to
+                "sde" for the score-based Simformer and to "ode" for the
+                flow-matching Simformer, as for NPSE and FMPE.
+            **kwargs: Additional method-specific parameters.
+
+        Returns:
+            NeuralPosterior object.
+        """
+
+        if sample_with is None:
+            sample_with = self._DEFAULT_SAMPLE_WITH
+        condition_mask = torch.as_tensor(condition_mask, dtype=torch.bool)
+        if edge_mask is None:
+            edge_mask = self._edge_mask_for_conditional(condition_mask)
+        else:
+            edge_mask = torch.as_tensor(edge_mask)
+
+        # Sampling with "sde" / "ode" needs no prior, so it may stay None. The prior
+        # stored at initialization is over the posterior latents only, so it is
+        # not a default here (see `build_posterior`).
+        check_prior(prior)
+        vf_estimator, device = self._resolve_estimator(
+            vector_field_estimator,
+            condition_mask,
+            edge_mask,
+        )
+        vf_estimator = deepcopy(vf_estimator)
+
+        conditional_parameters = self._resolve_posterior_parameters(
+            sample_with, conditional_parameters, **kwargs
+        )
+
+        self._posterior = self._create_posterior(
+            vf_estimator,
+            prior,
+            sample_with,
+            device,
+            conditional_parameters,
+        )
+
+        return self._posterior
+
+    def _edge_mask_for_conditional(self, condition_mask: Tensor) -> Optional[Tensor]:
+        """Edge mask of a conditional, taken from the training edge mask generator.
+
+        Args:
+            condition_mask: Fixed condition mask of shape `(num_variables,)`.
+
+        Returns:
+            Edge mask of shape `(num_variables, num_variables)`, or `None` for full
+            attention.
+        """
+        generator = self._edge_mask_generator
+        if isinstance(generator, UniformMaskGenerator):
+            if torch.unique(generator.masks, dim=0).shape[0] > 1:
+                raise ValueError(
+                    "The network was trained with several edge masks drawn at random, "
+                    "so the edge mask of a conditional is ambiguous. Pass `edge_mask` "
+                    "explicitly."
+                )
+            return generator.masks[0]
+
+        edge_mask = generator(condition_mask.unsqueeze(0).to(self._device))
+        if edge_mask is None:
+            return None
+        edge_mask = torch.as_tensor(edge_mask, dtype=torch.bool)
+        if edge_mask.dim() == 3:
+            if edge_mask.shape[0] != 1:
+                raise ValueError(
+                    "The edge mask generator returned a batch of "
+                    f"{edge_mask.shape[0]} edge masks for a single condition mask."
+                )
+            edge_mask = edge_mask[0]
+        return edge_mask
+
+    def _resolve_estimator(
+        self,
+        estimator: Optional[MaskedConditionalEstimator],
+        fixed_condition_mask: Tensor,
+        fixed_edge_mask: Optional[Tensor],
+    ) -> Tuple[ConditionalEstimator, str]:
+        """
+        Resolves the masked estimator into an un-masked version and determines its
+        device.
+
+        To extract the un-masked estimator condition and edge masks must be provided to
+        inform the role of each variable and their dependencies.
+
+        If no estimator is provided, the internal neural net (`self._neural_net`)
+        is used and the device is taken from `self._device`. Otherwise, validates
+        the passed estimator and infers its device.
+
+        Args:
+            estimator: Optional estimator to use.
+            fixed_condition_mask: A boolean mask indicating the role of each variable.
+                Expected shape: `(num_variables,)`, used for all samples.
+
+                - `True` (or `1`): The variable at this position is observed and its
+                  features will be used for conditioning.
+                - `False` (or `0`): The variable at this position is latent and its
+                  features are subject to inference.
+
+            fixed_edge_mask: A boolean mask defining the adjacency matrix of the
+                directed acyclic graph (DAG) representing dependencies among variables.
+                Expected shape: `(num_variables, num_variables)`, used for all samples.
+
+                - `True` (or `1`): variable `i` depends on variable `j`, i.e., node `i`
+                  attends to node `j` (`edge_mask[i, j]`). For a DAG edge `j -> i`,
+                  set `edge_mask[i, j] = True`. Self-edges are always added.
+                - `False` (or `0`): No edge exists between these variables.
+                - if None, it will be equivalent to a full attention (i.e., full ones)
+                  mask, we suggest you to use None instead of ones
+                  to save memory resources
+
+        Returns:
+            A tuple of (estimator, device).
+        """
+
+        resolved_estimator, device = super()._resolve_estimator(estimator)
+        assert isinstance(resolved_estimator, MaskedConditionalEstimator), (
+            f"Expected `estimator` to be a MaskedConditionalEstimator "
+            f"or None but got {type(resolved_estimator).__name__}. "
+            "Ensure that the estimator passed to NeuralInference is of the "
+            "correct type. "
+        )
+
+        assert hasattr(
+            resolved_estimator, "build_conditional_vector_field_estimator"
+        ), (
+            "The masked estimator provided does not implement "
+            "build_conditional_vector_field_estimator method to convert to "
+            "a un-masked equivalent. This error is probably being raised "
+            "because you tried to `build_posterior`, `build_likelihood`, "
+            "or `build_conditional` over such estimator. "
+            "Please provide a build_conditional_vector_field_estimator method."
+        )
+        unmasked_resolved_estimator = (
+            resolved_estimator.build_conditional_vector_field_estimator(
+                fixed_condition_mask=fixed_condition_mask,
+                fixed_edge_mask=fixed_edge_mask,
+            )
+        )
+
+        return unmasked_resolved_estimator, device
+
+
 def check_if_proposal_has_default_x(
     proposal: Union[Distribution, NeuralPosterior],
 ) -> None:
@@ -1513,3 +2100,58 @@ def check_if_proposal_has_default_x(
             "x_o for training. Set it with "
             "`posterior.set_default_x(x_o)`."
         )
+
+
+class FixedMaskGenerator:
+    """Mask generator that returns one fixed mask shared by the whole batch.
+
+    The mask is returned unbatched: the trainer expands condition masks to the
+    batch, and keeps a shared edge mask as one mask that attention broadcasts.
+
+    Defined at module level so that trainers using it can be pickled.
+    """
+
+    def __init__(self, mask: Tensor):
+        self.mask = torch.as_tensor(mask, dtype=torch.bool)
+
+    def __call__(self, inputs: Tensor) -> Tensor:
+        return self.mask.to(inputs.device)
+
+
+class UniformMaskGenerator:
+    """Mask generator that draws one of several masks uniformly for every element of
+    a batch.
+
+    Defined at module level so that trainers using it can be pickled.
+    """
+
+    def __init__(self, masks: Sequence[Tensor]):
+        if len(masks) == 0:
+            raise ValueError("At least one mask is required.")
+        self.masks = torch.stack([torch.as_tensor(m, dtype=torch.bool) for m in masks])
+
+    def __call__(self, inputs: Tensor) -> Tensor:
+        idx = torch.randint(len(self.masks), (inputs.shape[0],))
+        return self.masks[idx].to(inputs.device)
+
+
+def _as_mask_generator(
+    generator: Union[Callable[[Tensor], Optional[Tensor]], Tensor, list, tuple, set],
+    name: str,
+) -> Callable[[Tensor], Optional[Tensor]]:
+    """Turn a mask, a collection of masks or a callable into a mask generator."""
+    if isinstance(generator, Tensor):
+        return FixedMaskGenerator(generator)
+    if isinstance(generator, (list, tuple, set)):
+        masks = [torch.as_tensor(m, dtype=torch.bool) for m in generator]
+        if isinstance(generator, set):
+            # Sets iterate in hash (memory address) order, which differs between
+            # runs. Sort by mask values so that seeded training is reproducible.
+            masks = sorted(masks, key=lambda m: m.flatten().int().tolist())
+        return UniformMaskGenerator(masks)
+    if callable(generator):
+        return generator
+    raise TypeError(
+        f"`{name}` must be a callable, a tensor, or a list, tuple or set of tensors, "
+        f"but got {type(generator).__name__}."
+    )

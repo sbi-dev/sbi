@@ -1,6 +1,7 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
+import warnings
 from copy import deepcopy
 from math import floor
 from typing import Any, Callable, Literal, Optional, Self, Tuple, Union
@@ -21,6 +22,7 @@ from sbi.utils.sbiutils import (
     build_z_scored_embedding_net,
     get_simulations_since_round,
     handle_invalid_x,
+    log_prob_or_potential,
 )
 from sbi.utils.torchutils import (
     ensure_theta_batched,
@@ -446,8 +448,7 @@ class RestrictionEstimator:
             reweigh_factor=reweigh_factor,
         )
 
-        prior_device = infer_tensor_device(self._prior) or "cpu"
-        return RestrictedPrior(self._prior, accept_reject_fn, device=prior_device)
+        return RestrictedPrior(self._prior, accept_reject_fn)
 
     def _converged(self, epoch: int, stop_after_epochs: int) -> bool:
         r"""
@@ -483,12 +484,44 @@ class RestrictionEstimator:
         return converged
 
 
+class DensityThresholder:
+    r"""True for $\theta$ whose log-probability under `dist` reaches a threshold.
+
+    Args:
+        dist: Distribution with `.log_prob()`.
+        log_prob_threshold: Lowest log-probability at which $\theta$ is accepted.
+    """
+
+    def __init__(self, dist: Any, log_prob_threshold: float) -> None:
+        self._dist = dist
+        # A float has no device, so the comparison works wherever `dist` is.
+        self._log_prob_threshold = log_prob_threshold
+
+    def __call__(self, theta: Tensor) -> Tensor:
+        log_probs = log_prob_or_potential(self._dist, theta)
+        # Inclusive, since a flat density puts every sample at the threshold, but
+        # never at zero density: float rounding can make the threshold -inf.
+        return (log_probs >= self._log_prob_threshold) & (log_probs > float("-inf"))
+
+    def to(self, device: Union[str, torch.device]) -> Self:
+        """Move `dist` to `device`, if it is a `Distribution` or has `to()`.
+
+        Args:
+            device: Device to move `dist` to.
+
+        Returns:
+            The thresholder itself.
+        """
+        self._dist = move_distribution_to_device(self._dist, process_device(device))
+        return self
+
+
 def get_density_thresholder(
     dist: Any,
     quantile: float = 1e-4,
     num_samples_to_estimate_support: int = 1_000_000,
-) -> Callable:
-    """Returns function that thresholds a density at a particular `1-quantile`.
+) -> DensityThresholder:
+    r"""Return a thresholder of a density at a particular `1-quantile`.
 
     Reference:
     Deistler et al. (2022): "Truncated proposals for scalable and hassle-free
@@ -496,7 +529,7 @@ def get_density_thresholder(
 
     Args:
         dist: Probability distribution to be thresholded, must have `.sample()` and
-            `.log_prob()`.
+            `.log_prob()`, or an MCMC or rejection posterior, whose potential is used.
         quantile: The returned function will be `True` for $\theta$ within the
             `1-quantile` high-probability region of the distribution. In other words:
             `quantile` is the fraction of mass that is excluded from `dist`.
@@ -505,22 +538,39 @@ def get_density_thresholder(
             but slower.
 
     Returns:
-        Callabe which is true for $\theta$ in the `1-quantile` high-probability region
-        of the `dist`.
+        `DensityThresholder`, a callable which is true for $\theta$ in the
+        `1-quantile` high-probability region of `dist`. Its `to()` moves `dist`.
+
+    Raises:
+        ValueError: If `quantile` is not in [0, 1),
+            `num_samples_to_estimate_support` is smaller than 1, `dist.log_prob()`
+            returns more than one value per sample or gives none of its own samples a
+            positive density.
     """
+    if not 0.0 <= quantile < 1.0 or num_samples_to_estimate_support < 1:
+        raise ValueError(
+            "`quantile` must be in [0, 1) and `num_samples_to_estimate_support` at "
+            f"least 1, got {quantile} and {num_samples_to_estimate_support}."
+        )
     samples = dist.sample((num_samples_to_estimate_support,))
-    log_probs = dist.log_prob(samples)
+    log_probs = log_prob_or_potential(dist, samples)
+    if log_probs.numel() != num_samples_to_estimate_support:
+        raise ValueError(
+            "`dist.log_prob()` must return one value per sample, got shape "
+            f"{tuple(log_probs.shape)}. Wrap a batched distribution in "
+            "`torch.distributions.Independent`."
+        )
+    # A 1D distribution can return shape (N, 1), which `torch.sort` would not sort.
+    log_probs = log_probs.reshape(-1)
+    # NaN sorts last and could become the cutoff at a high quantile.
+    log_probs = log_probs[~torch.isnan(log_probs)]
+    if not (log_probs > float("-inf")).any():
+        raise ValueError(
+            "`dist.log_prob()` gives none of its own samples a positive density."
+        )
     sorted_log_probs, _ = torch.sort(log_probs)
-    log_prob_threshold = sorted_log_probs[
-        int(quantile * num_samples_to_estimate_support)
-    ]
-
-    def density_thresholder(theta: Tensor) -> Tensor:
-        theta_log_probs = dist.log_prob(theta)
-        predictions = theta_log_probs > log_prob_threshold
-        return predictions.bool()
-
-    return density_thresholder
+    log_prob_threshold = sorted_log_probs[int(quantile * log_probs.numel())].item()
+    return DensityThresholder(dist, log_prob_threshold)
 
 
 class AcceptRejectFunction:
@@ -645,7 +695,7 @@ class RestrictedPrior(Distribution):
         accept_reject_fn: Callable,
         posterior: Optional[Any] = None,
         sample_with: str = "rejection",
-        device: str = "cpu",
+        device: Optional[str] = None,
     ) -> None:
         r"""Initialize the simulation-informed prior.
 
@@ -664,23 +714,49 @@ class RestrictedPrior(Distribution):
             sample_with: Either of [`rejection`|`sir`]. Sets that method that is used
                 to sample from the restricted prior. If `sir`, youu must have passed
                 a `posterior` at initialization.
-            device: Device used for sampling and evaluating.
+            device: Deprecated and ignored. The restricted prior uses the device of
+                its prior; move it with `to()`.
         """
         super().__init__(validate_args=False)
         self._prior = prior
         self._accept_reject_fn = accept_reject_fn
         self._posterior = posterior  # Only used for SIR.
         self._sample_with = sample_with
-        self._device = process_device(device)
         self.acceptance_rate = None  # Only defined for rejection sampling.
+        if device is not None:
+            warnings.warn(
+                "The `device` argument of `RestrictedPrior` is ignored and will be "
+                "removed in sbi v0.29.0. The restricted prior uses the device of its "
+                "prior; move it with `.to(device)`.",
+                FutureWarning,
+                stacklevel=2,
+            )
+
+    @property
+    def _device(self) -> str:
+        """Device of the prior's tensors, or the CPU for a prior without tensors."""
+        return infer_tensor_device(self._prior) or "cpu"
+
+    @property
+    def batch_shape(self) -> torch.Size:
+        """Empty, since `log_prob()` returns one value per parameter vector."""
+        return torch.Size()
+
+    @property
+    def event_shape(self) -> torch.Size:
+        """Shape of one sample: the prior's batch and event shape, flattened."""
+        shape = getattr(self._prior, "batch_shape", torch.Size()) + getattr(
+            self._prior, "event_shape", torch.Size()
+        )
+        return torch.Size([shape.numel()]) if shape else shape
 
     def to(self, device: Union[str, torch.device]) -> Self:
         """Move the restricted prior to `device` in place.
 
-        Moves the prior and the posterior used for `sir`. The classifier of an
-        `AcceptRejectFunction` stays on its device and evaluates parameters from any
-        device. A user's own accept/reject callable, e.g. from
-        `get_density_thresholder()`, is not moved.
+        Moves the prior, the posterior used for `sir`, and an accept/reject callable
+        that has a `to()` method, e.g. the one from `get_density_thresholder()`. The
+        classifier of an `AcceptRejectFunction` stays on its device and evaluates
+        parameters from any device.
 
         Args:
             device: Device to move the restricted prior to.
@@ -689,15 +765,30 @@ class RestrictedPrior(Distribution):
             The restricted prior itself.
         """
         device = process_device(device)
+        # First: a user callable that refuses the device leaves the prior in place.
+        self._accept_reject_fn = move_distribution_to_device(
+            self._accept_reject_fn, device
+        )
         self._prior = move_distribution_to_device(self._prior, device)
-        if isinstance(self._posterior, Distribution):
-            self._posterior = move_distribution_to_device(self._posterior, device)
-        elif self._posterior is not None:
-            self._posterior.to(device)
+        self._posterior = move_distribution_to_device(self._posterior, device)
         self.acceptance_rate = move_tensors(self.acceptance_rate, device)
-        # Set last: if the prior cannot move, the restricted prior keeps its device.
-        self._device = device
         return self
+
+    def __setstate__(self, state: dict) -> None:
+        """Set the state when being loaded from pickle.
+
+        `torch.load(..., map_location=...)` remaps the tensors but not a device string
+        the prior keeps, e.g. that of a `BoxUniform`, so the prior moves to where its
+        tensors are. Other objects may not be restored yet, so they are not touched.
+
+        Args:
+            state: State to be restored.
+        """
+        state.pop("_device", None)  # Stored by older versions; now read from the prior.
+        self.__dict__.update(state)
+        prior_device = infer_tensor_device(self._prior)
+        if prior_device is not None:
+            self._prior = move_distribution_to_device(self._prior, prior_device)
 
     def sample(
         self,
@@ -748,6 +839,10 @@ class RestrictedPrior(Distribution):
         num_samples = torch.Size(sample_shape).numel()
         sample_with = self._sample_with if sample_with is None else sample_with
 
+        if num_samples == 0:
+            draw_shape = self.batch_shape + self.event_shape
+            return torch.empty((*sample_shape, *draw_shape), device=self._device)
+
         if sample_with == "rejection":
             samples, acceptance_rate = rejection.accept_reject_sample(
                 proposal=lambda sample_shape, **kwargs: self._prior.sample(
@@ -757,7 +852,11 @@ class RestrictedPrior(Distribution):
                 num_samples=num_samples,
                 show_progress_bars=show_progress_bars,
                 max_sampling_batch_size=max_sampling_batch_size,
-                alternative_method="sample_with='sir'",
+                # SIR needs a posterior; `sample()` has no time limit or bypass.
+                alternative_method=(
+                    "sample_with='sir'" if self._posterior is not None else None
+                ),
+                suggest_sampling_options=False,
             )
             # NOTE: This currently requires a float acceptance rate. A previous version
             # of accept_reject_sample returned a float. In favour to batched sampling
@@ -797,7 +896,7 @@ class RestrictedPrior(Distribution):
         self,
         theta: Tensor,
         norm_restricted_prior: bool = True,
-        track_gradients: bool = False,
+        track_gradients: Optional[bool] = None,
         prior_acceptance_params: Optional[dict] = None,
     ) -> Tensor:
         r"""Returns the log-probability of the restricted prior.
@@ -811,36 +910,43 @@ class RestrictedPrior(Distribution):
                 to -∞ outside of the restricted prior support regardless of this
                 setting.
             track_gradients: Whether the returned tensor supports tracking gradients.
-                This can be helpful for e.g. sensitivity analysis, but increases memory
-                consumption.
+                Defaults to the caller's grad mode, as for a torch distribution. The
+                `accept_reject_fn` is always evaluated without gradients.
             prior_acceptance_params: A `dict` of keyword arguments to override the
                 default values of `prior_acceptance()`. Possible options are:
-                `num_rejection_samples`, `force_update`, `show_progress_bars`, and
-                `rejection_sampling_batch_size`. These parameters only have an effect
-                if `norm_restricted_prior=True`.
+                `num_rejection_samples`, `force_update`, `show_progress_bars`,
+                `rejection_sampling_batch_size` and `max_num_draws`. These parameters
+                only have an effect if `norm_restricted_prior=True`. Without any
+                accepted draw, the log probability is NaN inside the restriction.
 
         Returns:
             `(len(θ),)`-shaped log probability for θ in the support of the restricted
             prior, -∞ (corresponding to 0 probability) outside.
         """
         theta = ensure_theta_batched(torch.as_tensor(theta))
+        if track_gradients is None:
+            track_gradients = torch.is_grad_enabled()
 
         with torch.set_grad_enabled(track_gradients):
             # A univariate prior or an `accept_reject_fn` can return shape (N, 1).
             batch_shape = theta.shape[:-1]
             prior_log_prob = self._prior.log_prob(theta).reshape(batch_shape)
-            accepted = self._accept_reject_fn(theta).bool().reshape(batch_shape)
+            # The restriction is a mask without a gradient. A classifier needs shape
+            # (N, dim), but the FNPE iid score passes (N, 1, dim).
+            with torch.no_grad():
+                accepted = self._accept_reject_fn(theta.reshape(-1, theta.shape[-1]))
+                accepted = accepted.bool().reshape(batch_shape)
             masked_log_prob = prior_log_prob.masked_fill(~accepted, float("-inf"))
 
-            if prior_acceptance_params is None:
-                prior_acceptance_params = dict()  # use defaults
-            log_factor = (
-                torch.log(self.prior_acceptance(**prior_acceptance_params))
-                if norm_restricted_prior
-                else 0
+            if not norm_restricted_prior:
+                return masked_log_prob
+            # `sbi.inference` imports `sbi.utils`, so it cannot be imported at the top.
+            from sbi.inference.posteriors.base_posterior import (
+                _normalize_by_support_mass,
             )
 
-            return masked_log_prob - log_factor
+            acceptance = self.prior_acceptance(**(prior_acceptance_params or {}))
+            return _normalize_by_support_mass(masked_log_prob, acceptance)
 
     @torch.no_grad()
     def prior_acceptance(
@@ -849,31 +955,58 @@ class RestrictedPrior(Distribution):
         force_update: bool = False,
         show_progress_bars: bool = False,
         rejection_sampling_batch_size: int = 10_000,
+        max_num_draws: Optional[int] = None,
     ) -> Tensor:
         """
         Return the fraction of prior samples accepted by the classifier.
 
-        The factor is estimated from the acceptance probability during rejection
-        sampling from the prior.
+        It draws from the prior until `num_rejection_samples` draws are accepted or
+        `max_num_draws` draws are made, and warns if it accepted none. The rate is
+        saved and estimated again when these two arguments change.
 
         Args:
-            num_rejection_samples: Number of samples to estimate the acceptance rate.
+            num_rejection_samples: Number of accepted draws after which the estimate
+                stops.
             force_update: Whether to force update the acceptance rate.
             show_progress_bars: Whether to show progress bars during sampling.
             rejection_sampling_batch_size: Batch size for rejection sampling.
+            max_num_draws: Number of draws after which the estimate stops, whatever
+                it accepted. Defaults to the larger of `num_rejection_samples` and
+                1_000_000.
 
         Returns:
             Tensor of the estimated acceptance rate.
         """
-        if self.acceptance_rate is None or force_update:
-            self.sample(
-                sample_shape=torch.Size((num_rejection_samples,)),
-                sample_with="rejection",
-                show_progress_bars=show_progress_bars,
+        if max_num_draws is None:
+            max_num_draws = max(num_rejection_samples, 1_000_000)
+        key = (num_rejection_samples, max_num_draws)
+        # A rate saved by `sample()` has no key and is reused, as before.
+        if (
+            self.acceptance_rate is None
+            or force_update
+            or getattr(self, "_acceptance_key", key) != key
+        ):
+            from sbi.samplers.rejection.rejection import count_accepted
+
+            accepted, drawn = count_accepted(
+                proposal=lambda num_draws, _: self._prior.sample((num_draws,)),
+                accept_reject_fn=self._accept_reject_fn,
+                num_xos=1,
+                target_accepted=num_rejection_samples,
+                max_num_draws=max_num_draws,
                 max_sampling_batch_size=rejection_sampling_batch_size,
-                save_acceptance_rate=True,
+                show_progress_bars=show_progress_bars,
             )
-        # after calling sample, self.acceptance_rate will be a Tensor.
+            if accepted.item() == 0:
+                warnings.warn(
+                    f"The `RestrictedPrior` accepted none of {drawn.item()} prior "
+                    f"draws, so its acceptance is below about {3 / drawn.item():.1e} "
+                    "and `log_prob()` is NaN inside the restriction. Raise "
+                    "`max_num_draws` to resolve a smaller acceptance.",
+                    stacklevel=2,
+                )
+            self.acceptance_rate = (accepted / drawn).reshape(()).to(self._device)
+            self._acceptance_key = key
         return self.acceptance_rate  # type: ignore
 
     @property

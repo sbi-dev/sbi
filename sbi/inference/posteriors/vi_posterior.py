@@ -6,12 +6,14 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Dict,
     Iterable,
     Literal,
     Optional,
     Self,
+    Sequence,
     Union,
 )
 
@@ -60,7 +62,6 @@ from sbi.utils.sbiutils import (
 )
 from sbi.utils.torchutils import (
     atleast_2d_float32_tensor,
-    ensure_theta_batched,
     move_tensors,
 )
 from sbi.utils.user_input_checks import process_x
@@ -129,11 +130,11 @@ class VIPosterior(NeuralPosterior):
         theta_transform: Optional[TorchTransform] = None,
         vi_method: Literal["rKL", "fKL", "IW", "alpha"] = "rKL",
         device: Union[str, torch.device] = "cpu",
-        x_shape: Optional[torch.Size] = None,
+        *,
         parameters: Optional[Iterable] = None,
         modules: Optional[Iterable] = None,
         num_transforms: int = 5,
-        hidden_features: int = 50,
+        hidden_features: Union[int, Sequence[int]] = 50,
         z_score_theta: Literal["none", "independent", "structured"] = "independent",
         z_score_x: Literal["none", "independent", "structured"] = "independent",
     ):
@@ -175,7 +176,6 @@ class VIPosterior(NeuralPosterior):
                 Amortized training (train_amortized) supports only `rKL`.
             device: Training device, e.g., `cpu`, `cuda` or `cuda:0`. We will ensure
                 that all other objects are also on this device.
-            x_shape: Deprecated, should not be passed.
             parameters: List of parameters of the variational posterior. This is only
                 required for user-defined q i.e. if q does not have a `parameters`
                 attribute.
@@ -184,8 +184,10 @@ class VIPosterior(NeuralPosterior):
                 attribute.
             num_transforms: Number of transforms in the normalizing flow. Used for
                 both single-x VI (when q is a string flow type) and amortized VI.
-            hidden_features: Hidden layer size in flow networks. Used for both
-                single-x VI and amortized VI.
+            hidden_features: Hidden-layer widths of each transform's network (an
+                int gives two layers). Used for both single-x VI and amortized
+                VI. Single-x VI with `q="gf"` builds no such network and ignores
+                it.
             z_score_theta: Method for z-scoring θ (parameters). One of "none",
                 "independent", "structured". Used for both single-x VI and amortized
                 VI. Use "structured" for parameters with correlations.
@@ -193,12 +195,11 @@ class VIPosterior(NeuralPosterior):
                 "none", "independent", "structured". Only used for amortized VI
                 (train_amortized). Use "structured" for structured data like images.
         """
-        super().__init__(potential_fn, theta_transform, device, x_shape=x_shape)
+        super().__init__(potential_fn, theta_transform, device)
 
         # Especially the prior may be on another device -> move it...
         device = self._device
         self.theta_transform = theta_transform
-        self.x_shape = x_shape
         self.potential_fn.device = device
         self.potential_fn.to(device)
 
@@ -227,7 +228,7 @@ class VIPosterior(NeuralPosterior):
         self._amortized_q: Optional[TransformedConditionalZukoFlow] = None
 
         self._num_transforms: int = num_transforms
-        self._hidden_features: int = hidden_features
+        self._hidden_features: Union[int, Sequence[int]] = hidden_features
         self._z_score_theta: Literal["none", "independent", "structured"] = (
             z_score_theta
         )
@@ -288,7 +289,7 @@ class VIPosterior(NeuralPosterior):
         self,
         flow_type: str,
         num_transforms: Optional[int] = None,
-        hidden_features: Optional[int] = None,
+        hidden_features: Optional[Union[int, Sequence[int]]] = None,
         z_score_theta: Optional[Literal["none", "independent", "structured"]] = None,
     ) -> TransformedZukoFlow:
         """Build a Zuko unconditional flow for variational inference.
@@ -302,8 +303,9 @@ class VIPosterior(NeuralPosterior):
             flow_type: Type of flow, one of ["maf", "nsf", "naf", "unaf", "nice",
                 "sospf", "gf"]. For "gaussian"/"gaussian_diag", use LearnableGaussian.
             num_transforms: Number of flow transforms. If None, uses instance default.
-            hidden_features: Number of hidden features per layer. If None, uses
-                instance default.
+            hidden_features: Hidden-layer widths of each transform's network (an
+                int gives two layers), ignored by "gf". If None, uses instance
+                default.
             z_score_theta: Method for z-scoring theta (parameters). One of
                 "independent", "structured", or "none". If None, uses instance default.
                 Use "structured" for parameters with correlations.
@@ -411,7 +413,7 @@ class VIPosterior(NeuralPosterior):
         x: Tensor,
         flow_type: Union[ZukoFlowType, str] = ZukoFlowType.NSF,
         num_transforms: int = 2,
-        hidden_features: int = 32,
+        hidden_features: Union[int, Sequence[int]] = 32,
         z_score_theta: Literal["none", "independent", "structured"] = "independent",
         z_score_x: Literal["none", "independent", "structured"] = "independent",
     ) -> TransformedConditionalZukoFlow:
@@ -422,7 +424,8 @@ class VIPosterior(NeuralPosterior):
             x: Sample of x values for z-scoring (batch_size, x_dim).
             flow_type: Type of flow. Can be a ZukoFlowType enum or string.
             num_transforms: Number of flow transforms.
-            hidden_features: Number of hidden features per layer.
+            hidden_features: Hidden-layer widths of each transform's network (an
+                int gives two layers).
             z_score_theta: Method for z-scoring θ (the parameters being modeled).
                 One of "none", "independent", "structured".
             z_score_x: Method for z-scoring x (the conditioning variable).
@@ -459,6 +462,11 @@ class VIPosterior(NeuralPosterior):
         return TransformedConditionalZukoFlow(flow, self.link_transform).to(
             self._device
         )
+
+    @property
+    def _theta_prior(self) -> Distribution:
+        """The prior given to the constructor, which a callable potential lacks."""
+        return self._prior
 
     @property
     def q(
@@ -581,6 +589,7 @@ class VIPosterior(NeuralPosterior):
                 detach_and_deepcopy(q._prior), self._device
             )
             self._x = None if q._x is None else q._x.to(self._device)
+            self._x_from_potential = q._x_from_potential
             self._map = None
             q = detach_and_deepcopy(q.q)
             # Move copied q to self's device (source may be on a different device).
@@ -621,7 +630,7 @@ class VIPosterior(NeuralPosterior):
         self._optimizer_builder = get_VI_method(method)
         return self
 
-    def _check_x(self, x: Tensor) -> None:
+    def _check_x(self, x: Tensor, **kwargs: Any) -> None:
         """Raise if `x` is not the one observation this q answers for."""
         if self._mode == "amortized":
             self._check_num_observations(x.shape[0])
@@ -748,7 +757,7 @@ class VIPosterior(NeuralPosterior):
                 observations in amortized mode.
         """
         with torch.set_grad_enabled(track_gradients):
-            theta = ensure_theta_batched(torch.as_tensor(theta)).to(self._device)
+            theta = self._theta_batched(theta).to(self._device)
             x = self._x_else_default_x(x)
             self._check_x(x)
             if self._mode == "amortized":
@@ -799,15 +808,8 @@ class VIPosterior(NeuralPosterior):
         with torch.set_grad_enabled(track_gradients):
             x = self._process_x(x)
             self._check_condition_shape(x)
-            theta = ensure_theta_batched(torch.as_tensor(theta)).to(self._device)
+            theta = self._theta_batched(theta).to(self._device)
             *sample_shape, num_observations, theta_dim = theta.shape
-            # A prior of one parameter can have event shape `()` and batch shape `(1,)`.
-            prior_dim = (self._prior.batch_shape + self._prior.event_shape).numel()
-            if theta_dim != prior_dim:
-                raise ValueError(
-                    f"theta must hold {prior_dim} parameters along its last axis, but "
-                    f"holds {theta_dim}."
-                )
             if num_observations not in (1, x.shape[0]):
                 raise ValueError(
                     f"theta holds {num_observations} observations along its "
@@ -850,9 +852,10 @@ class VIPosterior(NeuralPosterior):
         A single-x q answers for one observation only, so `sample()`, `log_prob()`,
         `potential()` and `map()` fall back to it when no `x` is given.
         """
-        if self.default_x is None and self._mode == "single_x":
+        x = self.default_x
+        if x is None and self._mode == "single_x":
             return self._trained_on
-        return self.default_x
+        return x
 
     def _is_trained_on(self, x: Tensor) -> bool:
         """Whether q was trained on `x`: the same shape and the same values.
@@ -921,6 +924,9 @@ class VIPosterior(NeuralPosterior):
                 scheduler: A PyTorch learning rate scheduler. See
                     `DivergenceOptimizer` for details.
                 alpha: Only used if vi_method=`alpha`. Determines the alpha divergence.
+                    With a `RestrictedPrior` or a potential that is -inf inside the
+                    prior's support, use alpha < 1: for alpha >= 1 every step with
+                    a particle there rolls back.
                 K: Only used if vi_method=`IW`. Determines the number of importance
                     weighted particles.
                 stick_the_landing: If one should use the STL estimator (only for rKL,
@@ -986,11 +992,8 @@ class VIPosterior(NeuralPosterior):
             )
 
         # Check context. Training does not fall back to the x of an earlier fit.
-        if x is not None:
-            x = self._process_x(x)
-        elif self.default_x is not None:
-            x = self.default_x
-        else:
+        x = self._process_x(x) if x is not None else self.default_x
+        if x is None:
             raise ValueError(
                 "Pass `x` to `train()`, or set a default with `.set_default_x()`."
             )
@@ -1113,7 +1116,7 @@ class VIPosterior(NeuralPosterior):
         retrain_from_scratch: bool = False,
         flow_type: Optional[Union[ZukoFlowType, str]] = None,
         num_transforms: Optional[int] = None,
-        hidden_features: Optional[int] = None,
+        hidden_features: Optional[Union[int, Sequence[int]]] = None,
         z_score_theta: Optional[Literal["none", "independent", "structured"]] = None,
         z_score_x: Optional[Literal["none", "independent", "structured"]] = None,
         params: Optional["VIPosteriorParameters"] = None,
@@ -1147,8 +1150,9 @@ class VIPosterior(NeuralPosterior):
                 If None, uses value from params or instance default.
             num_transforms: Number of transforms in the flow. If None, uses value
                 from params or instance default.
-            hidden_features: Hidden layer size in the flow. If None, uses value
-                from params or instance default.
+            hidden_features: Hidden-layer widths of each transform's network (an
+                int gives two layers). If None, uses value from params or
+                instance default.
             z_score_theta: Method for z-scoring θ (the parameters being modeled).
                 One of "none", "independent", "structured". If None, uses value
                 from params or instance default.
@@ -1467,6 +1471,11 @@ class VIPosterior(NeuralPosterior):
             quality_control_metric: The metric of choice, we currently support [psis,
                 prop, prop_prior].
             N: Number of samples which is used to evaluate the metric.
+
+        Raises:
+            QualityControlError: If `q` fails a basic check, or if the metric cannot
+                be computed, e.g. for too few finite or very uneven importance
+                weights.
         """
         quality_control_fn, quality_control_msg = get_quality_metric(
             quality_control_metric
@@ -1482,11 +1491,14 @@ class VIPosterior(NeuralPosterior):
         init_method: Union[str, TorchTensor],
         num_init_samples: int,
         x: Optional[TorchTensor] = None,
+        show_progress_bars: bool = False,
     ) -> Tensor:
         # Amortized training leaves `q` untouched, so draw from q(θ|x).
         if self._mode == "amortized" and init_method in ("posterior", "proposal"):
-            return self.sample((num_init_samples,), x=x)
-        return super()._map_inits(init_method, num_init_samples, x)
+            return self.sample(
+                (num_init_samples,), x=x, show_progress_bars=show_progress_bars
+            )
+        return super()._map_inits(init_method, num_init_samples, x, show_progress_bars)
 
     def map(
         self,

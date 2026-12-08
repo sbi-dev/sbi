@@ -584,7 +584,7 @@ def test_api_snpe_c_posterior_correction(
     x = simulator(theta)
     posterior_estimator = inference.append_simulations(theta, x).train()
     potential_fn, theta_transform = posterior_estimator_based_potential(
-        posterior_estimator, prior, x_o
+        posterior_estimator, prior
     )
     if sample_with == "mcmc":
         mcmc_params_fast = mcmc_params_fast.with_param(method=mcmc_method)
@@ -593,13 +593,13 @@ def test_api_snpe_c_posterior_correction(
             theta_transform=theta_transform,
             proposal=prior,
             **asdict(mcmc_params_fast),
-        )
+        ).set_default_x(x_o)
     elif sample_with == "rejection":
         posterior = RejectionPosterior(
             potential_fn=potential_fn,
             proposal=prior,
             theta_transform=theta_transform,
-        )
+        ).set_default_x(x_o)
 
     # Posterior should be corrected for leakage even if num_rounds just 1.
     samples = posterior.sample((10,))
@@ -718,7 +718,7 @@ def test_sample_conditional(mcmc_params_accurate: MCMCPosteriorParameters):
     # Evaluate the conditional density be drawing samples and smoothing with a Gaussian
     # kde.
     potential_fn, theta_transform = posterior_estimator_based_potential(
-        posterior_estimator, prior=prior, x_o=x_o
+        posterior_estimator, prior=prior
     )
     (
         conditioned_potential_fn,
@@ -1001,6 +1001,19 @@ def test_npe_c_warns_if_trained_estimator_has_non_normalizable_pairs(
         inference._warn_if_pairs_not_normalizable(batch_size=50)
 
     assert any("infinite mass" in str(w.message) for w in caught) == warns
+
+
+def test_npe_c_mog_loss_names_non_finite_mixtures():
+    """A non-finite MoG in the closed-form loss raises the error that names it."""
+    prior = MultivariateNormal(torch.zeros(2), torch.eye(2))
+    inference, estimator = _npe_c_with_mog_loss_state(prior)
+    proposal = DirectPosterior(estimator, prior).set_default_x(torch.zeros(1, 2))
+    inference._proposal_mog = inference._proposal_mog_in_z_space(proposal)
+
+    with pytest.raises(ValueError, match="float32 round-off"):
+        inference._log_prob_proposal_posterior_mog(
+            torch.zeros(3, 2), torch.full((3, 2), float("nan"))
+        )
 
 
 @pytest.mark.parametrize("force_first_round_loss", (False, True))
