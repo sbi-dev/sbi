@@ -386,10 +386,16 @@ def plt_hist_1d(
             # TODO: add more bin heuristics
             pass
     if isinstance(hist_kwargs["bins"], (int, np.integer)):
+        num_bins = int(hist_kwargs["bins"])
+        if num_bins < 1:
+            raise ValueError(f"bins must be a positive integer, got {num_bins}.")
+        lower, upper = limits[0], limits[1]
+        if lower == upper:
+            # Constant samples give equal limits. Widen them as numpy does, so that the
+            # bins do not have zero width.
+            lower, upper = lower - 0.5, upper + 0.5
         # An integer is the number of bins, as in matplotlib, so it takes one more edge.
-        hist_kwargs["bins"] = np.linspace(
-            limits[0], limits[1], int(hist_kwargs["bins"]) + 1
-        )
+        hist_kwargs["bins"] = np.linspace(lower, upper, num_bins + 1)
     ax.hist(samples, **hist_kwargs)
 
 

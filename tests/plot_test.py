@@ -894,6 +894,36 @@ def test_hist_int_bins_is_the_number_of_bins(plot, bins):
     close()
 
 
+@pytest.mark.parametrize("bins", (0, -1, np.int64(0)))
+def test_hist_rejects_non_positive_int_bins(bins):
+    """A non-positive integer `bins` raises, as in matplotlib."""
+    diag_kwargs = {"mpl_kwargs": {"bins": bins}}
+    with pytest.raises(ValueError, match="bins must be a positive integer"):
+        pairplot(torch.rand(100, 1), limits=[[0, 1]], diag_kwargs=diag_kwargs)
+    close()
+
+
+@pytest.mark.parametrize(
+    "bins, num_bins",
+    ((10, 10), (np.int64(10), 10), (None, plt._FALLBACK_NUM_BINS)),
+    ids=["int", "numpy_int", "default"],
+)
+def test_hist_of_constant_samples_has_bins_of_positive_width(bins, num_bins):
+    """Constant samples give equal inferred limits, which are widened so that the
+    bins have positive width and the density is finite."""
+    mpl_kwargs = {"histtype": "bar", "density": True}
+    if bins is not None:
+        mpl_kwargs["bins"] = bins
+    _, axes = pairplot(
+        torch.full((100, 1), 0.5), diag_kwargs={"mpl_kwargs": mpl_kwargs}
+    )
+    bars = np.ravel(axes)[0].patches
+    assert len(bars) == num_bins
+    assert all(bar.get_width() > 0 for bar in bars)
+    assert np.isfinite([bar.get_height() for bar in bars]).all()
+    close()
+
+
 def test_hist_2d_of_a_spike_uses_fallback_bins():
     """The opt-in Freedman-Diaconis 2D histogram also falls back for a spike."""
     samples = torch.cat([torch.zeros(80, 2), torch.randn(20, 2)])
