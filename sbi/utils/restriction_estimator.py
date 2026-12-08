@@ -324,14 +324,14 @@ class RestrictionEstimator:
             sampler=SubsetRandomSampler(val_indices.tolist()),
         )
 
-        if self._classifier is None:
-            self._classifier = self._build_nn(theta[train_indices])
-
-        # If we are in the first round, save the validation data in order to be able to
-        # tune the classifier threshold.
-        if max(self._data_round_index) == 0:
+        # Save the validation data to tune the classifier threshold: on the first
+        # training, and on each training on first-round data.
+        if self._classifier is None or max(self._data_round_index) == 0:
             self._first_round_validation_theta = theta[val_indices]
             self._first_round_validation_label = label[val_indices]
+
+        if self._classifier is None:
+            self._classifier = self._build_nn(theta[train_indices])
 
         optimizer = Adam(
             list(self._classifier.parameters()),

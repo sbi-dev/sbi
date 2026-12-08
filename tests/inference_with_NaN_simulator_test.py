@@ -513,15 +513,13 @@ def test_restricted_prior_sir_ignores_rejected_candidates_at_zero_draw(monkeypat
     assert torch.all(samples[:, 0] > 0.0)
 
 
-def _half_invalid_simulations(prior, num_simulations):
-    theta = prior.sample((num_simulations,))
-    x = theta.clone()
-    x[: num_simulations // 2] = float("nan")
-    return theta, x
-
-
-def test_restriction_estimator_rejects_empty_split():
-    """One simulation leaves the training split empty and raises a clear error."""
+def test_restriction_estimator_rejects_empty_split_then_trains(monkeypatch):
+    """One simulation raises a clear error. After appending more, fewer rows than
+    `training_batch_size` still train the classifier, and the prior can be restricted.
+    """
+    steps = []
+    monkeypatch.setattr(Adam, "step", lambda *a, **kw: steps.append(1))
+    torch.manual_seed(0)
     prior = utils.BoxUniform(-ones(2), ones(2))
     theta = prior.sample((1,))
     restriction_estimator = RestrictionEstimator(prior=prior)
@@ -529,21 +527,13 @@ def test_restriction_estimator_rejects_empty_split():
     with pytest.raises(ValueError, match="validation_fraction"):
         restriction_estimator.train(max_num_epochs=1)
 
-
-def test_restriction_estimator_steps_with_fewer_draws_than_batch_size(monkeypatch):
-    """Fewer training rows than `training_batch_size` still train the classifier."""
-    steps = []
-    adam_step = Adam.step
-    monkeypatch.setattr(
-        Adam,
-        "step",
-        lambda self, *a, **kw: steps.append(1) or adam_step(self, *a, **kw),
-    )
-    prior = utils.BoxUniform(-ones(2), ones(2))
-    restriction_estimator = RestrictionEstimator(prior=prior)
-    restriction_estimator.append_simulations(*_half_invalid_simulations(prior, 20))
+    theta = prior.sample((100,))
+    x = theta.clone()
+    x[:50] = float("nan")
+    restriction_estimator.append_simulations(theta, x)
     restriction_estimator.train(training_batch_size=200, max_num_epochs=1)
     assert steps
+    restriction_estimator.restrict_prior()
 
 
 def test_restriction_estimator_rejects_fewer_than_two_draws():
