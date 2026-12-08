@@ -292,7 +292,8 @@ class NPE_A(PosteriorEstimatorTrainer):
             optimizer = getattr(self, "optimizer", None)
             groups = optimizer.param_groups if optimizer is not None else []
             optimized = {id(p) for group in groups for p in group["params"]}
-            if any(id(p) not in optimized for p in self._neural_net.parameters()):
+            trainable = (p for p in self._neural_net.parameters() if p.requires_grad)
+            if any(id(p) not in optimized for p in trainable):
                 raise ValueError(
                     "`resume_training=True` cannot resume, because the last `train()` "
                     "call did not train this network, e.g. a final round that failed. "
