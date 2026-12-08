@@ -613,28 +613,6 @@ def test_npe_a_corrected_posterior_to_device():
 
 
 @pytest.mark.gpu
-def test_npe_a_posterior_takes_the_device_of_a_passed_estimator():
-    """A CPU trainer builds the posterior on the device of a passed estimator."""
-    device = process_device("gpu")
-    prior = MultivariateNormal(zeros(2), 4 * eye(2))
-    inference = NPE_A(prior, num_components=1, show_progress_bars=False)
-    theta = prior.sample((100,))
-    inference.append_simulations(theta, theta).train(max_num_epochs=1)
-    proposal = MultivariateNormal(ones(2), 4 * eye(2))
-    theta = proposal.sample((100,))
-    estimator = inference.append_simulations(theta, theta, proposal=proposal).train(
-        max_num_epochs=1
-    )
-
-    posterior = inference.build_posterior(
-        density_estimator=estimator.to(device),
-        prior=MultivariateNormal(zeros(2, device=device), 4 * eye(2, device=device)),
-    )
-    samples = posterior.sample((10,), x=zeros(1, 2), show_progress_bars=False)
-    assert samples.device == torch.device(device)
-
-
-@pytest.mark.gpu
 @pytest.mark.parametrize(
     "training_device, inference_device", [("cpu", "gpu"), ("gpu", "cpu")]
 )

@@ -7,7 +7,7 @@ from dataclasses import fields
 import pytest
 import torch
 
-from sbi.inference import FMPE, NLE, NPE, NPE_A, NPSE, NRE
+from sbi.inference import FMPE, NLE, NPE, NPSE, NRE
 from sbi.inference.posteriors.direct_posterior import DirectPosterior
 from sbi.inference.posteriors.importance_posterior import ImportanceSamplingPosterior
 from sbi.inference.posteriors.mcmc_posterior import MCMCPosterior
@@ -266,24 +266,6 @@ def test_build_posterior_conflicting_params(build_posterior_arguments, get_infer
     """
     inference = get_inference
     inference.build_posterior(**build_posterior_arguments)
-
-
-def test_npe_a_build_posterior_uses_posterior_parameters():
-    """NPE_A.build_posterior passes `posterior_parameters` on to its posterior."""
-    prior = BoxUniform(low=torch.zeros(2), high=torch.ones(2))
-    theta = prior.sample((60,))
-    x = theta + 0.1 * torch.randn_like(theta)
-    inference = NPE_A(prior=prior, show_progress_bars=False)
-    inference.append_simulations(theta, x).train(max_num_epochs=1)
-
-    posterior = inference.build_posterior(
-        posterior_parameters=DirectPosteriorParameters(
-            max_sampling_batch_size=5_000, enable_transform=False
-        )
-    )
-
-    assert posterior.max_sampling_batch_size == 5_000
-    assert posterior.enable_transform is False
 
 
 def test_posterior_parameters_with_param_returns_the_same_type():

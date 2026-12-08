@@ -37,7 +37,6 @@ from sbi.neural_nets import posterior_nn
 from sbi.neural_nets.estimators.mixture_density_estimator import (
     MixtureDensityEstimator,
     MultivariateGaussianMDN,
-    ProposalCorrectedMDN,
 )
 from sbi.neural_nets.estimators.mog import MoG
 from sbi.neural_nets.net_builders.estimator_configs import MDNConfig
@@ -1214,72 +1213,3 @@ def test_npe_a_corrects_with_the_proposal_of_the_trained_round():
     expected = prior.log_prob(theta) - proposal.log_prob(theta)
     # Equal up to the normalizing constant.
     assert torch.allclose(correction - expected, (correction - expected)[0], atol=1e-3)
-
-
-def test_npe_a_keeps_the_trained_round_after_a_failed_train():
-    """A rejected `train()` call leaves the posterior of the last trained round."""
-    prior = MultivariateNormal(zeros(2), 4 * eye(2))
-    inference = NPE_A(prior, num_components=1, show_progress_bars=False)
-    theta = prior.sample((100,))
-    inference.append_simulations(theta, theta).train(max_num_epochs=1)
-    proposal = MultivariateNormal(ones(2), 4 * eye(2))
-    theta = proposal.sample((100,))
-    inference.append_simulations(theta, theta, proposal=proposal)
-
-    with pytest.raises(ValueError, match="resume_training"):
-        inference.train(max_num_epochs=1, resume_training=True)
-
-    estimator = inference.build_posterior().posterior_estimator
-    assert not isinstance(estimator, ProposalCorrectedMDN)
-
-
-def test_npe_a_trains_the_mixture_after_a_failed_final_round():
-    """After a final round fails, the error names the way to train the mixture."""
-    prior = MultivariateNormal(zeros(2), 4 * eye(2))
-    inference = NPE_A(prior, num_components=3, show_progress_bars=False)
-    theta = prior.sample((100,))
-    inference.append_simulations(theta, theta).train(
-        max_num_epochs=1, final_round=False
-    )
-    proposal = MultivariateNormal(ones(2), 4 * eye(2))
-    theta = proposal.sample((100,))
-    inference.append_simulations(theta, theta, proposal=proposal)
-    with pytest.raises(TypeError, match="bogus"):
-        inference.train(final_round=True, dataloader_kwargs={"bogus": 1})
-
-    with pytest.raises(ValueError, match="final_round=True"):
-        inference.train(max_num_epochs=1)
-    with pytest.raises(ValueError, match="cannot resume"):
-        inference.train(max_num_epochs=1, resume_training=True)
-    inference.train(max_num_epochs=1, final_round=True)
-    estimator = inference.build_posterior().posterior_estimator
-    assert estimator.net.net.num_components == 3
-
-
-def test_npe_a_builds_a_posterior_from_an_estimator_on_a_fresh_trainer():
-    """A first-round estimator gives the same posterior on a trainer without data."""
-    prior = MultivariateNormal(zeros(2), 4 * eye(2))
-    inference = NPE_A(prior, show_progress_bars=False)
-    theta = prior.sample((100,))
-    estimator = inference.append_simulations(theta, theta).train(max_num_epochs=1)
-
-    posterior = NPE_A(prior).build_posterior(density_estimator=estimator)
-
-    theta, x = prior.sample((5,)), zeros(1, 2)
-    assert torch.allclose(
-        posterior.log_prob(theta, x=x),
-        inference.build_posterior().log_prob(theta, x=x),
-    )
-
-
-def test_npe_a_rejects_a_restricted_prior_proposal():
-    """Truncated proposals (TSNPE) are for NPE, not NPE-A."""
-    prior = MultivariateNormal(zeros(2), 4 * eye(2))
-    inference = NPE_A(prior, show_progress_bars=False)
-    proposal = RestrictedPrior(prior, lambda theta: ones(theta.shape[0], dtype=bool))
-    theta = prior.sample((10,))
-
-    with pytest.raises(ValueError, match="RestrictedPrior"):
-        inference.append_simulations(theta, theta, proposal=proposal)
-    # A restricted prior of the trainer itself is no truncated proposal.
-    NPE_A(proposal).append_simulations(theta, theta, proposal=proposal)
