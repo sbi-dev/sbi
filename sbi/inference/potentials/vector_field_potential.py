@@ -13,6 +13,7 @@ from sbi.inference.potentials.base_potential import (
     _UNSET,
     BasePotential,
     _DeprecatedXo,
+    resolve_track_gradients,
 )
 from sbi.inference.potentials.vector_field_adaptor import (
     CombinedIIDScore,
@@ -26,7 +27,7 @@ from sbi.neural_nets.estimators.shape_handling import (
 )
 from sbi.samplers.ode_solvers import build_neural_ode
 from sbi.sbi_types import TorchTransform
-from sbi.utils.sbiutils import mcmc_transform, within_support
+from sbi.utils.sbiutils import ImproperEmpirical, mcmc_transform, within_support
 from sbi.utils.torchutils import ensure_theta_batched
 
 
@@ -216,6 +217,19 @@ class VectorFieldBasedPotential(BasePotential):
         x_o = self._prepare_x_o(x_o)
         if x_o is not None and x_o.shape[0] == 1:
             x_is_iid = False
+        improper_prior = isinstance(self.prior, ImproperEmpirical)
+        if improper_prior and x_o is not None and x_is_iid:
+            raise ValueError(
+                "Several iid observations need the prior that the parameters were "
+                "simulated from, not the improper prior. Pass it at initialization "
+                "or to `build_posterior(prior=prior)`."
+            )
+        if improper_prior and guidance_method == "affine_classifier_free":
+            raise ValueError(
+                "Classifier-free guidance needs the prior that the parameters were "
+                "simulated from, not the improper prior. Pass it at initialization "
+                "or to `build_posterior(prior=prior)`."
+            )
         # IID and guidance require transforming the prior to standardized space.
         if self.vector_field_estimator.compose_enabled:
             if x_is_iid:
@@ -259,14 +273,15 @@ class VectorFieldBasedPotential(BasePotential):
     def __call__(
         self,
         theta: Tensor,
-        track_gradients: bool = False,
+        track_gradients: Optional[bool] = None,
     ) -> Tensor:
         """
         Return the potential (posterior log prob) via probability flow ODE.
 
         Args:
             theta: The parameters at which to evaluate the potential.
-            track_gradients: Whether to track gradients. Default is False.
+            track_gradients: Whether to track gradients. `None` keeps the caller's
+                grad mode.
 
         Returns:
             The potential function, i.e., the log probability of the posterior.
@@ -278,20 +293,20 @@ class VectorFieldBasedPotential(BasePotential):
             )
         x_o = self.x_o  # Raises if no `x_o` is bound.
 
-        theta = ensure_theta_batched(torch.as_tensor(theta))
-        theta_density_estimator = reshape_to_sample_batch_event(
-            theta, theta.shape[1:], leading_is_sample=True
-        )
-        self.vector_field_estimator.eval()
+        with torch.set_grad_enabled(resolve_track_gradients(track_gradients)):
+            theta = ensure_theta_batched(torch.as_tensor(theta))
+            theta_density_estimator = reshape_to_sample_batch_event(
+                theta, theta.shape[1:], leading_is_sample=True
+            )
+            self.vector_field_estimator.eval()
 
-        compose = self.vector_field_estimator.compose_enabled
-        if compose:
-            flow_input = self.vector_field_estimator.to_z(theta_density_estimator)
-            log_abs_det = self.vector_field_estimator.log_abs_det()
-        else:
-            flow_input = theta_density_estimator
+            compose = self.vector_field_estimator.compose_enabled
+            if compose:
+                flow_input = self.vector_field_estimator.to_z(theta_density_estimator)
+                log_abs_det = self.vector_field_estimator.log_abs_det()
+            else:
+                flow_input = theta_density_estimator
 
-        with torch.set_grad_enabled(track_gradients):
             if self.x_is_iid:
                 assert self.prior is not None, (
                     "Prior is required for evaluating log_prob with iid observations."

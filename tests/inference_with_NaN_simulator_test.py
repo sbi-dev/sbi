@@ -9,6 +9,7 @@ import pytest
 import torch
 from torch import eye, nn, ones, zeros
 from torch.distributions import MultivariateNormal
+from torch.optim.adam import Adam
 
 from sbi import utils as utils
 from sbi.diagnostics import run_sbc
@@ -316,6 +317,23 @@ def _restricted_box_prior(num_simulations: int = 300, max_num_epochs: int = 2):
     return restriction_estimator
 
 
+def test_restriction_estimator_train_accepts_auto_subsample_weight():
+    """`subsample_invalid_sims="auto"` is applied to the validation loss."""
+    prior = MultivariateNormal(torch.zeros(2), torch.eye(2))
+    theta = prior.sample((200,))
+    x = theta + 0.1 * torch.randn_like(theta)
+    x[:100] = float("nan")
+
+    estimator = RestrictionEstimator(prior=prior)
+    classifier = estimator.append_simulations(theta, x).train(
+        subsample_invalid_sims="auto",
+        training_batch_size=20,
+        max_num_epochs=1,
+    )
+
+    assert isinstance(classifier, nn.Module)
+
+
 def test_restrict_prior_uses_the_passed_classifier():
     """`restrict_prior(classifier=...)` decides with the classifier it is given.
 
@@ -450,6 +468,23 @@ def test_restricted_prior_log_prob_one_value_per_theta():
     assert samples.shape == (2, 1) and bool((samples > 0).all())
 
 
+def test_restricted_prior_log_prob_has_the_prior_gradient():
+    """log_prob has the prior's gradient, which VI and the FNPE iid score need."""
+    restricted_prior = utils.RestrictedPrior(
+        MultivariateNormal(zeros(2), eye(2)),
+        # NumPy, and only for shape (N, dim), like a classifier.
+        lambda theta: torch.as_tensor(theta.numpy()[:, 0] > -1.0),
+    )
+    # The FNPE iid score passes theta of shape (N, 1, dim).
+    theta = torch.tensor(
+        [[[-2.0, 1.0]], [[0.5, 1.0]], [[2.0, 1.0]]], requires_grad=True
+    )
+    (grad,) = torch.autograd.grad(restricted_prior.log_prob(theta).sum(), theta)
+    # MVN(0, I) has the log-density gradient -theta; the rejected theta has none.
+    expected = torch.tensor([[[0.0, 0.0]], [[-0.5, -1.0]], [[-2.0, -1.0]]])
+    assert torch.allclose(grad, expected)
+
+
 def test_density_thresholder_keeps_quantile_of_univariate_prior():
     """The threshold is the quantile also when log_prob returns shape (N, 1)."""
     torch.manual_seed(0)
@@ -510,3 +545,42 @@ def test_restricted_prior_sir_ignores_rejected_candidates_at_zero_draw(monkeypat
     samples = restricted_prior.sample((100,), oversampling_factor=8)
 
     assert torch.all(samples[:, 0] > 0.0)
+
+
+def test_restriction_estimator_rejects_empty_split_then_trains(monkeypatch):
+    """One simulation raises a clear error. After appending more, fewer rows than
+    `training_batch_size` still train the classifier, and the prior can be restricted.
+    """
+    steps = []
+    monkeypatch.setattr(Adam, "step", lambda *a, **kw: steps.append(1))
+    torch.manual_seed(0)
+    prior = utils.BoxUniform(-ones(2), ones(2))
+    theta = prior.sample((1,))
+    restriction_estimator = RestrictionEstimator(prior=prior)
+    restriction_estimator.append_simulations(theta, theta.clone())
+    with pytest.raises(ValueError, match="validation_fraction"):
+        restriction_estimator.train(max_num_epochs=1)
+
+    # 100 valid and 900 invalid simulations: "auto" draws about 180 rows per epoch.
+    theta = prior.sample((1000,))
+    x = theta.clone()
+    x[100:] = float("nan")
+    restriction_estimator.append_simulations(theta, x)
+    restriction_estimator.train(
+        training_batch_size=200, max_num_epochs=1, subsample_invalid_sims="auto"
+    )
+    assert steps
+    restriction_estimator.restrict_prior()
+
+
+def test_restriction_estimator_rejects_fewer_than_two_draws():
+    """Sampling weights that draw one training row raise a clear error."""
+    prior = utils.BoxUniform(-ones(2), ones(2))
+    theta = prior.sample((10,))
+    restriction_estimator = RestrictionEstimator(
+        prior=prior, decision_criterion=lambda x: zeros(len(x))
+    )
+    restriction_estimator.append_simulations(theta, theta.clone())
+    with pytest.raises(ValueError, match="subsample_invalid_sims"):
+        # Nine invalid training rows at weight 0.15 draw one row per epoch.
+        restriction_estimator.train(subsample_invalid_sims=0.15)

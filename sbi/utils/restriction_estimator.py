@@ -4,6 +4,7 @@
 import warnings
 from copy import deepcopy
 from math import floor
+from numbers import Real
 from typing import Any, Callable, Literal, Optional, Self, Tuple, Union
 
 import torch
@@ -19,9 +20,11 @@ from torch.utils.data.sampler import SubsetRandomSampler, WeightedRandomSampler
 from sbi.sbi_types import Shape
 from sbi.utils.pbar import end_progress_line, print_progress
 from sbi.utils.sbiutils import (
+    _split_train_validation,
     build_z_scored_embedding_net,
     get_simulations_since_round,
     handle_invalid_x,
+    log_prob_or_potential,
 )
 from sbi.utils.torchutils import (
     ensure_theta_batched,
@@ -262,22 +265,19 @@ class RestrictionEstimator:
             subsample_invalid_sims: Sampling weight of invalid simulations. This can be
                 useful when the fraction of invalid simulations is extremely high and
                 one wants to train on a larger fraction of valid simulations. This
-                factor has to be in [0, 1]. If it is `auto`, automatically infer
-                subsample weights such that the data is balanced.
+                factor has to be in [0, 1]. If it is `auto`, invalid simulations are
+                downweighted by the ratio of valid to invalid simulations when they
+                are the majority, which reduces the imbalance.
         """
 
         theta: Tensor = torch.cat(self._theta_roundwise)
         label: Tensor = torch.cat(self._label_roundwise)
 
-        # Get indices for permutation of the data.
         num_examples = len(theta)
-        permuted_indices = torch.randperm(num_examples)
-        num_training_examples = int((1 - validation_fraction) * num_examples)
-        num_validation_examples = num_examples - num_training_examples
-        train_indices, val_indices = (
-            permuted_indices[:num_training_examples],
-            permuted_indices[num_training_examples:],
+        train_indices, val_indices = _split_train_validation(
+            num_examples, validation_fraction, "append_simulations"
         )
+        num_validation_examples = len(val_indices)
 
         # The ratio of `valid` and `invalid` simulation outputs might not be balanced.
         # E.g. if there are fewer `valid` datapoints, one might want to sample them
@@ -285,10 +285,21 @@ class RestrictionEstimator:
         # is implemented below. Also see: https://discuss.pytorch.org/t/29907
         subsample_weights: Tensor = torch.ones(num_examples)
         if subsample_invalid_sims == "auto":
-            subsample_invalid = float(label.sum()) / float(theta.shape[0] - label.sum())
+            num_valid = float(label.sum())
+            num_invalid = num_examples - num_valid
+            # A weight above 1 asks the sampler for more draws than training rows,
+            # and it then draws validation rows.
+            subsample_invalid = min(1.0, num_valid / max(num_invalid, 1.0))
+        elif (
+            isinstance(subsample_invalid_sims, Real)
+            and 0 <= subsample_invalid_sims <= 1
+        ):
+            subsample_invalid = float(subsample_invalid_sims)
         else:
-            assert isinstance(subsample_invalid_sims, float)
-            subsample_invalid = subsample_invalid_sims
+            raise ValueError(
+                "`subsample_invalid_sims` must be 'auto' or a number in [0, 1], got "
+                f"{subsample_invalid_sims!r}."
+            )
 
         subsample_weights[torch.logical_not(label.bool())] = subsample_invalid
 
@@ -298,35 +309,43 @@ class RestrictionEstimator:
         # Dataset is shared for training and validation loaders.
         dataset = data.TensorDataset(theta, label)
 
+        # The classifier's batch norm needs at least two rows per batch.
+        num_draws = int(subsample_weights.sum())
+        if num_draws < 2:
+            raise ValueError(
+                f"The training split draws {num_draws} rows per epoch, but training "
+                "needs at least two: its sampling weights sum to "
+                f"{float(subsample_weights.sum()):.3g}. Increase "
+                "`subsample_invalid_sims` or add simulations with valid outputs."
+            )
+
         # Create neural_net and validation loaders using a subset sampler.
         train_loader = data.DataLoader(
             dataset,
-            batch_size=training_batch_size,
+            batch_size=min(training_batch_size, num_draws),
             drop_last=True,
             sampler=WeightedRandomSampler(
                 subsample_weights.tolist(),
-                int(subsample_weights.sum()),
+                num_draws,
                 replacement=False,
             ),
         )
         val_loader = data.DataLoader(
             dataset,
-            batch_size=min(
-                max(200, training_batch_size), num_examples - num_training_examples
-            ),
+            batch_size=min(max(200, training_batch_size), num_validation_examples),
             shuffle=False,
             drop_last=True,
             sampler=SubsetRandomSampler(val_indices.tolist()),
         )
 
-        if self._classifier is None:
-            self._classifier = self._build_nn(theta[train_indices])
-
-        # If we are in the first round, save the validation data in order to be able to
-        # tune the classifier threshold.
-        if max(self._data_round_index) == 0:
+        # Save the validation data to tune the classifier threshold: on the first
+        # training, and on each training on first-round data.
+        if self._classifier is None or max(self._data_round_index) == 0:
             self._first_round_validation_theta = theta[val_indices]
             self._first_round_validation_label = label[val_indices]
+
+        if self._classifier is None:
+            self._classifier = self._build_nn(theta[train_indices])
 
         optimizer = Adam(
             list(self._classifier.parameters()),
@@ -378,7 +397,7 @@ class RestrictionEstimator:
                 for parameters, observations in val_loader:
                     outputs = self._classifier(parameters)
                     loss = criterion(outputs, observations)
-                    loss[~observations.bool()] *= subsample_invalid_sims
+                    loss[~observations.bool()] *= subsample_invalid
                     val_loss += loss.sum().item()
             self._val_log_prob = -val_loss / num_validation_examples
             self._validation_log_probs.append(self._val_log_prob)
@@ -497,7 +516,7 @@ class DensityThresholder:
         self._log_prob_threshold = log_prob_threshold
 
     def __call__(self, theta: Tensor) -> Tensor:
-        log_probs = self._dist.log_prob(theta)
+        log_probs = log_prob_or_potential(self._dist, theta)
         # Inclusive, since a flat density puts every sample at the threshold, but
         # never at zero density: float rounding can make the threshold -inf.
         return (log_probs >= self._log_prob_threshold) & (log_probs > float("-inf"))
@@ -528,7 +547,7 @@ def get_density_thresholder(
 
     Args:
         dist: Probability distribution to be thresholded, must have `.sample()` and
-            `.log_prob()`.
+            `.log_prob()`, or an MCMC or rejection posterior, whose potential is used.
         quantile: The returned function will be `True` for $\theta$ within the
             `1-quantile` high-probability region of the distribution. In other words:
             `quantile` is the fraction of mass that is excluded from `dist`.
@@ -552,7 +571,7 @@ def get_density_thresholder(
             f"least 1, got {quantile} and {num_samples_to_estimate_support}."
         )
     samples = dist.sample((num_samples_to_estimate_support,))
-    log_probs = dist.log_prob(samples)
+    log_probs = log_prob_or_potential(dist, samples)
     if log_probs.numel() != num_samples_to_estimate_support:
         raise ValueError(
             "`dist.log_prob()` must return one value per sample, got shape "
@@ -724,9 +743,9 @@ class RestrictedPrior(Distribution):
         self.acceptance_rate = None  # Only defined for rejection sampling.
         if device is not None:
             warnings.warn(
-                "The `device` argument of `RestrictedPrior` is deprecated and ignored. "
-                "The restricted prior uses the device of its prior; move it with "
-                "`.to(device)`.",
+                "The `device` argument of `RestrictedPrior` is ignored and will be "
+                "removed in sbi v0.29.0. The restricted prior uses the device of its "
+                "prior; move it with `.to(device)`.",
                 FutureWarning,
                 stacklevel=2,
             )
@@ -738,13 +757,16 @@ class RestrictedPrior(Distribution):
 
     @property
     def batch_shape(self) -> torch.Size:
-        """Batch shape of the prior."""
-        return getattr(self._prior, "batch_shape", torch.Size())
+        """Empty, since `log_prob()` returns one value per parameter vector."""
+        return torch.Size()
 
     @property
     def event_shape(self) -> torch.Size:
-        """Event shape of the prior."""
-        return getattr(self._prior, "event_shape", torch.Size())
+        """Shape of one sample: the prior's batch and event shape, flattened."""
+        shape = getattr(self._prior, "batch_shape", torch.Size()) + getattr(
+            self._prior, "event_shape", torch.Size()
+        )
+        return torch.Size([shape.numel()]) if shape else shape
 
     def to(self, device: Union[str, torch.device]) -> Self:
         """Move the restricted prior to `device` in place.
@@ -892,7 +914,7 @@ class RestrictedPrior(Distribution):
         self,
         theta: Tensor,
         norm_restricted_prior: bool = True,
-        track_gradients: bool = False,
+        track_gradients: Optional[bool] = None,
         prior_acceptance_params: Optional[dict] = None,
     ) -> Tensor:
         r"""Returns the log-probability of the restricted prior.
@@ -906,8 +928,8 @@ class RestrictedPrior(Distribution):
                 to -∞ outside of the restricted prior support regardless of this
                 setting.
             track_gradients: Whether the returned tensor supports tracking gradients.
-                This can be helpful for e.g. sensitivity analysis, but increases memory
-                consumption.
+                Defaults to the caller's grad mode, as for a torch distribution. The
+                `accept_reject_fn` is always evaluated without gradients.
             prior_acceptance_params: A `dict` of keyword arguments to override the
                 default values of `prior_acceptance()`. Possible options are:
                 `num_rejection_samples`, `force_update`, `show_progress_bars`,
@@ -920,12 +942,18 @@ class RestrictedPrior(Distribution):
             prior, -∞ (corresponding to 0 probability) outside.
         """
         theta = ensure_theta_batched(torch.as_tensor(theta))
+        if track_gradients is None:
+            track_gradients = torch.is_grad_enabled()
 
         with torch.set_grad_enabled(track_gradients):
             # A univariate prior or an `accept_reject_fn` can return shape (N, 1).
             batch_shape = theta.shape[:-1]
             prior_log_prob = self._prior.log_prob(theta).reshape(batch_shape)
-            accepted = self._accept_reject_fn(theta).bool().reshape(batch_shape)
+            # The restriction is a mask without a gradient. A classifier needs shape
+            # (N, dim), but the FNPE iid score passes (N, 1, dim).
+            with torch.no_grad():
+                accepted = self._accept_reject_fn(theta.reshape(-1, theta.shape[-1]))
+                accepted = accepted.bool().reshape(batch_shape)
             masked_log_prob = prior_log_prob.masked_fill(~accepted, float("-inf"))
 
             if not norm_restricted_prior:
