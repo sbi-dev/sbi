@@ -25,7 +25,7 @@ from sbi.analysis import (
     sensitivity_analysis,
 )
 from sbi.analysis.sensitivity_analysis import Destandardize
-from sbi.inference import NPE
+from sbi.inference import NPE, MCMCPosterior
 from sbi.neural_nets import classifier_nn, likelihood_nn, posterior_nn
 from sbi.neural_nets.net_builders.vector_field_nets import (
     _compute_theta_standardization,
@@ -1025,6 +1025,86 @@ def test_gradient_ascent_returns_map_in_prior_space(inits, atol):
     assert argmax.shape == (1, 2)
     assert max_val.shape == (1,)
     assert torch.allclose(argmax, optimum, atol=atol)
+
+
+def _potential_nan_below_zero(theta: Tensor) -> Tensor:
+    """Log-density with its maximum at 1, and NaN below 0 as from `sqrt(theta)`."""
+    return -50.0 * (torch.sqrt(theta[:, 0]) - 1.0) ** 2
+
+
+def test_gradient_ascent_skips_inits_where_the_potential_is_nan():
+    """A NaN init is not picked as the best one: `argsort` ranks NaN highest, and
+    no later value compares greater than NaN, so it used to be returned as MAP."""
+    argmax, max_val = gradient_ascent(
+        _potential_nan_below_zero,
+        torch.tensor([[-0.5], [0.3], [2.0]]),
+        num_iter=300,
+        num_to_optimize=3,
+        learning_rate=0.05,
+    )
+
+    assert torch.allclose(argmax, torch.ones(1, 1), atol=1e-2)
+    assert torch.isfinite(max_val).all()
+
+
+def test_gradient_ascent_keeps_improving_after_a_particle_hits_nan():
+    """A particle that walks into a NaN region does not stop the others from
+    improving the MAP: `argmax` would otherwise pick the NaN particle each time."""
+
+    def potential_fn(theta: Tensor) -> Tensor:
+        t = theta[:, 0]
+        # Maximum at 1; for t > 3 the potential rises into a NaN region at t > 5.
+        log_prob = torch.where(t > 3, t - 10.0, -((t - 1.0) ** 2))
+        return torch.where(t > 5, float("nan"), log_prob)
+
+    argmax, max_val = gradient_ascent(
+        potential_fn,
+        torch.tensor([[-2.0], [4.9]]),
+        num_iter=500,
+        num_to_optimize=2,
+        learning_rate=0.05,
+    )
+
+    assert torch.allclose(argmax, torch.ones(1, 1), atol=1e-3)
+    assert torch.isfinite(max_val).all()
+
+
+def test_gradient_ascent_raises_when_the_potential_is_nan_at_all_inits():
+    with pytest.raises(ValueError, match="NaN at every initial location"):
+        gradient_ascent(_potential_nan_below_zero, torch.tensor([[-1.0], [-0.5]]))
+
+
+@pytest.mark.parametrize("nan_first", [False, True])
+def test_gradient_ascent_prefers_neg_inf_over_nan_at_inits(nan_first):
+    """On a tie at -inf, an init where the potential is -inf is picked over one
+    where it is NaN, whatever their order."""
+    pair = [float("nan"), float("-inf")] if nan_first else [float("-inf"), float("nan")]
+    values = torch.tensor(pair * 2)
+    inits = torch.arange(len(values), dtype=torch.float32).unsqueeze(1)
+
+    argmax, max_val = gradient_ascent(
+        lambda theta: values[theta[:, 0].long()], inits, num_iter=0
+    )
+
+    assert not torch.isnan(values[argmax[0, 0].long()])
+    assert max_val.item() == float("-inf")
+
+
+def test_mcmc_posterior_map_ignores_nan_regions_of_the_potential():
+    """End to end: `posterior.map()` with prior inits, some of which have a NaN
+    potential, returns the true MAP instead of one of those inits."""
+    torch.manual_seed(0)
+    prior = BoxUniform(torch.tensor([-1.0]), torch.tensor([3.0]))
+    posterior = MCMCPosterior(
+        lambda theta, x_o: _potential_nan_below_zero(theta), proposal=prior
+    )
+    posterior.set_default_x(zeros(1, 1))
+
+    map_ = posterior.map(
+        num_init_samples=100, num_to_optimize=10, num_iter=300, learning_rate=0.05
+    )
+
+    assert torch.allclose(map_, torch.ones(1, 1), atol=1e-2)
 
 
 def test_sbi_warnings_use_module_loggers(caplog):

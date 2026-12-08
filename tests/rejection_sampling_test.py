@@ -332,6 +332,25 @@ def test_zero_sample_requests_keep_the_sample_shape():
     assert posterior.sample_batched((0,), x=torch.zeros(3, 2)).shape == (0, 3, 2)
 
 
+def test_rejection_sample_finds_envelope_when_the_potential_is_nan_in_places():
+    """A NaN potential at some of the points searched for the envelope used to be
+    taken as the maximum, which then failed with 'no finite maximum (found nan)'."""
+    torch.manual_seed(0)
+    prior = BoxUniform(torch.tensor([-1.0]), torch.tensor([3.0]))
+
+    def potential_fn(theta):
+        # NaN for theta < 0, which the prior allows.
+        return -50.0 * (torch.sqrt(theta[:, 0]) - 1.0) ** 2
+
+    samples, _ = rejection_sample(
+        potential_fn, prior, num_samples=200, show_progress_bars=False
+    )
+
+    assert samples.shape == (200, 1)
+    assert (samples > 0).all()
+    assert torch.allclose(samples.mean(), torch.tensor(1.0), atol=0.1)
+
+
 def test_rejection_sample_raises_without_finite_envelope():
     """A search that never meets the target's support gives no envelope."""
     target = BoxUniform(5 * torch.ones(2), 6 * torch.ones(2))

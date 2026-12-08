@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### 🐛 Bug Fixes
+
+* **`map()` and rejection sampling ignore locations where the potential is NaN** ([#2312](https://github.com/sbi-dev/sbi/pull/2312) by @solitarybear): `gradient_ascent` ranked its inits with `argsort` and its particles with `argmax`, which treat NaN as the largest value. A potential that is NaN at one init, e.g. from `sqrt` or `log` of a parameter in part of the prior, made `map()` return that init, and made rejection sampling fail with "no finite maximum (found nan)". A particle that reached a NaN region stopped the MAP from improving. NaN now ranks as -inf. If the potential is NaN at every init, `gradient_ascent` raises a `ValueError`.
+
 ## v0.28.0
 
 sbi 0.28 brings the Simformer, typed per-model configs for every network, `save()` and `load()` for trainers and posteriors, parallel simulation with `simulate_from_theta`, and the `bind()` API for potentials. Most of the release is a large correctness sweep: about 100 bug-fix PRs across training, sampling, diagnostics and plotting, many of them found and fixed by 25 new contributors. It also removes the aliases deprecated in v0.27.0 (`SNPE`, `SNLE`, `SNRE` and friends) and the deprecations due in this release, and requires Python 3.11, torch 2.5 and zuko 1.3. Please read the breaking changes before you upgrade: several fixes change numbers you may have saved, e.g. z-scoring, the default zuko networks, the TARP p-value and multi-round NPE-A.
