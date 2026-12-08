@@ -1,44 +1,37 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
-import warnings
-from typing import Any, List, Optional, Self, Tuple, Union
+from typing import Dict, List, Optional, Self, Tuple, Union
 
 import torch
 from torch import Tensor
 from torch.distributions import Distribution
 
-from sbi.inference.posteriors.base_posterior import (
-    _IID_SAMPLERS,
-    _ONE_AT_A_TIME,
-    NeuralPosterior,
-    _require_one_observation,
-)
-from sbi.inference.potentials.base_potential import (
-    _UNSET,
-    BasePotential,
-    _DeprecatedXo,
-    resolve_track_gradients,
-)
+from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.sbi_types import Shape, TorchTransform
-from sbi.utils.sbiutils import gradient_ascent, mcmc_transform
-from sbi.utils.torchutils import ensure_theta_batched, process_device
+from sbi.utils.sbiutils import _apply_to_transform, gradient_ascent, mcmc_transform
+from sbi.utils.torchutils import process_device
+from sbi.utils.user_input_checks import process_x
 
 
 class EnsemblePosterior(NeuralPosterior):
-    r"""Wrapper for bundling together different posterior instances into an ensemble.
+    r"""Weighted mixture of trained posteriors.
 
-    This class creates a posterior ensemble from a set of :math:`N` different, already
-    trained posterior estimators :math:`p_{i}(\theta \mid x_o)`, where
-    :math:`i \in \{1, \ldots, N\}`.
+    The ensemble combines :math:`N` trained posteriors :math:`p_{i}(\theta \mid x_o)`
+    with weights :math:`w_i` into :math:`\sum_i w_i p_i(\theta \mid x_o)`. The
+    posteriors can be of any type in ``sbi``, also of different types, e.g. obtained
+    with NPE and NLE, and can be ensembles themselves. They must have the same prior,
+    the same shape of one observation and the same device.
 
-    It can wrap all posterior classes available in ``sbi`` and even a mixture of
-    different posteriors, i.e. obtained via SNLE and SNPE at the same time, since it
-    only provides a pass-through to the class methods of each posterior in the
-    ensemble. The only constraint is that the individual posteriors have the same
-    prior.
+    The ensemble holds only its posteriors and their weights. It reads the prior, the
+    device and the default ``x`` from the posteriors.
 
-    So far, ``log_prob()``, ``sample()`` and ``map()`` functionality are supported.
+    ``sample()`` works for all posteriors. ``log_prob()``, ``potential()`` and the
+    joint ``map()`` evaluate the mixture density, which needs posteriors with a
+    normalized ``log_prob()`` (see ``log_prob_is_normalized()``). They raise for MCMC
+    and rejection posteriors, and for vector field posteriors with several
+    observations. For a mixture density of NLE or NRE posteriors, build them with
+    ``sample_with="importance"``.
 
     Example
     --------
@@ -63,20 +56,16 @@ class EnsemblePosterior(NeuralPosterior):
         ensemble.sample((1,))
 
     Attributes:
-        posteriors: List of the posterior estimators making up the ensemble.
-        num_components: Number of posterior estimators.
-        weights: Weight of each posterior distribution. If none are provided each
-            posterior is weighted with 1/N.
-        priors: Prior distributions of all posterior components.
-        theta_transform: Transformation applied during the optimization performed
-            when obtaining the map. It does not affect the .sample() and .log_prob()
-            methods.
-        device: device to host the posterior distribution.
+        posteriors: List of the posteriors making up the ensemble.
+        theta_transform: Transformation given for the optimization of the joint MAP,
+            or None for the transform of the prior.
     """
+
+    _purpose = "It samples and evaluates the weighted mixture of its posteriors."
 
     def __init__(
         self,
-        posteriors: List,
+        posteriors: List[NeuralPosterior],
         weights: Optional[Union[List[float], Tensor]] = None,
         theta_transform: Optional[TorchTransform] = None,
         device: Optional[Union[str, torch.device]] = None,
@@ -87,136 +76,98 @@ class EnsemblePosterior(NeuralPosterior):
                 up the ensemble.
             weights: Assign weights to posteriors manually, otherwise they will be
                 weighted with 1/N.
-            theta_transform: Transformation applied during the optimization performed
-                when obtaining the map. If None, the map is optimized in the
-                unconstrained space of the prior, or without a transform when the
-                components have no prior. It does not affect the `.sample()`
-                and `.log_prob()` methods.
-            device: Device of the component posteriors. If None, infer it from them.
-                To move an ensemble, construct it on its components' device and then
+            theta_transform: Transformation applied during the optimization of the
+                joint MAP. If None, the MAP is optimized in the unconstrained space
+                of the prior, or without a transform when the posteriors have no
+                prior. It does not affect the `.sample()` and `.log_prob()` methods.
+            device: Device of the posteriors, which is checked. To move an ensemble,
                 call `.to(device)`.
 
         Raises:
-            ValueError: If device differs from the component posteriors' device.
-            AssertionError: If component posteriors are on different devices.
+            ValueError: If the posteriors are on different devices or not on
+                `device`, or if they differ in their prior or in the shape of one
+                observation.
         """
+        # No `super().__init__()`: the ensemble has no potential and no state of the
+        # base class.
         self.posteriors = posteriors
-        self.num_components = len(posteriors)
-        # Take first prior as reference
-        self.prior = posteriors[0].potential_fn.prior
-        component_device = self.ensure_same_device(posteriors)
-        self.device = process_device(component_device if device is None else device)
-        if self.device != component_device:
-            raise ValueError(
-                f"Ensemble device {self.device} does not match component device "
-                f"{component_device}. Construct the ensemble without device, then "
-                "call ensemble.to(device) to move it."
-            )
-        if theta_transform is None and self.prior is not None:
-            theta_transform = mcmc_transform(self.prior, device=self.device)
+        self.weights = weights
         self.theta_transform = theta_transform
 
-        self.weights = weights
-        self._build_potential_fns()
-
-    def to(self, device: Union[str, torch.device]) -> Self:
-        """Move the ensemble and its component posteriors to `device` in place.
-
-        Args:
-            device: The device to move the ensemble posterior to.
-
-        Returns:
-            The ensemble posterior itself.
-        """
-        # The members move first: they keep their prior shared with their
-        # potential, and the ensemble potential then finds them on `device`.
-        for posterior in self.posteriors:
-            posterior.to(device)
-        super().to(device)
-        self._weights = self.potential_fn._weights
-        return self
-
-    def _build_potential_fns(self):
-        potential_fns = []
-        for posterior in self.posteriors:
-            potential = posterior.potential_fn
-            potential_fns.append(potential)
-            # make sure all prior are the same
-            assert isinstance(potential.prior, type(self.prior)), (
-                "All posteriors in ensemble must have the same prior: "
-                f"{potential.prior} {self.prior}"
+        # Both properties raise if the posteriors disagree.
+        posterior_device, _ = self.device, self._x_event_shape
+        if device is not None and process_device(device) != posterior_device:
+            raise ValueError(
+                f"The posteriors of the ensemble are on {posterior_device}, not on "
+                f"{process_device(device)}. Construct the ensemble without device, "
+                "then call ensemble.to(device) to move it."
             )
-
-        potential_fn = EnsemblePotential(
-            potential_fns, self._weights, self.prior, device=self.device
-        )
-
-        super().__init__(
-            potential_fn=potential_fn,
-            theta_transform=self.theta_transform,
-            device=self.device,
-        )
-
-    def _assert_finite_x(self, x: Tensor) -> None:
-        """Raise unless every component accepts `x`."""
-        for posterior in self.posteriors:
-            posterior._assert_finite_x(x)
-
-    def ensure_same_device(self, posteriors: List) -> str:
-        """Ensures that all posteriors in the ensemble are on the same device.
-
-        Args:
-            posteriors: List containing the trained posterior instances that will make
-                up the ensemble.
-
-        Raises:
-            AssertionError if ensemble components have different device variables.
-
-        Returns:
-            A device string, that is the same for all posteriors.
-        """
-        devices = [posterior._device for posterior in posteriors]
-        assert all(device == devices[0] for device in devices), (
-            "Only supported if all posteriors are on the same device."
-        )
-        return devices[0]
+        _check_posteriors_share_prior([p._theta_prior for p in posteriors])
 
     @property
-    def _one_observation_hint(self) -> Optional[str]:
-        """The ensemble takes one observation if any of its posteriors does."""
-        names = sorted({
-            type(p).__name__
-            for p in self.posteriors
-            if p._one_observation_hint is not None
-        })
-        if not names:
-            return None
-        return (
-            f"Its posteriors of type {' and '.join(names)} take one observation. "
-            f"{_ONE_AT_A_TIME}. To combine them as iid trials, build the ensemble "
-            f"from posteriors with {_IID_SAMPLERS}."
+    def potential_fn(self):
+        raise AttributeError(
+            "`EnsemblePosterior` has no `potential_fn` since sbi 0.29. Use "
+            "`ensemble.potential(theta, x)` or `ensemble.log_prob(theta, x)` for the "
+            "mixture, and `ensemble.posteriors[i].potential_fn` for the potential of "
+            "one posterior."
         )
 
-    def _resolve_x(self) -> Optional[Tensor]:
-        """Return the default `x` of the ensemble, else the `x` all its posteriors
-        use, else None.
+    @property
+    def num_components(self) -> int:
+        """Number of posteriors in the ensemble."""
+        return len(self.posteriors)
+
+    @property
+    def device(self) -> str:
+        """Device of the posteriors.
 
         Raises:
-            ValueError: If the posteriors do not all use the same observation,
-                since their mixture would mix posteriors of different observations.
+            ValueError: If the posteriors are on different devices.
         """
-        x = self.default_x
-        if x is not None:
-            return x
-        component_xs = [posterior._resolve_x() for posterior in self.posteriors]
-        if all(x is None for x in component_xs):
-            return None
-        _check_posteriors_share_x(component_xs[0], component_xs)
-        return component_xs[0]
+        devices = {posterior._device for posterior in self.posteriors}
+        if len(devices) > 1:
+            raise ValueError(
+                f"The posteriors of the ensemble are on different devices: "
+                f"{sorted(devices)}. Move them with `ensemble.to(device)`."
+            )
+        return devices.pop()
+
+    _device = device
+
+    @property
+    def prior(self) -> Optional[Distribution]:
+        """Prior that the posteriors share."""
+        return self.posteriors[0]._theta_prior
+
+    _theta_prior = prior
+
+    @property
+    def _x_event_shape(self) -> Optional[torch.Size]:
+        """Shape of one observation that the posteriors agree on.
+
+        Posteriors that declare no shape are skipped, so the result does not depend
+        on their order. None if no posterior declares a shape.
+
+        Raises:
+            ValueError: If two posteriors declare different shapes.
+        """
+        shapes = {
+            tuple(shape)
+            for shape in (posterior._x_event_shape for posterior in self.posteriors)
+            if shape is not None
+        }
+        if len(shapes) > 1:
+            raise ValueError(
+                "Components of the ensemble disagree on the shape of one observation: "
+                f"{sorted(shapes)}."
+            )
+        return torch.Size(shapes.pop()) if shapes else None
 
     @property
     def weights(self) -> Tensor:
-        return self._weights
+        """Normalized weight of each posterior, on the device of the ensemble."""
+        return self._weights.to(self.device)
 
     @weights.setter
     def weights(self, weights: Optional[Union[List[float], Tensor]]) -> None:
@@ -236,7 +187,7 @@ class EnsemblePosterior(NeuralPosterior):
             weights = torch.ones(self.num_components)
         elif not isinstance(weights, (Tensor, List)):
             raise TypeError
-        weights = torch.as_tensor(weights, dtype=torch.float32)
+        weights = torch.as_tensor(weights, dtype=torch.float32).cpu()
         if (
             weights.shape != (self.num_components,)
             or not torch.isfinite(weights).all()
@@ -247,21 +198,98 @@ class EnsemblePosterior(NeuralPosterior):
                 f"Expected {self.num_components} finite, non-negative weights with a "
                 f"positive sum, one per posterior, got {weights}."
             )
-        self._weights = (weights / weights.sum()).to(self.device)
+        self._weights = weights / weights.sum()
 
-        # `__init__` sets the weights before it builds the potential.
-        if hasattr(self, "potential_fn"):
-            self.potential_fn._weights = self._weights
+    @property
+    def default_x(self) -> Optional[Tensor]:
+        """The default `x` that all posteriors of the ensemble share, or None.
+
+        Raises:
+            ValueError: If the posteriors have different default `x`.
+        """
+        return _shared_x([posterior.default_x for posterior in self.posteriors])
+
+    @default_x.setter
+    def default_x(self, x: Tensor) -> None:
+        """See `set_default_x`."""
+        self.set_default_x(x)
+
+    def set_default_x(self, x: Tensor) -> Self:
+        r"""Set a new default `x` for all posteriors of the ensemble.
+
+        The ensemble has no default `x` of its own: `.sample()`, `.log_prob()` and
+        `.map()` use the one that its posteriors share. If any posterior rejects `x`,
+        no default changes.
+
+        NOTE: this method is chainable, i.e. will return the EnsemblePosterior
+        object so that calls like
+        `posterior_ensemble.set_default_x(my_x).sample((1000,))` are possible.
+
+        Args:
+            x: The default observation to set for every posterior $p_i(\theta|x)$ in
+                the ensemble.
+        Returns:
+            `EnsemblePosterior` that will use a default `x` when not explicitly
+            passed.
+        """
+        x = self._process_x(x)
+        for posterior in self.posteriors:
+            posterior.set_default_x(x)
+        return self
+
+    def _process_x(self, x: Optional[Tensor]) -> Tensor:
+        """Return `x` with shape `(num_observations, *x_event_shape)` on the device.
+
+        Raises if `x` is None or if any posterior rejects it.
+        """
+        if x is None:
+            raise ValueError("x is None. Pass an observation.")
+        x = process_x(x, x_event_shape=self._x_event_shape)
+        for posterior in self.posteriors:
+            posterior._process_x(x)
+        return x.to(self.device)
+
+    def _resolve_x(self) -> Optional[Tensor]:
+        """Return the `x` that all posteriors use when they get none, else None.
+
+        Raises:
+            ValueError: If the posteriors do not all use the same observation,
+                since their mixture would mix posteriors of different observations.
+        """
+        return _shared_x([posterior._resolve_x() for posterior in self.posteriors])
+
+    def to(self, device: Union[str, torch.device]) -> Self:
+        """Move the posteriors of the ensemble to `device` in place.
+
+        Args:
+            device: The device to move the ensemble posterior to.
+
+        Returns:
+            The ensemble posterior itself.
+        """
+        for posterior in self.posteriors:
+            posterior.to(device)
+        if self.theta_transform is not None:
+            _apply_to_transform(self.theta_transform, lambda t: t.to(device))
+        return self
+
+    def _draw_posteriors(self, shape: Tuple[int, ...]) -> Tensor:
+        """Return the index of the posterior that each sample comes from."""
+        num_draws = torch.Size(shape).numel()
+        if num_draws == 0:  # `torch.multinomial` rejects zero draws.
+            return torch.empty(shape, dtype=torch.long)
+        return torch.multinomial(self._weights, num_draws, replacement=True).reshape(
+            shape
+        )
 
     def sample(
         self, sample_shape: Shape = torch.Size(), x: Optional[Tensor] = None, **kwargs
     ) -> Tensor:
         r"""Return samples from posterior ensemble.
 
-        The samples are drawn according to their assigned weight. The number of samples
-        for each distribution is drawn from a corresponding multinomial distribution.
-        Then each component posterior is sampled individually and all samples are
-        aggregated and shuffled afterwards.
+        The posterior of each sample is drawn according to the weights. Every
+        posterior is then asked for its number of samples, also when it is zero, so
+        every posterior checks `x` on every call.
 
         All kwargs are passed directly through to `posterior.sample()`.
 
@@ -269,39 +297,30 @@ class EnsemblePosterior(NeuralPosterior):
             sample_shape: Desired shape of samples that are drawn from posterior
                 ensemble. If sample_shape is multidimensional we simply draw
                 `sample_shape.numel()` samples and then reshape into the desired shape.
-            x: Conditioning context. If None, the default `x` of the ensemble, else
-                the `x` that all its posteriors use.
+            x: Conditioning context. If None, the default `x` that all posteriors of
+                the ensemble share.
 
         Returns:
             Samples drawn from the ensemble distribution.
 
         Raises:
-            ValueError: If any component cannot take `x`, even when it is not drawn,
-                or if the components return fewer samples than requested, e.g., with
+            ValueError: If any posterior cannot take `x`, or if a posterior returns
+                fewer samples than requested, e.g., with
                 `return_partial_on_timeout=True`.
         """
-        # Components are drawn randomly; validate `x` here so that errors do not
-        # depend on the draw.
-        x = self._x_else_default_x(x)
-        self._check_num_observations(x.shape[0])
-        self._check_x(x, **kwargs)
         sample_shape = torch.Size(sample_shape)
-        num_samples = sample_shape.numel()
-        if num_samples == 0:
-            return self.posteriors[0].sample(sample_shape, x=x, **kwargs)
-
-        posterior_indices = torch.multinomial(
-            self._weights, num_samples, replacement=True
-        )
+        x = self._x_else_default_x(x)
+        counts = torch.bincount(
+            self._draw_posteriors((sample_shape.numel(),)),
+            minlength=self.num_components,
+        ).tolist()
         samples = []
-        for posterior_index, sample_size in torch.vstack(
-            posterior_indices.unique(return_counts=True)
-        ).T:
-            sample_shape_c = torch.Size((int(sample_size),))
-            samples.append(
-                self.posteriors[posterior_index].sample(sample_shape_c, x=x, **kwargs)
-            )
-        samples = self._stack_and_shuffle(samples, num_samples)
+        for posterior, count in zip(self.posteriors, counts, strict=True):
+            samples.append(posterior.sample((count,), x=x, **kwargs))
+            _require_all_samples(samples[-1].shape[0], count)
+        samples = torch.cat(samples)
+        # The samples are sorted by posterior, so any slice would be biased.
+        samples = samples[torch.randperm(samples.shape[0], device=samples.device)]
         return samples.reshape(sample_shape + samples.shape[1:])
 
     def sample_batched(
@@ -310,48 +329,71 @@ class EnsemblePosterior(NeuralPosterior):
         x: Tensor,
         **kwargs,
     ) -> Tensor:
-        # Guard here so validation of `x` does not depend on the component draw.
-        x = self._process_x(x)
-        sample_shape = torch.Size(sample_shape)
-        num_samples = sample_shape.numel()
-        if num_samples == 0:
-            return self.posteriors[0].sample_batched(sample_shape, x=x, **kwargs)
+        r"""Return samples from the posterior ensemble for a batch of observations.
 
-        posterior_indices = torch.multinomial(
-            self._weights, num_samples, replacement=True
-        )
-        samples = []
-        for posterior_index, sample_size in torch.vstack(
-            posterior_indices.unique(return_counts=True)
-        ).T:
-            sample_shape_c = torch.Size((int(sample_size),))
-            samples.append(
-                self.posteriors[posterior_index].sample_batched(
-                    sample_shape_c, x=x, **kwargs
-                )
-            )
-        samples = self._stack_and_shuffle(samples, num_samples)
-        return samples.reshape(sample_shape + samples.shape[1:])
+        The posterior of each sample is drawn for every observation separately. Each
+        posterior is asked once, for the largest number of samples that any
+        observation needs from it, so up to `num_components` times more samples are
+        drawn than returned.
 
-    @staticmethod
-    def _stack_and_shuffle(samples: List[Tensor], num_samples: int) -> Tensor:
-        """Return the component samples stacked and in random order.
+        All kwargs are passed directly through to `posterior.sample_batched()`.
+
+        Args:
+            sample_shape: Shape of samples to draw for each observation.
+            x: Batch of observations with shape `(batch_dim, *event_shape_x)`.
+
+        Returns:
+            Samples with shape `(*sample_shape, batch_dim, *theta_shape)`.
 
         Raises:
-            ValueError: If the components returned fewer samples than requested,
-                e.g., with `return_partial_on_timeout=True`. Such partial samples
-                would no longer follow the ensemble weights.
+            ValueError: If a posterior returns fewer samples than requested.
         """
-        stacked = torch.vstack(samples)
-        if stacked.shape[0] != num_samples:
+        sample_shape = torch.Size(sample_shape)
+        x = self._process_x(x)
+        num_obs, num_samples = x.shape[0], sample_shape.numel()
+        # By observation first, so that the masks below walk both tensors in the
+        # same order.
+        index = self._draw_posteriors((num_obs, num_samples))
+        samples = None
+        for k, posterior in enumerate(self.posteriors):
+            from_posterior = index == k
+            counts = from_posterior.sum(dim=1)
+            num_draws = max(counts.tolist(), default=0)
+            draws = posterior.sample_batched((num_draws,), x=x, **kwargs)
+            _require_all_samples(draws.shape[0], num_draws)
+            draws = draws.transpose(0, 1)
+            if samples is None:
+                samples = draws.new_empty((num_obs, num_samples, *draws.shape[2:]))
+            # Observation b keeps the first `counts[b]` draws.
+            samples[from_posterior] = draws[torch.arange(num_draws) < counts[:, None]]
+        assert samples is not None
+        samples = samples.transpose(0, 1)
+        return samples.reshape(sample_shape + samples.shape[1:])
+
+    def log_prob_is_normalized(self, num_observations: int) -> bool:
+        """The mixture is normalized if every posterior of the ensemble is."""
+        return all(
+            posterior.log_prob_is_normalized(num_observations)
+            for posterior in self.posteriors
+        )
+
+    def _require_normalized(self, num_observations: int) -> None:
+        """Raise unless the `log_prob()` of every posterior is normalized."""
+        names = sorted({
+            type(posterior).__name__
+            for posterior in self.posteriors
+            if not posterior.log_prob_is_normalized(num_observations)
+        })
+        if names:
             raise ValueError(
-                f"The ensemble components returned {stacked.shape[0]} of "
-                f"{num_samples} samples, e.g., after a sampling timeout. Partial "
-                "samples would not follow the ensemble weights, so ensembles do "
-                "not support them."
+                f"The mixture density of this ensemble is not defined for "
+                f"{num_observations} observation(s): its posteriors of type "
+                f"{' and '.join(names)} know their density only up to a constant, "
+                "which would skew the ensemble weights (`sample()` is not affected). "
+                "Evaluate the posteriors one by one with "
+                "`ensemble.posteriors[i].potential(theta, x)`, or build them with "
+                "`sample_with='importance'`, whose `log_prob()` estimates the constant."
             )
-        # The samples are sorted by component, so any slice would be biased.
-        return stacked[torch.randperm(num_samples, device=stacked.device)]
 
     def log_prob(
         self,
@@ -360,131 +402,67 @@ class EnsemblePosterior(NeuralPosterior):
         individually: bool = False,
         **kwargs,
     ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
-        r"""Returns the average log-probability of the posterior ensemble
+        r"""Returns the log-probability of the posterior ensemble
 
-        $\sum_{i}^{N} w_{i} p_i(\theta|x)$.
+        $\log \sum_{i}^{N} w_{i} p_i(\theta|x)$.
 
         All kwargs are passed directly through to `posterior.log_prob()`.
 
         Args:
             theta: Parameters $\theta$.
-            x: Conditioning context. If None, the default `x` of the ensemble, else
-                the `x` that all its posteriors use. The mixture of an ensemble with
-                NPE or vector field posteriors takes one observation, unless
-                `individually=True`.
+            x: Conditioning context. If None, the default `x` that all posteriors of
+                the ensemble share.
             individually: If true, returns log weights and log_probs individually.
 
         Raises:
-            AssertionError if posterior estimators are a mixture of different methods.
+            ValueError: If the `log_prob()` of a posterior is not normalized for `x`
+                (see `log_prob_is_normalized()`), or with `norm_posterior=False`,
+                unless `individually=True`.
 
         Returns:
-            `(len(θ),)`-shaped average log posterior probability $\log p(\theta|x)$ for
-            θ in the support of the prior, -∞ (corresponding to 0 probability) outside.
+            `(len(θ),)`-shaped log posterior probability $\log p(\theta|x)$ for θ in
+            the support of the prior, -∞ (corresponding to 0 probability) outside.
         """
-        assert all(
-            isinstance(posterior, type(self.posteriors[0]))
-            for posterior in self.posteriors
-        ), "`log_prob()` only works for ensembles of the same type of posterior."
         x = self._x_else_default_x(x)
-        self._check_num_observations(x.shape[0])
         if not individually:
-            self._check_mixture_observations(x.shape[0], "log_prob")
+            self._require_normalized(x.shape[0])
+            if kwargs.get("norm_posterior") is False:
+                raise ValueError(
+                    "The mixture density of an ensemble needs normalized posteriors, "
+                    "so it does not support `norm_posterior=False`. Use "
+                    "`individually=True` for the unnormalized values."
+                )
 
         log_probs = torch.stack([
             posterior.log_prob(theta, x=x, **kwargs) for posterior in self.posteriors
         ])
-        log_weights = torch.log(self._weights).reshape(-1, *[1] * (log_probs.ndim - 1))
+        log_weights = torch.log(self.weights).reshape(-1, *[1] * (log_probs.ndim - 1))
 
         if individually:
             return log_weights, log_probs
-        else:
-            return torch.logsumexp(log_weights.expand_as(log_probs) + log_probs, dim=0)
-
-    def set_default_x(self, x: Tensor) -> "NeuralPosterior":
-        r"""Set new default x for `.sample(), .log_prob()` as conditioning context.
-
-        This is a pure convenience to avoid having to repeatedly specify `x` in calls to
-        `.sample()` and `.log_prob()` - only θ needs to be passed.
-
-        This convenience is particularly useful when the posterior ensemble is focused,
-        i.e. has been trained over multiple rounds to be accurate in the vicinity of a
-        particular `x=x_o` (you can check if your posterior object is focused by
-        printing one exemplary component of the ensemble).
-
-        NOTE: this method is chainable, i.e. will return the EnsemblePosterior
-        object so that calls like
-        `posterior_ensemble.set_default_x(my_x).sample((1000,))` are possible.
-
-        Args:
-            x: The default observation to set for every posterior $p_i(theta|x)$ in the
-            ensemble.
-        Returns:
-            `EnsemblePosterior` that will use a default `x` when not explicitly
-            passed.
-        """
-        super().set_default_x(x)
-        for posterior in self.posteriors:
-            posterior.set_default_x(self._x)
-
-        return self
-
-    def _check_x(self, x: Tensor, **kwargs: Any) -> None:
-        """Raise unless every component, including nested ensembles, can take `x`."""
-        for posterior in self.posteriors:
-            posterior._check_x(posterior._process_x(x), **kwargs)
-
-    def _check_mixture_observations(self, num_observations: int, method: str) -> None:
-        """Raise if a weighted mixture of NPE or vector field components gets several
-        observations.
-
-        For several observations, the iid potential of each such component has its
-        own normalizing constant, which the mixture would count as part of its
-        weight. Components that take one observation are left to their own check.
-        """
-        if any(
-            posterior.potential_fn.iid_breaks_normalization
-            and posterior._one_observation_hint is None
-            for posterior in self.posteriors
-        ):
-            _require_one_observation(
-                num_observations,
-                f"`{method}()` of an ensemble with NPE or vector field posteriors",
-                "The normalizing constants of the components would skew the ensemble "
-                "weights (issue #2135). Use `sample()`, or `individually=True` where "
-                "available (see the how-to guide on iid sampling).",
-            )
-
-    def _bind_mixture(self, x: Optional[Tensor], method: str) -> Tensor:
-        """Bind the mixture of component potentials to `x`, else the default `x`."""
-        x = self._x_else_default_x(x)
-        self._check_num_observations(x.shape[0])
-        self._check_mixture_observations(x.shape[0], method)
-        self.potential_fn = self._bind_iid(x)
-        return x
+        return torch.logsumexp(log_weights + log_probs, dim=0)
 
     def potential(
         self, theta: Tensor, x: Optional[Tensor] = None, track_gradients: bool = False
     ) -> Tensor:
-        r"""Evaluates $\theta$ under the potential that is used to sample the posterior.
-        The potential is the unnormalized log-probability of $\theta$ under the
-        posterior.
+        r"""Evaluates $\theta$ under the mixture density of the ensemble.
+
+        The ensemble has no potential of its own: this returns `log_prob()`.
+
         Args:
-            theta: Parameters $\theta$, each evaluated given all of `x`.
-            x: Observation. If None, the default `x` of the ensemble, else the `x`
-                that all its posteriors use. Several observations are combined as
-                iid trials; an ensemble with NPE or vector field posteriors
-                raises.
+            theta: Parameters $\theta$.
+            x: Observation. If None, the default `x` that all posteriors of the
+                ensemble share.
             track_gradients: Whether the returned tensor supports tracking gradients.
                 This can be helpful for e.g. sensitivity analysis, but increases memory
                 consumption.
+
+        Raises:
+            ValueError: If the `log_prob()` of a posterior is not normalized for `x`.
         """
-        self._bind_mixture(x, "potential")
-
-        theta = self._theta_batched(theta)
-
-        return self.potential_fn(
-            theta.to(self._device), track_gradients=track_gradients
-        )
+        log_prob = self.log_prob(theta, x=x, track_gradients=track_gradients)
+        assert isinstance(log_prob, Tensor)
+        return log_prob
 
     def map(
         self,
@@ -499,11 +477,11 @@ class EnsemblePosterior(NeuralPosterior):
         individually: bool = False,
         force_update: bool = False,
     ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
-        r"""Returns the average maximum-a-posteriori estimate (MAP).
+        r"""Returns the maximum-a-posteriori estimate (MAP).
 
-        Computes MAP estimate across the whole ensemble or for each component
-        individually. All args and kwargs are passed directly through to
-        `gradient_ascent`.
+        Computes the MAP of the mixture density of the ensemble, or the MAP of each
+        posterior individually. The joint MAP is obtained with `gradient_ascent`
+        on the mixture `log_prob()`.
 
         The routine can be interrupted (individually) with [Ctrl-C], when the user sees
         that the log-probability converges. The best estimate will be saved in `self.
@@ -513,12 +491,8 @@ class EnsemblePosterior(NeuralPosterior):
         self.posteriors[idx].
 
         Args:
-            x: No longer supported; use `.set_default_x()` before `.map()`. The
-                joint MAP uses the default `x` of the ensemble, else the `x` that all
-                its posteriors use. The joint MAP of an ensemble with NPE or vector
-                field posteriors takes one observation. With `individually=True`,
-                each posterior uses its default `x`, which must be the same for all
-                of them.
+            x: No longer supported; use `.set_default_x()` before `.map()`. The MAP
+                uses the default `x` that all posteriors of the ensemble share.
             num_iter: Number of optimization steps that the algorithm takes
                 to find the MAP.
             num_to_optimize: From the drawn `num_init_samples`, use the
@@ -546,6 +520,10 @@ class EnsemblePosterior(NeuralPosterior):
                 passed to each component when `individually=True`. The joint MAP is
                 computed on every call, so it has no effect otherwise.
 
+        Raises:
+            ValueError: For the joint MAP, if the `log_prob()` of a posterior is not
+                normalized for the default `x`.
+
         Returns:
             The ensemble MAP estimate or individual log_weigths and component MAP
             estimate if individually == True.
@@ -556,224 +534,101 @@ class EnsemblePosterior(NeuralPosterior):
                 "Passing `x` to `.map()` is no longer supported. "
                 "Use `.set_default_x()` to set `x`, and then run `.map()`."
             )
+        x = self._x_else_default_x(None)
 
         if individually:
-            _check_posteriors_share_x(
-                self._x_else_default_x(None),
-                [posterior._resolve_x() for posterior in self.posteriors],
-            )
-            maps = []
-            log_weights = torch.log(self._weights).reshape(-1, 1)
-
-            for posterior in self.posteriors:
-                maps.append(
-                    posterior.map(
-                        num_iter=num_iter,
-                        num_to_optimize=num_to_optimize,
-                        learning_rate=learning_rate,
-                        init_method=init_method,
-                        num_init_samples=num_init_samples,
-                        save_best_every=save_best_every,
-                        show_progress_bars=show_progress_bars,
-                        force_update=force_update,
-                    )
+            maps = torch.stack([
+                posterior.map(
+                    num_iter=num_iter,
+                    num_to_optimize=num_to_optimize,
+                    learning_rate=learning_rate,
+                    init_method=init_method,
+                    num_init_samples=num_init_samples,
+                    save_best_every=save_best_every,
+                    show_progress_bars=show_progress_bars,
+                    force_update=force_update,
                 )
-            maps = torch.stack(maps)
-            return log_weights, maps
+                for posterior in self.posteriors
+            ])
+            return torch.log(self.weights).reshape(-1, 1), maps
 
-        else:
-            x = self._bind_mixture(None, "map")
-            inits = self._map_inits(
-                init_method, num_init_samples, x, show_progress_bars
-            )
-            # Read after `_map_inits()`, whose `sample()` may rebind the potential.
-            return gradient_ascent(
-                potential_fn=self.potential_fn,
-                inits=inits,
-                theta_transform=self.theta_transform,
-                num_iter=num_iter,
-                num_to_optimize=num_to_optimize,
-                learning_rate=learning_rate,
-                save_best_every=save_best_every,
-                show_progress_bars=show_progress_bars,
-            )[0]
+        self._require_normalized(x.shape[0])
+        theta_transform = self.theta_transform
+        if theta_transform is None and self.prior is not None:
+            theta_transform = mcmc_transform(self.prior, device=self.device)
+        return gradient_ascent(
+            potential_fn=lambda theta: self.potential(
+                theta, x=x, track_gradients=torch.is_grad_enabled()
+            ),
+            inits=self._map_inits(init_method, num_init_samples, x, show_progress_bars),
+            theta_transform=theta_transform,
+            num_iter=num_iter,
+            num_to_optimize=num_to_optimize,
+            learning_rate=learning_rate,
+            save_best_every=save_best_every,
+            show_progress_bars=show_progress_bars,
+        )[0]
+
+    def __repr__(self) -> str:
+        names = ", ".join(type(posterior).__name__ for posterior in self.posteriors)
+        return f"EnsemblePosterior of {self.num_components} posteriors ({names})"
+
+    def __setstate__(self, state_dict: Dict) -> None:
+        """Sets the state when being loaded from pickle.
+
+        The posteriors restore their own state and device. The weights go back to
+        the CPU, because `torch.load(..., map_location=...)` moves every tensor.
+        """
+        self.__dict__ = state_dict
+        self._weights = self._weights.cpu()
 
 
-def _check_posteriors_share_x(x: Tensor, component_xs: List[Optional[Tensor]]) -> None:
-    """Raise unless every posterior of the ensemble uses `x` when it gets none."""
-    for implicit_x in component_xs:
-        # NaN entries pad sets of trials for permutation-invariant embeddings.
-        if (
-            implicit_x is None
-            or implicit_x.shape != x.shape
-            or not torch.allclose(implicit_x, x, rtol=0, atol=0, equal_nan=True)
+def _shared_x(xs: List[Optional[Tensor]]) -> Optional[Tensor]:
+    """Return the observation that all posteriors of an ensemble use, or None if none
+    of them has one.
+
+    Raises:
+        ValueError: If the posteriors use different observations, or only some of
+            them have one.
+    """
+    known = [x for x in xs if x is not None]
+    if not known:
+        return None
+    # NaN entries pad sets of trials for permutation-invariant embeddings.
+    if len(known) < len(xs) or any(
+        x.shape != known[0].shape
+        or not torch.allclose(x, known[0], rtol=0, atol=0, equal_nan=True)
+        for x in known[1:]
+    ):
+        raise ValueError(
+            "The posteriors of the ensemble do not all use the same observation "
+            "(their default x, or for VI the x q was fit to). Set one observation "
+            "for all of them with `set_default_x()` of the ensemble."
+        )
+    return known[0]
+
+
+def _check_posteriors_share_prior(priors: List[Optional[Distribution]]) -> None:
+    """Raise unless the priors have the type and the shape of the first one."""
+    first = priors[0]
+    for prior in priors[1:]:
+        if not isinstance(prior, type(first)) or (
+            isinstance(first, Distribution)
+            and isinstance(prior, Distribution)
+            and prior.batch_shape + prior.event_shape
+            != first.batch_shape + first.event_shape
         ):
             raise ValueError(
-                "The posteriors of the ensemble do not all use the same "
-                "observation (their default x, or for VI the x q was fit to). Set "
-                "one observation for all of them with `set_default_x()` of the "
-                "ensemble."
+                "All posteriors in ensemble must have the same prior: "
+                f"{prior} {priors[0]}"
             )
 
 
-def _resolve_x_event_shape(potentials: List) -> Optional[torch.Size]:
-    """Return the observation shape declared by the components of an ensemble.
-
-    Components with an unknown shape are skipped, so the result does not depend on
-    component order. Known shapes must agree. When none is known, the shape remains
-    unknown and observation processing keeps its existing behavior.
-    """
-    known_shapes = {
-        tuple(shape)
-        for shape in (potential.x_event_shape for potential in potentials)
-        if shape is not None
-    }
-    if not known_shapes:
-        return None
-    if len(known_shapes) > 1:
+def _require_all_samples(num_returned: int, num_requested: int) -> None:
+    """Raise if a posterior returned fewer samples than requested."""
+    if num_returned != num_requested:
         raise ValueError(
-            "Components of the ensemble disagree on the shape of one observation: "
-            f"{sorted(known_shapes)}."
+            f"A posterior of the ensemble returned {num_returned} of {num_requested} "
+            "samples, e.g., after a sampling timeout. Partial samples would not "
+            "follow the ensemble weights, so ensembles do not support them."
         )
-    return torch.Size(known_shapes.pop())
-
-
-class EnsemblePotential(BasePotential):
-    r"""Provides `EnsemblePosterior` with a `potential_fn` attribute.
-
-    The potential is the same as the sum of the weighted log-probabilities of each
-    component posterior.
-
-    This class was modelled off of `PosteriorBasedPotential` and should provide similar
-    functionality.
-
-    Attributes:
-        potential_fns: List of the potential_fns from each posterior component.
-        weights: Weights of each posterior distribution.
-    """
-
-    def __init__(
-        self,
-        potential_fns: List,
-        weights: Tensor,
-        prior: Distribution,
-        x_o: _DeprecatedXo = _UNSET,
-        device: Union[str, torch.device] = "cpu",
-    ):
-        r"""
-        Args:
-            potential_fns: List of the potential_fns from each posterior component.
-            weights: Weights of each posterior distribution.
-            prior: Prior distribution.
-            x_o: Deprecated, will be removed in sbi 0.29. Use `bind(x_o)` instead.
-            device: Device which the component distributions sit on.
-        """
-        self._weights = weights
-        self.potential_fns = potential_fns
-        _resolve_x_event_shape(potential_fns)
-        super().__init__(prior, x_o, device)
-        if self._x_o is not None:  # Deprecated `x_o`, removed in sbi 0.29.
-            self.potential_fns = [p.bind(self._x_o) for p in self.potential_fns]
-
-    def to(self, device: Union[str, torch.device]) -> Self:
-        """Move the component potentials, the prior, the weights and x_o to `device`.
-
-        Args:
-            device: The device to move the ensemble potential to.
-
-        Returns:
-            Self for method chaining.
-        """
-        super().to(device)
-        for potential_fn in self.potential_fns:
-            potential_fn.to(self.device)
-        self._weights = self._weights.to(self.device)
-        return self
-
-    @property
-    def x_event_shape(self) -> Optional[torch.Size]:
-        """Shape of one observation, as agreed on by all components."""
-        return _resolve_x_event_shape(self.potential_fns)
-
-    @property
-    def warns_on_implicit_iid(self) -> bool:
-        """Whether any component warns on iid observations."""
-        return any(p.warns_on_implicit_iid for p in self.potential_fns)
-
-    @property
-    def iid_breaks_normalization(self) -> bool:
-        """Whether any component is normalized for one observation only."""
-        return any(p.iid_breaks_normalization for p in self.potential_fns)
-
-    def set_x(self, x_o: Optional[Tensor]):
-        """Check the shape of the observed data and, if valid, set it.
-
-        DEPRECATED: Use bind() instead. This method delegates to bind() internally.
-        """
-
-        warnings.warn(
-            "`set_x()` is deprecated and will be removed in sbi 0.29. Use `bind()`.",
-            FutureWarning,
-            stacklevel=2,
-        )
-        bound = self.bind(x_o)
-        self._x_o = bound._x_o
-        self.potential_fns = bound.potential_fns
-
-    def bind(
-        self,
-        x_o: Optional[Tensor],
-        x_is_iid: Optional[bool] = None,
-        **kwargs,
-    ) -> "EnsemblePotential":
-        """Return a new EnsemblePotential with x_o bound to all component potentials.
-
-        Args:
-            x_o: Observed data to bind.
-            x_is_iid: Whether x_o is a batch of iid observations. With None,
-                every component keeps its own iid default.
-            kwargs: Forwarded to each component's bind().
-
-        Returns:
-            A new EnsemblePotential with bound components.
-        """
-        x_o = self._prepare_x_o(x_o)
-
-        iid_kwargs = {} if x_is_iid is None else {"x_is_iid": x_is_iid}
-        bound_potentials = [
-            p.bind(x_o, **iid_kwargs, **kwargs) for p in self.potential_fns
-        ]
-
-        bound = EnsemblePotential(
-            potential_fns=bound_potentials,
-            weights=self._weights,
-            prior=self.prior,
-            device=self.device,
-        )
-        bound._x_o = x_o
-        return bound
-
-    def __call__(self, theta: Tensor, track_gradients: Optional[bool] = None) -> Tensor:
-        r"""Returns the potential for posterior-based methods.
-
-        Args:
-            theta: The parameter set at which to evaluate the potential function.
-            track_gradients: Whether to track the gradients. `None` keeps the
-                caller's grad mode.
-
-        Returns:
-            The potential.
-        """
-        track_gradients = resolve_track_gradients(track_gradients)
-        with torch.set_grad_enabled(track_gradients):
-            theta = ensure_theta_batched(torch.as_tensor(theta))
-            theta = theta.to(self.device)
-            log_probs = [
-                fn(theta, track_gradients=track_gradients) for fn in self.potential_fns
-            ]
-            log_probs = torch.vstack(log_probs)
-            return torch.logsumexp(
-                torch.log(self._weights.reshape(-1, 1)).expand_as(log_probs)
-                + log_probs,
-                dim=0,
-            )

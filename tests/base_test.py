@@ -239,13 +239,13 @@ def test_canonical_shorthands_do_not_warn():
 
 def test_vector_field_posterior_ode_rejects_iid_and_guidance():
     """iid methods and guidance adjust the score, which ODE sampling does not use. An
-    ensemble raises as well, also when it would not draw its ODE posterior."""
+    ensemble raises as well, also when it draws no sample from its ODE posterior."""
     theta, x = torch.randn(20, 2), torch.randn(20, 2)
     estimator = FlowMatchingConfig().build(theta, x)
     prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
     posterior = VectorFieldPosterior(estimator, prior, sample_with="ode")
     sde_posterior = VectorFieldPosterior(estimator, prior, sample_with="sde")
-    ensemble = EnsemblePosterior([sde_posterior, posterior], weights=[1.0, 0.0])
+    ensemble = EnsemblePosterior([posterior, sde_posterior], weights=[0.0, 1.0])
     potential_fn = posterior.potential_fn
 
     for sampled in (posterior, ensemble):
@@ -414,20 +414,17 @@ def test_log_prob_of_unnormalized_posteriors_warns_and_returns_the_potential(
     assert torch.equal(log_prob, posterior.potential(theta))
 
 
-def test_sbi_scores_an_ensemble_of_unnormalized_posteriors_without_warning():
-    """Samplers and the density thresholder use the ensemble's potential."""
+def test_sbi_does_not_score_an_ensemble_of_unnormalized_posteriors():
+    """Samplers and the density thresholder need the mixture density, which an
+    ensemble of MCMC posteriors does not have."""
     prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
     members = [
         MCMCPosterior(lambda theta, x_o: prior.log_prob(theta), prior) for _ in range(2)
     ]
     ensemble = EnsemblePosterior(members).set_default_x(torch.zeros(1, 2))
-    theta = prior.sample((3,))
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", FutureWarning)
-        log_prob = log_prob_or_potential(ensemble, theta)
-
-    assert torch.equal(log_prob, ensemble.potential(theta))
+    with pytest.raises(ValueError, match="know their density only up to a constant"):
+        log_prob_or_potential(ensemble, prior.sample((3,)))
 
 
 def test_logging_level_warns():

@@ -24,7 +24,6 @@ from sbi.inference import (
     likelihood_estimator_based_potential,
     ratio_estimator_based_potential,
 )
-from sbi.inference.posteriors.ensemble_posterior import EnsemblePotential
 from sbi.inference.posteriors.filtered_direct_posterior import FilteredDirectPosterior
 from sbi.inference.posteriors.posterior_parameters import MCMCPosteriorParameters
 from sbi.inference.potentials.base_potential import (
@@ -260,7 +259,7 @@ def _potential_recording_grad_mode(kind: str):
             prior,
             grad_enabled_in_calls,
         )
-    if kind in ("posterior", "ensemble"):
+    if kind == "posterior":
         estimator = posterior_nn("mdn")(theta, x)
     elif kind == "likelihood":
         estimator = likelihood_nn("mdn")(theta, x)
@@ -280,11 +279,7 @@ def _potential_recording_grad_mode(kind: str):
     else:
         potential, _ = posterior_estimator_based_potential(estimator, prior, x_o)
 
-    if kind == "ensemble":
-        potential = EnsemblePotential(
-            [potential, potential], torch.tensor([0.5, 0.5]), prior, x_o
-        )
-    elif kind == "conditioned":
+    if kind == "conditioned":
         potential = ConditionedPotential(potential, zeros(1, 2), dims_to_sample=[0, 1])
     return potential, prior, grad_enabled_in_calls
 
@@ -294,7 +289,6 @@ POTENTIAL_KINDS = (
     "likelihood",
     "ratio",
     "custom",
-    "ensemble",
     "vector_field",
     "conditioned",
 )
@@ -544,33 +538,6 @@ def test_bind_clears_guidance_by_default():
     rebound = guided.bind(zeros(1, 2))
     assert rebound.guidance_method is None
     assert rebound.guidance_params is None
-
-
-def test_ensemble_bind_and_construction_respect_components():
-    """Test that the ensemble binds its components and keeps their iid defaults."""
-    components = [_build_potential("posterior") for _ in range(2)]
-    prior = components[0].prior
-    ensemble = EnsemblePotential(
-        potential_fns=components,
-        weights=torch.tensor([0.5, 0.5]),
-        prior=prior,
-    )
-
-    bound = ensemble.bind(zeros(1, 2))
-    assert all(p.x_is_iid is False for p in bound.potential_fns)
-
-    bound_iid = ensemble.bind(zeros(1, 2), x_is_iid=True)
-    assert all(p.x_is_iid is True for p in bound_iid.potential_fns)
-
-    with pytest.warns(FutureWarning, match="Passing `x_o`"):
-        constructed = EnsemblePotential(
-            potential_fns=components,
-            weights=torch.tensor([0.5, 0.5]),
-            prior=prior,
-            x_o=zeros(1, 2),
-        )
-    assert all(p.return_x_o() is not None for p in constructed.potential_fns)
-    assert torch.isfinite(constructed(zeros(1, 2))).all()
 
 
 def test_posterior_warns_when_it_uses_x_of_bound_potential():

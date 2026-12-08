@@ -16,10 +16,7 @@ from torch.distributions import MultivariateNormal
 
 from sbi import utils as utils
 from sbi.inference.abc import MCABC as ABC
-from sbi.inference.posteriors.ensemble_posterior import (
-    EnsemblePosterior,
-    EnsemblePotential,
-)
+from sbi.inference.posteriors.ensemble_posterior import EnsemblePosterior
 from sbi.inference.posteriors.importance_posterior import ImportanceSamplingPosterior
 from sbi.inference.posteriors.mcmc_posterior import MCMCPosterior
 from sbi.inference.posteriors.npe_a_posterior import NPE_A_Posterior
@@ -733,7 +730,6 @@ def test_direct_posterior_on_gpu(device: str, device_inference: str):
         LikelihoodBasedPotential,
         PosteriorBasedPotential,
         RatioBasedPotential,
-        EnsemblePotential,
     ],
 )
 def test_to_method_on_potentials(device: str, potential: Union[ABC, BasePotential]):
@@ -751,18 +747,7 @@ def test_to_method_on_potentials(device: str, potential: Union[ABC, BasePotentia
         torch.randn((100, 3)), torch.randn((100, 2))
     ).train(max_num_epochs=1)
 
-    x_o = torch.tensor([0.1, 0.2]).to(device)
-    if potential == EnsemblePotential:
-        potential_fn = potential(
-            [
-                RatioBasedPotential(estimator, prior),
-                PosteriorBasedPotential(estimator, prior),
-            ],
-            prior=prior,
-            weights=torch.tensor([0.1, 0.9]),
-        ).bind(x_o)
-    else:
-        potential_fn = potential(estimator, prior)
+    potential_fn = potential(estimator, prior)
     potential_fn.to(device)
 
     assert str(potential_fn.device).split(":")[0] == device.split(":")[0], (
@@ -811,7 +796,7 @@ def test_importance_posterior_log_prob_across_devices():
 @pytest.mark.gpu
 @pytest.mark.parametrize("move_with_to", [True, False])
 def test_ensemble_posterior_on_gpu(move_with_to: bool):
-    """Ensemble potential, log_prob and MAP run on the device after reweighting."""
+    """Ensemble log_prob, potential and MAP run on the device after reweighting."""
     device = process_device("gpu")
     prior = BoxUniform(-torch.ones(2), torch.ones(2))
     theta = prior.sample((100,))

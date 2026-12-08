@@ -261,14 +261,21 @@ class TractablePosterior(NeuralPosterior):
             "Batched sampling is not supported for TractablePosterior."
         )
 
+    def log_prob_is_normalized(self, num_observations: int) -> bool:
+        return True
+
     def log_prob(
         self,
         theta: Tensor,
+        x: Optional[Tensor] = None,
+        track_gradients: bool = False,
     ) -> Tensor:
         r"""Returns the log-probability of the posterior $p(\theta|x)$.
 
         Args:
             theta: Parameters $\theta$.
+            x: Ignored, the posterior is fixed.
+            track_gradients: Ignored, a `theta` that requires gradients gets them.
 
         Returns:
             `(len(θ),)`-shaped log posterior probability $\log p(\theta|x)$ for θ in the

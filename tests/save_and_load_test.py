@@ -208,19 +208,22 @@ def test_torch_load_map_location_reconciles_claimed_device(kind, make_prior):
     plain torch prior has no `.to()`, which every potential must handle without raising.
     """
     posterior = _build_posterior(kind, make_prior())
-    posterior._device = posterior.device = posterior.potential_fn.device = "cuda:0"
-    if hasattr(posterior.prior, "device"):
-        posterior.prior.device = "cuda:0"
+    # An ensemble keeps no device of its own: its posteriors claim it.
+    for member in getattr(posterior, "posteriors", [posterior]):
+        member._device = member.device = member.potential_fn.device = "cuda:0"
+        if hasattr(member.prior, "device"):
+            member.prior.device = "cuda:0"
 
     loaded = _torch_load_roundtrip(posterior, map_location="cpu")
 
     assert loaded._device == "cpu", f"_device is {loaded._device!r}"
     assert loaded.device == "cpu", f"device is {loaded.device!r}"
-    assert loaded.potential_fn.device == "cpu", (
-        f"potential_fn.device is {loaded.potential_fn.device!r}"
-    )
-    assert getattr(loaded.prior, "device", "cpu") == "cpu"
-    assert loaded.prior is loaded.potential_fn.prior, "prior is no longer shared"
+    for member in getattr(loaded, "posteriors", [loaded]):
+        assert member.potential_fn.device == "cpu", (
+            f"potential_fn.device is {member.potential_fn.device!r}"
+        )
+        assert getattr(member.prior, "device", "cpu") == "cpu"
+        assert member.prior is member.potential_fn.prior, "prior is no longer shared"
     samples = loaded.sample((10,))
     assert samples.device.type == "cpu", f"samples on {samples.device}"
     potential = loaded.potential(samples)

@@ -317,8 +317,7 @@ class NeuralPosterior:
         """Raise if this posterior cannot answer for the processed `x`.
 
         The default accepts any `x`. Posteriors with further conditions on `x` override
-        it, so that an ensemble can check all components before it draws one. `kwargs`
-        holds the options of `sample()`.
+        it. `kwargs` holds the options of `sample()`.
         """
 
     def _bind_iid(
