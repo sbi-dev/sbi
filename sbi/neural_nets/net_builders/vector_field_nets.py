@@ -35,6 +35,7 @@ from sbi.neural_nets.net_builders.estimator_configs import (
 )
 from sbi.utils.nn_utils import get_numel
 from sbi.utils.sbiutils import (
+    _warn_if_below_resolution,
     build_z_scored_embedding_net,
     z_score_parser,
     z_standardization,
@@ -1559,11 +1560,14 @@ def _finite_z_score_stats(
         )
     mean = values.sum(dim=dims) / count.clamp(min=1)
     centered = torch.where(finite, batch_x - mean, torch.zeros_like(batch_x))
+    residual = centered.sum(dim=dims) / count.clamp(min=1)
+    centered.sub_(residual).masked_fill_(~finite, 0)
     var = centered.pow(2).sum(dim=dims) / (count - 1).clamp(min=1)
     # The float32 mean of equal values is off by rounding, so take the value itself.
-    mean = torch.where(constant, highest, mean)
+    mean = torch.where(constant, highest, mean + residual)
     # A spread below the float resolution of the mean is rounding, not data.
     rounding = var <= (torch.finfo(batch_x.dtype).eps * mean) ** 2
+    _warn_if_below_resolution(mean, var.sqrt(), constant | rounding | too_few)
     std = torch.where(constant | rounding | too_few, torch.ones_like(var), var).sqrt()
     return mean, std.clamp(min=min_std)
 
@@ -1907,9 +1911,7 @@ class VectorFieldConfigBase(_PerModelConfigBase):
         check_data_device(batch_input, batch_condition)
 
         if isinstance(self.net, VectorFieldNetConfigBase):
-            embedded_condition = self.embedding_net.to(batch_condition.device)(
-                batch_condition[:1]
-            )
+            embedded_condition = _probe_module(self.embedding_net, batch_condition[:1])
             vectorfield_net = self.net.build(batch_input, embedded_condition)
         else:
             vectorfield_net = self.net
@@ -1943,7 +1945,6 @@ class VectorFieldConfigBase(_PerModelConfigBase):
             batch_condition, self.z_score_condition, self.embedding_net
         )
 
-        self._warn_unknown_extra_kwargs(self._ESTIMATOR_CLS.__init__)
         return self._ESTIMATOR_CLS(
             net=vectorfield_net,
             input_shape=batch_input[0].shape,
@@ -2208,7 +2209,6 @@ class SimformerConfigBase(_PerModelConfigBase):
             if z_score_bool
             else (0.0, 1.0)
         )
-        self._warn_unknown_extra_kwargs(self._ESTIMATOR_CLS.__init__)
         return self._ESTIMATOR_CLS(
             net=vectorfield_net,  # type: ignore[arg-type]
             input_shape=batch_inputs[0].shape,

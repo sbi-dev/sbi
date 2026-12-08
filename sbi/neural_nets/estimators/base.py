@@ -1528,7 +1528,7 @@ def __getattr__(name: str):
         warnings.warn(
             "`ConditionalEstimatorBuilder` has been renamed to "
             "`ConditionalEstimatorBuildFn`. The old name still works but will be "
-            "removed in a future release. Update your import to: "
+            "removed in sbi v0.29.0. Update your import to: "
             "`from sbi.neural_nets.estimators.base import "
             "ConditionalEstimatorBuildFn`.",
             FutureWarning,

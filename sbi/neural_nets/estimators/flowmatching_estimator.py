@@ -41,7 +41,7 @@ class _FlowMatchingSDE:
         else:
             warnings.warn(
                 "The argument `effective_t_max` is deprecated and will be removed in "
-                "a future release. Set the attribute `effective_t_max` of the "
+                "sbi v0.29.0. Set the attribute `effective_t_max` of the "
                 "estimator instead: all SDE functions, including `score` and "
                 "`std_fn`, use it.",
                 FutureWarning,
@@ -246,7 +246,6 @@ class FlowMatchingEstimator(_FlowMatchingSDE, ConditionalVectorFieldEstimator):
         gaussian_baseline: bool = False,
         compose_shift: Optional[Tensor] = None,
         compose_scale: Optional[Tensor] = None,
-        **kwargs,
     ) -> None:
         r"""Creates a vector field estimator for Flow Matching.
 
@@ -269,15 +268,6 @@ class FlowMatchingEstimator(_FlowMatchingSDE, ConditionalVectorFieldEstimator):
             compose_scale: Scale of the boundary affine, given together with
                 `compose_shift`.
         """
-
-        if "num_freqs" in kwargs:
-            del kwargs["num_freqs"]
-            warnings.warn(
-                "num_freqs is deprecated and will be removed in the future. "
-                "Please use the positional_encoding_net instead.",
-                FutureWarning,
-                stacklevel=2,
-            )
 
         super().__init__(
             net=net,

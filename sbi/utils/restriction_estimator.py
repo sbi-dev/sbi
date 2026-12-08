@@ -22,6 +22,7 @@ from sbi.utils.sbiutils import (
     build_z_scored_embedding_net,
     get_simulations_since_round,
     handle_invalid_x,
+    log_prob_or_potential,
 )
 from sbi.utils.torchutils import (
     ensure_theta_batched,
@@ -497,7 +498,7 @@ class DensityThresholder:
         self._log_prob_threshold = log_prob_threshold
 
     def __call__(self, theta: Tensor) -> Tensor:
-        log_probs = self._dist.log_prob(theta)
+        log_probs = log_prob_or_potential(self._dist, theta)
         # Inclusive, since a flat density puts every sample at the threshold, but
         # never at zero density: float rounding can make the threshold -inf.
         return (log_probs >= self._log_prob_threshold) & (log_probs > float("-inf"))
@@ -528,7 +529,7 @@ def get_density_thresholder(
 
     Args:
         dist: Probability distribution to be thresholded, must have `.sample()` and
-            `.log_prob()`.
+            `.log_prob()`, or an MCMC or rejection posterior, whose potential is used.
         quantile: The returned function will be `True` for $\theta$ within the
             `1-quantile` high-probability region of the distribution. In other words:
             `quantile` is the fraction of mass that is excluded from `dist`.
@@ -552,7 +553,7 @@ def get_density_thresholder(
             f"least 1, got {quantile} and {num_samples_to_estimate_support}."
         )
     samples = dist.sample((num_samples_to_estimate_support,))
-    log_probs = dist.log_prob(samples)
+    log_probs = log_prob_or_potential(dist, samples)
     if log_probs.numel() != num_samples_to_estimate_support:
         raise ValueError(
             "`dist.log_prob()` must return one value per sample, got shape "
@@ -724,9 +725,9 @@ class RestrictedPrior(Distribution):
         self.acceptance_rate = None  # Only defined for rejection sampling.
         if device is not None:
             warnings.warn(
-                "The `device` argument of `RestrictedPrior` is deprecated and ignored. "
-                "The restricted prior uses the device of its prior; move it with "
-                "`.to(device)`.",
+                "The `device` argument of `RestrictedPrior` is ignored and will be "
+                "removed in sbi v0.29.0. The restricted prior uses the device of its "
+                "prior; move it with `.to(device)`.",
                 FutureWarning,
                 stacklevel=2,
             )
@@ -738,13 +739,16 @@ class RestrictedPrior(Distribution):
 
     @property
     def batch_shape(self) -> torch.Size:
-        """Batch shape of the prior."""
-        return getattr(self._prior, "batch_shape", torch.Size())
+        """Empty, since `log_prob()` returns one value per parameter vector."""
+        return torch.Size()
 
     @property
     def event_shape(self) -> torch.Size:
-        """Event shape of the prior."""
-        return getattr(self._prior, "event_shape", torch.Size())
+        """Shape of one sample: the prior's batch and event shape, flattened."""
+        shape = getattr(self._prior, "batch_shape", torch.Size()) + getattr(
+            self._prior, "event_shape", torch.Size()
+        )
+        return torch.Size([shape.numel()]) if shape else shape
 
     def to(self, device: Union[str, torch.device]) -> Self:
         """Move the restricted prior to `device` in place.
@@ -835,6 +839,10 @@ class RestrictedPrior(Distribution):
         num_samples = torch.Size(sample_shape).numel()
         sample_with = self._sample_with if sample_with is None else sample_with
 
+        if num_samples == 0:
+            draw_shape = self.batch_shape + self.event_shape
+            return torch.empty((*sample_shape, *draw_shape), device=self._device)
+
         if sample_with == "rejection":
             samples, acceptance_rate = rejection.accept_reject_sample(
                 proposal=lambda sample_shape, **kwargs: self._prior.sample(
@@ -888,7 +896,7 @@ class RestrictedPrior(Distribution):
         self,
         theta: Tensor,
         norm_restricted_prior: bool = True,
-        track_gradients: bool = False,
+        track_gradients: Optional[bool] = None,
         prior_acceptance_params: Optional[dict] = None,
     ) -> Tensor:
         r"""Returns the log-probability of the restricted prior.
@@ -902,8 +910,8 @@ class RestrictedPrior(Distribution):
                 to -∞ outside of the restricted prior support regardless of this
                 setting.
             track_gradients: Whether the returned tensor supports tracking gradients.
-                This can be helpful for e.g. sensitivity analysis, but increases memory
-                consumption.
+                Defaults to the caller's grad mode, as for a torch distribution. The
+                `accept_reject_fn` is always evaluated without gradients.
             prior_acceptance_params: A `dict` of keyword arguments to override the
                 default values of `prior_acceptance()`. Possible options are:
                 `num_rejection_samples`, `force_update`, `show_progress_bars`,
@@ -916,12 +924,18 @@ class RestrictedPrior(Distribution):
             prior, -∞ (corresponding to 0 probability) outside.
         """
         theta = ensure_theta_batched(torch.as_tensor(theta))
+        if track_gradients is None:
+            track_gradients = torch.is_grad_enabled()
 
         with torch.set_grad_enabled(track_gradients):
             # A univariate prior or an `accept_reject_fn` can return shape (N, 1).
             batch_shape = theta.shape[:-1]
             prior_log_prob = self._prior.log_prob(theta).reshape(batch_shape)
-            accepted = self._accept_reject_fn(theta).bool().reshape(batch_shape)
+            # The restriction is a mask without a gradient. A classifier needs shape
+            # (N, dim), but the FNPE iid score passes (N, 1, dim).
+            with torch.no_grad():
+                accepted = self._accept_reject_fn(theta.reshape(-1, theta.shape[-1]))
+                accepted = accepted.bool().reshape(batch_shape)
             masked_log_prob = prior_log_prob.masked_fill(~accepted, float("-inf"))
 
             if not norm_restricted_prior:

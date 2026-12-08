@@ -15,6 +15,7 @@ import pickle
 import warnings
 from copy import deepcopy
 from dataclasses import asdict
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
@@ -22,7 +23,15 @@ import pytest
 import torch
 import torch.distributions.transforms as torch_tf
 from torch import eye, ones, zeros
-from torch.distributions import Beta, Binomial, Gamma, Independent, MultivariateNormal
+from torch.distributions import (
+    Beta,
+    Binomial,
+    Gamma,
+    Independent,
+    MultivariateNormal,
+    Normal,
+    Uniform,
+)
 
 from sbi.inference import (
     NLE,
@@ -49,6 +58,7 @@ from sbi.samplers.vi.vi_quality_control import (
     _METRIC_MESSAGE,
     _QUALITY_METRIC,
     QualityControlError,
+    psis_diagnostics,
 )
 from sbi.samplers.vi.vi_utils import AdaptedVariationalDistribution, LearnableGaussian
 from sbi.simulators.linear_gaussian import (
@@ -695,6 +705,58 @@ def _count_train_calls(monkeypatch) -> list:
 
     monkeypatch.setattr(VIPosterior, "train", counting_train)
     return calls
+
+
+def _gaussian_log_prob(theta, std=1.0, log_scale=0.0):
+    return MultivariateNormal(zeros(2), std**2 * eye(2)).log_prob(theta) + log_scale
+
+
+@pytest.mark.parametrize(
+    "N, potential_fn",
+    [
+        (4, _gaussian_log_prob),
+        (100, partial(_gaussian_log_prob, log_scale=float("-inf"))),
+        (1000, partial(_gaussian_log_prob, std=1e-4)),
+    ],
+    ids=["four-weights", "none-finite", "underflowing-weights"],
+)
+def test_psis_rejects_unusable_weights(N, potential_fn):
+    """Too few finite weights raised a cryptic error, and weights that underflow far
+    below the largest scored as good."""
+    torch.manual_seed(0)
+    q = MultivariateNormal(zeros(2), eye(2))
+
+    with pytest.raises(QualityControlError, match="PSIS diagnostic"):
+        psis_diagnostics(potential_fn, q, N=N)
+
+
+def test_psis_recovers_a_known_pareto_tail():
+    """Weights theta**-0.9 under a uniform proposal have Pareto shape 0.9; the fit to
+    the raw weights instead of their excesses over the cutoff gave about 0.4."""
+    torch.manual_seed(0)
+    q = Independent(Uniform(zeros(1), ones(1)), 1)
+
+    k = psis_diagnostics(lambda theta: -0.9 * torch.log(theta).squeeze(-1), q, N=50_000)
+
+    assert abs(k - 0.9) < 0.2
+
+
+@pytest.mark.parametrize(
+    "potential_fn",
+    [
+        Independent(Normal(zeros(2), ones(2)), 1).log_prob,
+        partial(_gaussian_log_prob, std=1.003, log_scale=-1e5),
+        partial(_gaussian_log_prob, std=0.99, log_scale=-1e4),
+    ],
+    ids=["rounding", "large-potential", "wider-q-large-potential"],
+)
+def test_psis_scores_q_close_to_the_target_as_good(potential_fn):
+    """Weights tied by rounding, also the coarse rounding of a large potential, left
+    the Pareto fit undefined."""
+    torch.manual_seed(0)
+    q = MultivariateNormal(zeros(2), eye(2))
+
+    assert psis_diagnostics(potential_fn, q, N=50_000) < 0.5
 
 
 def test_quality_control_checks_the_trained_observation():
@@ -1771,7 +1833,10 @@ def test_npe_vi_posterior_fits_several_observations(vi_method):
     trainer = NPE(prior, show_progress_bars=False)
     trainer.append_simulations(theta, theta + 0.3 * torch.randn_like(theta))
     trainer.train(max_num_epochs=1)
-    posterior = trainer.build_posterior(sample_with="vi", vi_method=vi_method)
+    posterior = trainer.build_posterior(
+        sample_with="vi",
+        posterior_parameters=VIPosteriorParameters(vi_method=vi_method),
+    )
 
     with pytest.warns(UserWarning, match="combined as iid trials"):
         posterior.train(x=zeros(3, 2), **TRAIN_KWARGS)
