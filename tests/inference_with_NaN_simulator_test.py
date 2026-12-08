@@ -586,6 +586,32 @@ def test_restriction_estimator_rejects_fewer_than_two_draws():
         restriction_estimator.train(subsample_invalid_sims=0.15)
 
 
+def test_restriction_estimator_returns_the_best_epoch_scored_on_all_rows():
+    """At `max_num_epochs`, `train()` returns the weights of its best epoch, and each
+    epoch is scored on every validation row."""
+    prior = utils.BoxUniform(-ones(2), ones(2))
+    theta = prior.sample((1000,))
+    label = (theta[:, 0] >= 0).long()
+    x = theta.clone()
+    x[label == 0] = float("nan")
+    estimator = RestrictionEstimator(prior=prior, model="mlp")
+    estimator.append_simulations(theta, x)
+    # 250 validation rows fill one batch of 200 and part of a second.
+    classifier = estimator.train(
+        training_batch_size=50,
+        learning_rate=5e-2,
+        validation_fraction=0.25,
+        max_num_epochs=5,
+        stop_after_epochs=50,
+    )
+
+    holdout = estimator._calibration_indices
+    with torch.no_grad():
+        logits = classifier.eval()(theta[holdout])
+    log_prob = -nn.functional.cross_entropy(logits, label[holdout]).item()
+    assert log_prob == pytest.approx(max(estimator._validation_log_probs), rel=1e-5)
+
+
 def test_restriction_estimator_never_trains_on_the_calibration_rows():
     """The rows that tune the threshold stay out of training in later rounds."""
     trained = []

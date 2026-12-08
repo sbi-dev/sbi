@@ -15,7 +15,7 @@ from torch.distributions import Distribution
 from torch.nn.utils.clip_grad import clip_grad_norm_
 from torch.optim.adam import Adam
 from torch.utils import data
-from torch.utils.data.sampler import SubsetRandomSampler, WeightedRandomSampler
+from torch.utils.data.sampler import WeightedRandomSampler
 
 from sbi.sbi_types import Shape
 from sbi.utils.pbar import end_progress_line, print_progress
@@ -341,12 +341,11 @@ class RestrictionEstimator:
                 replacement=False,
             ),
         )
+        # Every validation row in the same order, so that epochs are comparable.
         val_loader = data.DataLoader(
             dataset,
             batch_size=min(max(200, training_batch_size), num_validation_examples),
-            shuffle=False,
-            drop_last=True,
-            sampler=SubsetRandomSampler(val_indices.tolist()),
+            sampler=val_indices.tolist(),
         )
 
         if self._calibration_indices is None:
