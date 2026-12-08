@@ -1,6 +1,7 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
+import math
 import re
 import warnings
 
@@ -24,7 +25,7 @@ from sbi.inference.posteriors import EnsemblePosterior
 from sbi.inference.trainers import nle, npe, nre
 from sbi.neural_nets import FlowMatchingConfig
 from sbi.utils.removed_names import REMOVED_MODULES, REMOVED_NAMES, RENAMED_METHODS
-from sbi.utils.sbiutils import log_prob_or_potential
+from sbi.utils.sbiutils import log_prob_or_potential, validation_loader_kwargs
 
 
 def test_infer():
@@ -92,6 +93,35 @@ def test_validation_loader_uses_all_samples_in_a_fixed_order(trainer, num_simula
     batch_sizes = [len(batch) for batch in val_loader.batch_sampler]
     assert sum(batch_sizes) == len(inferer.val_indices)
     assert max(batch_sizes) <= 200 and max(batch_sizes) - min(batch_sizes) <= 1
+
+
+@pytest.mark.parametrize("num_val, batch_size", ((3, 2), (5, 2), (7, 1), (401, 200)))
+def test_validation_batches_never_hold_a_single_sample(num_val, batch_size):
+    """A contrastive loss (NRE, atomic NPE) needs two samples per batch."""
+    kwargs = validation_loader_kwargs(torch.arange(num_val), batch_size)
+    batch_sizes = [len(batch) for batch in kwargs["batch_sampler"]]
+    assert sum(batch_sizes) == num_val
+    assert min(batch_sizes) >= 2
+    assert max(batch_sizes) - min(batch_sizes) <= 1
+
+
+def test_nre_trains_with_an_odd_number_of_validation_samples():
+    torch.manual_seed(0)
+    theta = torch.randn(30, 2)  # 3 validation samples, i.e. batches [2, 1] before.
+    inferer = sbi.inference.NRE(show_progress_bars=False)
+    inferer.append_simulations(theta, theta + 0.1 * torch.randn_like(theta))
+    inferer.train(training_batch_size=2, max_num_epochs=2)
+    assert all(math.isfinite(loss) for loss in inferer._summary["validation_loss"])
+
+
+def test_validation_loss_weights_batch_means_by_batch_size():
+    """Losses that return the batch mean (NRE) are averaged per sample."""
+    inferer = sbi.inference.NRE(show_progress_bars=False)
+    values = torch.tensor([0.0, 0.0, 0.0, 10.0, 10.0])
+    dataset = torch.utils.data.TensorDataset(values, values)
+    val_loader = torch.utils.data.DataLoader(dataset, batch_sampler=[[0, 1, 2], [3, 4]])
+    inferer._get_losses = lambda batch, loss_args=None: batch[0].mean()
+    assert inferer._validate_epoch(val_loader, None) == pytest.approx(4.0)
 
 
 def test_validation_loader_respects_batching_dataloader_kwargs():

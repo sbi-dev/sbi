@@ -1068,7 +1068,7 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
             else:
                 train_losses = self._get_losses(batch=batch, loss_args=loss_args)
             train_loss = torch.mean(train_losses)
-            train_loss_sum += train_losses.sum().item()
+            train_loss_sum += _summed_batch_loss(train_losses, batch)
 
             train_loss.backward()
             if clip_max_norm is not None:
@@ -1111,7 +1111,7 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
                     val_losses = self._get_losses(batch=batch)
                 else:
                     val_losses = self._get_losses(batch=batch, loss_args=loss_args)
-                val_loss_sum += val_losses.sum().item()
+                val_loss_sum += _summed_batch_loss(val_losses, batch)
 
         # Take mean over all validation samples.
         val_loss = val_loss_sum / num_loader_samples(val_loader)
@@ -2152,3 +2152,21 @@ def _as_mask_generator(
         f"`{name}` must be a callable, a tensor, or a list, tuple or set of tensors, "
         f"but got {type(generator).__name__}."
     )
+
+
+def _summed_batch_loss(losses: Tensor, batch: Sequence[Tensor]) -> float:
+    """Return the sum of the per-sample losses of a batch.
+
+    Some losses, e.g. those of NRE, return the mean over the batch as a scalar. It is
+    weighted by the batch size, so that batches of different sizes count per sample.
+
+    Args:
+        losses: Per-sample losses, or their mean over the batch as a scalar.
+        batch: The batch, whose first tensor has one row per sample.
+
+    Returns:
+        The summed loss of the batch.
+    """
+    if losses.ndim == 0:
+        return losses.item() * len(batch[0])
+    return losses.sum().item()

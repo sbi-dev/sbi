@@ -884,7 +884,9 @@ def validation_loader_kwargs(
     epochs differ only because the network changed. The samples are split into
     `ceil(len(val_indices) / batch_size)` batches whose sizes differ by at most one,
     so that no batch is much smaller than the others: losses that contrast the
-    samples within a batch, as in NRE and atomic NPE, need several of them.
+    samples within a batch, as in NRE and atomic NPE, need several of them. For the
+    same reason, no batch holds a single sample if there are at least two: with
+    `batch_size` below 3, batches can then hold one sample more than `batch_size`.
 
     If `dataloader_kwargs` sets the batching itself (any of `batch_size`, `shuffle`,
     `sampler`, `batch_sampler` or `drop_last`), the previous defaults are used and
@@ -910,6 +912,8 @@ def validation_loader_kwargs(
         return dict(defaults, **dataloader_kwargs)
 
     num_batches = -(-num_val // max(int(batch_size), 1))
+    # Batches have at least `num_val // num_batches` samples: keep that above one.
+    num_batches = min(num_batches, max(num_val // 2, 1))
     batches = [chunk.tolist() for chunk in torch.tensor_split(val_indices, num_batches)]
     return dict({"batch_sampler": batches}, **dataloader_kwargs)
 
