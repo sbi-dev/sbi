@@ -505,7 +505,7 @@ class NPE_A(PosteriorEstimatorTrainer):
             ValueError: If the proposal is a mixture, e.g. a final-round posterior,
                 or a `RestrictedPrior` other than the trainer's prior.
         """
-        if proposal is self._prior:
+        if proposal is not None and proposal is self._prior:
             return
         if isinstance(proposal, RestrictedPrior):
             raise ValueError(
