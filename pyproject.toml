@@ -81,7 +81,6 @@ dev = [
     "pytest-testmon",
     "pytest-xdist",
     "sbi[notebook]",  # for tutorial tests.
-    "torchtestcase",
 ]
 
 [project.urls]

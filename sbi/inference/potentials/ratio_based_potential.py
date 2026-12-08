@@ -11,6 +11,7 @@ from sbi.inference.potentials.base_potential import (
     _UNSET,
     BasePotential,
     _DeprecatedXo,
+    resolve_track_gradients,
     unpaired_batch_error,
 )
 from sbi.sbi_types import TorchTransform
@@ -110,44 +111,41 @@ class RatioBasedPotential(BasePotential):
         bound._x_is_iid = x_is_iid
         return bound
 
-    def __call__(self, theta: Tensor, track_gradients: bool = True) -> Tensor:
+    def __call__(self, theta: Tensor, track_gradients: Optional[bool] = None) -> Tensor:
         r"""Returns the potential for likelihood-ratio-based methods.
 
         Args:
             theta: The parameter set at which to evaluate the potential function.
-            track_gradients: Whether to track the gradients.
+            track_gradients: Whether to track the gradients. `None` keeps the
+                caller's grad mode.
 
         Returns:
             The potential.
         """
-        if self.x_is_iid:
-            # For each theta, calculate likelihood ratio sum over all x in batch.
-            log_ratio_trial_sum = _log_ratios_over_trials(
-                x=self.x_o,
-                theta=theta.to(self.device),
-                net=self.ratio_estimator,
-                track_gradients=track_gradients,
-            )
+        with torch.set_grad_enabled(resolve_track_gradients(track_gradients)):
+            if self.x_is_iid:
+                # For each theta, calculate likelihood ratio sum over all x in batch.
+                log_ratio_trial_sum = _log_ratios_over_trials(
+                    x=self.x_o,
+                    theta=theta.to(self.device),
+                    net=self.ratio_estimator,
+                )
 
-            # Move to cpu for comparison with prior.
-            return log_ratio_trial_sum + self.prior.log_prob(theta)  # type: ignore
-        else:
-            # Calculate likelihood ratio for each (theta,x) pair separately. A single
-            # x pairs with every theta.
-            theta_batch_size = theta.shape[0]
-            x_batch_size = self.x_o.shape[0]
-            if x_batch_size not in (1, theta_batch_size):
-                raise unpaired_batch_error(theta_batch_size, x_batch_size)
-            x = self.x_o.expand(theta_batch_size, *self.x_o.shape[1:])
-            with torch.set_grad_enabled(track_gradients):
-                log_ratio_batches = self.ratio_estimator(theta, x)
-                log_ratio_batches = log_ratio_batches.reshape(-1)
-            return log_ratio_batches + self.prior.log_prob(theta)  # type: ignore
+                # Move to cpu for comparison with prior.
+                return log_ratio_trial_sum + self.prior.log_prob(theta)  # type: ignore
+            else:
+                # Calculate likelihood ratio for each (theta,x) pair separately. A
+                # single x pairs with every theta.
+                theta_batch_size = theta.shape[0]
+                x_batch_size = self.x_o.shape[0]
+                if x_batch_size not in (1, theta_batch_size):
+                    raise unpaired_batch_error(theta_batch_size, x_batch_size)
+                x = self.x_o.expand(theta_batch_size, *self.x_o.shape[1:])
+                log_ratio_batches = self.ratio_estimator(theta, x).reshape(-1)
+                return log_ratio_batches + self.prior.log_prob(theta)  # type: ignore
 
 
-def _log_ratios_over_trials(
-    x: Tensor, theta: Tensor, net: nn.Module, track_gradients: bool = False
-) -> Tensor:
+def _log_ratios_over_trials(x: Tensor, theta: Tensor, net: nn.Module) -> Tensor:
     r"""Return log ratios summed over iid trials of `x`.
 
     Note: `x` can be a batch with batch size larger 1. Batches in x are assumed to
@@ -160,7 +158,6 @@ def _log_ratios_over_trials(
         x: Batch of iid data of shape `(iid_dim, *event_shape)`.
         theta: Batch of parameters of shape `(batch_dim, *event_shape)`.
         net: neural net representing the classifier to approximate the ratio.
-        track_gradients: Whether to track gradients.
 
     Returns:
         log_ratio_trial_sum: log ratio for each parameter, summed over all
@@ -177,10 +174,6 @@ def _log_ratios_over_trials(
     ), f"""device mismatch: net, x, theta: {next(net.parameters()).device}, {x.device},
         {theta.device}."""
 
-    # Calculate ratios in one batch.
-    with torch.set_grad_enabled(track_gradients):
-        log_ratio_trial_batch = net(theta_repeated, x_repeated)
-        # Reshape to (x-trials x parameters), sum over trial-log likelihoods.
-        log_ratio_trial_sum = log_ratio_trial_batch.reshape(x.shape[0], -1).sum(0)
-
-    return log_ratio_trial_sum
+    # Calculate ratios in one batch, then sum over trial-log ratios.
+    log_ratio_trial_batch = net(theta_repeated, x_repeated)
+    return log_ratio_trial_batch.reshape(x.shape[0], -1).sum(0)

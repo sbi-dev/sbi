@@ -18,6 +18,7 @@ from sbi.inference.potentials.base_potential import (
     _UNSET,
     BasePotential,
     _DeprecatedXo,
+    resolve_track_gradients,
 )
 from sbi.sbi_types import Shape, TorchTransform
 from sbi.utils.sbiutils import gradient_ascent, mcmc_transform
@@ -225,19 +226,28 @@ class EnsemblePosterior(NeuralPosterior):
 
         Raises:
             TypeError if weights are provided in an unsupported format.
+            ValueError if the weights are not one finite, non-negative value per
+                posterior with a positive sum.
 
         Args:
             weights: Assigns weight to each posterior distribution.
         """
         if weights is None:
-            self._weights = torch.tensor([
-                1.0 / self.num_components for _ in range(self.num_components)
-            ])
-        elif isinstance(weights, (Tensor, List)):
-            self._weights = torch.tensor(weights) / sum(weights)
-        else:
+            weights = torch.ones(self.num_components)
+        elif not isinstance(weights, (Tensor, List)):
             raise TypeError
-        self._weights = self._weights.to(self.device)
+        weights = torch.as_tensor(weights, dtype=torch.float32)
+        if (
+            weights.shape != (self.num_components,)
+            or not torch.isfinite(weights).all()
+            or (weights < 0).any()
+            or weights.sum() <= 0
+        ):
+            raise ValueError(
+                f"Expected {self.num_components} finite, non-negative weights with a "
+                f"positive sum, one per posterior, got {weights}."
+            )
+        self._weights = (weights / weights.sum()).to(self.device)
 
         # `__init__` sets the weights before it builds the potential.
         if hasattr(self, "potential_fn"):
@@ -275,20 +285,24 @@ class EnsemblePosterior(NeuralPosterior):
         x = self._x_else_default_x(x)
         self._check_num_observations(x.shape[0])
         self._check_x(x, **kwargs)
-        num_samples = torch.Size(sample_shape).numel()
-        posterior_indizes = torch.multinomial(
+        sample_shape = torch.Size(sample_shape)
+        num_samples = sample_shape.numel()
+        if num_samples == 0:
+            return self.posteriors[0].sample(sample_shape, x=x, **kwargs)
+
+        posterior_indices = torch.multinomial(
             self._weights, num_samples, replacement=True
         )
         samples = []
         for posterior_index, sample_size in torch.vstack(
-            posterior_indizes.unique(return_counts=True)
+            posterior_indices.unique(return_counts=True)
         ).T:
             sample_shape_c = torch.Size((int(sample_size),))
             samples.append(
                 self.posteriors[posterior_index].sample(sample_shape_c, x=x, **kwargs)
             )
         samples = self._stack_and_shuffle(samples, num_samples)
-        return samples.reshape(*sample_shape, -1)
+        return samples.reshape(sample_shape + samples.shape[1:])
 
     def sample_batched(
         self,
@@ -298,7 +312,11 @@ class EnsemblePosterior(NeuralPosterior):
     ) -> Tensor:
         # Guard here so validation of `x` does not depend on the component draw.
         x = self._process_x(x)
-        num_samples = torch.Size(sample_shape).numel()
+        sample_shape = torch.Size(sample_shape)
+        num_samples = sample_shape.numel()
+        if num_samples == 0:
+            return self.posteriors[0].sample_batched(sample_shape, x=x, **kwargs)
+
         posterior_indices = torch.multinomial(
             self._weights, num_samples, replacement=True
         )
@@ -735,25 +753,27 @@ class EnsemblePotential(BasePotential):
         bound._x_o = x_o
         return bound
 
-    def __call__(self, theta: Tensor, track_gradients: bool = True) -> Tensor:
+    def __call__(self, theta: Tensor, track_gradients: Optional[bool] = None) -> Tensor:
         r"""Returns the potential for posterior-based methods.
 
         Args:
             theta: The parameter set at which to evaluate the potential function.
-            track_gradients: Whether to track the gradients.
+            track_gradients: Whether to track the gradients. `None` keeps the
+                caller's grad mode.
 
         Returns:
             The potential.
         """
-        theta = ensure_theta_batched(torch.as_tensor(theta))
-        theta = theta.to(self.device)
-
-        log_probs = [
-            fn(theta, track_gradients=track_gradients) for fn in self.potential_fns
-        ]
-        log_probs = torch.vstack(log_probs)
-        ensemble_log_probs = torch.logsumexp(
-            torch.log(self._weights.reshape(-1, 1)).expand_as(log_probs) + log_probs,
-            dim=0,
-        )
-        return ensemble_log_probs
+        track_gradients = resolve_track_gradients(track_gradients)
+        with torch.set_grad_enabled(track_gradients):
+            theta = ensure_theta_batched(torch.as_tensor(theta))
+            theta = theta.to(self.device)
+            log_probs = [
+                fn(theta, track_gradients=track_gradients) for fn in self.potential_fns
+            ]
+            log_probs = torch.vstack(log_probs)
+            return torch.logsumexp(
+                torch.log(self._weights.reshape(-1, 1)).expand_as(log_probs)
+                + log_probs,
+                dim=0,
+            )

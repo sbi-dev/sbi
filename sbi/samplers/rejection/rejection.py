@@ -13,7 +13,7 @@ from torch import Tensor, as_tensor
 
 from sbi.sbi_types import AcceptRejectFn, Proposal, SampleProposal
 from sbi.utils.pbar import is_nested, nested_pbar_context, sampling_desc, tqdm
-from sbi.utils.sbiutils import gradient_ascent
+from sbi.utils.sbiutils import gradient_ascent, log_prob_or_potential
 
 logger = logging.getLogger(__name__)
 
@@ -112,17 +112,19 @@ def rejection_sample(
 
     # Define a potential as the ratio between target distribution and proposal.
     # One value per sample: a 1-D proposal without `Independent` returns (N, 1).
-    def potential_over_proposal(theta):
+    def potential_over_proposal(theta, track_gradients: bool):
         num_theta = theta.shape[0]
-        return potential_fn(theta).reshape(num_theta) - proposal.log_prob(
-            theta
+        return potential_fn(theta).reshape(num_theta) - log_prob_or_potential(
+            proposal, theta, track_gradients=track_gradients
         ).reshape(num_theta)
 
     # Search for the maximum of the ratio. It needs gradients also when the caller
     # samples under `torch.no_grad()`.
     with torch.enable_grad():
         _, max_log_ratio = gradient_ascent(
-            potential_fn=potential_over_proposal,
+            potential_fn=lambda theta: potential_over_proposal(
+                theta, torch.is_grad_enabled()
+            ),
             inits=samples_to_find_max,
             theta_transform=theta_transform,
             num_iter=num_iter_to_find_max,
@@ -148,7 +150,7 @@ def rejection_sample(
     log_envelope = max_log_ratio + torch.log(torch.as_tensor(m))
 
     def accept_reject_fn(theta: Tensor) -> Tensor:
-        ratio = torch.exp(potential_over_proposal(theta) - log_envelope)
+        ratio = torch.exp(potential_over_proposal(theta, False) - log_envelope)
         return ratio > torch.rand(ratio.shape).to(device)
 
     samples, acceptance_rate = accept_reject_sample(
