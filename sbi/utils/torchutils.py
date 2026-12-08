@@ -562,6 +562,7 @@ def searchsorted(bin_locations: Tensor, inputs: Tensor, eps: float = 1e-6) -> Te
         Tensor of bin indices for each input value.
     """
 
+    bin_locations = bin_locations.clone()
     bin_locations[..., -1] += eps
     return torch.sum(inputs[..., None] >= bin_locations, dim=-1) - 1
 
