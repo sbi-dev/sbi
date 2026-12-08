@@ -854,14 +854,13 @@ def prior_support_is_bounded(prior: Any) -> Optional[bool]:
 
 
 def _constraint_is_real(constraint: constraints.Constraint) -> bool:
-    """Return whether a constraint is the real space, including concatenations.
+    """Return whether a constraint is the real space.
 
-    `MultipleIndependent` priors have a `cat` support that joins the supports of their
-    parts, so it is the real space only if every part is.
+    The `cat` support of a `MultipleIndependent` prior is real only if every part is.
     """
     while hasattr(constraint, "base_constraint"):
         constraint = constraint.base_constraint
-    if isinstance(constraint, (constraints._Cat, constraints._Stack)):
+    if isinstance(constraint, constraints._Cat):
         return all(_constraint_is_real(c) for c in constraint.cseq)
     return isinstance(constraint, constraints._Real)
 
@@ -1035,8 +1034,8 @@ def mcmc_transform(
     1) When the prior support is bounded, it transforms the parameters into unbounded
     space.
     2) It z-scores the parameters such that MCMC is performed in a z-scored space.
-    Priors whose mean or standard deviation is not finite (e.g. Cauchy) are not
-    z-scored.
+    Priors without a finite mean and a positive, finite standard deviation (e.g.
+    Cauchy) are not z-scored.
 
     Args:
         prior: The prior distribution.
@@ -1052,32 +1051,29 @@ def mcmc_transform(
     """
     if enable_transform:
 
-        def prior_mean_std_transform(prior):
+        def prior_mean_std_transform():
             try:
-                # Built on the prior's device, so `check_transform` can use prior
-                # samples. The transform is moved to `device` at the end.
+                # On the prior's device for `check_transform`; moved to `device` below.
                 prior_mean = prior.mean
                 prior_std = prior.stddev
             except (NotImplementedError, AttributeError):
                 warnings.warn(
-                    "The passed discrete prior has no mean or stddev attribute, "
-                    "estimating them from samples to build affine standardizing "
-                    "transform.",
+                    "The prior has no mean or stddev attribute, so they are "
+                    "estimated from prior samples for z-scoring.",
                     stacklevel=2,
                 )
                 theta = prior.sample(torch.Size((num_prior_samples_for_zscoring,)))
                 prior_mean = theta.mean(dim=0)
                 prior_std = theta.std(dim=0)
+            prior_mean, prior_std = prior_mean.detach(), prior_std.detach()
             if not (
                 prior_mean.isfinite().all()
                 and prior_std.isfinite().all()
                 and (prior_std > 0).all()
             ):
-                # E.g. a Cauchy prior: there is no finite mean and std to z-score with.
                 warnings.warn(
-                    "The prior mean or standard deviation is not finite, or the "
-                    "standard deviation is zero, so the parameters are not z-scored "
-                    "for MCMC.",
+                    "The prior has no finite mean and positive, finite standard "
+                    "deviation, so the parameters are not z-scored.",
                     stacklevel=2,
                 )
                 return torch_tf.identity_transform
@@ -1097,7 +1093,7 @@ def mcmc_transform(
             support = unwrap_mixture_support(prior.support, prior.event_shape, device)
             transform = biject_to(support)
         else:
-            transform = prior_mean_std_transform(prior)
+            transform = prior_mean_std_transform()
     else:
         transform = torch_tf.identity_transform
 

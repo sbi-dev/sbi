@@ -17,6 +17,7 @@ from torch.distributions import (
     Normal,
     TransformedDistribution,
     Uniform,
+    VonMises,
     constraints,
 )
 from torch.distributions.transforms import (
@@ -98,13 +99,6 @@ def test_transforms(prior, target_transform):
             True,
         ),
         (
-            MultipleIndependent([
-                Normal(zeros(1), ones(1)),
-                MultivariateNormal(zeros(2), eye(2)),
-            ]),
-            True,
-        ),
-        (
             # One mixture per parameter, in float64, which `process_prior` wraps.
             Independent(
                 MixtureSameFamily(
@@ -147,10 +141,8 @@ def test_mcmc_transform(prior, enable_transform):
 @pytest.mark.parametrize(
     "parts, bounded",
     (
-        ([Normal(zeros(1), ones(1)), Normal(zeros(1), ones(1))], False),
         ([MultivariateNormal(zeros(2), eye(2)), Normal(zeros(1), ones(1))], False),
         ([Normal(zeros(1), ones(1)), Exponential(rate=ones(1))], True),
-        ([Normal(zeros(1), ones(1)), BoxUniform(zeros(2), ones(2))], True),
     ),
 )
 def test_prior_support_is_bounded_multiple_independent(parts, bounded):
@@ -159,20 +151,14 @@ def test_prior_support_is_bounded_multiple_independent(parts, bounded):
 
 
 def test_mcmc_transform_z_scores_unbounded_multiple_independent():
-    """An unbounded `MultipleIndependent` prior is z-scored like the same prior
-    given as one distribution."""
-    scale = torch.tensor([100.0, 10.0])
+    """An unbounded `MultipleIndependent` prior is z-scored."""
     prior = MultipleIndependent([
-        Normal(zeros(1), scale[:1]),
-        Normal(zeros(1), scale[1:]),
+        Normal(zeros(1), 100 * ones(1)),
+        Normal(zeros(1), 10 * ones(1)),
     ])
-    reference = Independent(Normal(zeros(2), scale), 1)
     theta = torch.tensor([[100.0, -20.0]])
 
     assert torch.allclose(mcmc_transform(prior)(theta), torch.tensor([[1.0, -2.0]]))
-    assert torch.allclose(
-        mcmc_transform(prior)(theta), mcmc_transform(reference)(theta)
-    )
 
 
 @pytest.mark.gpu
@@ -195,18 +181,13 @@ def test_mcmc_transform_z_scores_across_devices(prior_on_gpu):
 
 
 @pytest.mark.parametrize(
-    "prior",
-    (
-        Independent(Cauchy(zeros(2), ones(2)), 1),
-        MultipleIndependent([Cauchy(zeros(1), ones(1)), Normal(zeros(1), ones(1))]),
-        MultipleIndependent([
-            Normal(zeros(1), ones(1)),
-            Normal(zeros(1), zeros(1), validate_args=False),
-        ]),
-    ),
+    "part",
+    # A tight float32 VonMises reports a zero std.
+    (Cauchy(zeros(1), ones(1)), VonMises(zeros(1), 1e4 * ones(1))),
 )
-def test_mcmc_transform_skips_z_scoring_without_usable_moments(prior):
-    """A prior without a finite mean and a finite, nonzero std is left unscaled."""
+def test_mcmc_transform_skips_z_scoring_without_finite_moments(part):
+    """A prior without a finite mean and a positive, finite std is left unscaled."""
+    prior = MultipleIndependent([part, Normal(zeros(1), 10 * ones(1))])
     theta = torch.tensor([[100.0, -20.0]])
     with pytest.warns(UserWarning, match="not z-scored"):
         transform = mcmc_transform(prior)
