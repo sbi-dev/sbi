@@ -19,6 +19,7 @@ from torch.utils.data.sampler import SubsetRandomSampler, WeightedRandomSampler
 from sbi.sbi_types import Shape
 from sbi.utils.pbar import end_progress_line, print_progress
 from sbi.utils.sbiutils import (
+    _split_train_validation,
     build_z_scored_embedding_net,
     get_simulations_since_round,
     handle_invalid_x,
@@ -269,23 +270,11 @@ class RestrictionEstimator:
         theta: Tensor = torch.cat(self._theta_roundwise)
         label: Tensor = torch.cat(self._label_roundwise)
 
-        # Get indices for permutation of the data.
         num_examples = len(theta)
-        permuted_indices = torch.randperm(num_examples)
-        num_training_examples = int((1 - validation_fraction) * num_examples)
-        num_validation_examples = num_examples - num_training_examples
-        if num_training_examples == 0 or num_validation_examples == 0:
-            raise ValueError(
-                f"Splitting {num_examples} simulations with "
-                f"validation_fraction={validation_fraction} gives "
-                f"{num_training_examples} training and {num_validation_examples} "
-                "validation simulations, but both need at least one. Append more "
-                "simulations or change `validation_fraction`."
-            )
-        train_indices, val_indices = (
-            permuted_indices[:num_training_examples],
-            permuted_indices[num_training_examples:],
+        train_indices, val_indices = _split_train_validation(
+            num_examples, validation_fraction, "append_simulations"
         )
+        num_validation_examples = len(val_indices)
 
         # The ratio of `valid` and `invalid` simulation outputs might not be balanced.
         # E.g. if there are fewer `valid` datapoints, one might want to sample them
@@ -319,9 +308,7 @@ class RestrictionEstimator:
         )
         val_loader = data.DataLoader(
             dataset,
-            batch_size=min(
-                max(200, training_batch_size), num_examples - num_training_examples
-            ),
+            batch_size=min(max(200, training_batch_size), num_validation_examples),
             shuffle=False,
             drop_last=True,
             sampler=SubsetRandomSampler(val_indices.tolist()),

@@ -17,6 +17,7 @@ from torch.utils.data.sampler import SubsetRandomSampler
 from sbi.utils.pbar import end_progress_line, print_progress
 from sbi.utils.sbiutils import (
     _MeanStdBuffers,
+    _split_train_validation,
     standardizing_net,
     z_standardization,
 )
@@ -240,23 +241,10 @@ class ActiveSubspace:
             "You must call .add_property() first."
         )
 
-        # Get indices for permutation of the data.
-        num_examples = len(self._theta)
-        permuted_indices = torch.randperm(num_examples)
-        num_training_examples = int((1 - validation_fraction) * num_examples)
-        num_validation_examples = num_examples - num_training_examples
-        if num_training_examples == 0 or num_validation_examples == 0:
-            raise ValueError(
-                f"Splitting {num_examples} simulations with "
-                f"validation_fraction={validation_fraction} gives "
-                f"{num_training_examples} training and {num_validation_examples} "
-                "validation simulations, but both need at least one. Append more "
-                "simulations or change `validation_fraction`."
-            )
-        train_indices, val_indices = (
-            permuted_indices[:num_training_examples],
-            permuted_indices[num_training_examples:],
+        train_indices, val_indices = _split_train_validation(
+            len(self._theta), validation_fraction, "add_property"
         )
+        num_validation_examples = len(val_indices)
 
         # Dataset is shared for training and validation loaders.
         dataset = data.TensorDataset(self._theta, self._emergent_property)
@@ -270,7 +258,7 @@ class ActiveSubspace:
         )
         val_loader = data.DataLoader(
             dataset,
-            batch_size=min(training_batch_size, num_examples - num_training_examples),
+            batch_size=min(training_batch_size, num_validation_examples),
             shuffle=False,
             drop_last=True,
             sampler=SubsetRandomSampler(val_indices.tolist()),

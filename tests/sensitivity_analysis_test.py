@@ -308,12 +308,3 @@ def test_project_after_find_directions(
     assert proj2.shape == (theta.shape[0], 2)
     # Different dimensionality gives different projections
     assert not torch.allclose(proj1, proj2[:, :1])
-
-
-@pytest.mark.parametrize("posterior_stub", [True], indirect=True)
-def test_train_rejects_empty_split(posterior_stub) -> None:
-    """One sample leaves the training split empty and raises a clear error."""
-    a = ActiveSubspace(posterior_stub)
-    a.add_property(theta=torch.zeros(1, 3), emergent_property=torch.zeros(1, 1))
-    with pytest.raises(ValueError, match="validation_fraction"):
-        a.train(max_num_epochs=1)

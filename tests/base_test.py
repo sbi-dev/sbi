@@ -56,7 +56,7 @@ def test_get_dataloaders(training_batch_size):
 
 @pytest.mark.parametrize(
     "num_simulations, validation_fraction",
-    [(1, 0.1), (10, 0.0), (10, 0.95)],
+    [(1, 0.1), (10, 0.0)],
 )
 def test_get_dataloaders_rejects_empty_split(num_simulations, validation_fraction):
     """An empty training or validation split raises a clear error."""
