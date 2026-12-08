@@ -561,11 +561,14 @@ def test_restriction_estimator_rejects_empty_split_then_trains(monkeypatch):
     with pytest.raises(ValueError, match="validation_fraction"):
         restriction_estimator.train(max_num_epochs=1)
 
-    theta = prior.sample((100,))
+    # 100 valid and 900 invalid simulations: "auto" draws about 180 rows per epoch.
+    theta = prior.sample((1000,))
     x = theta.clone()
-    x[:50] = float("nan")
+    x[100:] = float("nan")
     restriction_estimator.append_simulations(theta, x)
-    restriction_estimator.train(training_batch_size=200, max_num_epochs=1)
+    restriction_estimator.train(
+        training_batch_size=200, max_num_epochs=1, subsample_invalid_sims="auto"
+    )
     assert steps
     restriction_estimator.restrict_prior()
 
