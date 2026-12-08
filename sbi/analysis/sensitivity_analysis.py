@@ -310,6 +310,17 @@ class ActiveSubspace:
 
             print_progress(f"Training neural network. Epochs trained: {epoch}")
 
+        if epoch > max_num_epochs:
+            # The loop condition short-circuits, so `_converged` never scored the
+            # last epoch.
+            if self._val_log_prob > self._best_val_log_prob:
+                self._best_val_log_prob = self._val_log_prob
+                self._best_model_state_dict = deepcopy(
+                    self._regression_net.state_dict()
+                )
+            else:
+                self._regression_net.load_state_dict(self._best_model_state_dict)
+
         end_progress_line()
         return deepcopy(self._regression_net)
 
