@@ -340,12 +340,14 @@ def test_plot_summary_warns_when_any_tag_hits_scalar_limit(mocker, tmp_path, cap
 
 @pytest.mark.parametrize("passed", ("fig", "axes", "both"))
 def test_plot_summary_into_passed_fig_or_axes(mock_inference, passed):
-    """Curves land in the passed figure/axes when only one of them is given."""
+    """Curves land in the passed figure/axes when only one of them is given, and
+    passed axes keep their layout."""
     if passed == "fig":
         fig = figure()
         kwargs = {"fig": fig}
     else:
         fig, axes = subplots(1, 2)
+        fig.subplots_adjust(wspace=0.05)
         kwargs = {"axes": axes} if passed == "axes" else {"fig": fig, "axes": axes}
     out_fig, _ = plot_summary(
         mock_inference,
@@ -356,6 +358,8 @@ def test_plot_summary_into_passed_fig_or_axes(mock_inference, passed):
     assert out_fig is fig
     assert len(fig.axes) == 2
     assert all(len(ax.get_lines()) == 1 for ax in fig.axes)
+    if passed != "fig":
+        assert fig.subplotpars.wspace == 0.05
     close("all")
 
 

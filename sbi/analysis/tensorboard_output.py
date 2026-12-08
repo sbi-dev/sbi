@@ -169,20 +169,15 @@ def plot_summary(
     plot_options.update(figsize=figsize, fontsize=fontsize)
 
     num_subplots = 1 if overlay else len(tags)
-    if axes is not None:
+    if axes is None:
         if fig is None:
-            fig = axes[0].figure
-    elif fig is not None:
+            fig = plt.figure(figsize=plot_options["figsize"])
         axes = fig.subplots(  # pyright: ignore[reportAssignmentType]
             1, num_subplots, **plot_options["subplots"]
         )
-    else:
-        fig, axes = plt.subplots(  # pyright: ignore[reportAssignmentType]
-            1,
-            num_subplots,
-            figsize=plot_options["figsize"],
-            **plot_options["subplots"],
-        )
+        fig.subplots_adjust(wspace=0.3)
+    elif fig is None:
+        fig = axes[0].figure
     axes = np.atleast_1d(axes)  # type: ignore
     assert fig is not None and axes is not None
 
@@ -214,8 +209,6 @@ def plot_summary(
 
         if labels is not None or (overlay and len(tags) > 1):
             ax.legend(fontsize=fontsize)
-
-    fig.subplots_adjust(wspace=0.3)
 
     return fig, axes  # type: ignore
 
