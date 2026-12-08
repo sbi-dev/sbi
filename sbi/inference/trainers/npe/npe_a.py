@@ -296,6 +296,9 @@ class NPE_A(PosteriorEstimatorTrainer):
             else:
                 final_round = max(self._data_round_index) == 0
         num_components = self._num_components if final_round else 1
+        # A failed call must leave the trainer as it was: on the trained round,
+        # with the unexpanded network.
+        trained_round, unexpanded_net = self._round, None
         if self._neural_net is None:
             self._build_neural_net = partial(
                 self._build_neural_net, num_components=num_components
@@ -309,19 +312,23 @@ class NPE_A(PosteriorEstimatorTrainer):
                         "`final_round=True` cannot resume training, because it "
                         "replaces the output layers of the network."
                     )
-                mdn.expand_components(num_components, component_perturbation)
+                unexpanded_net = self._neural_net
+                self._neural_net = deepcopy(unexpanded_net)
+                self._neural_net.net.expand_components(
+                    num_components, component_perturbation
+                )
             elif num_components == 1 and mdn.num_components > 1:
                 raise ValueError(
                     "A final round has already trained the mixture. Pass "
                     "`final_round=False` in the first round of a multi-round run."
                 )
 
-        # A failed call must not move `build_posterior` to the new round.
-        trained_round = self._round
         try:
             density_estimator = super().train(**kwargs)
         except Exception:
             self._round = trained_round
+            if unexpanded_net is not None:
+                self._neural_net = unexpanded_net
             raise
 
         return density_estimator

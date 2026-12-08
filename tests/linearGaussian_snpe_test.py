@@ -1233,6 +1233,25 @@ def test_npe_a_keeps_the_trained_round_after_a_failed_train():
     assert not isinstance(estimator, ProposalCorrectedMDN)
 
 
+def test_npe_a_keeps_the_single_gaussian_after_a_failed_final_round():
+    """A failed final round leaves the network as it was, so training can go on."""
+    prior = MultivariateNormal(zeros(2), 4 * eye(2))
+    inference = NPE_A(prior, num_components=3, show_progress_bars=False)
+    theta = prior.sample((100,))
+    inference.append_simulations(theta, theta).train(
+        max_num_epochs=1, final_round=False
+    )
+    proposal = MultivariateNormal(ones(2), 4 * eye(2))
+    theta = proposal.sample((100,))
+    inference.append_simulations(theta, theta, proposal=proposal)
+
+    with pytest.raises(TypeError, match="bogus"):
+        inference.train(final_round=True, dataloader_kwargs={"bogus": 1})
+
+    assert inference._neural_net.net.num_components == 1
+    inference.train(max_num_epochs=1, final_round=True)
+
+
 def test_npe_a_builds_a_posterior_from_an_estimator_on_a_fresh_trainer():
     """A first-round estimator gives the same posterior on a trainer without data."""
     prior = MultivariateNormal(zeros(2), 4 * eye(2))
