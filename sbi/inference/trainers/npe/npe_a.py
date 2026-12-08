@@ -331,13 +331,11 @@ class NPE_A(PosteriorEstimatorTrainer):
                     "in the first round of a multi-round run."
                 )
 
-        # A failed call must not move `build_posterior` to the new round.
-        trained_round = self._round
-        try:
-            density_estimator = super().train(**kwargs)
-        except Exception:
-            self._round = trained_round
-            raise
+        # After a failed call, the network may not match the round that
+        # `build_posterior` corrects for.
+        self._train_failed = True
+        density_estimator = super().train(**kwargs)
+        self._train_failed = False
 
         return density_estimator
 
@@ -440,7 +438,13 @@ class NPE_A(PosteriorEstimatorTrainer):
         Raises:
             ValueError: If sample_with is not "direct".
             TypeError: If posterior_parameters is not `DirectPosteriorParameters`.
+            RuntimeError: If the last `train()` call failed.
         """
+        if getattr(self, "_train_failed", False):
+            raise RuntimeError(
+                "The last `train()` call failed, so the network may not match the "
+                "round to correct for. Call `train()` again before `build_posterior()`."
+            )
         if sample_with != "direct":
             raise ValueError(
                 f"NPE_A only supports sample_with='direct', got '{sample_with}'. "
