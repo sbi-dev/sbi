@@ -295,14 +295,24 @@ class RestrictionEstimator:
         # Dataset is shared for training and validation loaders.
         dataset = data.TensorDataset(theta, label)
 
+        # The classifier's batch norm needs at least two rows per batch.
+        num_draws = int(subsample_weights.sum())
+        if num_draws < 2:
+            raise ValueError(
+                f"The training split draws {num_draws} rows per epoch, but training "
+                "needs at least two: its sampling weights sum to "
+                f"{float(subsample_weights.sum()):.3g}. Increase "
+                "`subsample_invalid_sims` or add simulations with valid outputs."
+            )
+
         # Create neural_net and validation loaders using a subset sampler.
         train_loader = data.DataLoader(
             dataset,
-            batch_size=training_batch_size,
+            batch_size=min(training_batch_size, num_draws),
             drop_last=True,
             sampler=WeightedRandomSampler(
                 subsample_weights.tolist(),
-                int(subsample_weights.sum()),
+                num_draws,
                 replacement=False,
             ),
         )

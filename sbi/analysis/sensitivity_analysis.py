@@ -244,6 +244,7 @@ class ActiveSubspace:
         train_indices, val_indices = _split_train_validation(
             len(self._theta), validation_fraction, "add_property"
         )
+        num_training_examples = len(train_indices)
         num_validation_examples = len(val_indices)
 
         # Dataset is shared for training and validation loaders.
@@ -252,7 +253,7 @@ class ActiveSubspace:
         # Create neural_net and validation loaders using a subset sampler.
         train_loader = data.DataLoader(
             dataset,
-            batch_size=training_batch_size,
+            batch_size=min(training_batch_size, num_training_examples),
             drop_last=True,
             sampler=SubsetRandomSampler(train_indices.tolist()),
         )

@@ -9,6 +9,7 @@ import pytest
 import torch
 from torch import eye, nn, ones, zeros
 from torch.distributions import MultivariateNormal
+from torch.optim.adam import Adam
 
 from sbi import utils as utils
 from sbi.diagnostics import run_sbc
@@ -512,6 +513,13 @@ def test_restricted_prior_sir_ignores_rejected_candidates_at_zero_draw(monkeypat
     assert torch.all(samples[:, 0] > 0.0)
 
 
+def _half_invalid_simulations(prior, num_simulations):
+    theta = prior.sample((num_simulations,))
+    x = theta.clone()
+    x[: num_simulations // 2] = float("nan")
+    return theta, x
+
+
 def test_restriction_estimator_rejects_empty_split():
     """One simulation leaves the training split empty and raises a clear error."""
     prior = utils.BoxUniform(-ones(2), ones(2))
@@ -520,3 +528,32 @@ def test_restriction_estimator_rejects_empty_split():
     restriction_estimator.append_simulations(theta, theta.clone())
     with pytest.raises(ValueError, match="validation_fraction"):
         restriction_estimator.train(max_num_epochs=1)
+
+
+def test_restriction_estimator_steps_with_fewer_draws_than_batch_size(monkeypatch):
+    """Fewer training rows than `training_batch_size` still train the classifier."""
+    steps = []
+    adam_step = Adam.step
+    monkeypatch.setattr(
+        Adam,
+        "step",
+        lambda self, *a, **kw: steps.append(1) or adam_step(self, *a, **kw),
+    )
+    prior = utils.BoxUniform(-ones(2), ones(2))
+    restriction_estimator = RestrictionEstimator(prior=prior)
+    restriction_estimator.append_simulations(*_half_invalid_simulations(prior, 20))
+    restriction_estimator.train(training_batch_size=200, max_num_epochs=1)
+    assert steps
+
+
+def test_restriction_estimator_rejects_fewer_than_two_draws():
+    """Sampling weights that draw one training row raise a clear error."""
+    prior = utils.BoxUniform(-ones(2), ones(2))
+    theta = prior.sample((10,))
+    restriction_estimator = RestrictionEstimator(
+        prior=prior, decision_criterion=lambda x: zeros(len(x))
+    )
+    restriction_estimator.append_simulations(theta, theta.clone())
+    with pytest.raises(ValueError, match="subsample_invalid_sims"):
+        # Nine invalid training rows at weight 0.15 draw one row per epoch.
+        restriction_estimator.train(subsample_invalid_sims=0.15)
