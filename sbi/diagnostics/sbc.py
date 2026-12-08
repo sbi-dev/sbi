@@ -179,10 +179,14 @@ def _run_sbc(
         for dim_idx, reduce_fn in enumerate(reduce_fns):
             # Rank posterior samples against true parameter, reduced to 1D
             values = reduce_fn(posterior_samples[:, sbc_idx, :], x_i)
-            # Compare at the samples' precision, else an upcast truth misses ties.
             reference = reduce_fn(true_theta.unsqueeze(0), x_i)
-            if values.is_floating_point():
-                reference = reference.to(values.dtype)
+            # Compare at the lower precision of the two, else the upcast side
+            # misses ties on levels such as 0.1.
+            if values.is_floating_point() and reference.is_floating_point():
+                if torch.finfo(values.dtype).bits < torch.finfo(reference.dtype).bits:
+                    reference = reference.to(values.dtype)
+                else:
+                    values = values.to(reference.dtype)
             num_below = int((values < reference).sum())
             num_tied = int((values == reference).sum())
             # Break ties uniformly, so that discrete posteriors get uniform ranks.
