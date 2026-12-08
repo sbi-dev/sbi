@@ -1509,13 +1509,16 @@ def gradient_ascent(
             "checked), so its maximum cannot be searched from them. Check the "
             "potential, or use initial locations where it is defined."
         )
-    init_probs = _nan_to_neg_inf(init_probs)
     inits = inits.to(init_probs.device)
 
     # Pick the `num_to_optimize` best init locations. NaN counts as -inf: `argsort`
     # and `argmax` treat NaN as the largest value, which would select a NaN point
-    # and, since nothing compares greater than NaN, return it as the MAP.
-    sort_indices = torch.argsort(init_probs, dim=0)
+    # and, since nothing compares greater than NaN, return it as the MAP. The NaN
+    # locations go first and the sort is stable, so on a tie at -inf they rank
+    # below locations where the potential is truly -inf.
+    nan_first = torch.argsort((~torch.isnan(init_probs)).int(), dim=0, stable=True)
+    init_probs = _nan_to_neg_inf(init_probs)
+    sort_indices = nan_first[torch.argsort(init_probs[nan_first], dim=0, stable=True)]
     sorted_inits = inits[sort_indices]
     optimize_inits = sorted_inits[-num_to_optimize:]
 

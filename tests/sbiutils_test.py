@@ -1074,6 +1074,22 @@ def test_gradient_ascent_raises_when_the_potential_is_nan_at_all_inits():
         gradient_ascent(_potential_nan_below_zero, torch.tensor([[-1.0], [-0.5]]))
 
 
+@pytest.mark.parametrize("nan_first", [False, True])
+def test_gradient_ascent_prefers_neg_inf_over_nan_at_inits(nan_first):
+    """On a tie at -inf, an init where the potential is -inf is picked over one
+    where it is NaN, whatever their order."""
+    pair = [float("nan"), float("-inf")] if nan_first else [float("-inf"), float("nan")]
+    values = torch.tensor(pair * 2)
+    inits = torch.arange(len(values), dtype=torch.float32).unsqueeze(1)
+
+    argmax, max_val = gradient_ascent(
+        lambda theta: values[theta[:, 0].long()], inits, num_iter=0
+    )
+
+    assert not torch.isnan(values[argmax[0, 0].long()])
+    assert max_val.item() == float("-inf")
+
+
 def test_mcmc_posterior_map_ignores_nan_regions_of_the_potential():
     """End to end: `posterior.map()` with prior inits, some of which have a NaN
     potential, returns the true MAP instead of one of those inits."""
