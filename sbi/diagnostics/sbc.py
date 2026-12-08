@@ -183,7 +183,7 @@ def _run_sbc(
             # Compare at the lower precision of the two, else the upcast side
             # misses ties on levels such as 0.1.
             if values.is_floating_point() and reference.is_floating_point():
-                if torch.finfo(values.dtype).bits < torch.finfo(reference.dtype).bits:
+                if torch.finfo(values.dtype).eps > torch.finfo(reference.dtype).eps:
                     reference = reference.to(values.dtype)
                 else:
                     values = values.to(reference.dtype)
