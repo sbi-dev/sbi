@@ -317,11 +317,7 @@ def _restricted_box_prior(num_simulations: int = 300, max_num_epochs: int = 2):
 
 
 def test_restriction_estimator_train_accepts_auto_subsample_weight():
-    """`subsample_invalid_sims="auto"` is applied to the validation loss.
-
-    The training sampler already uses the computed weight. The validation loss
-    used to multiply by the string `"auto"` and raise `TypeError`.
-    """
+    """`subsample_invalid_sims="auto"` is applied to the validation loss."""
     prior = MultivariateNormal(torch.zeros(2), torch.eye(2))
     theta = prior.sample((200,))
     x = theta + 0.1 * torch.randn_like(theta)
