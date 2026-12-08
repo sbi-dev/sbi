@@ -182,6 +182,7 @@ class SMCABC(ABCBASE):
             kde_sample_weights: Whether to fit the KDE with the SMC weights of the
                 final population (default). Without them, the KDE is fitted on
                 the unweighted particles, which do not follow the ABC posterior.
+                Weights passed in `kde_kwargs['sample_weights']` take precedence.
             return_summary: Whether to return a dictionary with all accepted particles,
                 weights, etc. at the end.
             num_iid_samples: Number of simulations per parameter. Choose
@@ -354,8 +355,8 @@ class SMCABC(ABCBASE):
                 final_particles.shape[0],
                 kde_kwargs.get("bandwidth", "cv"),
             )
-            # Maybe get particles weights from last population for weighted KDE.
-            if kde_sample_weights:
+            # Weighted KDE with the SMC weights, unless the caller passed weights.
+            if kde_sample_weights and "sample_weights" not in kde_kwargs:
                 kde_kwargs = dict(kde_kwargs, sample_weights=final_log_weights.exp())
 
             kde_dist = get_kde(final_particles, **kde_kwargs)

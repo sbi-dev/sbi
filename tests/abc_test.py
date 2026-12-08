@@ -484,6 +484,42 @@ def test_smcabc_returns_samples_of_the_weighted_posterior(algorithm_variant: str
     assert ((std_ratio - 1).abs() < 0.15).all(), std_ratio
 
 
+def test_smcabc_kde_weights(monkeypatch):
+    """The KDE gets the SMC weights by default, but explicit weights are kept."""
+    import sbi.inference.abc.smcabc as smcabc_module
+
+    passed = {}
+
+    def fake_get_kde(samples, **kwargs):
+        passed.update(kwargs)
+        return samples
+
+    monkeypatch.setattr(smcabc_module, "get_kde", fake_get_kde)
+    prior = MultivariateNormal(zeros(2), eye(2))
+    inference = SMCABC(
+        lambda theta: theta + 0.5 * torch.randn_like(theta),
+        prior,
+        show_progress_bars=False,
+    )
+    kwargs = dict(
+        num_particles=20,
+        num_initial_pop=50,
+        num_simulations=200,
+        epsilon_decay=0.5,
+        kde=True,
+    )
+    x_o = torch.tensor([[1.0, -0.5]])
+
+    _, summary = inference(x_o, return_summary=True, **kwargs)
+    assert torch.equal(passed["sample_weights"], summary["final_weights"].exp())
+
+    custom = torch.zeros(20)
+    custom[0] = 1.0
+    passed.clear()
+    inference(x_o, kde_kwargs={"sample_weights": custom}, **kwargs)
+    assert passed["sample_weights"] is custom
+
+
 def test_smcabc_resampling_keeps_particles_paired_with_simulations():
     """Resampling at low ESS must reorder distances and simulations with particles."""
     prior = BoxUniform(-ones(2), ones(2))
