@@ -262,6 +262,8 @@ class RestrictionEstimator:
                 simulations). If you want to reweigh with a custom weight, pass a
                 `float`. The value assigned will be the reweighing factor for invalid
                 simulations, (1-reweigh_factor) will be the factor for good simulations.
+                If `True` and all simulations are valid or all invalid, the loss is
+                not reweighed.
             subsample_invalid_sims: Sampling weight of invalid simulations. This can be
                 useful when the fraction of invalid simulations is extremely high and
                 one wants to train on a larger fraction of valid simulations. This
@@ -352,15 +354,15 @@ class RestrictionEstimator:
             lr=learning_rate,
         )
 
-        # Compute the fraction of good simulations in dataset.
-        if loss_importance_weights:
-            if isinstance(loss_importance_weights, bool):
-                good_sim_fraction = torch.sum(label, dtype=torch.float) / label.shape[0]
-                importance_weights = good_sim_fraction
+        if isinstance(loss_importance_weights, bool):
+            valid_fraction = float(label.float().mean())
+            # With one class absent, its weight would zero out every loss.
+            if loss_importance_weights and 0.0 < valid_fraction < 1.0:
+                importance_weights = valid_fraction
             else:
-                importance_weights = loss_importance_weights
+                importance_weights = 0.5
         else:
-            importance_weights = 0.5
+            importance_weights = float(loss_importance_weights)
 
         # Factor of two such that the average learning rate remains the same.
         # Needed because the average of reweigh_factor and 1-reweigh_factor will be 0.5
