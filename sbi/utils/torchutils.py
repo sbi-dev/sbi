@@ -6,6 +6,7 @@
 import os
 import warnings
 from itertools import chain
+from types import ModuleType
 from typing import (
     Any,
     Callable,
@@ -244,7 +245,8 @@ def _iter_tensors(obj: Any) -> Iterator[Tensor]:
     """Yield every tensor reachable from `obj` via attributes, dicts and sequences.
 
     Depth first, in attribute order; a module yields its parameters and buffers
-    before its other attributes.
+    before its other attributes. Python modules are not entered: through `sys` they
+    reach every loaded module, whose tensors are not part of `obj`.
     """
     seen: set = set()
 
@@ -252,6 +254,8 @@ def _iter_tensors(obj: Any) -> Iterator[Tensor]:
         if id(current) in seen:
             return
         seen.add(id(current))
+        if isinstance(current, ModuleType):
+            return
         if isinstance(current, Module):
             for tensor in chain(current.parameters(), current.buffers()):
                 if id(tensor) not in seen:
@@ -260,13 +264,14 @@ def _iter_tensors(obj: Any) -> Iterator[Tensor]:
         if isinstance(current, Tensor):
             yield current
         elif isinstance(current, dict):
-            for value in current.values():
+            # A copy: walking a value can add entries, e.g. a lazily loaded attribute.
+            for value in list(current.values()):
                 yield from _walk(value)
         elif isinstance(current, (list, tuple)):
             for value in current:
                 yield from _walk(value)
         elif hasattr(current, "__dict__"):
-            for value in vars(current).values():
+            for value in list(vars(current).values()):
                 yield from _walk(value)
 
     yield from _walk(obj)
@@ -895,7 +900,7 @@ def _base_recursor(
     if isinstance(obj, Module) and check(obj):
         action(obj)
     elif isinstance(obj, (Dict, OrderedDict)):
-        for k, o in obj.items():
+        for k, o in list(obj.items()):
             if check(o):
                 obj[k] = action(o)
             else:
@@ -907,12 +912,13 @@ def _base_recursor(
                     action=action,
                     _active=_active_holder,
                 )
-    elif isinstance(obj, type):
+    elif isinstance(obj, (type, ModuleType)):
         # Skip class/type objects to avoid modifying immutable C extension types
-        # (e.g. torch.LongTensor) which fail on Python 3.13+.
+        # (e.g. torch.LongTensor) which fail on Python 3.13+. Python modules reach
+        # every loaded module through `sys`, none of which belongs to `obj`.
         pass
     elif hasattr(obj, "__dict__"):
-        for k, o in obj.__dict__.items():
+        for k, o in list(obj.__dict__.items()):
             if check(o):
                 setattr(obj, k, action(o))
             else:

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import warnings
 from copy import deepcopy
+from types import ModuleType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -60,6 +61,48 @@ def test_base_recursor_processes_aliased_containers():
     assert root.first[0].is_leaf
     assert root.second[0].is_leaf
     deepcopy(root)
+
+
+class _AddsToOwnerWhenProbed:
+    """A lazy attribute: looking up any missing name, `__dict__` included, adds an
+    entry to the dict that holds it."""
+
+    __slots__ = ("owner",)
+
+    def __init__(self, owner: dict):
+        self.owner = owner
+
+    def __getattr__(self, name):
+        self.owner["added"] = torch.ones(1)
+        raise AttributeError(name)
+
+
+def test_tensor_walks_stay_inside_the_object():
+    """An object that holds its array module (`xp = numpy`) reached every loaded
+    module through `sys`, and a dict that grew while it was walked raised."""
+
+    # A module with a tensor: the walks must not find it, whatever is loaded.
+    fake_xp = ModuleType("fake_xp")
+    fake_xp.t = torch.zeros(1)
+    holder = SimpleNamespace(loc=zeros(2), xp=fake_xp)
+    assert [id(t) for t in torchutils._iter_tensors(holder)] == [id(holder.loc)]
+    visited = []
+    torchutils._base_recursor(
+        holder, check=torch.is_tensor, action=lambda t: visited.append(id(t)) or t
+    )
+    assert visited == [id(holder.loc)]
+
+    def make_holder():
+        holder = SimpleNamespace(loc=zeros(2), xp=np, mapping={})
+        holder.lazy = _AddsToOwnerWhenProbed(vars(holder))
+        holder.mapping["lazy"] = _AddsToOwnerWhenProbed(holder.mapping)
+        return holder
+
+    holder = make_holder()
+    assert [id(t) for t in torchutils._iter_tensors(holder)] == [id(holder.loc)]
+    holder = make_holder()
+    torchutils.move_all_tensor_to_device(holder, "cpu")
+    assert holder.xp is np
 
 
 # XXX move to pytest? - investigate how to derive from TorchTestCase

@@ -9,6 +9,7 @@
 ### 🐛 Bug Fixes
 
 * **`VIPosterior` copies, `map()` on bounded priors and amortized VI training** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb)
+* **Priors and posteriors that hold a Python module work with VI and device moves** ([#2326](https://github.com/sbi-dev/sbi/pull/2326) by @janfb): the tensor walks behind device detection and device moves no longer enter Python modules, so a prior with, e.g., an array namespace `xp = numpy` no longer fails.
 
 ## v0.28.0
 

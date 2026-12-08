@@ -82,6 +82,7 @@ from sbi.utils.pbar import end_progress_line, print_progress
 from sbi.utils.removed_names import RENAMED_METHODS
 from sbi.utils.sbiutils import (
     ImproperEmpirical,
+    _split_train_validation,
     _stacklevel_to_caller,
     get_simulations_since_round,
     load_with_version,
@@ -409,7 +410,7 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
 
         Raises:
             ValueError: If `resume_training` is True but the samples differ from those
-                of the last call.
+                of the last call, or if the training or validation split is empty.
         """
 
         #
@@ -421,12 +422,8 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         num_examples = simulation_data[0].size(0)
 
         if not resume_training:
-            # Separate indices for training and validation
-            num_training_examples = int((1 - validation_fraction) * num_examples)
-            permuted_indices = torch.randperm(num_examples)
-            self.train_indices, self.val_indices = (
-                permuted_indices[:num_training_examples],
-                permuted_indices[num_training_examples:],
+            self.train_indices, self.val_indices = _split_train_validation(
+                num_examples, validation_fraction, "append_simulations"
             )
             self._split_starting_round = starting_round
         else:

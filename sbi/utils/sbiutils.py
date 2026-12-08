@@ -75,6 +75,35 @@ def _stacklevel_to_caller(default: int = 2) -> int:
     return default
 
 
+def _split_train_validation(
+    num_examples: int, validation_fraction: float, append_method: str
+) -> Tuple[Tensor, Tensor]:
+    """Return random training and validation indices; raise if either is empty.
+
+    `append_method` names the method that adds data, for the error message.
+    """
+    if not 0 < validation_fraction < 1:
+        raise ValueError(
+            f"`validation_fraction` must be strictly between 0 and 1, got "
+            f"{validation_fraction}."
+        )
+    num_training_examples = int((1 - validation_fraction) * num_examples)
+    num_validation_examples = num_examples - num_training_examples
+    if num_training_examples == 0 or num_validation_examples == 0:
+        raise ValueError(
+            f"Splitting {num_examples} rows with "
+            f"validation_fraction={validation_fraction} gives "
+            f"{num_training_examples} training and {num_validation_examples} "
+            f"validation rows, but both need at least one. Add more data with "
+            f"`{append_method}` or change `validation_fraction`."
+        )
+    permuted_indices = torch.randperm(num_examples)
+    return (
+        permuted_indices[:num_training_examples],
+        permuted_indices[num_training_examples:],
+    )
+
+
 def save_with_version(obj: Any, filename: Union[str, Path]) -> None:
     """Save an object with `torch.save()`, tagged with the current sbi version."""
     torch.save({"sbi_version": __version__, "object": obj}, filename)
@@ -1004,9 +1033,19 @@ def prior_support_is_bounded(prior: Any) -> Optional[bool]:
         support = prior.support
     except (NotImplementedError, AttributeError):
         return None
-    while hasattr(support, "base_constraint"):
-        support = support.base_constraint
-    return not isinstance(support, constraints._Real)
+    return not _constraint_is_real(support)
+
+
+def _constraint_is_real(constraint: constraints.Constraint) -> bool:
+    """Return whether a constraint is the real space.
+
+    The `cat` support of a `MultipleIndependent` prior is real only if every part is.
+    """
+    while hasattr(constraint, "base_constraint"):
+        constraint = constraint.base_constraint
+    if isinstance(constraint, constraints._Cat):
+        return all(_constraint_is_real(c) for c in constraint.cseq)
+    return isinstance(constraint, constraints._Real)
 
 
 def within_support(distribution: Any, samples: Tensor) -> Tensor:
@@ -1181,6 +1220,8 @@ def mcmc_transform(
     1) When the prior support is bounded, it transforms the parameters into unbounded
     space.
     2) It z-scores the parameters such that MCMC is performed in a z-scored space.
+    Priors without a finite mean and a positive, finite standard deviation (e.g.
+    Cauchy) are not z-scored.
 
     Args:
         prior: The prior distribution.
@@ -1196,26 +1237,38 @@ def mcmc_transform(
     """
     if enable_transform:
 
-        def prior_mean_std_transform(prior, device):
+        def prior_mean_std_transform():
             try:
-                prior_mean = prior.mean.to(device)
-                prior_std = prior.stddev.to(device)
+                # On the prior's device for `check_transform`; moved to `device` below.
+                prior_mean = prior.mean
+                prior_std = prior.stddev
             except (NotImplementedError, AttributeError):
                 warnings.warn(
-                    "The passed discrete prior has no mean or stddev attribute, "
-                    "estimating them from samples to build affine standardizing "
-                    "transform.",
+                    "The prior has no mean or stddev attribute, so they are "
+                    "estimated from prior samples for z-scoring.",
                     stacklevel=2,
                 )
                 theta = prior.sample(torch.Size((num_prior_samples_for_zscoring,)))
-                prior_mean = theta.mean(dim=0).to(device)
-                prior_std = theta.std(dim=0).to(device)
+                prior_mean = theta.mean(dim=0)
+                prior_std = theta.std(dim=0)
+            prior_mean, prior_std = prior_mean.detach(), prior_std.detach()
             if isinstance(prior, ImproperEmpirical):
                 # A parameter constant in all simulations keeps its scale, so the
                 # transform inverts. A real prior without spread is a point mass.
                 prior_std = torch.where(
                     prior_std == 0, torch.ones_like(prior_std), prior_std
                 )
+            if not (
+                prior_mean.isfinite().all()
+                and prior_std.isfinite().all()
+                and (prior_std > 0).all()
+            ):
+                warnings.warn(
+                    "The prior has no finite mean and positive, finite standard "
+                    "deviation, so the parameters are not z-scored.",
+                    stacklevel=2,
+                )
+                return torch_tf.identity_transform
             return torch_tf.AffineTransform(loc=prior_mean, scale=prior_std)
 
         support_is_bounded = prior_support_is_bounded(prior)
@@ -1231,7 +1284,7 @@ def mcmc_transform(
             support = unwrap_mixture_support(prior.support, prior.event_shape, device)
             transform = biject_to(support)
         else:
-            transform = prior_mean_std_transform(prior, device)
+            transform = prior_mean_std_transform()
     else:
         transform = torch_tf.identity_transform
 
