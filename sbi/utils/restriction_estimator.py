@@ -650,6 +650,14 @@ class AcceptRejectFunction:
 
         valid_val_theta = validation_theta[validation_label.bool()]
         num_valid = valid_val_theta.shape[0]
+        if num_valid == 0 and reweigh_factor is None:
+            raise ValueError(
+                "The validation data hold no valid simulation, so the threshold for "
+                "`allowed_false_negatives` cannot be tuned. With "
+                "`RestrictionEstimator`, the first `train()` holds out these "
+                "simulations: start again with more simulations or a larger "
+                "`validation_fraction`, or pass `reweigh_factor`."
+            )
         classifier_device = infer_module_device(classifier, str(valid_val_theta.device))
         with torch.no_grad():
             logits = classifier.forward(valid_val_theta.to(classifier_device))
