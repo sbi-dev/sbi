@@ -110,6 +110,11 @@ class VectorFieldPosterior(NeuralPosterior):
         self._purpose = """It samples from the vector field model given the \
             vector_field_estimator."""
 
+    def log_prob_is_normalized(self, num_observations: int) -> bool:
+        """`log_prob()` is normalized for one observation; for several iid ones it
+        drops the evidence ratio."""
+        return num_observations == 1
+
     def _check_x(
         self, x: Tensor, guidance_method: Optional[str] = None, **kwargs: Any
     ) -> None:

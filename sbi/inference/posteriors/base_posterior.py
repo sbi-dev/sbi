@@ -217,6 +217,19 @@ class NeuralPosterior:
         """
         pass
 
+    def log_prob_is_normalized(self, num_observations: int) -> bool:
+        """Whether `log_prob()` is a normalized density of the parameters.
+
+        A weighted mixture of posteriors (`EnsemblePosterior`) needs normalized
+        components. Posteriors that know their density only up to a constant, e.g.
+        MCMC and rejection posteriors, return False (default).
+
+        Args:
+            num_observations: Number of observations in `x`. Some posteriors are
+                normalized for one observation, but not for several iid ones.
+        """
+        return False
+
     @property
     def default_x(self) -> Optional[Tensor]:
         """Return default x used by `.sample(), .log_prob` as conditioning context."""
@@ -275,9 +288,14 @@ class NeuralPosterior:
         """
         if x is None:
             raise ValueError("x is None. Pass an observation.")
-        x = process_x(x, x_event_shape=self.potential_fn.x_event_shape)
+        x = process_x(x, x_event_shape=self._x_event_shape)
         self._assert_finite_x(x)
         return x.to(self._device)
+
+    @property
+    def _x_event_shape(self) -> Optional[torch.Size]:
+        """Shape of one observation, or None if the potential does not declare it."""
+        return self.potential_fn.x_event_shape
 
     @property
     def _one_observation_hint(self) -> Optional[str]:

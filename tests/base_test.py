@@ -14,15 +14,18 @@ from sbi.inference import (
     FMPE,
     NPE,
     NPSE,
+    DirectPosterior,
+    ImportanceSamplingPosterior,
     MCMCPosterior,
     MarginalTrainer,
     RejectionPosterior,
+    VIPosterior,
     VectorFieldPosterior,
     infer,
 )
 from sbi.inference.posteriors import EnsemblePosterior
 from sbi.inference.trainers import nle, npe, nre
-from sbi.neural_nets import FlowMatchingConfig
+from sbi.neural_nets import FlowMatchingConfig, posterior_nn
 from sbi.utils.removed_names import REMOVED_MODULES, REMOVED_NAMES, RENAMED_METHODS
 from sbi.utils.sbiutils import log_prob_or_potential
 
@@ -437,3 +440,28 @@ def test_lc2st_requires_a_null_trial():
     samples = torch.zeros(10, 2)
     with pytest.raises(ValueError, match="num_trials_null must be at least 1"):
         LC2ST(samples, samples, samples, num_trials_null=0)
+
+
+def test_log_prob_is_normalized():
+    """Posteriors say whether their `log_prob()` is a normalized density, for one
+    and for several iid observations."""
+    theta, x = torch.randn(20, 2), torch.randn(20, 2)
+    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
+
+    def potential(theta, x_o):
+        return prior.log_prob(theta)
+
+    posteriors_and_expected = [
+        (DirectPosterior(posterior_nn("maf")(theta, x), prior), (True, True)),
+        (VIPosterior(potential, prior), (True, True)),
+        (ImportanceSamplingPosterior(potential, prior), (True, True)),
+        (
+            VectorFieldPosterior(FlowMatchingConfig().build(theta, x), prior),
+            (True, False),
+        ),
+        (MCMCPosterior(potential, prior), (False, False)),
+        (RejectionPosterior(potential, prior), (False, False)),
+    ]
+    for posterior, expected in posteriors_and_expected:
+        normalized = tuple(posterior.log_prob_is_normalized(n) for n in (1, 3))
+        assert normalized == expected, type(posterior).__name__

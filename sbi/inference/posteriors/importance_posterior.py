@@ -71,8 +71,8 @@ class ImportanceSamplingPosterior(NeuralPosterior):
 
         self._purpose = (
             "It provides sampling-importance resampling (SIR) to .sample() from the "
-            "posterior and can evaluate the _unnormalized_ posterior density with "
-            ".log_prob()."
+            "posterior and can evaluate the posterior density with .log_prob(), "
+            "normalized by an importance sampling estimate."
         )
 
     def to(self, device: Union[str, torch.device]) -> Self:
@@ -81,6 +81,10 @@ class ImportanceSamplingPosterior(NeuralPosterior):
             self._log_normalization_cache, self._device
         )
         return self
+
+    def log_prob_is_normalized(self, num_observations: int) -> bool:
+        """`log_prob()` subtracts an importance sampling estimate of the constant."""
+        return True
 
     def log_prob(
         self,
