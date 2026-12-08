@@ -385,8 +385,11 @@ def plt_hist_1d(
         else:
             # TODO: add more bin heuristics
             pass
-    if isinstance(hist_kwargs["bins"], int):
-        hist_kwargs["bins"] = np.linspace(limits[0], limits[1], hist_kwargs["bins"])
+    if isinstance(hist_kwargs["bins"], (int, np.integer)):
+        # An integer is the number of bins, as in matplotlib, so it takes one more edge.
+        hist_kwargs["bins"] = np.linspace(
+            limits[0], limits[1], int(hist_kwargs["bins"]) + 1
+        )
     ax.hist(samples, **hist_kwargs)
 
 

@@ -875,7 +875,22 @@ def test_hist_of_a_spike_uses_fallback_bins(plot, spread):
     samples = torch.cat([spread * torch.randn(80, 1), torch.randn(20, 1)])
     _, axes = plot(samples)
     edges = np.unique(np.ravel(axes)[0].patches[0].get_path().vertices[:, 0])
-    assert len(edges) == plt._FALLBACK_NUM_BINS
+    assert len(edges) - 1 == plt._FALLBACK_NUM_BINS
+    close()
+
+
+@pytest.mark.parametrize("bins", (10, np.int64(10)), ids=["int", "numpy_int"])
+@pytest.mark.parametrize("plot", (pairplot, marginal_plot))
+def test_hist_int_bins_is_the_number_of_bins(plot, bins):
+    """An integer `bins` gives that many bins over the limits, as in matplotlib and
+    the 2D histogram."""
+    samples = torch.rand(1000, 2)
+    diag_kwargs = {"mpl_kwargs": {"bins": bins, "histtype": "bar"}}
+    _, axes = plot(samples, limits=[[0, 1]], diag_kwargs=diag_kwargs)
+    bars = np.ravel(axes)[0].patches
+    assert len(bars) == 10
+    assert bars[0].get_x() == pytest.approx(0.0, abs=1e-12)
+    assert bars[-1].get_x() + bars[-1].get_width() == pytest.approx(1.0)
     close()
 
 
