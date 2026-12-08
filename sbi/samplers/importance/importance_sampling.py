@@ -13,6 +13,7 @@ from sbi.utils.pbar import nested_pbar_context
 from sbi.utils.sbiutils import log_prob_or_potential
 
 
+@torch.no_grad()
 def importance_sample(
     potential_fn,
     proposal: Proposal,
@@ -29,7 +30,7 @@ def importance_sample(
             has one.
 
     Returns:
-        Samples and logarithm of importance weights.
+        Samples and logarithm of importance weights, computed without gradients.
 
     Raises:
         ValueError: If `num_samples` is not positive, or if the potential or the
