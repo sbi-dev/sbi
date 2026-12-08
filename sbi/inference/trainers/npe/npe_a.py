@@ -490,9 +490,9 @@ class NPE_A(PosteriorEstimatorTrainer):
 
         Raises:
             ValueError: If the proposal is a mixture, e.g. a final-round posterior,
-                or a `RestrictedPrior`.
+                or a `RestrictedPrior` other than the trainer's prior.
         """
-        if isinstance(proposal, RestrictedPrior):
+        if isinstance(proposal, RestrictedPrior) and proposal is not self._prior:
             raise ValueError(
                 "NPE_A does not support a RestrictedPrior proposal. Truncated "
                 "proposals (TSNPE) work with NPE, trained with "

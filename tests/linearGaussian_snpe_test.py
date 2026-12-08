@@ -1258,3 +1258,5 @@ def test_npe_a_rejects_a_restricted_prior_proposal():
 
     with pytest.raises(ValueError, match="RestrictedPrior"):
         inference.append_simulations(theta, theta, proposal=proposal)
+    # A restricted prior of the trainer itself is no truncated proposal.
+    NPE_A(proposal).append_simulations(theta, theta, proposal=proposal)
