@@ -455,6 +455,11 @@ def biject_transform_zuko(
     )
 
 
+def _is_constant(values: Tensor) -> Tensor:
+    """Return whether each feature of `values` (batch, features) has one value."""
+    return values.amax(dim=0) == values.amin(dim=0)
+
+
 def z_standardization(
     batch_t: Tensor,
     structured_dims: bool = False,
@@ -499,7 +504,7 @@ def z_standardization(
         )
         return t_mean, torch.ones_like(t_mean)
 
-    equal = values.amax(dim=0) == values.amin(dim=0)
+    equal = _is_constant(values)
     # The float32 mean of equal values is off by rounding, so take the value itself.
     t_mean = torch.where(equal, values[0], t_mean)
     values.sub_(t_mean)  # `valid_t` is a copy of the batch
@@ -1028,9 +1033,19 @@ def prior_support_is_bounded(prior: Any) -> Optional[bool]:
         support = prior.support
     except (NotImplementedError, AttributeError):
         return None
-    while hasattr(support, "base_constraint"):
-        support = support.base_constraint
-    return not isinstance(support, constraints._Real)
+    return not _constraint_is_real(support)
+
+
+def _constraint_is_real(constraint: constraints.Constraint) -> bool:
+    """Return whether a constraint is the real space.
+
+    The `cat` support of a `MultipleIndependent` prior is real only if every part is.
+    """
+    while hasattr(constraint, "base_constraint"):
+        constraint = constraint.base_constraint
+    if isinstance(constraint, constraints._Cat):
+        return all(_constraint_is_real(c) for c in constraint.cseq)
+    return isinstance(constraint, constraints._Real)
 
 
 def within_support(distribution: Any, samples: Tensor) -> Tensor:
@@ -1205,6 +1220,8 @@ def mcmc_transform(
     1) When the prior support is bounded, it transforms the parameters into unbounded
     space.
     2) It z-scores the parameters such that MCMC is performed in a z-scored space.
+    Priors without a finite mean and a positive, finite standard deviation (e.g.
+    Cauchy) are not z-scored.
 
     Args:
         prior: The prior distribution.
@@ -1220,22 +1237,39 @@ def mcmc_transform(
     """
     if enable_transform:
 
-        def prior_mean_std_transform(prior, device):
+        def prior_mean_std_transform():
             try:
-                prior_mean = prior.mean.to(device)
-                prior_std = prior.stddev.to(device)
+                # On the prior's device for `check_transform`; moved to `device` below.
+                prior_mean = prior.mean
+                prior_std = prior.stddev
             except (NotImplementedError, AttributeError):
                 warnings.warn(
-                    "The passed discrete prior has no mean or stddev attribute, "
-                    "estimating them from samples to build affine standardizing "
-                    "transform.",
+                    "The prior has no mean or stddev attribute, so they are "
+                    "estimated from prior samples for z-scoring.",
                     stacklevel=2,
                 )
                 theta = prior.sample(torch.Size((num_prior_samples_for_zscoring,)))
-                prior_mean = theta.mean(dim=0).to(device)
-                prior_std = theta.std(dim=0).to(device)
-            transform = torch_tf.AffineTransform(loc=prior_mean, scale=prior_std)
-            return transform
+                prior_mean = theta.mean(dim=0)
+                prior_std = theta.std(dim=0)
+            prior_mean, prior_std = prior_mean.detach(), prior_std.detach()
+            if isinstance(prior, ImproperEmpirical):
+                # A parameter constant in all simulations keeps its scale, so the
+                # transform inverts. A real prior without spread is a point mass.
+                prior_std = torch.where(
+                    prior_std == 0, torch.ones_like(prior_std), prior_std
+                )
+            if not (
+                prior_mean.isfinite().all()
+                and prior_std.isfinite().all()
+                and (prior_std > 0).all()
+            ):
+                warnings.warn(
+                    "The prior has no finite mean and positive, finite standard "
+                    "deviation, so the parameters are not z-scored.",
+                    stacklevel=2,
+                )
+                return torch_tf.identity_transform
+            return torch_tf.AffineTransform(loc=prior_mean, scale=prior_std)
 
         support_is_bounded = prior_support_is_bounded(prior)
         if support_is_bounded is None:
@@ -1250,7 +1284,7 @@ def mcmc_transform(
             support = unwrap_mixture_support(prior.support, prior.event_shape, device)
             transform = biject_to(support)
         else:
-            transform = prior_mean_std_transform(prior, device)
+            transform = prior_mean_std_transform()
     else:
         transform = torch_tf.identity_transform
 
@@ -1298,23 +1332,36 @@ def check_transform(
 
 
 class ImproperEmpirical(Distribution):
-    """
-    Wrapper around pyro's `Emprirical` distribution that returns constant `log_prob()`.
+    """Improper flat prior over all real vectors, built from simulated parameters.
 
-    This class is used in SNPE when no prior is passed. Having a constant
-    log-probability will lead to no samples being rejected during rejection-sampling.
-
-    The default behavior of `pyro.distributions.Empirical` is that it returns `-inf`
-    for any value that does not **exactly** match one of the samples passed at
-    initialization. Thus, all posterior samples would be rejected for not fitting this
-    criterion.
+    NPE, FMPE, NPSE and NPE_PFN use it when no prior is passed. Its support is all
+    real numbers and its `log_prob()` is zero everywhere, so it rejects no samples
+    and does not correct for leakage. Its event shape, mean and variance come from
+    the parameters it is built from. It cannot be sampled.
     """
+
+    @property
+    def support(self) -> constraints.Constraint:
+        return constraints.real_vector
 
     def __init__(self, values: Tensor, log_weights: Optional[Tensor] = None):
-        super().__init__()
-        # Warn if extremely large to inform about memory/serialization cost.
+        super().__init__(event_shape=values.shape[1:])
         self._mean = self._compute_mean(values, log_weights)
         self._variance = self._compute_variance(values, log_weights)
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        if "_mean" not in state:
+            # sbi 0.25 and older pickled a Pyro `Empirical` of the samples.
+            samples = self.__dict__.pop("_samples")
+            log_weights = self.__dict__.pop("_log_weights")
+            for key in ("_categorical", "_aggregation_dim"):
+                self.__dict__.pop(key, None)
+            self._mean = self._compute_mean(samples, log_weights)
+            self._variance = self._compute_variance(samples, log_weights)
+        elif not self._event_shape:
+            # sbi 0.26 and 0.27 pickled an empty event shape.
+            self._event_shape = self._mean.shape
 
     def sample(self, sample_shape=torch.Size()):
         raise NotImplementedError(
@@ -1325,13 +1372,13 @@ class ImproperEmpirical(Distribution):
 
     def log_prob(self, value: Tensor) -> Tensor:
         """
-        Return ones as a constant log-prob(zeros) for each input.
+        Return a log-probability of zero for each parameter set.
 
         Args:
             value: The parameters at which to evaluate the log-probability.
 
         Returns:
-            Tensor of as many ones as there were parameter sets.
+            Zeros, one per parameter set.
         """
         return torch.zeros(value.shape[:-1], device=value.device, dtype=value.dtype)
 
@@ -1347,23 +1394,25 @@ class ImproperEmpirical(Distribution):
             The mean of the empirical distribution.
         """
         if weights is None:
-            return torch.mean(values, dim=0)
+            mean = torch.mean(values, dim=0)
         else:
             normalized_weights = torch.nn.functional.softmax(weights, dim=0)
-            return torch.sum(normalized_weights.unsqueeze(-1) * values, dim=0)
+            mean = torch.sum(normalized_weights.unsqueeze(-1) * values, dim=0)
+        # The float mean of equal values is off by rounding, so take the value itself.
+        return torch.where(_is_constant(values), values[0], mean)
 
     def _compute_variance(
         self, values: Tensor, weights: Optional[Tensor] = None
     ) -> Tensor:
         """
-        Return the standard deviation of the empirical distribution.
+        Return the variance of the empirical distribution.
 
         Args:
             values: The empirical samples.
             weights: Optional weights for the samples.
 
         Returns:
-            The standard deviation of the empirical distribution.
+            The variance of the empirical distribution, zero for constant features.
         """
         if weights is None:
             variance = torch.var(values, dim=0)
@@ -1375,7 +1424,7 @@ class ImproperEmpirical(Distribution):
             )
             # bias correction
             variance = variance / (1 - torch.sum(normalized_weights**2))
-        return variance
+        return torch.where(_is_constant(values), torch.zeros_like(variance), variance)
 
     @property
     def mean(self) -> Tensor:
@@ -1499,7 +1548,8 @@ def gradient_ascent(
     else:
         theta_transform = theta_transform
 
-    init_probs = potential_fn(inits).detach()
+    with torch.no_grad():
+        init_probs = potential_fn(inits).detach()
     inits = inits.to(init_probs.device)
 
     # Pick the `num_to_optimize` best init locations.
@@ -1533,9 +1583,14 @@ def gradient_ascent(
     try:
         while iter_ < num_iter:
             optimizer.zero_grad()
-            probs = potential_fn(theta_transform.inv(optimize_inits)).squeeze()
-            loss = -probs.sum()
-            loss.backward()
+            # Also when the caller runs inside `torch.no_grad()`.
+            with torch.enable_grad():
+                probs = potential_fn(theta_transform.inv(optimize_inits)).squeeze()
+                loss = -probs.sum()
+                # Only theta gets a gradient, not the parameters of the potential.
+                (optimize_inits.grad,) = torch.autograd.grad(
+                    loss, [optimize_inits], allow_unused=True
+                )
             optimizer.step()
 
             with torch.no_grad():
@@ -1598,3 +1653,39 @@ def seed_all_backends(seed: Optional[Union[int, Tensor]] = None) -> None:
     torch.cuda.manual_seed(seed)
     torch.backends.cudnn.deterministic = True  # type: ignore
     torch.backends.cudnn.benchmark = False  # type: ignore
+
+
+def log_prob_or_potential(
+    density: Any, theta: Tensor, track_gradients: bool = False
+) -> Tensor:
+    """Returns the log-density of `theta`, up to a constant for some posteriors.
+
+    Samplers and analysis tools take any object with a `log_prob()`, such as a prior
+    or an sbi posterior. MCMC and rejection posteriors only know their density up to
+    a constant, so their `log_prob()` is deprecated; this uses their `potential()`,
+    also for an ensemble of them.
+
+    Args:
+        density: Object with a `log_prob()`, or an MCMC or rejection posterior or an
+            ensemble of them.
+        theta: Parameters to evaluate.
+        track_gradients: Whether the result of an sbi posterior supports gradients.
+            Other densities, such as a prior, track gradients anyway.
+
+    Returns:
+        Log-density of `theta`, up to a constant for MCMC and rejection posteriors.
+    """
+    from sbi.inference.posteriors.base_posterior import NeuralPosterior
+    from sbi.inference.posteriors.ensemble_posterior import EnsemblePosterior
+    from sbi.inference.posteriors.mcmc_posterior import MCMCPosterior
+    from sbi.inference.posteriors.rejection_posterior import RejectionPosterior
+
+    unnormalized = (MCMCPosterior, RejectionPosterior)
+    if isinstance(density, unnormalized) or (
+        isinstance(density, EnsemblePosterior)
+        and all(isinstance(p, unnormalized) for p in density.posteriors)
+    ):
+        return density.potential(theta, track_gradients=track_gradients)
+    if isinstance(density, NeuralPosterior):
+        return density.log_prob(theta, track_gradients=track_gradients)
+    return density.log_prob(theta)

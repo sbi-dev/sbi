@@ -10,8 +10,10 @@ from torch import Tensor
 
 from sbi.sbi_types import Proposal
 from sbi.utils.pbar import nested_pbar_context
+from sbi.utils.sbiutils import log_prob_or_potential
 
 
+@torch.no_grad()
 def importance_sample(
     potential_fn,
     proposal: Proposal,
@@ -28,7 +30,7 @@ def importance_sample(
             has one.
 
     Returns:
-        Samples and logarithm of importance weights.
+        Samples and logarithm of importance weights, computed without gradients.
 
     Raises:
         ValueError: If `num_samples` is not positive, or if the potential or the
@@ -43,7 +45,7 @@ def importance_sample(
         samples = proposal.sample((num_samples,))
 
     potential_logprobs = potential_fn(samples)
-    proposal_logprobs = proposal.log_prob(samples)
+    proposal_logprobs = log_prob_or_potential(proposal, samples)
     # One value per sample: a 1-D distribution without `Independent` returns
     # (N, 1), which would broadcast against (N,) to an (N, N) tensor.
     for name, logprobs in (
