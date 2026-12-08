@@ -287,18 +287,12 @@ class NPE_A(PosteriorEstimatorTrainer):
                 "before calling .train()."
             )
 
-        if resume_training and self._neural_net is not None:
-            # Resuming keeps the optimizer, which must hold the whole network.
-            optimizer = getattr(self, "optimizer", None)
-            groups = optimizer.param_groups if optimizer is not None else []
-            optimized = {id(p) for group in groups for p in group["params"]}
-            trainable = (p for p in self._neural_net.parameters() if p.requires_grad)
-            if any(id(p) not in optimized for p in trainable):
-                raise ValueError(
-                    "`resume_training=True` cannot resume, because the last `train()` "
-                    "call did not train this network, e.g. a final round that failed. "
-                    "Call `train(final_round=True)` instead."
-                )
+        if resume_training and getattr(self, "_train_failed", False):
+            raise ValueError(
+                "`resume_training=True` cannot resume after a failed `train()` call. "
+                "Call `train()` without it, with `final_round=True` after a failed "
+                "final round."
+            )
 
         if final_round is None:
             if resume_training and self._neural_net is not None:
@@ -511,7 +505,9 @@ class NPE_A(PosteriorEstimatorTrainer):
             ValueError: If the proposal is a mixture, e.g. a final-round posterior,
                 or a `RestrictedPrior` other than the trainer's prior.
         """
-        if isinstance(proposal, RestrictedPrior) and proposal is not self._prior:
+        if proposal is self._prior:
+            return
+        if isinstance(proposal, RestrictedPrior):
             raise ValueError(
                 "NPE_A does not support a RestrictedPrior proposal. Truncated "
                 "proposals (TSNPE) work with NPE, trained with "
