@@ -584,3 +584,30 @@ def test_restriction_estimator_rejects_fewer_than_two_draws():
     with pytest.raises(ValueError, match="subsample_invalid_sims"):
         # Nine invalid training rows at weight 0.15 draw one row per epoch.
         restriction_estimator.train(subsample_invalid_sims=0.15)
+
+
+def test_restriction_estimator_never_trains_on_the_calibration_rows():
+    """The rows that tune the threshold stay out of training in later rounds."""
+    trained = []
+
+    def build(batch_theta):
+        net = nn.Sequential(nn.Linear(2, 10), nn.ReLU(), nn.Linear(10, 2))
+        net.register_forward_hook(
+            lambda module, inputs, _: (
+                trained.append(inputs[0]) if module.training else None
+            )
+        )
+        return net
+
+    prior = utils.BoxUniform(-ones(2), ones(2))
+    estimator = RestrictionEstimator(prior=prior, model=build)
+    for _ in range(2):
+        theta = prior.sample((500,))
+        x = theta.clone()
+        x[theta[:, 0] < 0] = float("nan")
+        estimator.append_simulations(theta, x)
+        estimator.train(training_batch_size=50, max_num_epochs=1)
+
+    calibration = torch.cat(estimator._theta_roundwise)[estimator._calibration_indices]
+    trained_rows = torch.cat(trained)
+    assert not (calibration[:, None] == trained_rows[None]).all(-1).any()
