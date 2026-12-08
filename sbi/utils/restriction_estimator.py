@@ -4,6 +4,7 @@
 import warnings
 from copy import deepcopy
 from math import floor
+from numbers import Real
 from typing import Any, Callable, Literal, Optional, Self, Tuple, Union
 
 import torch
@@ -263,8 +264,9 @@ class RestrictionEstimator:
             subsample_invalid_sims: Sampling weight of invalid simulations. This can be
                 useful when the fraction of invalid simulations is extremely high and
                 one wants to train on a larger fraction of valid simulations. This
-                factor has to be in [0, 1]. If it is `auto`, automatically infer
-                subsample weights such that the data is balanced.
+                factor has to be in [0, 1]. If it is `auto`, invalid simulations are
+                downweighted by the ratio of valid to invalid simulations when they
+                are the majority, which reduces the imbalance.
         """
 
         theta: Tensor = torch.cat(self._theta_roundwise)
@@ -286,10 +288,21 @@ class RestrictionEstimator:
         # is implemented below. Also see: https://discuss.pytorch.org/t/29907
         subsample_weights: Tensor = torch.ones(num_examples)
         if subsample_invalid_sims == "auto":
-            subsample_invalid = float(label.sum()) / float(theta.shape[0] - label.sum())
+            num_valid = float(label.sum())
+            num_invalid = num_examples - num_valid
+            # A weight above 1 asks the sampler for more draws than training rows,
+            # and it then draws validation rows.
+            subsample_invalid = min(1.0, num_valid / max(num_invalid, 1.0))
+        elif (
+            isinstance(subsample_invalid_sims, Real)
+            and 0 <= subsample_invalid_sims <= 1
+        ):
+            subsample_invalid = float(subsample_invalid_sims)
         else:
-            assert isinstance(subsample_invalid_sims, float)
-            subsample_invalid = subsample_invalid_sims
+            raise ValueError(
+                "`subsample_invalid_sims` must be 'auto' or a number in [0, 1], got "
+                f"{subsample_invalid_sims!r}."
+            )
 
         subsample_weights[torch.logical_not(label.bool())] = subsample_invalid
 
@@ -379,7 +392,7 @@ class RestrictionEstimator:
                 for parameters, observations in val_loader:
                     outputs = self._classifier(parameters)
                     loss = criterion(outputs, observations)
-                    loss[~observations.bool()] *= subsample_invalid_sims
+                    loss[~observations.bool()] *= subsample_invalid
                     val_loss += loss.sum().item()
             self._val_log_prob = -val_loss / num_validation_examples
             self._validation_log_probs.append(self._val_log_prob)

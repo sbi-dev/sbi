@@ -316,6 +316,23 @@ def _restricted_box_prior(num_simulations: int = 300, max_num_epochs: int = 2):
     return restriction_estimator
 
 
+def test_restriction_estimator_train_accepts_auto_subsample_weight():
+    """`subsample_invalid_sims="auto"` is applied to the validation loss."""
+    prior = MultivariateNormal(torch.zeros(2), torch.eye(2))
+    theta = prior.sample((200,))
+    x = theta + 0.1 * torch.randn_like(theta)
+    x[:100] = float("nan")
+
+    estimator = RestrictionEstimator(prior=prior)
+    classifier = estimator.append_simulations(theta, x).train(
+        subsample_invalid_sims="auto",
+        training_batch_size=20,
+        max_num_epochs=1,
+    )
+
+    assert isinstance(classifier, nn.Module)
+
+
 def test_restrict_prior_uses_the_passed_classifier():
     """`restrict_prior(classifier=...)` decides with the classifier it is given.
 
