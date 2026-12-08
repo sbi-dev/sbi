@@ -14,6 +14,7 @@ import pytest
 import torch
 from torch import distributions as distributions
 from torch import eye, ones, zeros
+from torch.testing import assert_close
 
 from sbi.utils import torchutils
 from tests.test_utils import kl_d_via_monte_carlo
@@ -104,11 +105,17 @@ def test_tensor_walks_stay_inside_the_object():
     assert holder.xp is np
 
 
+# Exact equality that also checks dtype and shape, unlike torch.equal.
+EXACT = dict(rtol=0, atol=0)
+
+
 def test_split_leading_dim():
     x = torch.randn(24, 5)
-    assert torch.equal(torchutils.split_leading_dim(x, [-1]), x)
-    assert torch.equal(torchutils.split_leading_dim(x, [2, -1]), x.view(2, 12, 5))
-    assert torch.equal(torchutils.split_leading_dim(x, [2, 3, -1]), x.view(2, 3, 4, 5))
+    assert_close(torchutils.split_leading_dim(x, [-1]), x, **EXACT)
+    assert_close(torchutils.split_leading_dim(x, [2, -1]), x.view(2, 12, 5), **EXACT)
+    assert_close(
+        torchutils.split_leading_dim(x, [2, 3, -1]), x.view(2, 3, 4, 5), **EXACT
+    )
     with pytest.raises(RuntimeError):
         torchutils.split_leading_dim(x, [])
     with pytest.raises(RuntimeError):
@@ -117,10 +124,10 @@ def test_split_leading_dim():
 
 def test_merge_leading_dims():
     x = torch.randn(2, 3, 4, 5)
-    assert torch.equal(torchutils.merge_leading_dims(x, 1), x)
-    assert torch.equal(torchutils.merge_leading_dims(x, 2), x.view(6, 4, 5))
-    assert torch.equal(torchutils.merge_leading_dims(x, 3), x.view(24, 5))
-    assert torch.equal(torchutils.merge_leading_dims(x, 4), x.view(120))
+    assert_close(torchutils.merge_leading_dims(x, 1), x, **EXACT)
+    assert_close(torchutils.merge_leading_dims(x, 2), x.view(6, 4, 5), **EXACT)
+    assert_close(torchutils.merge_leading_dims(x, 3), x.view(24, 5), **EXACT)
+    assert_close(torchutils.merge_leading_dims(x, 4), x.view(120), **EXACT)
     with pytest.raises(TypeError):
         torchutils.merge_leading_dims(x, 0)
     with pytest.raises(ValueError):
@@ -129,20 +136,21 @@ def test_merge_leading_dims():
 
 def test_split_merge_leading_dims_are_consistent():
     x = torch.randn(2, 3, 4, 5)
-    for num_dims, shape in [(1, [2]), (2, [2, 3]), (3, [2, 3, 4]), (4, [2, 3, 4, 5])]:
+    for num_dims in range(1, x.ndim + 1):
         merged = torchutils.merge_leading_dims(x, num_dims)
-        assert torch.equal(torchutils.split_leading_dim(merged, shape), x)
+        y = torchutils.split_leading_dim(merged, list(x.shape[:num_dims]))
+        assert_close(y, x, **EXACT)
 
 
 def test_repeat_rows():
     x = torch.randn(2, 3, 4, 5)
-    assert torch.equal(torchutils.repeat_rows(x, 1), x)
+    assert_close(torchutils.repeat_rows(x, 1), x, **EXACT)
     y = torchutils.repeat_rows(x, 2)
     assert y.shape == torch.Size([4, 3, 4, 5])
-    assert torch.equal(x[0], y[0])
-    assert torch.equal(x[0], y[1])
-    assert torch.equal(x[1], y[2])
-    assert torch.equal(x[1], y[3])
+    assert_close(x[0], y[0], **EXACT)
+    assert_close(x[0], y[1], **EXACT)
+    assert_close(x[1], y[2], **EXACT)
+    assert_close(x[1], y[3], **EXACT)
     with pytest.raises(TypeError):
         torchutils.repeat_rows(x, 0)
 
@@ -152,7 +160,7 @@ def test_logabsdet():
     matrix = torch.randn(size, size)
     logabsdet = torchutils.logabsdet(matrix)
     logabsdet_ref = torch.log(torch.abs(matrix.det()))
-    torch.testing.assert_close(logabsdet, logabsdet_ref, rtol=0, atol=1e-6)
+    assert_close(logabsdet, logabsdet_ref, rtol=0, atol=1e-6)
 
 
 def test_random_orthogonal():
@@ -162,10 +170,10 @@ def test_random_orthogonal():
     assert matrix.shape == torch.Size([size, size])
     unit = eye(size, size)
     tol = dict(rtol=0, atol=1e-5)
-    torch.testing.assert_close(matrix @ matrix.t(), unit, **tol)
-    torch.testing.assert_close(matrix.t() @ matrix, unit, **tol)
-    torch.testing.assert_close(matrix.t(), matrix.inverse(), **tol)
-    torch.testing.assert_close(torch.abs(matrix.det()), torch.tensor(1.0), **tol)
+    assert_close(matrix @ matrix.t(), unit, **tol)
+    assert_close(matrix.t() @ matrix, unit, **tol)
+    assert_close(matrix.t(), matrix.inverse(), **tol)
+    assert_close(torch.abs(matrix.det()), torch.tensor(1.0), **tol)
 
 
 @pytest.mark.parametrize("offset", (0.0, 0.1, 0.05), ids=("left", "right", "mid"))
@@ -173,7 +181,7 @@ def test_searchsorted(offset):
     bin_locations = torch.linspace(0, 1, 10)  # 9 bins == 10 locations
     inputs = bin_locations[:-1] + offset
     idx = torchutils.searchsorted(bin_locations[None, :], inputs)
-    assert torch.equal(idx, torch.arange(0, 9))
+    assert_close(idx, torch.arange(0, 9), **EXACT)
 
 
 def test_searchsorted_arbitrary_shape():
