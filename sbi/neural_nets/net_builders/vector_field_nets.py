@@ -413,6 +413,14 @@ class VectorFieldMLP(VectorFieldNet):
         Returns:
             Vector field evaluation at the provided points.
         """
+        # The linear layers see one vector per batch row. A wider event, such as
+        # (2, 3), is flattened and restored so the output keeps the event shape.
+        event_shape = input.shape[1:]
+        if input.ndim > 2:
+            input = input.reshape(input.shape[0], -1)
+        if condition.ndim > 2:
+            condition = condition.reshape(condition.shape[0], -1)
+
         # Process inputs
         input_emb = self.input_layer(input)
         condition_emb = self.condition_layer(condition)
@@ -436,7 +444,10 @@ class VectorFieldMLP(VectorFieldNet):
             if self.layer_norm:
                 h = self.layers_norm[i](h)
 
-        return self.output_layer(h)
+        output = self.output_layer(h)
+        if len(event_shape) > 1:
+            output = output.reshape(-1, *event_shape)
+        return output
 
 
 class VectorFieldAdaMLP(VectorFieldNet):
@@ -529,6 +540,11 @@ class VectorFieldAdaMLP(VectorFieldNet):
             Vector field evaluation at the provided points.
         """
 
+        event_shape = input.shape[1:]
+        if input.ndim > 2:
+            input = input.reshape(input.shape[0], -1)
+        if condition.ndim > 2:
+            condition = condition.reshape(condition.shape[0], -1)
         h = input
 
         # Get condition embedding
@@ -541,7 +557,8 @@ class VectorFieldAdaMLP(VectorFieldNet):
             h = layer(h, cond_emb)
 
         h = self.layers[-1](h)  # hidden to output
-
+        if len(event_shape) > 1:
+            h = h.reshape(-1, *event_shape)
         return h
 
 
