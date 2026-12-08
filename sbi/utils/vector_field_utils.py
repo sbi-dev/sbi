@@ -748,6 +748,26 @@ class UniformNormalPosterior(Distribution):
         return self._variance
 
 
+def _log_normal_upper_tail(z: Tensor) -> Tensor:
+    """log(1 - Phi(z)), with the asymptotic series (Abramowitz and Stegun 7.1.23)
+    where erfc would underflow or its second derivative overflow in float32.
+
+    Unlike torch.special.log_ndtr, it runs on MPS.
+    """
+    use_direct = z < 8.0
+    z_direct = torch.where(use_direct, z, 8.0)
+    z_series = torch.where(use_direct, 8.0, z)
+    direct = torch.log(0.5 * torch.erfc(z_direct / math.sqrt(2)))
+    inv_sq = z_series.pow(-2)
+    series = (
+        -0.5 * z_series.pow(2)
+        - torch.log(z_series)
+        - 0.5 * math.log(2 * math.pi)
+        + torch.log1p(inv_sq * (-1 + inv_sq * (3 + inv_sq * (-15 + 105 * inv_sq))))
+    )
+    return torch.where(use_direct, direct, series)
+
+
 class UniformNormalConvolution(Distribution):
     """Convolution of a uniform distribution with a normal distribution.
 
@@ -814,18 +834,18 @@ class UniformNormalConvolution(Distribution):
         u_hi = torch.maximum(self.scale * self.low, self.scale * self.high)
         z_lo = (value - u_lo) / self.noise
         z_hi = (value - u_hi) / self.noise
-        # Take the CDF difference from the small tail probabilities on value's side
-        # of the box, so it does not round to zero (and lose its gradient) there.
+        # The mass Phi(-near) - Phi(-far) from the tail probabilities on value's side
+        # of the box, in log space, so it keeps its slope far outside the box.
         right = z_lo + z_hi > 0
         near = torch.where(right, z_hi, -z_lo)
         far = torch.where(right, z_lo, -z_hi)
-        mass = 0.5 * (torch.erfc(near / math.sqrt(2)) - torch.erfc(far / math.sqrt(2)))
-        tiny = torch.finfo(mass.dtype).tiny
         # A box much narrower than the noise is a Gaussian up to O(width^2 / noise^2),
-        # where the CDF difference above would cancel.
+        # where the CDF difference would cancel.
         narrow = u_hi - u_lo < 1e-3 * self.noise
         width = torch.where(narrow, 1.0, u_hi - u_lo)
-        box = torch.log(mass.clamp_min(tiny)) - torch.log(width)
+        log_near = _log_normal_upper_tail(near)
+        log_ratio = torch.where(narrow, -1.0, _log_normal_upper_tail(far) - log_near)
+        box = log_near + torch.log(-torch.expm1(log_ratio)) - torch.log(width)
         point = Normal((u_lo + u_hi) / 2, self.noise, validate_args=False)
         return torch.where(narrow, point.log_prob(value), box)
 
