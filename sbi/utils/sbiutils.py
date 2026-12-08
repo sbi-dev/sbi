@@ -75,6 +75,35 @@ def _stacklevel_to_caller(default: int = 2) -> int:
     return default
 
 
+def _split_train_validation(
+    num_examples: int, validation_fraction: float, append_method: str
+) -> Tuple[Tensor, Tensor]:
+    """Return random training and validation indices; raise if either is empty.
+
+    `append_method` names the method that adds data, for the error message.
+    """
+    if not 0 < validation_fraction < 1:
+        raise ValueError(
+            f"`validation_fraction` must be strictly between 0 and 1, got "
+            f"{validation_fraction}."
+        )
+    num_training_examples = int((1 - validation_fraction) * num_examples)
+    num_validation_examples = num_examples - num_training_examples
+    if num_training_examples == 0 or num_validation_examples == 0:
+        raise ValueError(
+            f"Splitting {num_examples} rows with "
+            f"validation_fraction={validation_fraction} gives "
+            f"{num_training_examples} training and {num_validation_examples} "
+            f"validation rows, but both need at least one. Add more data with "
+            f"`{append_method}` or change `validation_fraction`."
+        )
+    permuted_indices = torch.randperm(num_examples)
+    return (
+        permuted_indices[:num_training_examples],
+        permuted_indices[num_training_examples:],
+    )
+
+
 def save_with_version(obj: Any, filename: Union[str, Path]) -> None:
     """Save an object with `torch.save()`, tagged with the current sbi version."""
     torch.save({"sbi_version": __version__, "object": obj}, filename)
