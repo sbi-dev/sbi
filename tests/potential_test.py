@@ -191,17 +191,24 @@ _GAUSS2 = MultivariateNormal(zeros(2), eye(2))
         ("importance", _broadcasting_potential, _GAUSS2, 10),
         ("importance", _sample_axis_summed_potential, _GAUSS2, 2),
         ("importance", _quadratic_potential, _GAUSS2, 0),
-        ("sir", _quadratic_potential, _GAUSS2, 0),
     ],
 )
 def test_importance_posterior_rejects_invalid_inputs(
     method, potential, proposal, num_samples
 ):
     """An unwrapped multi-dimensional proposal or a broadcasting potential gave
-    wrong weights or a cryptic reshape error, and zero samples a cryptic error."""
+    wrong weights or a cryptic reshape error, and zero weighted samples a cryptic
+    error."""
     posterior = ImportanceSamplingPosterior(potential, proposal=proposal)
     with pytest.raises(ValueError, match="one log-probability|must be positive"):
         posterior.sample((num_samples,), x=zeros(1, 2), method=method)
+
+
+def test_importance_posterior_zero_samples():
+    """A zero-sample SIR request returns an empty tensor shaped like a non-empty
+    one."""
+    posterior = ImportanceSamplingPosterior(_quadratic_potential, proposal=_GAUSS2)
+    assert posterior.sample((0, 4), x=zeros(1, 2)).shape == (0, 4, 2)
 
 
 def test_importance_posterior_pickled_before_log_space_cache():

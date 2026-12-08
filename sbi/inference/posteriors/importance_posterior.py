@@ -309,6 +309,8 @@ class ImportanceSamplingPosterior(NeuralPosterior):
         )
 
         num_samples = torch.Size(sample_shape).numel()
+        if num_samples == 0:
+            return self.proposal.sample(torch.Size(sample_shape)).to(self._device)
         samples = sampling_importance_resampling(
             self.potential_fn,
             proposal=self.proposal,
