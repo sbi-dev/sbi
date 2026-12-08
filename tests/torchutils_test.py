@@ -21,10 +21,7 @@ from tests.test_utils import kl_d_via_monte_carlo
 
 
 def test_base_recursor_handles_cyclic_object_graph():
-    class CyclicObject:
-        pass
-
-    root = CyclicObject()
+    root = SimpleNamespace()
     tensor = torch.tensor(1.0)
     root.tensor = tensor
     root.self = root
@@ -43,10 +40,7 @@ def test_base_recursor_handles_cyclic_object_graph():
 
 
 def test_base_recursor_processes_aliased_containers():
-    class AliasedObject:
-        pass
-
-    root = AliasedObject()
+    root = SimpleNamespace()
     tensor = torch.tensor(1.0, requires_grad=True) * 2
     shared = [tensor]
     root.first = shared
