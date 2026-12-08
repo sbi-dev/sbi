@@ -22,7 +22,7 @@ from sbi.inference.potentials.base_potential import (
 )
 from sbi.sbi_types import Shape, TorchTransform
 from sbi.utils.sbiutils import gradient_ascent, mcmc_transform
-from sbi.utils.torchutils import _iter_tensors, ensure_theta_batched, process_device
+from sbi.utils.torchutils import ensure_theta_batched, process_device
 
 
 class EnsemblePosterior(NeuralPosterior):
@@ -226,38 +226,28 @@ class EnsemblePosterior(NeuralPosterior):
 
         Raises:
             TypeError if weights are provided in an unsupported format.
-            ValueError if weights length does not match the number of components or
-                if weights are negative or sum to zero.
+            ValueError if the weights are not one finite, non-negative value per
+                posterior with a positive sum.
 
         Args:
             weights: Assigns weight to each posterior distribution.
         """
         if weights is None:
-            self._weights = torch.full(
-                (self.num_components,), 1.0 / self.num_components
-            )
-        elif isinstance(weights, (Tensor, List)):
-            weights_tensor = torch.as_tensor(weights)
-            if not weights_tensor.is_floating_point():
-                weights_tensor = weights_tensor.to(dtype=torch.float32)
-            if weights_tensor.ndim != 1:
-                raise ValueError(
-                    f"Weights must be 1D, got {weights_tensor.ndim}D tensor."
-                )
-            if weights_tensor.shape[0] != self.num_components:
-                raise ValueError(
-                    f"Number of weights ({weights_tensor.shape[0]}) does not match "
-                    f"number of posteriors ({self.num_components})."
-                )
-            if (weights_tensor < 0).any() or weights_tensor.sum() <= 0:
-                raise ValueError(
-                    "Weights must be non-negative and sum to a positive value."
-                )
-            normalized = weights_tensor / weights_tensor.sum()
-            self._weights = normalized.to(dtype=torch.float32)
-        else:
+            weights = torch.ones(self.num_components)
+        elif not isinstance(weights, (Tensor, List)):
             raise TypeError
-        self._weights = self._weights.to(self.device)
+        weights = torch.as_tensor(weights, dtype=torch.float32)
+        if (
+            weights.shape != (self.num_components,)
+            or not torch.isfinite(weights).all()
+            or (weights < 0).any()
+            or weights.sum() <= 0
+        ):
+            raise ValueError(
+                f"Expected {self.num_components} finite, non-negative weights with a "
+                f"positive sum, one per posterior, got {weights}."
+            )
+        self._weights = (weights / weights.sum()).to(self.device)
 
         # `__init__` sets the weights before it builds the potential.
         if hasattr(self, "potential_fn"):
@@ -298,7 +288,7 @@ class EnsemblePosterior(NeuralPosterior):
         sample_shape = torch.Size(sample_shape)
         num_samples = sample_shape.numel()
         if num_samples == 0:
-            return self._empty_sample(sample_shape)
+            return self.posteriors[0].sample(sample_shape, x=x, **kwargs)
 
         posterior_indices = torch.multinomial(
             self._weights, num_samples, replacement=True
@@ -325,7 +315,7 @@ class EnsemblePosterior(NeuralPosterior):
         sample_shape = torch.Size(sample_shape)
         num_samples = sample_shape.numel()
         if num_samples == 0:
-            return self._empty_sample_batched(sample_shape, x.shape[0])
+            return self.posteriors[0].sample_batched(sample_shape, x=x, **kwargs)
 
         posterior_indices = torch.multinomial(
             self._weights, num_samples, replacement=True
@@ -342,50 +332,6 @@ class EnsemblePosterior(NeuralPosterior):
             )
         samples = self._stack_and_shuffle(samples, num_samples)
         return samples.reshape(sample_shape + samples.shape[1:])
-
-    def _empty_event_shape_and_dtype(self) -> Tuple[torch.Size, torch.dtype]:
-        """Return parameter event shape and dtype without drawing samples."""
-        candidates = [self.prior] if self.prior is not None else []
-        for component in self.posteriors:
-            candidates.extend([
-                getattr(component, "prior", None),
-                getattr(component, "_prior", None),
-                getattr(component, "proposal", None),
-                getattr(component, "posterior_estimator", None),
-                component,
-            ])
-
-        for obj in candidates:
-            # Unwrap wrappers like RestrictedPrior that hide the base prior.
-            while obj is not None:
-                shape = getattr(obj, "batch_shape", torch.Size()) + getattr(
-                    obj, "event_shape", torch.Size()
-                )
-                if not shape:
-                    shape = getattr(obj, "input_shape", torch.Size())
-                if shape:
-                    dtype = next(
-                        (t.dtype for t in _iter_tensors(obj) if t.is_floating_point()),
-                        torch.float32,
-                    )
-                    return torch.Size(shape), dtype
-                obj = getattr(obj, "_prior", None)
-
-        return torch.Size([1]), torch.float32
-
-    def _empty_sample(self, sample_shape: torch.Size) -> Tensor:
-        """Return an empty sample tensor of shape `sample_shape + event_shape`."""
-        event_shape, dtype = self._empty_event_shape_and_dtype()
-        return torch.empty(sample_shape + event_shape, dtype=dtype, device=self.device)
-
-    def _empty_sample_batched(self, sample_shape: torch.Size, num_obs: int) -> Tensor:
-        """Return an empty sample tensor of shape
-        `sample_shape + (num_obs, *event_shape)`.
-        """
-        event_shape, dtype = self._empty_event_shape_and_dtype()
-        return torch.empty(
-            sample_shape + (num_obs, *event_shape), dtype=dtype, device=self.device
-        )
 
     @staticmethod
     def _stack_and_shuffle(samples: List[Tensor], num_samples: int) -> Tensor:
