@@ -1249,6 +1249,8 @@ def test_npe_a_trains_the_mixture_after_a_failed_final_round():
 
     with pytest.raises(ValueError, match="final_round=True"):
         inference.train(max_num_epochs=1)
+    with pytest.raises(ValueError, match="cannot resume"):
+        inference.train(max_num_epochs=1, resume_training=True)
     inference.train(max_num_epochs=1, final_round=True)
     estimator = inference.build_posterior().posterior_estimator
     assert estimator.net.net.num_components == 3
