@@ -178,6 +178,15 @@ def test_searchsorted(offset):
     assert_close(idx, torch.arange(0, 9), **EXACT)
 
 
+def test_searchsorted_last_edge():
+    """The last edge falls in the last bin, and the edges stay unchanged."""
+    bin_locations = torch.linspace(0, 1, 10)
+    edges_before = bin_locations.clone()
+    idx = torchutils.searchsorted(bin_locations, torch.tensor([1.0]))
+    assert_close(idx, torch.tensor([8]), **EXACT)
+    assert_close(bin_locations, edges_before, **EXACT)
+
+
 def test_searchsorted_arbitrary_shape():
     shape = [2, 3, 4]
     bin_locations = torch.linspace(0, 1, 10).repeat(*shape, 1)
