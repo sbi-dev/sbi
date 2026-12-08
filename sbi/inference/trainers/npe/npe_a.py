@@ -288,22 +288,15 @@ class NPE_A(PosteriorEstimatorTrainer):
             )
 
         if resume_training and self._neural_net is not None:
-            # Resuming keeps the optimizer, which must cover the whole network.
+            # Resuming keeps the optimizer, which must hold the whole network.
             optimizer = getattr(self, "optimizer", None)
-            optimized = (
-                set()
-                if optimizer is None
-                else {
-                    id(p) for group in optimizer.param_groups for p in group["params"]
-                }
-            )
+            groups = optimizer.param_groups if optimizer is not None else []
+            optimized = {id(p) for group in groups for p in group["params"]}
             if any(id(p) not in optimized for p in self._neural_net.parameters()):
                 raise ValueError(
                     "`resume_training=True` cannot resume, because the last `train()` "
-                    "call did not start training this network, e.g. a final round "
-                    "that failed after expanding it. Call `train()` without "
-                    "`resume_training`, with `final_round=True` after a failed final "
-                    "round."
+                    "call did not train this network, e.g. a final round that failed. "
+                    "Call `train(final_round=True)` instead."
                 )
 
         if final_round is None:
