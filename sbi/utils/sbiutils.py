@@ -36,6 +36,7 @@ from torch.distributions import (
     constraints,
 )
 from torch.optim.adam import Adam
+from torch.utils.data.sampler import SubsetRandomSampler
 
 from sbi import __version__
 from sbi.sbi_types import TorchTransform
@@ -859,6 +860,73 @@ def get_simulations_since_round(
         for t, r in zip(data, data_round_indices, strict=False)
         if r >= starting_round_index
     ])
+
+
+# `DataLoader` arguments that set the batching. `batch_sampler` excludes the others.
+_BATCHING_KWARGS = frozenset({
+    "batch_size",
+    "shuffle",
+    "sampler",
+    "batch_sampler",
+    "drop_last",
+})
+
+
+def validation_loader_kwargs(
+    val_indices: Tensor,
+    batch_size: int,
+    dataloader_kwargs: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Return `DataLoader` arguments for the validation set of a training loop.
+
+    The loader passes over every validation sample once per epoch, in the same order
+    and with the same batches in every epoch, so that the validation losses of two
+    epochs differ only because the network changed. The samples are split into
+    `ceil(len(val_indices) / batch_size)` batches whose sizes differ by at most one,
+    so that no batch is much smaller than the others: losses that contrast the
+    samples within a batch, as in NRE and atomic NPE, need several of them.
+
+    If `dataloader_kwargs` sets the batching itself (any of `batch_size`, `shuffle`,
+    `sampler`, `batch_sampler` or `drop_last`), the previous defaults are used and
+    updated with `dataloader_kwargs`.
+
+    Args:
+        val_indices: Indices of the validation samples in the dataset.
+        batch_size: Maximal number of samples in a batch.
+        dataloader_kwargs: Arguments of the user, which take precedence.
+
+    Returns:
+        Keyword arguments for `torch.utils.data.DataLoader`.
+    """
+    dataloader_kwargs = dataloader_kwargs or {}
+    num_val = len(val_indices)
+    if num_val == 0 or _BATCHING_KWARGS & dataloader_kwargs.keys():
+        defaults = {
+            "batch_size": min(batch_size, num_val),
+            "shuffle": False,
+            "drop_last": True,
+            "sampler": SubsetRandomSampler(val_indices.tolist()),
+        }
+        return dict(defaults, **dataloader_kwargs)
+
+    num_batches = -(-num_val // max(int(batch_size), 1))
+    batches = [chunk.tolist() for chunk in torch.tensor_split(val_indices, num_batches)]
+    return dict({"batch_sampler": batches}, **dataloader_kwargs)
+
+
+def num_loader_samples(loader: Any) -> int:
+    """Return the number of samples a `DataLoader` yields in one pass.
+
+    Unlike `len(loader) * loader.batch_size`, this is also right for batches of
+    different sizes, e.g. from `validation_loader_kwargs()`.
+
+    Args:
+        loader: A `torch.utils.data.DataLoader`.
+
+    Returns:
+        The number of samples in one pass over the loader.
+    """
+    return sum(len(batch) for batch in loader.batch_sampler)
 
 
 def mask_sims_from_prior(round_: int, num_simulations: int) -> Tensor:

@@ -85,7 +85,9 @@ from sbi.utils.sbiutils import (
     _stacklevel_to_caller,
     get_simulations_since_round,
     load_with_version,
+    num_loader_samples,
     save_with_version,
+    validation_loader_kwargs,
 )
 from sbi.utils.simulation_utils import simulate_for_sbi
 from sbi.utils.torchutils import (
@@ -445,7 +447,6 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
                     "`resume_training` to train on the current samples."
                 )
         num_training_examples = len(self.train_indices)
-        num_validation_examples = len(self.val_indices)
 
         # Create training and validation loaders using a subset sampler.
         # Intentionally use dicts to define the default dataloader args
@@ -456,15 +457,13 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
             "drop_last": True,
             "sampler": SubsetRandomSampler(self.train_indices.tolist()),
         }
-        val_loader_kwargs = {
-            "batch_size": min(training_batch_size, num_validation_examples),
-            "shuffle": False,
-            "drop_last": True,
-            "sampler": SubsetRandomSampler(self.val_indices.tolist()),
-        }
+        # The validation loader passes over all validation samples in a fixed order,
+        # so that the validation losses of different epochs are comparable.
+        val_loader_kwargs = validation_loader_kwargs(
+            self.val_indices, training_batch_size, dataloader_kwargs
+        )
         if dataloader_kwargs is not None:
             train_loader_kwargs = dict(train_loader_kwargs, **dataloader_kwargs)
-            val_loader_kwargs = dict(val_loader_kwargs, **dataloader_kwargs)
 
         train_loader = data.DataLoader(dataset, **train_loader_kwargs)
         val_loader = data.DataLoader(dataset, **val_loader_kwargs)
@@ -1115,9 +1114,7 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
                 val_loss_sum += val_losses.sum().item()
 
         # Take mean over all validation samples.
-        val_loss = val_loss_sum / (
-            len(val_loader) * val_loader.batch_size  # type: ignore
-        )
+        val_loss = val_loss_sum / num_loader_samples(val_loader)
 
         return val_loss
 

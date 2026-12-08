@@ -62,7 +62,46 @@ def test_get_dataloaders(training_batch_size):
         validation_fraction=validation_fraction,
     )
 
-    assert len(val_loader) * val_loader.batch_size == int(validation_fraction * N)
+    num_val = sum(len(batch) for batch in val_loader.batch_sampler)
+    assert num_val == int(validation_fraction * N)
+
+
+@pytest.mark.parametrize("trainer", ("NPE", "NRE", "MarginalTrainer"))
+@pytest.mark.parametrize("num_simulations", (2500, 3990))
+def test_validation_loader_uses_all_samples_in_a_fixed_order(trainer, num_simulations):
+    """Every epoch validates on all validation samples, in the same batches.
+
+    With a random subset per epoch, the validation loss of a fixed network changes
+    between epochs, which makes early stopping and the choice of the best weights
+    depend on which samples were drawn.
+    """
+    torch.manual_seed(0)
+    theta = torch.randn(num_simulations, 2)
+    x = theta + 0.1 * torch.randn_like(theta)
+    if trainer == "MarginalTrainer":
+        inferer = MarginalTrainer(show_progress_bars=False).append_samples(x)
+        inferer.train(max_num_epochs=1)
+        _, val_loader = inferer.get_dataloaders(training_batch_size=200)
+    else:
+        inferer = getattr(sbi.inference, trainer)(show_progress_bars=False)
+        inferer.append_simulations(theta, x).train(max_num_epochs=1)
+        _, val_loader = inferer.get_dataloaders(0, 200, 0.1, resume_training=True)
+
+    epochs = [[i for batch in val_loader for i in batch[0].tolist()] for _ in range(3)]
+    assert epochs[0] == epochs[1] == epochs[2]
+    batch_sizes = [len(batch) for batch in val_loader.batch_sampler]
+    assert sum(batch_sizes) == len(inferer.val_indices)
+    assert max(batch_sizes) <= 200 and max(batch_sizes) - min(batch_sizes) <= 1
+
+
+def test_validation_loader_respects_batching_dataloader_kwargs():
+    inferer = NPE(show_progress_bars=False)
+    inferer.append_simulations(torch.randn(1000, 2), torch.randn(1000, 2))
+    _, val_loader = inferer.get_dataloaders(
+        0, 30, 0.1, dataloader_kwargs={"drop_last": False}
+    )
+    assert val_loader.batch_size == 30 and not val_loader.drop_last
+    assert sum(len(batch) for batch in val_loader.batch_sampler) == 100
 
 
 @pytest.mark.parametrize("name", ("NPE", "NLE", "NRE"))
