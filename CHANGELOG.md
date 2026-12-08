@@ -2,8 +2,20 @@
 
 ## Unreleased
 
+### ⚠️ Breaking Changes
+
+* **`EnsemblePosterior` has no potential and raises for unnormalized posteriors** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb): `ensemble.potential_fn` and `EnsemblePotential` are removed, use `ensemble.potential()` or `ensemble.log_prob()`. Both raise for MCMC and rejection posteriors, whose mixture had wrong weights; build NLE or NRE posteriors with `sample_with="importance"` for a mixture density. Ensembles saved with sbi 0.28 do not load: load them with 0.28 and save their posteriors.
+* **`EnsemblePosterior` has no default `x` of its own** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb): it uses the one its posteriors share and raises when they differ; set it with `ensemble.set_default_x(x)`.
+
+### ⭐ New Features
+
+* **Posteriors report whether `log_prob()` is normalized** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb): `posterior.log_prob_is_normalized(num_observations)`.
+
 ### 🐛 Bug Fixes
 
+* **`EnsemblePosterior.log_prob()` works for mixed and nested ensembles, and `potential()` of NPE ensembles includes the leakage correction** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb)
+* **`EnsemblePosterior.sample_batched()` draws the posterior of each sample per observation** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb): before, all observations shared one posterior at each sample index.
+* **`ImportanceSamplingPosterior.sample((0,))` returns an empty tensor** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb)
 * **Priors and posteriors that hold a Python module work with VI and device moves** ([#2326](https://github.com/sbi-dev/sbi/pull/2326) by @janfb): the tensor walks behind device detection and device moves no longer enter Python modules, so a prior with, e.g., an array namespace `xp = numpy` no longer fails.
 
 ## v0.28.0
