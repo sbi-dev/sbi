@@ -31,7 +31,11 @@ from sbi.neural_nets.net_builders.estimator_configs import (
 from sbi.sbi_types import Tracker
 from sbi.utils import check_estimator_arg, get_log_root
 from sbi.utils.pbar import end_progress_line, print_progress
-from sbi.utils.sbiutils import _stacklevel_to_caller
+from sbi.utils.sbiutils import (
+    _stacklevel_to_caller,
+    num_loader_samples,
+    validation_loader_kwargs,
+)
 from sbi.utils.torchutils import assert_all_finite, process_device
 from sbi.utils.tracking import TensorBoardTracker
 
@@ -193,7 +197,6 @@ class MarginalTrainer:
         num_examples = x.size(0)
         # Select random train and validation splits from (theta, x) pairs.
         num_training_examples = int((1 - validation_fraction) * num_examples)
-        num_validation_examples = num_examples - num_training_examples
 
         # Separate indices for training and validation
         permuted_indices = torch.randperm(num_examples)
@@ -207,15 +210,12 @@ class MarginalTrainer:
             "drop_last": True,
             "sampler": SubsetRandomSampler(self.train_indices.tolist()),
         }
-        val_loader_kwargs = {
-            "batch_size": min(training_batch_size, num_validation_examples),
-            "shuffle": False,
-            "drop_last": True,
-            "sampler": SubsetRandomSampler(self.val_indices.tolist()),
-        }
+        # All validation samples, in the same order in every epoch.
+        val_loader_kwargs = validation_loader_kwargs(
+            self.val_indices, training_batch_size, dataloader_kwargs
+        )
         if dataloader_kwargs is not None:
             train_loader_kwargs = dict(train_loader_kwargs, **dataloader_kwargs)
-            val_loader_kwargs = dict(val_loader_kwargs, **dataloader_kwargs)
 
         train_loader = data.DataLoader(dataset, **train_loader_kwargs)
         val_loader = data.DataLoader(dataset, **val_loader_kwargs)
@@ -341,9 +341,7 @@ class MarginalTrainer:
                     val_loss_sum += val_losses.sum().item()
 
             # Take mean over all validation samples.
-            self._val_loss = val_loss_sum / (
-                len(val_loader) * val_loader.batch_size  # type: ignore
-            )
+            self._val_loss = val_loss_sum / num_loader_samples(val_loader)
             # Log validation loss for every epoch.
             self._summary["validation_loss"].append(self._val_loss)
             self._summary["epoch_durations_sec"].append(time.time() - epoch_start_time)

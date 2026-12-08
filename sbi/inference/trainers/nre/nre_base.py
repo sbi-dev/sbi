@@ -279,9 +279,11 @@ class RatioEstimatorTrainer(NeuralInference[RatioEstimator], ABC):
             dataloader_kwargs=dataloader_kwargs,
         )
 
+        # The contrastive loss draws its atoms from within a batch, so the smallest
+        # validation batch bounds them.
         clipped_batch_size = min(
             train_config.training_batch_size,
-            val_loader.batch_size,  # type: ignore
+            min(len(batch) for batch in val_loader.batch_sampler),
         )
 
         num_atoms = int(
