@@ -115,8 +115,9 @@ class VectorFieldPosterior(NeuralPosterior):
     def __setstate__(self, state_dict: Dict):
         """Sets the state when being loaded from pickle.
 
-        Posteriors pickled before the iid config was stored separately lack the
-        `_initial_iid_*` fields; restore them from the saved potential.
+        Posteriors saved by sbi 0.28.0 or earlier lack the `_initial_iid_*` fields;
+        they are taken from the saved potential, which holds the config of the last
+        `sample()` call.
 
         Args:
             state_dict: State to be restored.

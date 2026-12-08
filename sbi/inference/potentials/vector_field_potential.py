@@ -213,8 +213,12 @@ class VectorFieldBasedPotential(BasePotential):
         """Create new potential with x bound, without mutable state.
 
         With a single observation, `x_is_iid=True` is the same as `False`.
+        Without `iid_params`, the configured ones are kept unless `iid_method`
+        switches to another method, which then runs with its defaults.
         """
         x_o = self._prepare_x_o(x_o)
+        if iid_params is None and iid_method in (None, self.iid_method):
+            iid_params = self.iid_params
         if x_o is not None and x_o.shape[0] == 1:
             x_is_iid = False
         improper_prior = isinstance(self.prior, ImproperEmpirical)
@@ -248,13 +252,7 @@ class VectorFieldBasedPotential(BasePotential):
             prior=self.prior,
             device=self.device,
             iid_method=iid_method if iid_method is not None else self.iid_method,
-            iid_params=(
-                iid_params
-                if iid_params is not None
-                else self.iid_params
-                if iid_method in (None, self.iid_method)
-                else None
-            ),
+            iid_params=iid_params,
             neural_ode_backend=self.neural_ode_backend,
         )
         bound.neural_ode.params.update(self.neural_ode.params)
