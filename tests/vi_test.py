@@ -1401,6 +1401,7 @@ def test_amortized_vi_accuracy(linear_gaussian_setup_estimators):
     test_x_os = [
         zeros(1, setup["num_dim"]),
         torch.linspace(-1.0, 1.0, setup["num_dim"]).unsqueeze(0),
+        ones(1, setup["num_dim"]),
         -ones(1, setup["num_dim"]),
     ]
 
