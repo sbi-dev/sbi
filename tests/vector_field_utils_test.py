@@ -3,10 +3,14 @@
 
 import pytest
 import torch
-from torch.distributions import Normal, Uniform
+from torch.distributions import MultivariateNormal, Normal, Uniform
 from torch.special import log_ndtr
 
-from sbi.utils.vector_field_utils import UniformNormalConvolution, denoise
+from sbi.utils.vector_field_utils import (
+    UniformNormalConvolution,
+    denoise,
+    denoise_multivariate_gaussian,
+)
 
 
 @pytest.mark.parametrize("scale", [0.5, 1.0, 2.0])
@@ -89,3 +93,27 @@ def test_uniform_denoise_matches_truncated_normal(x_t, s, mean, var):
 
     assert dist.mean.item() == pytest.approx(mean, rel=1e-4, abs=0)
     assert dist.variance.item() == pytest.approx(var, rel=1e-4, abs=0)
+
+
+@pytest.mark.parametrize("batch_size,dim", [(3, 2), (2, 2)])
+def test_denoise_multivariate_gaussian_batched_schedule(batch_size: int, dim: int):
+    torch.manual_seed(0)
+    mean0 = torch.randn(dim)
+    factor = torch.randn(dim, dim)
+    cov0 = factor @ factor.T + torch.eye(dim)
+    p = MultivariateNormal(mean0, cov0)
+
+    m = torch.linspace(0.3, 0.9, batch_size)
+    s = torch.linspace(0.2, 0.7, batch_size)
+    x_t = torch.randn(batch_size, dim)
+
+    batched = denoise_multivariate_gaussian(p, m, s, x_t)
+    assert batched.batch_shape == (batch_size,)
+    assert batched.event_shape == (dim,)
+
+    for i in range(batch_size):
+        single = denoise_multivariate_gaussian(p, m[i], s[i], x_t[i])
+        assert torch.allclose(batched.mean[i], single.mean, atol=1e-6)
+        assert torch.allclose(
+            batched.covariance_matrix[i], single.covariance_matrix, atol=1e-6
+        )
