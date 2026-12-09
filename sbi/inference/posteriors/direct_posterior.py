@@ -26,9 +26,7 @@ from sbi.neural_nets.estimators.shape_handling import (
 from sbi.samplers.rejection import rejection
 from sbi.sbi_types import Shape
 from sbi.utils.sbiutils import warn_if_outside_prior_support, within_support
-from sbi.utils.torchutils import (
-    split_leading_dim,
-)
+from sbi.utils.torchutils import reshape_to_sample_shape
 from sbi.utils.user_input_checks import check_prior
 
 _NPE_LEAKAGE_HINT = (
@@ -67,7 +65,7 @@ class DirectPosterior(NeuralPosterior):
         prior: Distribution,
         max_sampling_batch_size: int = 10_000,
         device: Optional[Union[str, torch.device]] = None,
-        x_shape: Optional[torch.Size] = None,
+        *,
         enable_transform: bool = True,
     ):
         """
@@ -78,7 +76,6 @@ class DirectPosterior(NeuralPosterior):
                 the proposal at every iteration.
             device: Training device, e.g., "cpu", "cuda" or "cuda:0". If None,
                 `potential_fn.device` is used.
-            x_shape: Deprecated, should not be passed.
             enable_transform: Whether to transform parameters to unconstrained space
                 during MAP optimization. When False, an identity transform will be
                 returned for `theta_transform`.
@@ -88,11 +85,9 @@ class DirectPosterior(NeuralPosterior):
         # obtaining the MAP.
         check_prior(prior)
         self.enable_transform = enable_transform
-        self.x_shape = x_shape
         potential_fn, theta_transform = posterior_estimator_based_potential(
             posterior_estimator,
             prior,
-            x_o=None,
             enable_transform=enable_transform,
         )
 
@@ -100,7 +95,6 @@ class DirectPosterior(NeuralPosterior):
             potential_fn=potential_fn,
             theta_transform=theta_transform,
             device=device,
-            x_shape=x_shape,
         )
 
         self.device = device
@@ -161,6 +155,12 @@ class DirectPosterior(NeuralPosterior):
         x = self._x_else_default_x(x)
         self._check_num_observations(x.shape[0])
 
+        if num_samples == 0:
+            return torch.empty(
+                (*sample_shape, *self.posterior_estimator.input_shape),
+                device=self._device,
+            )
+
         max_sampling_batch_size = (
             self.max_sampling_batch_size
             if max_sampling_batch_size is None
@@ -190,17 +190,7 @@ class DirectPosterior(NeuralPosterior):
             warn_if_outside_prior_support(self.prior, samples[:, 0])
 
         # Remove batch dimension.
-        return self._reshape_to_sample_shape(samples[:, 0], sample_shape)
-
-    @staticmethod
-    def _reshape_to_sample_shape(samples: Tensor, sample_shape: Shape) -> Tensor:
-        """Reshape the leading sample dimension of `samples` into `sample_shape`.
-
-        A partial result on timeout holds fewer samples and stays flat.
-        """
-        if samples.shape[0] != torch.Size(sample_shape).numel():
-            return samples
-        return split_leading_dim(samples, sample_shape)
+        return reshape_to_sample_shape(samples[:, 0], sample_shape)
 
     def sample_batched(
         self,
@@ -243,6 +233,12 @@ class DirectPosterior(NeuralPosterior):
         x = self._process_x(x)
         num_samples = torch.Size(sample_shape).numel()
         num_xos = x.shape[0]
+
+        if num_samples == 0:
+            return torch.empty(
+                (*sample_shape, num_xos, *self.posterior_estimator.input_shape),
+                device=self._device,
+            )
 
         # throw warning if num_x * num_samples is too large
         if num_xos * num_samples > 2**21:  # 2 million-ish
@@ -292,7 +288,7 @@ class DirectPosterior(NeuralPosterior):
             )
             warn_if_outside_prior_support(self.prior, samples)
 
-        return self._reshape_to_sample_shape(samples, sample_shape)
+        return reshape_to_sample_shape(samples, sample_shape)
 
     def log_prob(
         self,
