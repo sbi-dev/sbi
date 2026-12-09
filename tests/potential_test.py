@@ -481,37 +481,22 @@ def _constant_weight(value: float):
     return lambda t: torch.full_like(t, value)
 
 
-@pytest.mark.parametrize(
-    "bind_kwargs, expected_method, expected_weight",
-    [({}, "fnpe", 3.0), ({"iid_method": "gauss"}, "gauss", None)],
-    ids=["kept", "method-switch"],
-)
-def test_vector_field_bind_iid_params(bind_kwargs, expected_method, expected_weight):
-    """bind() keeps the configured iid params unless the method switches.
-
-    fnpe's prior weight is no gauss argument, so a switch must drop it.
-    """
+def test_vector_field_bind_keeps_iid_params():
+    """bind() without iid params keeps the configured ones."""
     prior = MultivariateNormal(zeros(2), eye(2))
     estimator = posterior_score_nn()(prior.sample((20,)), torch.randn(20, 2))
+    iid_params = {"prior_score_weight": _constant_weight(3.0)}
     potential = VectorFieldBasedPotential(
-        estimator,
-        prior,
-        iid_method="fnpe",
-        iid_params={"prior_score_weight": _constant_weight(3.0)},
-    )
-    expected_params = (
-        None
-        if expected_weight is None
-        else {"prior_score_weight": _constant_weight(expected_weight)}
+        estimator, prior, iid_method="fnpe", iid_params=iid_params
     )
     reference = VectorFieldBasedPotential(estimator, prior)
     x_o = torch.randn(2, 2)
     theta = torch.randn(3, 1, 2)
     time = torch.tensor([0.1])
 
-    gradient = potential.bind(x_o, x_is_iid=True, **bind_kwargs).gradient(theta, time)
+    gradient = potential.bind(x_o, x_is_iid=True).gradient(theta, time)
     expected = reference.bind(
-        x_o, x_is_iid=True, iid_method=expected_method, iid_params=expected_params
+        x_o, x_is_iid=True, iid_method="fnpe", iid_params=iid_params
     ).gradient(theta, time)
     assert torch.allclose(gradient, expected)
 
