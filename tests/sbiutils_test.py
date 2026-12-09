@@ -638,7 +638,7 @@ def test_z_scoring_structured(z_x, z_theta, build_fn):
         else:
             model_x = x
 
-        implements_transform = model not in ("mnle", "linear", "mlp", "resnet")
+        implements_transform = model not in ("linear", "mlp", "resnet")
 
         # The factories reject a setting the chosen model does not use, so only
         # the ones this model has are passed.
@@ -654,7 +654,14 @@ def test_z_scoring_structured(z_x, z_theta, build_fn):
                 kwargs["num_transforms"] = 1
             # `x_dist` is read only by the unconstrained transform.
             if modeled_z == "transform_to_unconstrained" and implements_transform:
-                kwargs["x_dist"] = dist
+                # MNLE transforms only the continuous columns.
+                kwargs["x_dist"] = (
+                    BoxUniform(
+                        -2 * torch.ones(num_dim - 1), 2 * torch.ones(num_dim - 1)
+                    )
+                    if model == "mnle"
+                    else dist
+                )
 
         # NCSF models data on [-pi, pi), so its config offers no z-score. An
         # argument left at the factory default gives way to that.

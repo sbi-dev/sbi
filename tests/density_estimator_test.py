@@ -8,7 +8,14 @@ from typing import Callable, Dict, Tuple
 import pytest
 import torch
 from torch import Tensor, eye, zeros
-from torch.distributions import HalfNormal, MultivariateNormal
+from torch.distributions import (
+    HalfNormal,
+    Independent,
+    LogNormal,
+    MultivariateNormal,
+    Normal,
+    Uniform,
+)
 
 from sbi.inference import NLE, NPE, NRE
 from sbi.inference.trainers.base import NeuralInference
@@ -42,6 +49,7 @@ from sbi.neural_nets.net_builders import (
 from sbi.neural_nets.net_builders.flow import ContextSplineMap, build_zuko_flow
 from sbi.neural_nets.ratio_estimators import RatioEstimator
 from sbi.utils.torchutils import BoxUniform
+from sbi.utils.user_input_checks_utils import MultipleIndependent
 
 # List of all density estimator builders for testing.
 model_builders = [
@@ -671,11 +679,12 @@ def test_build_zuko_flow_missing_x_dist_raises_error():
 NFLOWS_BUILDERS = [build_made, build_maf, build_maf_rqs, build_nsf]
 
 
-def _build_unconstrained_nflows(builder, prior):
-    batch_x, batch_y = prior.sample((100,)), torch.randn(100, 3)
+def _build_unconstrained_nflows(builder, prior, batch_x=None):
+    if batch_x is None:
+        batch_x = prior.sample((100,))
     return builder(
         batch_x,
-        batch_y,
+        torch.randn(len(batch_x), 3),
         z_score_x="transform_to_unconstrained",
         x_dist=prior,
         hidden_features=10,
@@ -684,8 +693,41 @@ def _build_unconstrained_nflows(builder, prior):
 
 
 @pytest.mark.parametrize("builder", NFLOWS_BUILDERS)
+@pytest.mark.parametrize(
+    "prior",
+    [
+        Independent(LogNormal(5 * torch.ones(2), 0.5 * torch.ones(2)), 1),
+        MultipleIndependent([
+            Uniform(torch.zeros(1), torch.ones(1)),
+            Normal(1000 * torch.ones(1), 100 * torch.ones(1)),
+        ]),
+    ],
+    ids=["lognormal", "uniform_and_wide_normal"],
+)
+def test_unconstrained_nflows_z_scores_in_unconstrained_space(builder, prior):
+    """The flow sees the training batch with zero mean and unit std after the map
+    to unconstrained space and the z-score that follows it."""
+    batch_x = prior.sample((500,))
+    estimator = _build_unconstrained_nflows(builder, prior, batch_x)
+    unconstrain, standardize = list(estimator.net._transform._transforms)[:2]
+
+    with torch.no_grad():
+        flow_input, _ = standardize(unconstrain(batch_x)[0])
+
+    assert torch.allclose(flow_input.mean(0), torch.zeros(2), atol=1e-4)
+    assert torch.allclose(flow_input.std(0), torch.ones(2), atol=1e-4)
+
+
+@pytest.mark.parametrize("builder", NFLOWS_BUILDERS)
 def test_unconstrained_nflows_samples_stay_in_prior_support(builder):
-    """With `transform_to_unconstrained`, samples lie strictly inside the box."""
+    """With `transform_to_unconstrained`, every sample lies in the box, so rejection
+    against the prior accepts all of them.
+
+    In float32 the sigmoid of a large output of an untrained flow can round onto
+    the bound, which the closed support of the prior still contains.
+    """
+    from sbi.utils.sbiutils import within_support
+
     prior = BoxUniform(-2 * torch.ones(2), torch.tensor([1.0, 3.0]))
     estimator = _build_unconstrained_nflows(builder, prior)
 
@@ -693,35 +735,48 @@ def test_unconstrained_nflows_samples_stay_in_prior_support(builder):
     samples = estimator.sample((2000,), condition)
 
     assert samples.shape == (2000, 4, 2)
-    assert (samples > prior.base_dist.low).all()
-    assert (samples < prior.base_dist.high).all()
+    assert within_support(prior, samples.reshape(-1, 2)).all()
 
-    # The inverse log-det must agree with the forward one.
+    # The inverse log-det must agree with the forward one. Draws next to the bound
+    # lose float32 precision on the way back through the sigmoid, so skip them.
     samples, log_probs = estimator.sample_and_log_prob((100,), condition)
-    assert torch.allclose(log_probs, estimator.log_prob(samples, condition), atol=1e-3)
+    low, high = prior.base_dist.low + 1e-3, prior.base_dist.high - 1e-3
+    interior = ((samples > low) & (samples < high)).all(-1)
+    assert torch.allclose(
+        log_probs[interior],
+        estimator.log_prob(samples, condition)[interior],
+        atol=1e-3,
+    )
 
 
 @pytest.mark.parametrize("builder", NFLOWS_BUILDERS)
 def test_unconstrained_nflows_log_prob_is_change_of_variables(builder):
-    """log q(theta) = log q_u(T(theta)) + log|det dT/dtheta|, with T the prior's
-    map to unconstrained space and q_u the flow density in that space."""
+    """log q(theta) = log q_z(z) + log|det dz/dtheta|, with z = (T(theta) - m) / s,
+    T the prior's map to unconstrained space, m and s the mean and std of the
+    training batch in that space, and q_z the density of the flow's own layers."""
     from nflows.transforms import CompositeTransform
 
     from sbi.utils.sbiutils import mcmc_transform
 
     prior = BoxUniform(-2 * torch.ones(2), torch.tensor([1.0, 3.0]))
-    estimator = _build_unconstrained_nflows(builder, prior)
+    batch_x = prior.sample((100,))
+    estimator = _build_unconstrained_nflows(builder, prior, batch_x)
     theta, condition = prior.sample((50,)), torch.randn(50, 3)
 
     transform = mcmc_transform(prior)
+    unconstrained_batch = transform(batch_x)
+    mean, std = unconstrained_batch.mean(0), unconstrained_batch.std(0)
     unconstrained = transform(theta)
+    z_scored = (unconstrained - mean) / std
     net = estimator.net
     embedded = net._embedding_net(condition)
-    flow_transforms = CompositeTransform(list(net._transform._transforms)[1:])
-    noise, flow_logabsdet = flow_transforms(unconstrained, embedded)
+    # The first two layers are the map and the z-score, recomputed above.
+    flow_transforms = CompositeTransform(list(net._transform._transforms)[2:])
+    noise, flow_logabsdet = flow_transforms(z_scored, embedded)
     expected = (
         net._distribution.log_prob(noise, embedded)
         + flow_logabsdet
+        - std.log().sum()
         + transform.log_abs_det_jacobian(theta, unconstrained)
     )
 

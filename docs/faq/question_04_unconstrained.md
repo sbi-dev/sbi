@@ -42,8 +42,9 @@ For NPE, that variable is θ, so pass the prior.
 Important:
 
 - Zuko density configs, the nflows density configs (`MAFConfig`, `MAFRQSConfig`,
-`NSFConfig`, `MADEConfig`), and `MDNConfig` support this transformation. It
-replaces z-scoring of the modeled variable.
+`NSFConfig`, `MADEConfig`), and `MDNConfig` support this transformation. The
+nflows configs z-score θ in unconstrained space after the map. The Zuko configs
+and `MDNConfig` use the map instead of z-scoring.
 - For MNPE and MNLE, `x_dist` must cover only the continuous columns, and the
 transformation cannot be combined with `log_transform_x=True`.
 - Marginal configs, classifier configs, and vector-field configs do not offer

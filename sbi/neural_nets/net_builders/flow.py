@@ -61,7 +61,8 @@ def build_made(
             over the entire batch, instead of per-dimension. Should be used when each
             sample is, for example, a time series or an image.
             - `transform_to_unconstrained`: map xs to unconstrained space with a
-            bijection derived from the support of `x_dist`, instead of z-scoring.
+            bijection derived from the support of `x_dist`, then z-score them
+            independently in that space.
         z_score_y: Whether to z-score ys passing into the network, same options as
             z_score_x except `transform_to_unconstrained`.
         hidden_features: Number of hidden features.
@@ -135,7 +136,8 @@ def build_maf(
             over the entire batch, instead of per-dimension. Should be used when each
             sample is, for example, a time series or an image.
             - `transform_to_unconstrained`: map xs to unconstrained space with a
-            bijection derived from the support of `x_dist`, instead of z-scoring.
+            bijection derived from the support of `x_dist`, then z-score them
+            independently in that space.
         z_score_y: Whether to z-score ys passing into the network, same options as
             z_score_x except `transform_to_unconstrained`.
         hidden_features: Number of hidden features.
@@ -233,7 +235,8 @@ def build_maf_rqs(
             over the entire batch, instead of per-dimension. Should be used when each
             sample is, for example, a time series or an image.
             - `transform_to_unconstrained`: map xs to unconstrained space with a
-            bijection derived from the support of `x_dist`, instead of z-scoring.
+            bijection derived from the support of `x_dist`, then z-score them
+            independently in that space.
         z_score_y: Whether to z-score ys passing into the network, same options as
             z_score_x except `transform_to_unconstrained`.
         hidden_features: Number of hidden features.
@@ -344,7 +347,8 @@ def build_nsf(
             over the entire batch, instead of per-dimension. Should be used when each
             sample is, for example, a time series or an image.
             - `transform_to_unconstrained`: map xs to unconstrained space with a
-            bijection derived from the support of `x_dist`, instead of z-scoring.
+            bijection derived from the support of `x_dist`, then z-score them
+            independently in that space.
         z_score_y: Whether to z-score ys passing into the network, same options as
             z_score_x except `transform_to_unconstrained`.
         hidden_features: Number of hidden features.
@@ -1251,8 +1255,9 @@ def _prepare_nflows_x_transforms(
 ) -> List[transforms.Transform]:
     """Return the nflows transforms to prepend for x processing.
 
-    Like `_prepare_x_transforms` for zuko, `transform_to_unconstrained` replaces
-    z-scoring rather than adding to it.
+    With `transform_to_unconstrained`, x is mapped to unconstrained space and then
+    z-scored there, so that the flow, e.g. splines acting on [-3, 3], sees data of
+    unit scale whatever the support.
 
     Args:
         z_score_x: Type of x preprocessing.
@@ -1263,7 +1268,12 @@ def _prepare_nflows_x_transforms(
         List of transforms to prepend (empty if no preprocessing).
     """
     if z_score_x == "transform_to_unconstrained":
-        return [NFlowsTorchTransform(_unconstraining_transform(x_dist, batch_x.device))]
+        unconstrain = NFlowsTorchTransform(
+            _unconstraining_transform(x_dist, batch_x.device)
+        )
+        with torch.no_grad():
+            unconstrained_x, _ = unconstrain(batch_x)
+        return [unconstrain, standardizing_transform(unconstrained_x)]
     z_score_x_bool, structured_x = z_score_parser(z_score_x)
     if z_score_x_bool:
         return [standardizing_transform(batch_x, structured_x)]
