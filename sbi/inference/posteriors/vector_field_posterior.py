@@ -540,7 +540,8 @@ class VectorFieldPosterior(NeuralPosterior):
 
         Args:
             theta: Parameters of shape `(*sample_shape, batch_dim, *theta_shape)`. A
-                `(batch_dim, *theta_shape)` theta is one sample.
+                `(batch_dim, *theta_shape)` theta is one sample. An observation axis
+                of length one broadcasts over `x`.
             x: Observations of shape `(batch_dim, *condition_shape)`. If None, the
                 default $x_o$ is used.
             norm_posterior: Whether to divide each value by the mass of its own ODE
@@ -566,6 +567,8 @@ class VectorFieldPosterior(NeuralPosterior):
         theta = self._theta_batched(theta).to(self._device)
         if theta.ndim == 2:
             theta = theta[None]
+        if theta.shape[-2] == 1:
+            theta = theta.expand(*theta.shape[:-2], x.shape[0], theta.shape[-1])
         if theta.numel() == 0:
             return torch.empty(theta.shape[:-1], device=self._device, dtype=theta.dtype)
         self.potential_fn = self.potential_fn.bind(x, **(ode_kwargs or {}))
