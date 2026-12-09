@@ -64,6 +64,7 @@ from sbi.utils.sbiutils import (
 )
 from sbi.utils.torchutils import (
     atleast_2d_float32_tensor,
+    canonical_device,
     infer_tensor_device,
     move_tensors,
     unwrap_mixture_support,
@@ -238,12 +239,15 @@ class VIPosterior(NeuralPosterior):
         # A copy takes its source's link transform in `set_q()`.
         is_copy = isinstance(q, VIPosterior)
         if is_copy:
-            # The source's prior can come in `prior` or the potential (as from
-            # `build_posterior()`), and moving it to `device` moves it in place.
-            self.potential_fn = copy(self.potential_fn)
+            # The potential (estimator, prior) and `prior` may be the source's, and
+            # moving them to `device` moves them in place.
             potential_prior = getattr(self.potential_fn, "prior", None)
-            if isinstance(potential_prior, Distribution):
-                self.potential_fn.prior = detach_and_deepcopy(potential_prior)
+            if canonical_device(self.potential_fn.device) != canonical_device(device):
+                self.potential_fn = detach_and_deepcopy(self.potential_fn)
+            else:
+                self.potential_fn = copy(self.potential_fn)
+                if isinstance(potential_prior, Distribution):
+                    self.potential_fn.prior = detach_and_deepcopy(potential_prior)
             if prior is potential_prior:
                 prior = None
             elif prior is not None:
