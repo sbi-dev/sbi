@@ -706,9 +706,9 @@ class ForwardKLOptimizer(DivergenceOptimizer):
 
 @register_VI_method(name="alpha")
 class RenyiDivergenceOptimizer(ElboOptimizer):
-    r"""This learns the variational posterior by minimizing Renyi alpha divergences. For
-    alpha=0 we obtain this is equivalent to the IWELBO with n_particles=1 and
-    K=n_particles. For alpha=1 this is equivalent to the `ElboOptimizer`.
+    r"""This learns the variational posterior by minimizing Rényi alpha divergences. For
+    alpha=0 this is equivalent to the IWELBO with n_particles=1 and K=n_particles.
+    For alpha=1 this is equivalent to the `ElboOptimizer`.
 
     NOTE: For alpha < 1 the divergence is more mass covering, for alpha > 1 the
     divergence is more mode seeking.
@@ -717,8 +717,8 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
     makes the alpha loss nan, so the step rolls back, as for the reverse KL. Use
     alpha < 1 for such potentials.
 
-    NOTE: For small alpha, you i.e. alpha=0.1 you may require to
-    turn on stick_the_landing or dreg.
+    NOTE: For small alpha, for example alpha=0.1, you may need to turn on
+    stick_the_landing or dreg.
 
     References:
         [1] _Rényi Divergence Variational Inference_, Yingzhen Li, Richard E. Turner,
@@ -744,9 +744,9 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
                 exp((1 - alpha) * bound). Its gradient is the biased one, scaled by
                 (1 - alpha) times that estimate, so the step size depends on the
                 potential's normalizing constant. Only for alpha < 1.
-            dreg: Doubly reparmeterized gradient estimator as proposed in [2]. It is
-                based on the `reduced_variance` already present, but leads to an
-                unbiased estimate on this objective in contrast.
+            dreg: Doubly reparameterized gradient estimator [2], with the weights of
+                [3] for the bound. Unlike `stick_the_landing`, its gradient is
+                unbiased.
 
         Reference:
             [1] _Rényi Divergence Variational Inference_, Yingzhen Li, Richard E.
@@ -754,6 +754,10 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
             [2] _Doubly Reparameterized Gradient Estimators for Monte Carlo Objectives_,
                 George Tucker, Dieterich Lawson, Shixiang Gu, Chris J. Maddison, 2018,
                 https://arxiv.org/abs/1810.04152.
+            [3] _Alpha-divergence Variational Inference Meets Importance Weighted
+                Auto-Encoders: Methodology and Asymptotics_, Kamélia Daudel, Joe
+                Benton, Yuyang Shi, Arnaud Doucet, 2022,
+                https://arxiv.org/abs/2210.06226.
 
         """
         self.alpha = alpha
@@ -835,12 +839,9 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
     def get_importance_weight(self, elbo_particles: Tensor) -> Tuple[Tensor, Tensor]:
         """Computes normalized importance weights for the RVB gradients."""
         logweights = (1 - self.alpha) * elbo_particles
-        sum_log_weights = torch.logsumexp(logweights, 0)
-        mean_log_weights = sum_log_weights - np.log(self.n_particles)
-        weights = torch.exp(logweights - sum_log_weights)
+        mean_log_weights = torch.logsumexp(logweights, 0) - np.log(self.n_particles)
+        weights = torch.softmax(logweights, 0)
         if self.dreg:
-            # DReG cancels the score-function term -E[w * d log q / d phi] via
-            # integration by parts: w - (1 - alpha) * w * (1 - w)
-            # = alpha * w + (1 - alpha) * w**2 (reduces to w**2 at alpha=0).
+            # DReG weights of the VR bound [3].
             weights = self.alpha * weights + (1 - self.alpha) * weights**2
         return weights, mean_log_weights
