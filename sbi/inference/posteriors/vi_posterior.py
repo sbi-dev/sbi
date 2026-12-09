@@ -836,7 +836,7 @@ class VIPosterior(NeuralPosterior):
                 torch.tensor(float("-inf"), device=log_probs.device),
             )
 
-    def log_prob_is_normalized(self, num_observations: int) -> bool:
+    def _log_prob_is_normalized(self, num_observations: int) -> bool:
         """`log_prob()` is the density of the variational distribution q."""
         return True
 

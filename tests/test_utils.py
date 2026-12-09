@@ -261,7 +261,7 @@ class TractablePosterior(NeuralPosterior):
             "Batched sampling is not supported for TractablePosterior."
         )
 
-    def log_prob_is_normalized(self, num_observations: int) -> bool:
+    def _log_prob_is_normalized(self, num_observations: int) -> bool:
         return True
 
     def log_prob(

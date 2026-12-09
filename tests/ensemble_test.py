@@ -366,7 +366,7 @@ def test_ensemble_mixture_density_raises_for_unnormalized_posteriors():
     ensemble = EnsemblePosterior([tractable, mcmc]).set_default_x(zeros(1, 1))
     theta = zeros(2, 1)
 
-    assert not ensemble.log_prob_is_normalized(1)
+    assert not ensemble._log_prob_is_normalized(1)
     for evaluate in (
         lambda: ensemble.log_prob(theta),
         lambda: ensemble.potential(theta),
@@ -374,7 +374,7 @@ def test_ensemble_mixture_density_raises_for_unnormalized_posteriors():
     ):
         with pytest.raises(ValueError, match="posteriors of type MCMCPosterior know"):
             evaluate()
-    assert EnsemblePosterior([tractable, ensemble]).log_prob_is_normalized(1) is False
+    assert EnsemblePosterior([tractable, ensemble])._log_prob_is_normalized(1) is False
 
 
 def test_ensemble_as_proposal():

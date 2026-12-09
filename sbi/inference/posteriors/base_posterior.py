@@ -217,7 +217,7 @@ class NeuralPosterior:
         """
         pass
 
-    def log_prob_is_normalized(self, num_observations: int) -> bool:
+    def _log_prob_is_normalized(self, num_observations: int) -> bool:
         """Whether `log_prob()` is a normalized density of the parameters.
 
         A weighted mixture of posteriors (`EnsemblePosterior`) needs normalized

@@ -82,7 +82,7 @@ class ImportanceSamplingPosterior(NeuralPosterior):
         )
         return self
 
-    def log_prob_is_normalized(self, num_observations: int) -> bool:
+    def _log_prob_is_normalized(self, num_observations: int) -> bool:
         """`log_prob()` subtracts an importance sampling estimate of the constant."""
         return True
 

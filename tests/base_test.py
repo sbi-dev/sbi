@@ -446,5 +446,5 @@ def test_log_prob_is_normalized():
         (RejectionPosterior(potential, prior), (False, False)),
     ]
     for posterior, expected in posteriors_and_expected:
-        normalized = tuple(posterior.log_prob_is_normalized(n) for n in (1, 3))
+        normalized = tuple(posterior._log_prob_is_normalized(n) for n in (1, 3))
         assert normalized == expected, type(posterior).__name__

@@ -28,10 +28,9 @@ class EnsemblePosterior(NeuralPosterior):
 
     ``sample()`` works for all posteriors. ``log_prob()``, ``potential()`` and the
     joint ``map()`` evaluate the mixture density, which needs posteriors with a
-    normalized ``log_prob()`` (see ``log_prob_is_normalized()``). They raise for MCMC
-    and rejection posteriors, and for vector field posteriors with several
-    observations. For a mixture density of NLE or NRE posteriors, build them with
-    ``sample_with="importance"``.
+    normalized ``log_prob()``. They raise for MCMC and rejection posteriors, and for
+    vector field posteriors with several observations. For a mixture density of NLE
+    or NRE posteriors, build them with ``sample_with="importance"``.
 
     Example
     --------
@@ -363,10 +362,10 @@ class EnsemblePosterior(NeuralPosterior):
         samples = samples.transpose(0, 1)
         return samples.reshape(sample_shape + samples.shape[1:])
 
-    def log_prob_is_normalized(self, num_observations: int) -> bool:
+    def _log_prob_is_normalized(self, num_observations: int) -> bool:
         """The mixture is normalized if every posterior of the ensemble is."""
         return all(
-            posterior.log_prob_is_normalized(num_observations)
+            posterior._log_prob_is_normalized(num_observations)
             for posterior in self.posteriors
         )
 
@@ -375,7 +374,7 @@ class EnsemblePosterior(NeuralPosterior):
         names = sorted({
             type(posterior).__name__
             for posterior in self.posteriors
-            if not posterior.log_prob_is_normalized(num_observations)
+            if not posterior._log_prob_is_normalized(num_observations)
         })
         if names:
             raise ValueError(
@@ -409,7 +408,8 @@ class EnsemblePosterior(NeuralPosterior):
 
         Raises:
             ValueError: If the `log_prob()` of a posterior is not normalized for `x`
-                (see `log_prob_is_normalized()`), or with `norm_posterior=False`,
+                (MCMC and rejection posteriors, and vector field posteriors with
+                several observations), or with `norm_posterior=False`,
                 unless `individually=True`.
 
         Returns:
