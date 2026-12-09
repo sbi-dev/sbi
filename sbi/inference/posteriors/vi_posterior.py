@@ -24,7 +24,11 @@ from torch.distributions import Distribution
 from torch.optim import Adam
 from torch.optim.lr_scheduler import ExponentialLR
 
-from sbi.inference.posteriors.base_posterior import _ONE_AT_A_TIME, NeuralPosterior
+from sbi.inference.posteriors.base_posterior import (
+    _ONE_AT_A_TIME,
+    NeuralPosterior,
+    _normalize_by_support_mass,
+)
 from sbi.utils.pbar import tqdm
 
 if TYPE_CHECKING:
@@ -36,6 +40,7 @@ from sbi.neural_nets.net_builders.flow import (
     build_zuko_flow,
     build_zuko_unconditional_flow,
 )
+from sbi.samplers.rejection.rejection import accept_reject_sample, count_accepted
 from sbi.samplers.vi.vi_divergence_optimizers import (
     get_VI_method,
     raise_if_outside_support,
@@ -61,6 +66,7 @@ from sbi.sbi_types import (
 from sbi.utils.restriction_estimator import RestrictedPrior
 from sbi.utils.sbiutils import (
     _apply_to_transform,
+    has_prior_restriction,
     mcmc_transform,
     within_support,
 )
@@ -626,6 +632,7 @@ class VIPosterior(NeuralPosterior):
                 "Please create an issue on github https://github.com/mackelab/sbi/issues"
             )
         self._q = q
+        self._leakage_cache = None
 
     @property
     def vi_method(self) -> str:
@@ -689,8 +696,8 @@ class VIPosterior(NeuralPosterior):
                 (or be None to use the default x, else the trained x_o). In amortized
                 mode, one observation, or None to use the default set with
                 `set_default_x()`. Use `sample_batched()` for several observations.
-            show_progress_bars: Unused for `VIPosterior` since sampling from the
-                variational distribution is fast. Included for API consistency.
+            show_progress_bars: Whether to show progress during rejection sampling
+                with a `RestrictedPrior`.
 
         Returns:
             Samples from posterior with shape `(*sample_shape, θ_dim)`.
@@ -705,8 +712,24 @@ class VIPosterior(NeuralPosterior):
             assert self._amortized_q is not None
             samples = self._amortized_q.sample(torch.Size(sample_shape), condition=x)
             return samples.squeeze(-2)
-        samples = self.q.sample(torch.Size(sample_shape))
+        samples = self._sample_within_prior(sample_shape, show_progress_bars)
         return samples.reshape((*sample_shape, samples.shape[-1]))
+
+    def _sample_within_prior(
+        self, sample_shape: Shape, show_progress_bars: bool
+    ) -> Tensor:
+        """Draw from q, applying any restriction left out by the link transform."""
+        sample_shape = torch.Size(sample_shape)
+        if not has_prior_restriction(self._prior):
+            return self.q.sample(sample_shape)
+        samples, _ = accept_reject_sample(
+            proposal=self.q.sample,
+            accept_reject_fn=lambda theta: within_support(self._prior, theta),
+            num_samples=sample_shape.numel(),
+            suggest_sampling_options=False,
+            show_progress_bars=show_progress_bars,
+        )
+        return samples
 
     def sample_batched(
         self,
@@ -750,6 +773,7 @@ class VIPosterior(NeuralPosterior):
         theta: Tensor,
         x: Optional[Tensor] = None,
         track_gradients: bool = False,
+        leakage_correction_params: Optional[Dict[str, int]] = None,
     ) -> Tensor:
         r"""Return the log-probability of θ under the variational posterior.
 
@@ -757,6 +781,8 @@ class VIPosterior(NeuralPosterior):
         several iid observations. For amortized mode: returns log q(θ|x) for one
         observation, using `x` or the default set with `set_default_x()`. Use
         `log_prob_batched()` to evaluate several observations.
+        In single-x mode with a `RestrictedPrior`, the mass of q inside the
+        restriction is estimated from draws and cached for the current observation.
 
         Args:
             theta: Parameters to evaluate, shape `(*sample_shape, θ_dim)`.
@@ -766,6 +792,9 @@ class VIPosterior(NeuralPosterior):
             track_gradients: Whether the returned tensor supports tracking gradients.
                 This can be helpful for e.g. sensitivity analysis but increases memory
                 consumption.
+            leakage_correction_params: In single-x mode, settings for estimating q's
+                mass inside a `RestrictedPrior`: `num_rejection_samples` and
+                `max_num_draws`.
 
         Returns:
             Log-probability of shape `sample_shape`. In amortized mode, every θ is
@@ -789,10 +818,11 @@ class VIPosterior(NeuralPosterior):
             log_probs = self.q.log_prob(theta)
             # The inverse link clamps θ outside the support onto its boundary, which
             # would give such θ a finite density.
-            return torch.where(
-                within_support(self._prior, theta),
-                log_probs,
-                torch.tensor(float("-inf"), device=log_probs.device),
+            log_probs = log_probs.masked_fill(
+                ~within_support(self._prior, theta), float("-inf")
+            )
+            return self._normalize_restricted_log_prob(
+                log_probs, x, **(leakage_correction_params or {})
             )
 
     def log_prob_batched(
@@ -857,6 +887,33 @@ class VIPosterior(NeuralPosterior):
                 log_probs,
                 torch.tensor(float("-inf"), device=log_probs.device),
             )
+
+    def _normalize_restricted_log_prob(
+        self,
+        log_prob: Tensor,
+        x: Tensor,
+        num_rejection_samples: int = 10_000,
+        max_num_draws: Optional[int] = None,
+    ) -> Tensor:
+        if not has_prior_restriction(self._prior):
+            return log_prob
+        if max_num_draws is None:
+            max_num_draws = max(num_rejection_samples, 1_000_000)
+
+        mass = self._cached_leakage_factor(
+            x,
+            (num_rejection_samples, max_num_draws),
+            self._prior,
+            lambda: count_accepted(
+                proposal=lambda num_draws, _: self.q.sample(torch.Size((num_draws,))),
+                accept_reject_fn=lambda theta: within_support(self._prior, theta),
+                num_xos=1,
+                target_accepted=num_rejection_samples,
+                max_num_draws=max_num_draws,
+            ),
+            "Check whether the variational distribution covers the restriction.",
+        )
+        return _normalize_by_support_mass(log_prob, mass)
 
     @property
     def _one_observation_hint(self) -> Optional[str]:
@@ -1027,6 +1084,7 @@ class VIPosterior(NeuralPosterior):
         optimizer = self._optimizer
         optimizer.to(self._device)
         optimizer.reset_loss_stats()
+        self._leakage_cache = None
 
         if show_progress_bar:
             iters = tqdm(range(max_num_iters))

@@ -1048,6 +1048,21 @@ def _constraint_is_real(constraint: constraints.Constraint) -> bool:
     return isinstance(constraint, constraints._Real)
 
 
+def has_prior_restriction(prior: Any) -> bool:
+    """Whether a prior is a `RestrictedPrior`, also inside sbi's prior wrappers."""
+    from sbi.utils.restriction_estimator import RestrictedPrior
+    from sbi.utils.user_input_checks_utils import (
+        MultipleIndependent,
+        PytorchReturnTypeWrapper,
+    )
+
+    if isinstance(prior, PytorchReturnTypeWrapper):
+        return has_prior_restriction(prior.prior)
+    if isinstance(prior, MultipleIndependent):
+        return any(has_prior_restriction(dist) for dist in prior.dists)
+    return isinstance(prior, RestrictedPrior)
+
+
 def within_support(distribution: Any, samples: Tensor) -> Tensor:
     """
     Return whether the samples are within the support or not.
@@ -1071,6 +1086,22 @@ def within_support(distribution: Any, samples: Tensor) -> Tensor:
     """
     if distribution is None:
         return torch.ones(samples.shape[:-1], dtype=torch.bool, device=samples.device)
+
+    # Their `support` describes the base prior, for the parameter transforms.
+    if has_prior_restriction(distribution):
+        from sbi.utils.restriction_estimator import RestrictedPrior
+        from sbi.utils.user_input_checks_utils import PytorchReturnTypeWrapper
+
+        if isinstance(distribution, RestrictedPrior):
+            return distribution._within_restriction(samples)
+        if isinstance(distribution, PytorchReturnTypeWrapper):
+            return within_support(distribution.prior, samples)
+        parts = samples.split(distribution.dims_per_dist, dim=-1)
+        masks = [
+            within_support(dist, part).reshape(samples.shape[:-1])
+            for dist, part in zip(distribution.dists, parts, strict=True)
+        ]
+        return torch.stack(masks).all(dim=0)
 
     # Try to check using the support property, use log prob method otherwise.
     # Before torch v1.7.0, `support.check()` returned bools for every element.

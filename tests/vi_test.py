@@ -608,6 +608,38 @@ def test_retrain_from_scratch_with_bounded_prior():
     assert torch.isfinite(posterior.log_prob(samples)).all()
 
 
+def test_samples_and_log_prob_respect_a_restricted_prior():
+    torch.manual_seed(7)
+    normal = MultivariateNormal(zeros(1), eye(1))
+    prior = RestrictedPrior(normal, lambda theta: theta[..., 0] > 0)
+    link = torch_tf.IndependentTransform(torch_tf.identity_transform, 1)
+    posterior = VIPosterior(
+        FakePotential(prior=prior),
+        prior,
+        q="gaussian",
+        theta_transform=link,
+        vi_method="IW",
+    )
+    posterior.set_default_x(zeros(1, 1))
+    posterior.train(
+        n_particles=4,
+        max_num_iters=1,
+        warm_up_rounds=0,
+        quality_control=False,
+        show_progress_bar=False,
+    )
+
+    samples = posterior.sample((2, 8), show_progress_bars=False)
+    assert samples.shape == (2, 8, 1)
+    assert (samples > 0).all()
+    theta = torch.tensor([[-1.0], [1.0]])
+    log_prob = posterior.log_prob(theta)
+    assert torch.isneginf(log_prob[0])
+    assert torch.allclose(
+        log_prob[1:], normal.log_prob(theta[1:]) + np.log(2), atol=0.03
+    )
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_parameters_outside_q_and_its_base_must_be_passed(nested: bool):
     """sbi only looks on `q` and its base, so anything else must fail loudly.
