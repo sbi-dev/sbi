@@ -148,9 +148,9 @@ class VIPosterior(NeuralPosterior):
                 quality metrics. Please make sure that this matches with the prior
                 within the potential_fn. If `None` is given, we will try to infer it
                 from potential_fn or q, if this fails we raise an Error. A copy
-                (q is a `VIPosterior`) takes the prior of its source. A prior
-                with batch shape `(1,)` and no event shape is wrapped to return
-                one log-prob per sample.
+                (q is a `VIPosterior`) falls back to the prior of its source. A
+                prior with batch shape `(1,)` and no event shape is wrapped to
+                return one log-prob per sample.
             q: Variational distribution, either string, `Distribution`, or a
                 `VIPosterior` object. This specifies a parametric class of distribution
                 over which the best possible posterior approximation is searched. For
@@ -209,47 +209,52 @@ class VIPosterior(NeuralPosterior):
 
         # Especially the prior may be on another device -> move it...
         device = self._device
-        # A copy takes its source's prior and link transform in `set_q()`.
+        # A copy takes its source's link transform in `set_q()`.
         is_copy = isinstance(q, VIPosterior)
         if is_copy:
-            # Its potential may hold the source's prior (as from `build_posterior()`),
-            # and moving the potential to `device` moves its prior in place.
+            # The source's prior can come in `prior` or the potential (as from
+            # `build_posterior()`), and moving it to `device` moves it in place.
             self.potential_fn = copy(self.potential_fn)
             potential_prior = getattr(self.potential_fn, "prior", None)
             if isinstance(potential_prior, Distribution):
                 self.potential_fn.prior = detach_and_deepcopy(potential_prior)
+            if prior is potential_prior:
+                prior = None
+            elif prior is not None:
+                prior = detach_and_deepcopy(prior)
         self.potential_fn.device = device
         self.potential_fn.to(device)
 
-        if not is_copy:
-            if prior is None:
-                potential_prior = getattr(self.potential_fn, "prior", None)
-                if isinstance(potential_prior, Distribution):
-                    prior = potential_prior
+        if prior is None:
+            potential_prior = getattr(self.potential_fn, "prior", None)
+            if isinstance(potential_prior, Distribution):
+                prior = potential_prior
+            elif is_copy:
+                prior = detach_and_deepcopy(q._prior)
 
-            prior = maybe_wrap_batched_1d_prior(prior)
-            if prior is None:
-                raise ValueError(
-                    "We could not find a suitable prior distribution within "
-                    "`potential_fn`. Please explicitly specify a prior."
-                )
+        prior = maybe_wrap_batched_1d_prior(prior)
+        if prior is None:
+            raise ValueError(
+                "We could not find a suitable prior distribution within "
+                "`potential_fn`. Please explicitly specify a prior."
+            )
 
-            if isinstance(prior, RestrictedPrior):
-                theta = prior.sample((2,), print_rejected_frac=False)
-                log_probs = prior.log_prob(theta, norm_restricted_prior=False)
-            else:
-                theta = prior.sample((2,))
-                log_probs = prior.log_prob(theta) if theta.ndim == 2 else None
-            if theta.ndim != 2 or log_probs is None or log_probs.shape != (2,):
-                raise ValueError(
-                    "VIPosterior needs a prior with samples of shape (num_samples, "
-                    "num_parameters) and one log-prob per sample. For a scalar prior, "
-                    "give its parameters a length-one axis, e.g. "
-                    "`Normal(zeros(1), ones(1))`. For multiple independent parameters, "
-                    "wrap the distribution in `torch.distributions.Independent`."
-                )
+        if isinstance(prior, RestrictedPrior):
+            theta = prior.sample((2,), print_rejected_frac=False)
+            log_probs = prior.log_prob(theta, norm_restricted_prior=False)
+        else:
+            theta = prior.sample((2,))
+            log_probs = prior.log_prob(theta) if theta.ndim == 2 else None
+        if theta.ndim != 2 or log_probs is None or log_probs.shape != (2,):
+            raise ValueError(
+                "VIPosterior needs a prior with samples of shape (num_samples, "
+                "num_parameters) and one log-prob per sample. For a scalar prior, "
+                "give its parameters a length-one axis, e.g. "
+                "`Normal(zeros(1), ones(1))`. For multiple independent parameters, "
+                "wrap the distribution in `torch.distributions.Independent`."
+            )
 
-            self._prior = move_distribution_to_device(prior, device)
+        self._prior = move_distribution_to_device(prior, device)
         self._optimizer = None
 
         # Mode tracking: None (not trained), "single_x", or "amortized"
@@ -620,10 +625,6 @@ class VIPosterior(NeuralPosterior):
             if self._amortized_q is not None:
                 self._amortized_q.to(self._device)
             self.vi_method = q.vi_method  # type: ignore
-            # Moving the source moves its prior in place, so the copy needs its own.
-            self._prior = move_distribution_to_device(
-                detach_and_deepcopy(q._prior), self._device
-            )
             self._x = None if q._x is None else q._x.to(self._device)
             self._x_from_potential = q._x_from_potential
             self._map = None

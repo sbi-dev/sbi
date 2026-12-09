@@ -531,6 +531,17 @@ def test_multi_round_q_is_an_independent_warm_start():
     )
 
 
+def test_copied_posterior_keeps_the_prior_it_is_given():
+    """A `q=` copy warm-starts from its source but keeps its own prior, the one its
+    potential uses, e.g. a narrower or restricted prior in a later round."""
+    source = VIPosterior(FakePotential(prior=BoxUniform(zeros(2), ones(2))))
+    prior = BoxUniform(zeros(2), 0.5 * ones(2))
+
+    copy = VIPosterior(FakePotential(prior=prior), prior, q=source)
+
+    assert torch.equal(copy._prior.base_dist.high, prior.base_dist.high)
+
+
 def test_copied_posterior_rebuilds_q_like_its_source():
     """A `q=` copy trains with the source's VI method unless given one, and
     `retrain_from_scratch` builds the source's flow and link, not the copy's
