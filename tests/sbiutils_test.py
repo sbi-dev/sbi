@@ -623,9 +623,9 @@ def test_z_scoring_structured(z_x, z_theta, build_fn):
         models = ["linear", "mlp", "resnet"]
 
     # `transform_to_unconstrained` is only implemented on the modeled side of
-    # the conditional Zuko builders and the MDN. The factories build a per-model
-    # config, which offers the option only there and raises everywhere else,
-    # rather than letting `z_score_parser` turn it into a silent no-op. The
+    # the conditional Zuko and nflows builders and the MDN. The factories build a
+    # per-model config, which offers the option only there and raises everywhere
+    # else, rather than letting `z_score_parser` turn it into a silent no-op. The
     # factories map the *modeled* variable's z-scoring to the builder's
     # z_score_x: theta for posterior_nn and classifier_nn, x for likelihood_nn.
     modeled_z = z_x if build_fn == likelihood_nn else z_theta
@@ -638,7 +638,7 @@ def test_z_scoring_structured(z_x, z_theta, build_fn):
         else:
             model_x = x
 
-        implements_transform = model.startswith("zuko") or model == "mdn"
+        implements_transform = model not in ("mnle", "linear", "mlp", "resnet")
 
         # The factories reject a setting the chosen model does not use, so only
         # the ones this model has are passed.
@@ -731,20 +731,15 @@ def test_structured_z_scoring_gives_unit_variance(event_shape):
 @pytest.mark.parametrize(
     "builder_name",
     [
-        "build_made",
-        "build_maf",
-        "build_maf_rqs",
-        "build_nsf",
         "build_linear_classifier",
         "build_mlp_classifier",
         "build_resnet_classifier",
     ],
 )
 def test_transform_to_unconstrained_raises_for_unsupported_builders(builder_name):
-    """nflows and ratio-classifier builders raise a clear error for
+    """Ratio-classifier builders raise a clear error for
     `transform_to_unconstrained` instead of silently building a model without the
-    reparametrization. MDN supports it and is excluded."""
-    from sbi.neural_nets.net_builders import flow as flow_builders
+    reparametrization."""
     from sbi.neural_nets.net_builders.classifier import (
         build_linear_classifier,
         build_mlp_classifier,
@@ -752,10 +747,6 @@ def test_transform_to_unconstrained_raises_for_unsupported_builders(builder_name
     )
 
     builders = {
-        "build_made": flow_builders.build_made,
-        "build_maf": flow_builders.build_maf,
-        "build_maf_rqs": flow_builders.build_maf_rqs,
-        "build_nsf": flow_builders.build_nsf,
         "build_linear_classifier": build_linear_classifier,
         "build_mlp_classifier": build_mlp_classifier,
         "build_resnet_classifier": build_resnet_classifier,

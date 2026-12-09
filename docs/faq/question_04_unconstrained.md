@@ -41,7 +41,10 @@ For NPE, that variable is θ, so pass the prior.
 
 Important:
 
-- Zuko density configs and `MDNConfig` support this transformation.
-- The nflows density configs, marginal configs, classifier configs, and
-vector-field configs do not offer `"transform_to_unconstrained"` as an input
-z-scoring mode.
+- Zuko density configs, the nflows density configs (`MAFConfig`, `MAFRQSConfig`,
+`NSFConfig`, `MADEConfig`), and `MDNConfig` support this transformation. It
+replaces z-scoring of the modeled variable.
+- Marginal configs, classifier configs, and vector-field configs do not offer
+`"transform_to_unconstrained"` as an input z-scoring mode.
+- The transform is rebuilt from `x_dist` and is not part of `state_dict()`.
+To load saved weights, build the estimator with the same `x_dist` first.

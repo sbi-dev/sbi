@@ -668,6 +668,87 @@ def test_build_zuko_flow_missing_x_dist_raises_error():
         )
 
 
+NFLOWS_BUILDERS = [build_made, build_maf, build_maf_rqs, build_nsf]
+
+
+def _build_unconstrained_nflows(builder, prior):
+    batch_x, batch_y = prior.sample((100,)), torch.randn(100, 3)
+    return builder(
+        batch_x,
+        batch_y,
+        z_score_x="transform_to_unconstrained",
+        x_dist=prior,
+        hidden_features=10,
+        num_transforms=2,
+    )
+
+
+@pytest.mark.parametrize("builder", NFLOWS_BUILDERS)
+def test_unconstrained_nflows_samples_stay_in_prior_support(builder):
+    """With `transform_to_unconstrained`, samples lie strictly inside the box."""
+    prior = BoxUniform(-2 * torch.ones(2), torch.tensor([1.0, 3.0]))
+    estimator = _build_unconstrained_nflows(builder, prior)
+
+    samples = estimator.sample((2000,), torch.randn(4, 3))
+
+    assert samples.shape == (2000, 4, 2)
+    assert (samples > prior.base_dist.low).all()
+    assert (samples < prior.base_dist.high).all()
+
+
+@pytest.mark.parametrize("builder", NFLOWS_BUILDERS)
+def test_unconstrained_nflows_log_prob_is_change_of_variables(builder):
+    """log q(theta) = log q_u(T(theta)) + log|det dT/dtheta|, with T the prior's
+    map to unconstrained space and q_u the flow density in that space."""
+    from nflows.transforms import CompositeTransform
+
+    from sbi.utils.sbiutils import mcmc_transform
+
+    prior = BoxUniform(-2 * torch.ones(2), torch.tensor([1.0, 3.0]))
+    estimator = _build_unconstrained_nflows(builder, prior)
+    theta, condition = prior.sample((50,)), torch.randn(50, 3)
+
+    transform = mcmc_transform(prior)
+    unconstrained = transform(theta)
+    net = estimator.net
+    embedded = net._embedding_net(condition)
+    flow_transforms = CompositeTransform(list(net._transform._transforms)[1:])
+    noise, flow_logabsdet = flow_transforms(unconstrained, embedded)
+    expected = (
+        net._distribution.log_prob(noise, embedded)
+        + flow_logabsdet
+        + transform.log_abs_det_jacobian(theta, unconstrained)
+    )
+
+    log_prob = estimator.log_prob(theta.unsqueeze(0), condition).squeeze(0)
+    assert torch.allclose(log_prob, expected, atol=1e-4)
+
+
+def test_unconstrained_nflows_log_prob_is_normalized_on_the_box():
+    """The density integrates to one over the box, so the Jacobian sign is right."""
+    prior = BoxUniform(-2 * torch.ones(2), torch.tensor([1.0, 3.0]))
+    estimator = _build_unconstrained_nflows(build_nsf, prior)
+    grid_0 = torch.linspace(-2, 1, 401)[1:-1]
+    grid_1 = torch.linspace(-2, 3, 401)[1:-1]
+    theta = torch.cartesian_prod(grid_0, grid_1)
+
+    with torch.no_grad():
+        log_prob = estimator.log_prob(theta.unsqueeze(1), torch.randn(1, 3))
+    mass = log_prob.exp().sum() * (grid_0[1] - grid_0[0]) * (grid_1[1] - grid_1[0])
+
+    assert torch.isclose(mass, torch.tensor(1.0), atol=1e-2)
+
+
+@pytest.mark.parametrize("builder", NFLOWS_BUILDERS)
+def test_unconstrained_nflows_missing_x_dist_raises_error(builder):
+    with pytest.raises(ValueError, match=r"distribution.*x_dist"):
+        builder(
+            torch.randn(10, 2),
+            torch.randn(10, 3),
+            z_score_x="transform_to_unconstrained",
+        )
+
+
 def build_classifier(theta, x):
     net = torch.nn.Linear(theta.shape[1] + x.shape[1], 1)
     return RatioEstimator(net=net, theta_shape=theta[0].shape, x_shape=x[0].shape)

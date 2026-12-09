@@ -105,12 +105,15 @@ def test_picklability(
 
 
 def _build_transformed_estimator(builder_name: str):
-    """Build an `"mdn"` or `"zuko"` estimator with an unconstraining input transform."""
-    from sbi.neural_nets.net_builders.flow import build_zuko_maf
+    """Build an `"mdn"`, `"zuko"` or `"nflows"` estimator with an unconstraining input
+    transform."""
+    from sbi.neural_nets.net_builders.flow import build_nsf, build_zuko_maf
     from sbi.neural_nets.net_builders.mdn import build_mdn
     from sbi.utils import BoxUniform
 
-    builder = build_mdn if builder_name == "mdn" else build_zuko_maf
+    builder = {"mdn": build_mdn, "zuko": build_zuko_maf, "nflows": build_nsf}[
+        builder_name
+    ]
     prior = BoxUniform(-2 * torch.ones(2), 2 * torch.ones(2))
     batch_x, batch_y = prior.sample((256,)), torch.randn(256, 3)
     estimator = builder(
@@ -119,7 +122,7 @@ def _build_transformed_estimator(builder_name: str):
     return estimator, prior
 
 
-@pytest.mark.parametrize("builder_name", ["mdn", "zuko"])
+@pytest.mark.parametrize("builder_name", ["mdn", "zuko", "nflows"])
 def test_unconstraining_transform_survives_pickle(builder_name):
     """Pickling preserves the module-owned transform and leaves log-probs unchanged."""
     estimator, prior = _build_transformed_estimator(builder_name)
@@ -131,7 +134,7 @@ def test_unconstraining_transform_survives_pickle(builder_name):
     assert torch.allclose(reloaded.log_prob(theta, condition), expected)
 
 
-@pytest.mark.parametrize("builder_name", ["mdn", "zuko"])
+@pytest.mark.parametrize("builder_name", ["mdn", "zuko", "nflows"])
 def test_unconstraining_transform_follows_dtype_cast(builder_name):
     """`.double()` reaches the transform tensors, not only the weights.
 
@@ -161,6 +164,25 @@ def test_unconstraining_transform_follows_dtype_cast(builder_name):
     log_probs = estimator.log_prob(theta.double(), condition.double())
     assert log_probs.dtype == torch.float64
     assert torch.isfinite(log_probs).all()
+
+
+@pytest.mark.parametrize("builder_name", ["mdn", "zuko", "nflows"])
+def test_unconstraining_transform_survives_state_dict_and_torch_save(builder_name):
+    """Weights load into an estimator rebuilt from the same prior, and `torch.save`
+    of the whole estimator keeps its log-probs."""
+    estimator, prior = _build_transformed_estimator(builder_name)
+    theta, condition = prior.sample((5,)).unsqueeze(1), torch.randn(1, 3)
+    expected = estimator.log_prob(theta, condition)
+
+    rebuilt, _ = _build_transformed_estimator(builder_name)
+    rebuilt.load_state_dict(estimator.state_dict())
+    assert torch.allclose(rebuilt.log_prob(theta, condition), expected)
+
+    buffer = io.BytesIO()
+    torch.save(estimator, buffer)
+    buffer.seek(0)
+    reloaded = torch.load(buffer, weights_only=False)
+    assert torch.allclose(reloaded.log_prob(theta, condition), expected)
 
 
 def _box_uniform():

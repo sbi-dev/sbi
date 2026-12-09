@@ -319,7 +319,7 @@ def assert_transform_to_unconstrained_supported(
 
     The ``transform_to_unconstrained`` z-scoring option derives a bijection from the
     prior's support (rather than batch statistics). It is implemented for the
-    conditional Zuko builders and for ``build_mdn``. For the other builders,
+    conditional Zuko and nflows builders and for ``build_mdn``. For the other builders,
     ``z_score_parser`` returns ``(False, False)`` for this flag, which would otherwise
     make the option a silent no-op (the model is built with no reparametrization at
     all). This guard turns that silent no-op into a clear error.
@@ -608,6 +608,33 @@ class StandardizingTransform(_MeanStdBuffers, nflows_tf.Transform):
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         _shift_scale_to_mean_std(state_dict, prefix, "_shift", "_scale")
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+
+class NFlowsTorchTransform(nflows_tf.Transform):
+    """nflows wrapper of a PyTorch bijection, e.g. the map to unconstrained space.
+
+    The bijection is owned by a `CallableTransform`, so it follows `.to()`, dtype
+    casts and pickling. Like there, its tensors are not in `state_dict`: rebuild the
+    estimator from the same distribution before loading weights.
+    """
+
+    def __init__(self, transform: TorchTransform):
+        super().__init__()
+        self._callable_transform = CallableTransform(transform)
+
+    def forward(
+        self, inputs: Tensor, context: Optional[Tensor] = None
+    ) -> Tuple[Tensor, Tensor]:
+        transform = self._callable_transform.transform
+        outputs = transform(inputs)
+        return outputs, transform.log_abs_det_jacobian(inputs, outputs)
+
+    def inverse(
+        self, inputs: Tensor, context: Optional[Tensor] = None
+    ) -> Tuple[Tensor, Tensor]:
+        transform = self._callable_transform.transform
+        outputs = transform.inv(inputs)
+        return outputs, -transform.log_abs_det_jacobian(outputs, inputs)
 
 
 class ZukoStandardizingTransform(_MeanStdBuffers, zuko.lazy.LazyTransform):

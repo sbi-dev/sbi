@@ -18,8 +18,10 @@ from zuko.lazy import Flow, LazyDistribution
 
 from sbi.neural_nets.estimators import NFlowsFlow, ZukoFlow, ZukoUnconditionalFlow
 from sbi.neural_nets.estimators.tabpfn_flow import TabPFNFlow
+from sbi.sbi_types import TorchTransform
 from sbi.utils.nn_utils import MADEMoGWrapper, get_numel
 from sbi.utils.sbiutils import (
+    NFlowsTorchTransform,
     assert_transform_to_unconstrained_supported,
     biject_transform_zuko,
     build_z_scored_embedding_net,
@@ -33,20 +35,18 @@ from sbi.utils.user_input_checks import check_data_device
 
 nflow_specific_kwargs = ["num_bins", "num_components", "tail_bound"]
 
-transform_to_unconstrained_suggestion = (
-    "Use a model that supports it, e.g. `mdn` or a `zuko_*` model "
-    "(`zuko_maf`, `zuko_nsf`), or one of 'none', 'independent', 'structured'."
-)
-
 
 def build_made(
     batch_x: Tensor,
     batch_y: Tensor,
-    z_score_x: Literal["none", "independent", "structured"] = "independent",
+    z_score_x: Literal[
+        "none", "independent", "structured", "transform_to_unconstrained"
+    ] = "independent",
     z_score_y: Literal["none", "independent", "structured"] = "independent",
     hidden_features: int = 50,
     num_mixture_components: int = 10,
     embedding_net: nn.Module = nn.Identity(),
+    x_dist: Optional[Distribution] = None,
     **kwargs,
 ) -> NFlowsFlow:
     """Builds MADE p(x|y).
@@ -60,11 +60,15 @@ def build_made(
             - `structured`: treat dimensions as related, therefore compute mean and std
             over the entire batch, instead of per-dimension. Should be used when each
             sample is, for example, a time series or an image.
+            - `transform_to_unconstrained`: map xs to unconstrained space with a
+            bijection derived from the support of `x_dist`, instead of z-scoring.
         z_score_y: Whether to z-score ys passing into the network, same options as
-            z_score_x.
+            z_score_x except `transform_to_unconstrained`.
         hidden_features: Number of hidden features.
         num_mixture_components: Number of mixture components.
         embedding_net: Optional embedding network for y.
+        x_dist: Distribution over x, e.g. the prior in NPE. Required with
+            `z_score_x="transform_to_unconstrained"`, ignored otherwise.
         kwargs: Additional arguments that are passed by the build function but are not
             relevant for mades and are therefore ignored.
 
@@ -72,20 +76,12 @@ def build_made(
         Neural network.
     """
     check_data_device(batch_x, batch_y)
-    assert_transform_to_unconstrained_supported(
-        z_score_x,
-        "build_made",
-        transform_to_unconstrained_suggestion,
-    )
     x_numel = get_numel(batch_x, embedding_net=None)
     y_numel = get_numel(batch_y, embedding_net=embedding_net)
 
-    transform = transforms.IdentityTransform()
-
-    z_score_x_bool, structured_x = z_score_parser(z_score_x)
-    if z_score_x_bool:
-        transform_zx = standardizing_transform(batch_x, structured_x)
-        transform = transforms.CompositeTransform([transform_zx, transform])
+    transform = transforms.CompositeTransform(
+        _prepare_nflows_x_transforms(z_score_x, batch_x, x_dist)
+    )
 
     embedding_net = build_z_scored_embedding_net(batch_y, z_score_y, embedding_net)
 
@@ -114,7 +110,9 @@ def build_made(
 def build_maf(
     batch_x: Tensor,
     batch_y: Tensor,
-    z_score_x: Literal["none", "independent", "structured"] = "independent",
+    z_score_x: Literal[
+        "none", "independent", "structured", "transform_to_unconstrained"
+    ] = "independent",
     z_score_y: Literal["none", "independent", "structured"] = "independent",
     hidden_features: int = 50,
     num_transforms: int = 5,
@@ -122,6 +120,7 @@ def build_maf(
     num_blocks: int = 2,
     dropout_probability: float = 0.0,
     use_batch_norm: bool = False,
+    x_dist: Optional[Distribution] = None,
     **kwargs,
 ) -> NFlowsFlow:
     """Builds MAF p(x|y).
@@ -135,8 +134,10 @@ def build_maf(
             - `structured`: treat dimensions as related, therefore compute mean and std
             over the entire batch, instead of per-dimension. Should be used when each
             sample is, for example, a time series or an image.
+            - `transform_to_unconstrained`: map xs to unconstrained space with a
+            bijection derived from the support of `x_dist`, instead of z-scoring.
         z_score_y: Whether to z-score ys passing into the network, same options as
-            z_score_x.
+            z_score_x except `transform_to_unconstrained`.
         hidden_features: Number of hidden features.
         num_transforms: Number of transforms.
         embedding_net: Optional embedding network for y.
@@ -145,6 +146,8 @@ def build_maf(
         use_batch_norm: whether to use batch norm in residual net. Defaults to False.
             It is recommended to keep this False: BatchNorm normalises across the
             batch and violates the iid assumption used in SBI objective functions.
+        x_dist: Distribution over x, e.g. the prior in NPE. Required with
+            `z_score_x="transform_to_unconstrained"`, ignored otherwise.
         kwargs: Additional arguments that are passed by the build function but are not
             relevant for maf and are therefore ignored.
 
@@ -152,11 +155,6 @@ def build_maf(
         Neural network.
     """
     check_data_device(batch_x, batch_y)
-    assert_transform_to_unconstrained_supported(
-        z_score_x,
-        "build_maf",
-        transform_to_unconstrained_suggestion,
-    )
     x_numel = get_numel(
         batch_x,
         embedding_net=None,
@@ -182,11 +180,9 @@ def build_maf(
         ]
         transform_list += block
 
-    z_score_x_bool, structured_x = z_score_parser(z_score_x)
-    if z_score_x_bool:
-        transform_list = [
-            standardizing_transform(batch_x, structured_x)
-        ] + transform_list
+    transform_list = (
+        _prepare_nflows_x_transforms(z_score_x, batch_x, x_dist) + transform_list
+    )
 
     embedding_net = build_z_scored_embedding_net(batch_y, z_score_y, embedding_net)
 
@@ -205,7 +201,9 @@ def build_maf(
 def build_maf_rqs(
     batch_x: Tensor,
     batch_y: Tensor,
-    z_score_x: Literal["none", "independent", "structured"] = "independent",
+    z_score_x: Literal[
+        "none", "independent", "structured", "transform_to_unconstrained"
+    ] = "independent",
     z_score_y: Literal["none", "independent", "structured"] = "independent",
     hidden_features: int = 50,
     num_transforms: int = 5,
@@ -219,6 +217,7 @@ def build_maf_rqs(
     min_bin_width: float = rational_quadratic.DEFAULT_MIN_BIN_WIDTH,
     min_bin_height: float = rational_quadratic.DEFAULT_MIN_BIN_HEIGHT,
     min_derivative: float = rational_quadratic.DEFAULT_MIN_DERIVATIVE,
+    x_dist: Optional[Distribution] = None,
     **kwargs,
 ) -> NFlowsFlow:
     """Builds MAF p(x|y), where the diffeomorphisms are rational-quadratic
@@ -233,8 +232,10 @@ def build_maf_rqs(
             - `structured`: treat dimensions as related, therefore compute mean and std
             over the entire batch, instead of per-dimension. Should be used when each
             sample is, for example, a time series or an image.
+            - `transform_to_unconstrained`: map xs to unconstrained space with a
+            bijection derived from the support of `x_dist`, instead of z-scoring.
         z_score_y: Whether to z-score ys passing into the network, same options as
-            z_score_x.
+            z_score_x except `transform_to_unconstrained`.
         hidden_features: Number of hidden features.
         num_transforms: Number of transforms.
         embedding_net: Optional embedding network for y.
@@ -254,6 +255,8 @@ def build_maf_rqs(
         min_bin_width: Minimum bin width.
         min_bin_height: Minimum bin height.
         min_derivative: Minimum derivative at knot values of bins.
+        x_dist: Distribution over x, e.g. the prior in NPE. Required with
+            `z_score_x="transform_to_unconstrained"`, ignored otherwise.
         kwargs: Additional arguments that are passed by the build function but are not
             relevant for maf and are therefore ignored.
 
@@ -261,11 +264,6 @@ def build_maf_rqs(
         Neural network.
     """
     check_data_device(batch_x, batch_y)
-    assert_transform_to_unconstrained_supported(
-        z_score_x,
-        "build_maf_rqs",
-        transform_to_unconstrained_suggestion,
-    )
     x_numel = get_numel(
         batch_x,
         embedding_net=None,
@@ -297,11 +295,9 @@ def build_maf_rqs(
         ]
         transform_list += block
 
-    z_score_x_bool, structured_x = z_score_parser(z_score_x)
-    if z_score_x_bool:
-        transform_list = [
-            standardizing_transform(batch_x, structured_x)
-        ] + transform_list
+    transform_list = (
+        _prepare_nflows_x_transforms(z_score_x, batch_x, x_dist) + transform_list
+    )
 
     embedding_net = build_z_scored_embedding_net(batch_y, z_score_y, embedding_net)
 
@@ -320,7 +316,9 @@ def build_maf_rqs(
 def build_nsf(
     batch_x: Tensor,
     batch_y: Tensor,
-    z_score_x: Literal["none", "independent", "structured"] = "independent",
+    z_score_x: Literal[
+        "none", "independent", "structured", "transform_to_unconstrained"
+    ] = "independent",
     z_score_y: Literal["none", "independent", "structured"] = "independent",
     hidden_features: int = 50,
     num_transforms: int = 5,
@@ -331,6 +329,7 @@ def build_nsf(
     num_blocks: int = 2,
     dropout_probability: float = 0.0,
     use_batch_norm: bool = False,
+    x_dist: Optional[Distribution] = None,
     **kwargs,
 ) -> NFlowsFlow:
     """Builds NSF p(x|y).
@@ -344,8 +343,10 @@ def build_nsf(
             - `structured`: treat dimensions as related, therefore compute mean and std
             over the entire batch, instead of per-dimension. Should be used when each
             sample is, for example, a time series or an image.
+            - `transform_to_unconstrained`: map xs to unconstrained space with a
+            bijection derived from the support of `x_dist`, instead of z-scoring.
         z_score_y: Whether to z-score ys passing into the network, same options as
-            z_score_x.
+            z_score_x except `transform_to_unconstrained`.
         hidden_features: Number of hidden features.
         num_transforms: Number of transforms.
         num_bins: Number of bins used for the splines.
@@ -358,6 +359,8 @@ def build_nsf(
         use_batch_norm: whether to use batch norm in residual net. Defaults to False.
             It is recommended to keep this False: BatchNorm normalises across the
             batch and violates the iid assumption used in SBI objective functions.
+        x_dist: Distribution over x, e.g. the prior in NPE. Required with
+            `z_score_x="transform_to_unconstrained"`, ignored otherwise.
         kwargs: Additional arguments that are passed by the build function but are not
             relevant for maf and are therefore ignored.
 
@@ -365,11 +368,6 @@ def build_nsf(
         Neural network.
     """
     check_data_device(batch_x, batch_y)
-    assert_transform_to_unconstrained_supported(
-        z_score_x,
-        "build_nsf",
-        transform_to_unconstrained_suggestion,
-    )
     x_numel = get_numel(batch_x, embedding_net=None)
     y_numel = get_numel(batch_y, embedding_net=embedding_net)
 
@@ -420,12 +418,9 @@ def build_nsf(
             )
         transform_list += block
 
-    z_score_x_bool, structured_x = z_score_parser(z_score_x)
-    if z_score_x_bool:
-        # Prepend standardizing transform to nsf transforms.
-        transform_list = [
-            standardizing_transform(batch_x, structured_x)
-        ] + transform_list
+    transform_list = (
+        _prepare_nflows_x_transforms(z_score_x, batch_x, x_dist) + transform_list
+    )
 
     embedding_net = build_z_scored_embedding_net(batch_y, z_score_y, embedding_net)
 
@@ -1219,18 +1214,8 @@ def _prepare_x_transforms(
     transforms = ()
     z_score_x_bool, structured_x = z_score_parser(z_score_x)
     if z_score_x == "transform_to_unconstrained":
-        if x_dist is None:
-            raise ValueError(
-                "Transformation to unconstrained space requires a distribution "
-                "provided through `x_dist`."
-            )
-        if not hasattr(x_dist, "support"):
-            raise ValueError(
-                "`x_dist` requires a `.support` attribute for "
-                "an unconstrained transformation."
-            )
         transform_to_unconstrained = biject_transform_zuko(
-            mcmc_transform(x_dist, device=batch_x.device)
+            _unconstraining_transform(x_dist, batch_x.device)
         )
         transforms = (transform_to_unconstrained,)
     elif z_score_x_bool:
@@ -1238,6 +1223,51 @@ def _prepare_x_transforms(
         transforms = (z_score_transform,)
 
     return transforms
+
+
+def _unconstraining_transform(
+    x_dist: Optional[Distribution], device: torch.device
+) -> TorchTransform:
+    """Return the bijection from the support of `x_dist` to unconstrained space.
+
+    Raises:
+        ValueError: If `x_dist` is missing or has no `.support`.
+    """
+    if x_dist is None:
+        raise ValueError(
+            "`z_score_x='transform_to_unconstrained'` requires a distribution "
+            "provided through `x_dist`."
+        )
+    if not hasattr(x_dist, "support"):
+        raise ValueError(
+            "`x_dist` requires a `.support` attribute for "
+            "an unconstrained transformation."
+        )
+    return mcmc_transform(x_dist, device=device)
+
+
+def _prepare_nflows_x_transforms(
+    z_score_x: Optional[str], batch_x: Tensor, x_dist: Optional[Distribution]
+) -> List[transforms.Transform]:
+    """Return the nflows transforms to prepend for x processing.
+
+    Like `_prepare_x_transforms` for zuko, `transform_to_unconstrained` replaces
+    z-scoring rather than adding to it.
+
+    Args:
+        z_score_x: Type of x preprocessing.
+        batch_x: Batch of x data, for z-scoring.
+        x_dist: Distribution for the unconstrained transformation.
+
+    Returns:
+        List of transforms to prepend (empty if no preprocessing).
+    """
+    if z_score_x == "transform_to_unconstrained":
+        return [NFlowsTorchTransform(_unconstraining_transform(x_dist, batch_x.device))]
+    z_score_x_bool, structured_x = z_score_parser(z_score_x)
+    if z_score_x_bool:
+        return [standardizing_transform(batch_x, structured_x)]
+    return []
 
 
 def build_zuko_unconditional_flow(

@@ -16,6 +16,7 @@ from sbi.neural_nets.net_builders.estimator_configs import (
     ClassifierConfigBase,
     DensityConfigBase,
     LinearClassifierConfig,
+    MADEConfig,
     MAFConfig,
     MDNConfig,
     MLPClassifierConfig,
@@ -263,8 +264,8 @@ def test_only_the_right_models_offer_the_unconstrained_transform(model):
     """`transform_to_unconstrained` must be offered exactly where it works.
 
     It derives the reparametrization from a distribution's support instead of
-    from batch statistics, and only the Zuko flows and the MDN implement it. On
-    the others `z_score_parser` would silently make it a no-op.
+    from batch statistics, and only the Zuko and nflows flows and the MDN
+    implement it. On the others `z_score_parser` would silently make it a no-op.
     """
     config_cls = _DENSITY_CONFIGS[model]
     # NCSF models data on [-pi, pi), which any transform of the input would move.
@@ -283,7 +284,11 @@ def test_only_the_right_models_offer_the_unconstrained_transform(model):
             config_cls(z_score_input="transform_to_unconstrained")
 
 
-@pytest.mark.parametrize("config_cls", [ZukoNSFConfig, MDNConfig], ids=["zuko", "mdn"])
+@pytest.mark.parametrize(
+    "config_cls",
+    [ZukoNSFConfig, MDNConfig, NSFConfig, MADEConfig],
+    ids=["zuko", "mdn", "nflows", "made"],
+)
 def test_unconstrained_transform_builds(config_cls, batches):
     """The unconstrained transform must survive an actual build."""
     theta, x = batches

@@ -731,7 +731,7 @@ class ZukoUNAFConfig(_ZukoDensityConfigBase):
 
 
 @dataclass(frozen=True, eq=False, repr=False)
-class _NFlowsFlowConfigBase(DensityConfigBase):
+class _NFlowsFlowConfigBase(_UnconstrainedCapableConfigBase):
     """Base for the nflows-based autoregressive flows.
 
     Args:
@@ -800,7 +800,7 @@ class NSFConfig(_NFlowsFlowConfigBase):
 
 
 @dataclass(frozen=True, eq=False, repr=False)
-class MADEConfig(DensityConfigBase):
+class MADEConfig(_UnconstrainedCapableConfigBase):
     """Masked autoencoder for distribution estimation, with a mixture output.
 
     Args:
