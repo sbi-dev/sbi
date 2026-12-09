@@ -65,7 +65,7 @@ from sbi.simulators.linear_gaussian import (
     linear_gaussian,
     true_posterior_linear_gaussian_mvn_prior,
 )
-from sbi.utils import BoxUniform, MultipleIndependent, mcmc_transform
+from sbi.utils import BoxUniform, MultipleIndependent, RestrictedPrior, mcmc_transform
 from sbi.utils.metrics import c2st, check_c2st
 from sbi.utils.sbiutils import (
     CallableTransform,
@@ -1936,3 +1936,37 @@ def test_evaluate_scores_q_at_the_x_it_was_fit_to(capsys):
     torch.manual_seed(0)
     posterior.evaluate(quality_control_metric="prop", N=1000)
     assert capsys.readouterr().out == expected
+
+
+def test_scalar_prior_without_parameter_axis_raises():
+    prior = Normal(0.0, 1.0)
+    with pytest.raises(ValueError, match="length-one axis"):
+        VIPosterior(_CenteredPotential(prior), prior)
+
+
+def test_vi_constructor_does_not_normalize_restricted_prior():
+    prior = RestrictedPrior(Normal(zeros(1), ones(1)), lambda theta: theta[:, 0] > 0)
+    VIPosterior(
+        _CenteredPotential(prior),
+        prior,
+        q="gaussian",
+        theta_transform=torch_tf.identity_transform,
+    )
+
+    assert prior.acceptance_rate is None
+
+
+def test_gaussian_vi_accepts_singleton_batch_prior_from_trainer():
+    prior = Normal(zeros(1), ones(1))
+    theta = prior.sample((64,))
+    x = theta + torch.randn_like(theta)
+    trainer = NLE(prior, show_progress_bars=False)
+    trainer.append_simulations(theta, x).train(max_num_epochs=1)
+
+    posterior = trainer.build_posterior(
+        posterior_parameters=VIPosteriorParameters(q="gaussian"),
+    )
+    x_o = x[:1]
+    posterior.train(x=x_o, warm_up_rounds=0, **TRAIN_KWARGS)
+
+    assert posterior.log_prob(theta[:5], x=x_o).shape == (5,)
