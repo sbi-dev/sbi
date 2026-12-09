@@ -647,7 +647,9 @@ class VIPosterior(NeuralPosterior):
             # to it.
             snapshot = q._q_spec.init_snapshot
             if snapshot is not None:
-                snapshot = detach_and_deepcopy(snapshot)
+                snapshot = move_distribution_to_device(
+                    detach_and_deepcopy(snapshot), self._device
+                )
             self._q_spec = replace(q._q_spec, init_snapshot=snapshot)
             self._trained_on = (
                 None if q._trained_on is None else q._trained_on.to(self._device)
