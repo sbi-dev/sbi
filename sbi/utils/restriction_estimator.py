@@ -667,7 +667,7 @@ class AcceptRejectFunction:
 
     def __call__(self, theta: Tensor) -> Tensor:
         classifier_device = infer_module_device(self._classifier, str(theta.device))
-        dtype = next(self._classifier.parameters()).dtype
+        dtype = next(self._classifier.parameters(), theta).dtype
         logits = self._classifier.forward(theta.to(classifier_device, dtype))
         pred = F.softmax(logits, dim=1)[:, 1]
         if self._reweigh_factor is None:
