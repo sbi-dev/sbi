@@ -355,9 +355,7 @@ class NeuralPosterior:
         if isinstance(prior, Distribution):
             # A prior of one parameter can have batch and event shape `()` or `(1,)`.
             num_parameters = (prior.batch_shape + prior.event_shape).numel()
-            if num_parameters == 1 and theta.ndim == 1 and theta.shape[0] != 1:
-                theta = theta.unsqueeze(-1)
-            elif theta.shape[-1] != num_parameters:
+            if theta.shape[-1] != num_parameters:
                 raise ValueError(
                     f"theta has shape {tuple(theta.shape)}, but the prior has "
                     f"{num_parameters} parameter(s): the last axis of theta must "
