@@ -1685,6 +1685,7 @@ def test_amortized_vi_validates_on_fixed_observations(monkeypatch):
         ("maf", VIPosteriorParameters(num_transforms=1), ZukoFlowType.MAF),
         ("gaussian", None, ZukoFlowType.NSF),
         ("gf", None, ZukoFlowType.NSF),
+        ("nsf", VIPosteriorParameters(q="gf"), ZukoFlowType.NSF),
     ],
 )
 def test_amortized_vi_builds_the_flow_given_as_q(monkeypatch, q, params, expected):

@@ -1214,6 +1214,7 @@ class VIPosterior(NeuralPosterior):
 
         builds_q = self._amortized_q is None or retrain_from_scratch
         # Resolve parameters: explicit args > params dataclass > instance attrs
+        q_name = None
         if params is not None:
             # `params.q` is used only when it names the flow to build.
             if flow_type is None and builds_q and params.q is not None:
@@ -1225,7 +1226,7 @@ class VIPosterior(NeuralPosterior):
                         f"(e.g., 'nsf', 'maf'), not {type(params.q).__name__}. "
                         "Use set_q() to pass custom distributions for single-x VI."
                     )
-                flow_type = params.q
+                q_name = params.q
             if num_transforms is None:
                 num_transforms = params.num_transforms
             if hidden_features is None:
@@ -1237,10 +1238,10 @@ class VIPosterior(NeuralPosterior):
 
         # Fall back to instance attributes (set in __init__ from VIPosteriorParameters)
         if flow_type is None:
-            spec = self._q_spec
-            # A conditional GF goes NaN within a few iterations, so it gets NSF too.
-            is_flow = spec.kind == "flow" and spec.flow_type != "gf"
-            flow_type = spec.flow_type if is_flow else ZukoFlowType.NSF
+            if q_name is None and self._q_spec.kind == "flow":
+                q_name = self._q_spec.flow_type
+            # A conditional GF goes NaN within a few iterations, so a GF q gets NSF.
+            flow_type = ZukoFlowType.NSF if q_name in (None, "gf") else q_name
         if num_transforms is None:
             num_transforms = self._num_transforms
         if hidden_features is None:
