@@ -12,6 +12,7 @@
 * **`EnsemblePosterior.log_prob()` works for mixed and nested ensembles, and `potential()` of NPE ensembles includes the leakage correction** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb)
 * **`EnsemblePosterior.sample_batched()` draws the posterior of each sample per observation** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb): before, all observations shared one posterior at each sample index.
 * **`ImportanceSamplingPosterior.sample((0,))` returns an empty tensor** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb)
+* **`ImportanceSamplingPosterior.log_prob()` returns shape `(N,)` for a potential that returns `(N, 1)`** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb)
 * **Priors and posteriors that hold a Python module work with VI and device moves** ([#2326](https://github.com/sbi-dev/sbi/pull/2326) by @janfb): the tensor walks behind device detection and device moves no longer enter Python modules, so a prior with, e.g., an array namespace `xp = numpy` no longer fails.
 
 ## v0.28.0

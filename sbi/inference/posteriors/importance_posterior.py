@@ -118,7 +118,7 @@ class ImportanceSamplingPosterior(NeuralPosterior):
         with torch.set_grad_enabled(track_gradients):
             potential_values = self.potential_fn(
                 theta.to(self._device), track_gradients=track_gradients
-            )
+            ).reshape(theta.shape[0])
 
             if normalization_constant_params is None:
                 normalization_constant_params = dict()  # use defaults

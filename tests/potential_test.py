@@ -210,6 +210,15 @@ def test_importance_posterior_zero_samples():
     assert posterior.sample((0, 4), x=zeros(1, 2)).shape == (0, 4, 2)
 
 
+def test_importance_posterior_log_prob_of_a_column_potential():
+    """Sampling takes a potential that returns `(N, 1)`, so `log_prob()` returns one
+    value per parameter set for it, too."""
+    posterior = ImportanceSamplingPosterior(
+        lambda theta, x_o: -(theta**2).sum(-1, keepdim=True), proposal=_GAUSS2
+    )
+    assert posterior.log_prob(zeros(3, 2), x=zeros(1, 2)).shape == (3,)
+
+
 def test_importance_posterior_pickled_before_log_space_cache():
     """Posteriors pickled by sbi 0.27 saved Z as `_normalization_constant`."""
     proposal = MultivariateNormal(zeros(2), eye(2))
