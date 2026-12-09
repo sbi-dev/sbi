@@ -202,12 +202,10 @@ class VectorFieldPosterior(NeuralPosterior):
                 estimator's `solve_schedule` with `steps` points is used. If
                 `sample_with` is "ode", this is ignored.
             iid_method: Which method to use for computing the score in the iid setting.
-                An override applies to this call only; without it, the constructor
-                configuration is used. We currently support "fnpe", "gauss",
-                "auto_gauss", "jac_gauss". The fnpe method is simple and generally
-                applicable. However, it can become inaccurate already for quite a few
-                iid samples (as it is based on heuristic approximations), and should be
-                used at best only with a `corrector`. The
+                We currently support "fnpe", "gauss", "auto_gauss", "jac_gauss". The
+                fnpe method is simple and generally applicable. However, it can become
+                inaccurate already for quite a few iid samples (as it based on heuristic
+                approximations), and should be used at best only with a `corrector`. The
                 "gauss" methods are more accurate, by aiming for an efficient
                 approximation of the correct marginal score in the iid case. This
                 however requires estimating some hyperparamters, which is done in a
@@ -216,10 +214,13 @@ class VectorFieldPosterior(NeuralPosterior):
                 "auto_gauss" for these reasons. Note that in order to use the iid
                 method, the vector field estimator must support it and have
                 SCORE_DEFINED and MARGINALS_DEFINED class attributes set to True.
-                Iid methods need a posterior built with `sample_with="sde"`.
+                iid methods need a posterior built with `sample_with="sde"`. An override
+                applies to this call only; without it, the constructor method is used.
             iid_params: Additional parameters passed to the iid method. An override
                 applies to this call only; without it, the constructor configuration is
-                used. See the specific `IIDScoreFunction` child class for details.
+                used, unless `iid_method` switches to another method, which then runs
+                with its defaults. See the specific `IIDScoreFunction` child class for
+                details.
             guidance_method: Method to guide the diffusion process. If None, no guidance
                 is used. `affine_classifier_free` scales and shifts the "likelihood" or
                 "prior" score contribution, e.g. to shrink the variance of the
