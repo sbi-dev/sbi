@@ -1,7 +1,7 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
-from typing import Dict, List, Optional, Self, Tuple, Union
+from typing import Any, Dict, List, Optional, Self, Tuple, Union
 
 import torch
 from torch import Tensor
@@ -250,6 +250,12 @@ class EnsemblePosterior(NeuralPosterior):
             posterior._process_x(x)
         return x.to(self.device)
 
+    def _check_x(self, x: Tensor, **kwargs: Any) -> None:
+        """Raise unless every posterior can sample for `x`, before any of them does."""
+        for posterior in self.posteriors:
+            posterior._check_num_observations(x.shape[0])
+            posterior._check_x(x, **kwargs)
+
     def to(self, device: Union[str, torch.device]) -> Self:
         """Move the posteriors of the ensemble to `device` in place.
 
@@ -259,6 +265,7 @@ class EnsemblePosterior(NeuralPosterior):
         Returns:
             The ensemble posterior itself.
         """
+        device = process_device(device)
         for posterior in self.posteriors:
             posterior.to(device)
         if self.theta_transform is not None:
@@ -269,7 +276,7 @@ class EnsemblePosterior(NeuralPosterior):
         """Return the index of the posterior that each sample comes from."""
         num_draws = torch.Size(shape).numel()
         if num_draws == 0:  # `torch.multinomial` rejects zero draws.
-            return torch.empty(shape, dtype=torch.long)
+            return self._weights.new_empty(shape, dtype=torch.long)
         return torch.multinomial(self._weights, num_draws, replacement=True).reshape(
             shape
         )
@@ -279,9 +286,9 @@ class EnsemblePosterior(NeuralPosterior):
     ) -> Tensor:
         r"""Return samples from posterior ensemble.
 
-        The posterior of each sample is drawn according to the weights. Every
-        posterior is then asked for its number of samples, also when it is zero, so
-        every posterior checks `x` on every call.
+        All posteriors check `x` before any of them samples. The posterior of each
+        sample is drawn according to the weights, and every posterior is asked for
+        its number of samples, also when it is zero.
 
         All kwargs are passed directly through to `posterior.sample()`.
 
@@ -302,6 +309,7 @@ class EnsemblePosterior(NeuralPosterior):
         """
         sample_shape = torch.Size(sample_shape)
         x = self._x_else_default_x(x)
+        self._check_x(x, **kwargs)
         counts = torch.bincount(
             self._draw_posteriors((sample_shape.numel(),)),
             minlength=self.num_components,
@@ -346,19 +354,19 @@ class EnsemblePosterior(NeuralPosterior):
         # By observation first, so that the masks below walk both tensors in the
         # same order.
         index = self._draw_posteriors((num_obs, num_samples))
-        samples = None
+        samples = []
         for k, posterior in enumerate(self.posteriors):
-            from_posterior = index == k
-            counts = from_posterior.sum(dim=1)
-            num_draws = max(counts.tolist(), default=0)
+            counts = (index == k).sum(dim=1)
+            num_draws = int(counts.max())
             draws = posterior.sample_batched((num_draws,), x=x, **kwargs)
             _require_all_samples(draws.shape[0], num_draws)
-            draws = draws.transpose(0, 1)
-            if samples is None:
-                samples = draws.new_empty((num_obs, num_samples, *draws.shape[2:]))
             # Observation b keeps the first `counts[b]` draws.
-            samples[from_posterior] = draws[torch.arange(num_draws) < counts[:, None]]
-        assert samples is not None
+            keep = torch.arange(num_draws, device=counts.device) < counts[:, None]
+            samples.append(draws.transpose(0, 1)[keep])
+        # The samples are sorted by posterior: move each to its place in `index`.
+        order = torch.argsort(index.flatten(), stable=True)
+        samples = torch.cat(samples)[torch.argsort(order)]
+        samples = samples.reshape(num_obs, num_samples, *samples.shape[1:])
         samples = samples.transpose(0, 1)
         return samples.reshape(sample_shape + samples.shape[1:])
 
@@ -433,7 +441,8 @@ class EnsemblePosterior(NeuralPosterior):
 
         if individually:
             return log_weights, log_probs
-        return torch.logsumexp(log_weights + log_probs, dim=0)
+        # A posterior with weight zero adds nothing, also where its density is +inf.
+        return torch.logsumexp((log_weights + log_probs)[self.weights > 0], dim=0)
 
     def potential(
         self, theta: Tensor, x: Optional[Tensor] = None, track_gradients: bool = False

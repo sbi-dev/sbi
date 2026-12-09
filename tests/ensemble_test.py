@@ -356,6 +356,11 @@ def test_ensemble_log_prob_is_the_weighted_mixture():
     with pytest.raises(AttributeError, match=r"Use `ensemble.potential\(theta, x\)`"):
         _ = ensemble.potential_fn
 
+    # A posterior with weight zero adds nothing, also where its density is infinite.
+    posteriors[0].log_prob = lambda theta, **kwargs: torch.full((2,), torch.inf)
+    ensemble.weights = [0.0, 1.0]
+    assert_close(ensemble.log_prob(theta), posteriors[1].log_prob(theta))
+
 
 def test_ensemble_mixture_density_raises_for_unnormalized_posteriors():
     """MCMC posteriors know their density up to a constant, which would skew the
@@ -375,6 +380,20 @@ def test_ensemble_mixture_density_raises_for_unnormalized_posteriors():
         with pytest.raises(ValueError, match="posteriors of type MCMCPosterior know"):
             evaluate()
     assert EnsemblePosterior([tractable, ensemble])._log_prob_is_normalized(1) is False
+
+
+def test_ensemble_sample_checks_x_before_any_posterior_samples():
+    """A posterior that takes one observation rejects two before MCMC has run."""
+    gaussian = MultivariateNormal(zeros(2), eye(2))
+    estimator = posterior_nn("maf", hidden_features=8, num_transforms=1)(
+        gaussian.sample((10,)), torch.randn(10, 2)
+    )
+    mcmc = MCMCPosterior(PosteriorPotential(gaussian, gaussian), gaussian)
+    ensemble = EnsemblePosterior([mcmc, DirectPosterior(estimator, gaussian)])
+
+    with pytest.raises(ValueError, match="takes one observation"):
+        ensemble.sample((2,), x=zeros(2, 2))
+    assert mcmc._posterior_sampler is None
 
 
 def test_ensemble_as_proposal():
@@ -507,7 +526,6 @@ def test_ensemble_inherits_only_known_members_of_neural_posterior():
     stateless = {
         "_cached_value",
         "_check_num_observations",
-        "_check_x",
         "_map_inits",
         "_one_observation_hint",
         "_resolve_x",
