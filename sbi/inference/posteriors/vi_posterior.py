@@ -55,6 +55,7 @@ from sbi.sbi_types import (
     TorchTensor,
     TorchTransform,
 )
+from sbi.utils.restriction_estimator import RestrictedPrior
 from sbi.utils.sbiutils import (
     _apply_to_transform,
     mcmc_transform,
@@ -219,8 +220,13 @@ class VIPosterior(NeuralPosterior):
                 "or `q` (if a VIPosterior is given). Please explicitly specify a prior."
             )
 
-        theta = prior.sample((2,))
-        if theta.ndim != 2 or prior.log_prob(theta).shape != (2,):
+        if isinstance(prior, RestrictedPrior):
+            theta = prior.sample((2,), print_rejected_frac=False)
+            log_probs = prior.log_prob(theta, norm_restricted_prior=False)
+        else:
+            theta = prior.sample((2,))
+            log_probs = prior.log_prob(theta) if theta.ndim == 2 else None
+        if theta.ndim != 2 or log_probs is None or log_probs.shape != (2,):
             raise ValueError(
                 "VIPosterior needs a prior with samples of shape (num_samples, "
                 "num_parameters) and one log-prob per sample. For a scalar prior, "
