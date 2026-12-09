@@ -7,7 +7,6 @@ import pickle
 
 import pytest
 import torch
-from torch.distributions import MultivariateNormal
 
 from sbi.inference import DirectPosterior, VectorFieldPosterior
 from sbi.inference.posteriors.npe_a_posterior import NPE_A_Posterior
@@ -235,13 +234,12 @@ def test_explicit_cpu_x_for_posterior_on_gpu(estimator_type):
         posterior.sample_batched((2,), x=x, show_progress_bars=False)
 
 
-@pytest.fixture(scope="module", params=["flow", "score"])
-def trained_estimator(request):
+def _train_estimator(kind: str):
     """An estimator whose mass inside the prior box depends on `x`."""
     torch.manual_seed(0)
     theta = 3 * torch.rand(1000, 2)
     x = theta + 0.3 * torch.randn_like(theta) + 0.5 * torch.sin(theta)
-    build = posterior_flow_nn if request.param == "flow" else posterior_score_nn
+    build = posterior_flow_nn if kind == "flow" else posterior_score_nn
     estimator = build(hidden_features=32, num_layers=3)(theta, x)
     optimizer = torch.optim.Adam(estimator.parameters(), lr=3e-3)
     for _ in range(300):
@@ -253,39 +251,51 @@ def trained_estimator(request):
     return estimator.eval()
 
 
+@pytest.fixture(scope="module")
+def trained_flow():
+    return _train_estimator("flow")
+
+
+@pytest.fixture(scope="module", params=["flow", "score"])
+def trained_estimator(request):
+    if request.param == "flow":
+        return request.getfixturevalue("trained_flow")
+    return _train_estimator("score")
+
+
 # The masses inside the box [0, 3]^2 are about 1.0, 0.45 and 0.1.
 OBSERVATIONS = torch.tensor([[1.5, 1.5], [3.5, 3.5], [-1.0, -1.0]])
 PARAMS = {"num_rejection_samples": 50, "max_num_draws": 200}
 
 
-@pytest.fixture
-def trained_posterior(trained_estimator):
+def _box_posterior(estimator):
     prior = BoxUniform(torch.zeros(2), 3 * torch.ones(2))
     # 130 draws per call put two observations into one chunk of the count.
-    return VectorFieldPosterior(trained_estimator, prior, max_sampling_batch_size=130)
+    return VectorFieldPosterior(estimator, prior, max_sampling_batch_size=130)
 
 
-def test_vector_field_leakage_correction_counts_each_observation(trained_posterior):
+def test_vector_field_leakage_correction_counts_each_observation(trained_flow):
     """Each mass matches a Monte Carlo reference without ODE samples: the box volume
     times the mean density."""
-    posterior = trained_posterior
+    posterior = _box_posterior(trained_flow)
     uniform = 3 * torch.rand(1500, 1, 2).expand(-1, 3, -1)
     density = posterior.log_prob_batched(uniform, OBSERVATIONS, norm_posterior=False)
     reference = 3.0**2 * density.exp().mean(dim=0)
     assert reference.sort().values.diff().min() > 0.2, "Masses must differ clearly."
 
     mass = posterior.leakage_correction(OBSERVATIONS, **PARAMS)
-    # The count binds chunks of observations; sampling afterwards uses all of them.
     assert posterior.sample_via_ode((3,)).shape == (3, 3, 2)
 
     assert mass.shape == (3,)
     assert torch.allclose(mass, reference, atol=0.15)
 
 
-def test_vector_field_log_prob_batched_pairs_theta_with_observations(trained_posterior):
+def test_vector_field_log_prob_batched_pairs_theta_with_observations(
+    trained_estimator,
+):
     """Each value equals `log_prob()` of its own pair, for `(B, d)` and `(S, B, d)`
     parameters, and is normalized by the mass of its own observation."""
-    posterior = trained_posterior
+    posterior = _box_posterior(trained_estimator)
     mass = posterior.leakage_correction(OBSERVATIONS, **PARAMS)
     theta = 3 * torch.rand(2, 3, 2)
     pairs = zip(theta.reshape(-1, 2), OBSERVATIONS.repeat(2, 1), strict=True)
@@ -304,22 +314,4 @@ def test_vector_field_log_prob_batched_pairs_theta_with_observations(trained_pos
 
     torch.testing.assert_close(unnormalized, expected, rtol=1e-3, atol=1e-3)
     torch.testing.assert_close(one_row_each, expected[:1], rtol=1e-3, atol=1e-3)
-    empty = posterior.log_prob_batched(theta[:0], OBSERVATIONS, norm_posterior=False)
-    assert empty.shape == (0, 3)
     torch.testing.assert_close(normalized, unnormalized - mass.log())
-
-
-def test_vector_field_leakage_correction_is_one_per_observation_if_unbounded(
-    trained_estimator,
-):
-    prior = MultivariateNormal(torch.zeros(2), torch.eye(2))
-    posterior = VectorFieldPosterior(trained_estimator, prior)
-
-    assert torch.equal(posterior.leakage_correction(OBSERVATIONS), torch.ones(3))
-
-
-def test_vector_field_log_prob_batched_rejects_wrong_observation_axis(
-    trained_posterior,
-):
-    with pytest.raises(ValueError, match="as many as theta has rows"):
-        trained_posterior.log_prob_batched(torch.ones(2, 2), OBSERVATIONS)

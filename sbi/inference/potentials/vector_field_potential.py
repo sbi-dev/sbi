@@ -274,7 +274,8 @@ class VectorFieldBasedPotential(BasePotential):
         Return the potential (posterior log prob) via probability flow ODE.
 
         Args:
-            theta: The parameters at which to evaluate the potential.
+            theta: The parameters at which to evaluate the potential. Without iid
+                `x_o`, the second to last axis pairs with the observations.
             track_gradients: Whether to track gradients. `None` keeps the caller's
                 grad mode.
 

@@ -536,38 +536,35 @@ class VectorFieldPosterior(NeuralPosterior):
         leakage_correction_params: Optional[dict] = None,
         ode_kwargs: Optional[Dict] = None,
     ) -> Tensor:
-        r"""Given a batch of observations [x_1, ..., x_B] and a batch of parameters \
-            [$\theta_1$, ..., $\theta_B$] evaluates the log-probabilities \
-            of the posteriors $p(\theta_1|x_1)$, ..., $p(\theta_B|x_B)$ in a batched \
-            (i.e. vectorized) manner.
-
-        Each value is normalized by the mass of its own posterior inside the prior \
-        support, estimated with ODE samples.
+        r"""Return $\log p(\theta_i|x_i)$ for each pair of parameters and observation.
 
         Args:
-            theta: Batch of parameters $\theta$ of shape \
-                `(*sample_shape, batch_dim, *theta_shape)`.
-            x: Batch of observations $x$ of shape \
-                `(batch_dim, *condition_shape)`.
-            norm_posterior: Whether to enforce a normalized posterior density.
+            theta: Parameters of shape `(*sample_shape, batch_dim, *theta_shape)`. A
+                `(batch_dim, *theta_shape)` theta is one sample.
+            x: Observations of shape `(batch_dim, *condition_shape)`. If None, the
+                default $x_o$ is used.
+            norm_posterior: Whether to divide each value by the mass of its own ODE
+                density inside the prior support, estimated with ODE samples (see
+                `leakage_correction()`).
             track_gradients: Whether the returned tensor supports tracking gradients.
             leakage_correction_params: A `dict` of keyword arguments to override the
                 default values of `leakage_correction()`.
             ode_kwargs: Additional keyword arguments for the ODE solver.
 
         Returns:
-            `(*sample_shape, batch_dim)`-shaped log posterior probability.
+            `(*sample_shape, batch_dim)`-shaped log posterior probability, with
+            `sample_shape = (1,)` for a theta without sample axis. It is -inf outside
+            the prior support.
         """
         x = self._x_else_default_x(x)
         if self.vector_field_estimator.compose_enabled:
             raise NotImplementedError(
-                "compose_standardization does not yet support log_prob_batched "
-                "(batched / multi-observation evaluation). Use a single observation "
-                "via log_prob(), or disable compose_standardization."
+                "compose_standardization does not yet support log_prob_batched. Use "
+                "a single observation via log_prob(), or disable "
+                "compose_standardization."
             )
         theta = self._theta_batched(theta).to(self._device)
         if theta.ndim == 2:
-            # One row per observation without a sample axis, as in `DirectPosterior`.
             theta = theta[None]
         if theta.numel() == 0:
             return torch.empty(theta.shape[:-1], device=self._device, dtype=theta.dtype)
@@ -596,10 +593,10 @@ class VectorFieldPosterior(NeuralPosterior):
         support. It draws until `num_rejection_samples` samples are inside or
         `max_num_draws` samples are drawn. Without any sample inside, the mass is 0,
         with a warning, and `log_prob()` is NaN inside the prior support. It is 1 for
-        unbounded priors. For several observations, each gets its own mass: the
-        share of its own ODE samples inside the prior support. The factors are saved
-        for the last `x` and re-estimated whenever `x`, `num_rejection_samples` or
-        `max_num_draws` changes, or for any call with `ode_kwargs`.
+        unbounded priors. With several observations, each gets its own mass. The
+        factors are saved for the last `x` and re-estimated whenever `x`,
+        `num_rejection_samples` or `max_num_draws` changes, or for any call with
+        `ode_kwargs`.
 
         Args:
             x: Observations of shape `(num_observations, *condition_shape)`, or a
@@ -641,7 +638,7 @@ class VectorFieldPosterior(NeuralPosterior):
                     max_sampling_batch_size=self.max_sampling_batch_size,
                 )
             finally:
-                # The count binds chunks of observations; leave all of them bound.
+                # Leave all observations bound, not the last chunk.
                 self.potential_fn = all_observations
 
         result = self._cached_leakage_factor(
