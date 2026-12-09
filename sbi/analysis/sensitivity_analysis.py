@@ -421,9 +421,8 @@ class ActiveSubspace:
                 "self._regression_net is None, you must call `.train()` first."
             )
             predictions = self._regression_net.forward(thetas)
-        loss = predictions.mean()
-        loss.backward()
-        gradients = torch.squeeze(thetas.grad)
+        predictions.sum().backward()
+        gradients = thetas.grad
         if norm_gradients_to_prior:
             if hasattr(self._posterior.prior, "stddev") and hasattr(
                 self._posterior.prior, "mean"
