@@ -743,7 +743,7 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
                 biased estimate of the bound [1], use an unbiased estimate of
                 exp((1 - alpha) * bound). Its gradient is the biased one, scaled by
                 (1 - alpha) times that estimate, so the step size depends on the
-                potential's normalizing constant. Only for alpha < 1.
+                potential's normalizing constant. Only for alpha < 1, without `dreg`.
             dreg: Doubly reparameterized gradient estimator [2], with the weights of
                 [3] for the bound. Unlike `stick_the_landing`, its gradient is
                 unbiased.
@@ -782,13 +782,15 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
         """Unbiased estimate of a surrogate RVB.
 
         Raises:
-            ValueError: If alpha >= 1.
+            ValueError: If alpha >= 1, or with `dreg=True`.
         """
         if self.alpha >= 1:
             raise ValueError(
                 f"`unbiased=True` needs alpha < 1, got alpha={self.alpha}: for "
                 "alpha > 1 the estimate can be infinite, for alpha = 1 constant."
             )
+        if self.dreg:
+            raise ValueError("`unbiased=True` does not support `dreg=True`.")
         warnings.warn(
             "`unbiased=True` is deprecated since sbi v0.28.0 and will be removed in "
             "v0.30.0: its gradient is the biased one, scaled by a factor that "
@@ -799,23 +801,7 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
         )
         elbo_particles = self.generate_elbo_particles(x_o)
         _, mean_log_weights = self.get_importance_weight(elbo_particles)
-        if self.dreg:
-            unnorm_weights = torch.exp((1 - self.alpha) * elbo_particles.detach())
-            outside = (unnorm_weights == 0) & torch.isneginf(elbo_particles.detach())
-            elbo_particles_masked = torch.where(outside, 0.0, elbo_particles)
-            # DReG cancels the score-function term +(1 - alpha) * E[w * d log q]
-            # via integration by parts, changing -(1 - alpha) to
-            # -(1 - alpha) + (1 - alpha)^2 = -alpha * (1 - alpha).
-            surrogate_loss = (
-                -self.alpha
-                * (1 - self.alpha)
-                * torch.mean(
-                    unnorm_weights
-                    * (elbo_particles_masked - elbo_particles_masked.detach())
-                )
-            )
-        else:
-            surrogate_loss = -torch.exp(mean_log_weights)
+        surrogate_loss = -torch.exp(mean_log_weights)
         loss = -mean_log_weights / (1 - self.alpha)
         return surrogate_loss, loss.clone().detach()
 
