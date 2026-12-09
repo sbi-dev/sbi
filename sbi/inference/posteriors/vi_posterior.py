@@ -264,12 +264,6 @@ class VIPosterior(NeuralPosterior):
                 "We could not find a suitable prior distribution within "
                 "`potential_fn`. Please explicitly specify a prior."
             )
-        if is_copy and not _same_support(prior, q._prior):
-            raise ValueError(
-                "q is a VIPosterior, whose q and link transform fit its prior's "
-                "support, but this posterior's prior has another support. Start "
-                "with a new q, e.g. q='nsf', instead of copying it."
-            )
 
         if isinstance(prior, RestrictedPrior):
             theta = prior.sample((2,), print_rejected_frac=False)
@@ -643,6 +637,12 @@ class VIPosterior(NeuralPosterior):
                 q = self._build_q_from_spec()
             self._trained_on = None
         elif isinstance(q, VIPosterior):
+            if not _same_support(self._prior, q._prior):
+                raise ValueError(
+                    "q is a VIPosterior, whose q and link transform fit its prior's "
+                    "support, but this posterior's prior has another support. Start "
+                    "with a new q, e.g. q='nsf', instead of copying it."
+                )
             # A copy, so that later `set_q` or `to` calls on one posterior stay local
             # to it.
             snapshot = q._q_spec.init_snapshot
