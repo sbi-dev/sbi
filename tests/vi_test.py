@@ -1119,6 +1119,19 @@ def test_iw_and_alpha_losses_leave_out_particles_outside_the_support(
         assert torch.allclose(grad, grad_underflow)
 
 
+@pytest.mark.parametrize(
+    "optimizer_class, kwargs",
+    [(ElboOptimizer, {}), (RenyiDivergenceOptimizer, {"alpha": 1.0})],
+)
+def test_reverse_kl_raises_for_particles_outside_the_support(
+    monkeypatch, optimizer_class, kwargs
+):
+    with pytest.raises(ValueError, match="potential is -inf"):
+        _loss_and_grads(
+            monkeypatch, optimizer_class, kwargs, [-2.0, 0.0, 1.0], -torch.inf
+        )
+
+
 def test_iw_loss_leaves_out_groups_entirely_outside_the_support(monkeypatch):
     """An IW group with every particle outside the support has no estimate, so the
     loss leaves it out, as if it had not been drawn."""

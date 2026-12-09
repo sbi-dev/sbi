@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### ⚠️ Breaking Changes
+
+* **Reverse-KL VI raises when q draws a parameter where the potential is -inf** ([#PRNUM](https://github.com/sbi-dev/sbi/pull/PRNUM)), for example outside a `RestrictedPrior`, instead of returning an untrained q. Use `vi_method="IW"`, `"fKL"` or `"alpha"` with alpha < 1 for such potentials.
+
 ### 🐛 Bug Fixes
 
 * **Priors and posteriors that hold a Python module work with VI and device moves** ([#2326](https://github.com/sbi-dev/sbi/pull/2326) by @janfb): the tensor walks behind device detection and device moves no longer enter Python modules, so a prior with, e.g., an array namespace `xp = numpy` no longer fails.

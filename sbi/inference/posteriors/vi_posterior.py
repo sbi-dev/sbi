@@ -36,7 +36,10 @@ from sbi.neural_nets.net_builders.flow import (
     build_zuko_flow,
     build_zuko_unconditional_flow,
 )
-from sbi.samplers.vi.vi_divergence_optimizers import get_VI_method
+from sbi.samplers.vi.vi_divergence_optimizers import (
+    get_VI_method,
+    raise_if_outside_support,
+)
 from sbi.samplers.vi.vi_quality_control import (
     QualityControlError,
     get_quality_metric,
@@ -943,9 +946,7 @@ class VIPosterior(NeuralPosterior):
                 scheduler: A PyTorch learning rate scheduler. See
                     `DivergenceOptimizer` for details.
                 alpha: Only used if vi_method=`alpha`. Determines the alpha divergence.
-                    With a `RestrictedPrior` or a potential that is -inf inside the
-                    prior's support, use alpha < 1: for alpha >= 1 every step with
-                    a particle there rolls back.
+                    Use alpha < 1 if q can draw where the potential is -inf.
                 K: Only used if vi_method=`IW`. Determines the number of importance
                     weighted particles.
                 stick_the_landing: If one should use the STL estimator (only for rKL,
@@ -957,7 +958,8 @@ class VIPosterior(NeuralPosterior):
             VIPosterior: `VIPosterior` (can be used to chain calls).
 
         Raises:
-            ValueError: If hyperparameters are invalid.
+            ValueError: If hyperparameters are invalid, or if, for `rKL` or `alpha`
+                with alpha >= 1, q draws a parameter where the potential is -inf.
         """
         # Validate hyperparameters
         if n_particles <= 0:
@@ -1189,6 +1191,7 @@ class VIPosterior(NeuralPosterior):
         Raises:
             NotImplementedError: If the posterior's `vi_method` or `params.vi_method`
                 is not `"rKL"`.
+            ValueError: If q draws a parameter where the potential is -inf.
         """
         vi_method = self.vi_method
         if params is not None and params.vi_method != "rKL":
@@ -1471,6 +1474,7 @@ class VIPosterior(NeuralPosterior):
 
         # Reshape: (n_particles * batch_size,) -> (n_particles, batch_size)
         log_potential = log_potential_flat.reshape(n_particles, batch_size)
+        raise_if_outside_support(log_potential, "amortized reverse KL (rKL)")
 
         # ELBO = E_q[log p(θ|x) - log q(θ|x)]
         elbo = (log_potential - log_q).mean()
