@@ -55,6 +55,7 @@ from sbi.sbi_types import (
     TorchTensor,
     TorchTransform,
 )
+from sbi.utils.restriction_estimator import RestrictedPrior
 from sbi.utils.sbiutils import (
     _apply_to_transform,
     mcmc_transform,
@@ -64,7 +65,7 @@ from sbi.utils.torchutils import (
     atleast_2d_float32_tensor,
     move_tensors,
 )
-from sbi.utils.user_input_checks import process_x
+from sbi.utils.user_input_checks import maybe_wrap_batched_1d_prior, process_x
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
 
 # Supported Zuko flow types for VI (lowercase names)
@@ -147,7 +148,9 @@ class VIPosterior(NeuralPosterior):
                 quality metrics. Please make sure that this matches with the prior
                 within the potential_fn. If `None` is given, we will try to infer it
                 from potential_fn or q, if this fails we raise an Error. A copy
-                (q is a `VIPosterior`) takes the prior of its source.
+                (q is a `VIPosterior`) takes the prior of its source. A prior
+                with batch shape `(1,)` and no event shape is wrapped to return
+                one log-prob per sample.
             q: Variational distribution, either string, `Distribution`, or a
                 `VIPosterior` object. This specifies a parametric class of distribution
                 over which the best possible posterior approximation is searched. For
@@ -219,18 +222,34 @@ class VIPosterior(NeuralPosterior):
         self.potential_fn.to(device)
 
         if not is_copy:
-            if prior is not None:
-                self._prior = prior
-            elif hasattr(self.potential_fn, "prior") and isinstance(
-                self.potential_fn.prior, Distribution
-            ):
-                self._prior = self.potential_fn.prior
-            else:
+            if prior is None:
+                potential_prior = getattr(self.potential_fn, "prior", None)
+                if isinstance(potential_prior, Distribution):
+                    prior = potential_prior
+
+            prior = maybe_wrap_batched_1d_prior(prior)
+            if prior is None:
                 raise ValueError(
                     "We could not find a suitable prior distribution within "
                     "`potential_fn`. Please explicitly specify a prior."
                 )
-            self._prior = move_distribution_to_device(self._prior, device)
+
+            if isinstance(prior, RestrictedPrior):
+                theta = prior.sample((2,), print_rejected_frac=False)
+                log_probs = prior.log_prob(theta, norm_restricted_prior=False)
+            else:
+                theta = prior.sample((2,))
+                log_probs = prior.log_prob(theta) if theta.ndim == 2 else None
+            if theta.ndim != 2 or log_probs is None or log_probs.shape != (2,):
+                raise ValueError(
+                    "VIPosterior needs a prior with samples of shape (num_samples, "
+                    "num_parameters) and one log-prob per sample. For a scalar prior, "
+                    "give its parameters a length-one axis, e.g. "
+                    "`Normal(zeros(1), ones(1))`. For multiple independent parameters, "
+                    "wrap the distribution in `torch.distributions.Independent`."
+                )
+
+            self._prior = move_distribution_to_device(prior, device)
         self._optimizer = None
 
         # Mode tracking: None (not trained), "single_x", or "amortized"
@@ -405,7 +424,7 @@ class VIPosterior(NeuralPosterior):
             return self._build_unconditional_flow(spec.flow_type)
         if spec.kind == "gaussian":
             return LearnableGaussian(
-                dim=self._prior.event_shape[0],
+                dim=self._prior.event_shape[0] if self._prior.event_shape else 1,
                 full_covariance=bool(spec.full_covariance),
                 link_transform=self.link_transform,
                 device=self._device,
@@ -788,6 +807,8 @@ class VIPosterior(NeuralPosterior):
                 return self.log_prob_batched(
                     theta.unsqueeze(-2), x, track_gradients=track_gradients
                 ).squeeze(-1)
+            if theta.numel() == 0:
+                return theta.to(next(iter(self.q.parameters())).dtype).sum(-1)
             log_probs = self.q.log_prob(theta)
             # The inverse link clamps θ outside the support onto its boundary, which
             # would give such θ a finite density.
