@@ -445,7 +445,6 @@ class ActiveSubspace:
                 "self._regression_net is None, you must call `.train()` first."
             )
             predictions = self._regression_net.forward(thetas)
-        # Sum, not mean, so that each row of `thetas.grad` is the gradient at one theta.
         predictions.sum().backward()
         gradients = thetas.grad
         if norm_gradients_to_prior:
