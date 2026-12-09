@@ -65,7 +65,7 @@ from sbi.simulators.linear_gaussian import (
     linear_gaussian,
     true_posterior_linear_gaussian_mvn_prior,
 )
-from sbi.utils import BoxUniform, MultipleIndependent, mcmc_transform
+from sbi.utils import BoxUniform, MultipleIndependent, RestrictedPrior, mcmc_transform
 from sbi.utils.metrics import c2st, check_c2st
 from sbi.utils.sbiutils import (
     CallableTransform,
@@ -1251,6 +1251,54 @@ def test_dreg_changed_by_update_matches_new_optimizer(
         assert torch.allclose(updated, new)
 
 
+@pytest.mark.parametrize("alpha", [0.0, 0.5, 1.5])
+def test_renyi_dreg_gradient_matches_plain_gradient_in_expectation(alpha: float):
+    """With `dreg=True`, the mean gradient of the Rényi bound matches the plain one."""
+    prior = MultivariateNormal(0.4 * ones(1), eye(1))
+
+    def gradients(dreg: bool) -> torch.Tensor:
+        opt = RenyiDivergenceOptimizer(
+            potential_fn=FakePotential(prior=prior),
+            q=LearnableGaussian(dim=1, full_covariance=False),
+            prior=prior,
+            n_particles=4,
+            alpha=alpha,
+            dreg=dreg,
+            lr=1e-3,
+            gamma=0.999,
+        )
+        grads = []
+        for draw in range(500):
+            torch.manual_seed(draw)
+            surrogate, _ = opt.loss(zeros(1))
+            grads.append(
+                torch.cat([
+                    g.flatten()
+                    for g in torch.autograd.grad(surrogate, list(opt.q.parameters()))
+                ])
+            )
+        return torch.stack(grads)
+
+    # Same seeds for both, so the paired difference has a small standard error.
+    diff = gradients(dreg=True) - gradients(dreg=False)
+    std_error = diff.std(0) / diff.shape[0] ** 0.5
+    assert (diff.mean(0).abs() < 4 * std_error).all()
+
+
+def test_warm_up_leaves_no_optimizer_state():
+    """Training starts with fresh Adam moments, not those of the warm-up loss."""
+    prior = MultivariateNormal(zeros(1), eye(1))
+    opt = RenyiDivergenceOptimizer(
+        potential_fn=FakePotential(prior=prior),
+        q=LearnableGaussian(dim=1),
+        prior=prior,
+        lr=1e-3,
+        gamma=0.999,
+    )
+    opt.warm_up(5)
+    assert not opt._optimizer.state
+
+
 def test_vi_posterior_interface():
     """Test VIPosterior interface: hyperparameters, training, evaluation."""
     num_dim = 2
@@ -1888,3 +1936,37 @@ def test_evaluate_scores_q_at_the_x_it_was_fit_to(capsys):
     torch.manual_seed(0)
     posterior.evaluate(quality_control_metric="prop", N=1000)
     assert capsys.readouterr().out == expected
+
+
+def test_scalar_prior_without_parameter_axis_raises():
+    prior = Normal(0.0, 1.0)
+    with pytest.raises(ValueError, match="length-one axis"):
+        VIPosterior(_CenteredPotential(prior), prior)
+
+
+def test_vi_constructor_does_not_normalize_restricted_prior():
+    prior = RestrictedPrior(Normal(zeros(1), ones(1)), lambda theta: theta[:, 0] > 0)
+    VIPosterior(
+        _CenteredPotential(prior),
+        prior,
+        q="gaussian",
+        theta_transform=torch_tf.identity_transform,
+    )
+
+    assert prior.acceptance_rate is None
+
+
+def test_gaussian_vi_accepts_singleton_batch_prior_from_trainer():
+    prior = Normal(zeros(1), ones(1))
+    theta = prior.sample((64,))
+    x = theta + torch.randn_like(theta)
+    trainer = NLE(prior, show_progress_bars=False)
+    trainer.append_simulations(theta, x).train(max_num_epochs=1)
+
+    posterior = trainer.build_posterior(
+        posterior_parameters=VIPosteriorParameters(q="gaussian"),
+    )
+    x_o = x[:1]
+    posterior.train(x=x_o, warm_up_rounds=0, **TRAIN_KWARGS)
+
+    assert posterior.log_prob(theta[:5], x=x_o).shape == (5,)
