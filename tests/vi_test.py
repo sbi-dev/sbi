@@ -1251,6 +1251,54 @@ def test_dreg_changed_by_update_matches_new_optimizer(
         assert torch.allclose(updated, new)
 
 
+@pytest.mark.parametrize("alpha", [0.0, 0.5, 1.5])
+def test_renyi_dreg_gradient_matches_plain_gradient_in_expectation(alpha: float):
+    """With `dreg=True`, the mean gradient of the Rényi bound matches the plain one."""
+    prior = MultivariateNormal(0.4 * ones(1), eye(1))
+
+    def gradients(dreg: bool) -> torch.Tensor:
+        opt = RenyiDivergenceOptimizer(
+            potential_fn=FakePotential(prior=prior),
+            q=LearnableGaussian(dim=1, full_covariance=False),
+            prior=prior,
+            n_particles=4,
+            alpha=alpha,
+            dreg=dreg,
+            lr=1e-3,
+            gamma=0.999,
+        )
+        grads = []
+        for draw in range(500):
+            torch.manual_seed(draw)
+            surrogate, _ = opt.loss(zeros(1))
+            grads.append(
+                torch.cat([
+                    g.flatten()
+                    for g in torch.autograd.grad(surrogate, list(opt.q.parameters()))
+                ])
+            )
+        return torch.stack(grads)
+
+    # Same seeds for both, so the paired difference has a small standard error.
+    diff = gradients(dreg=True) - gradients(dreg=False)
+    std_error = diff.std(0) / diff.shape[0] ** 0.5
+    assert (diff.mean(0).abs() < 4 * std_error).all()
+
+
+def test_warm_up_leaves_no_optimizer_state():
+    """Training starts with fresh Adam moments, not those of the warm-up loss."""
+    prior = MultivariateNormal(zeros(1), eye(1))
+    opt = RenyiDivergenceOptimizer(
+        potential_fn=FakePotential(prior=prior),
+        q=LearnableGaussian(dim=1),
+        prior=prior,
+        lr=1e-3,
+        gamma=0.999,
+    )
+    opt.warm_up(5)
+    assert not opt._optimizer.state
+
+
 def test_vi_posterior_interface():
     """Test VIPosterior interface: hyperparameters, training, evaluation."""
     num_dim = 2
