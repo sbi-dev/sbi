@@ -718,6 +718,28 @@ def test_unconstrained_nflows_z_scores_in_unconstrained_space(builder, prior):
     assert torch.allclose(flow_input.std(0), torch.ones(2), atol=1e-4)
 
 
+@pytest.mark.parametrize("builder", [build_maf, build_nsf, build_zuko_maf])
+@pytest.mark.parametrize(
+    "prior",
+    [
+        Independent(Normal(torch.zeros(2).double(), torch.ones(2).double()), 1),
+        BoxUniform(-torch.ones(2).double(), torch.ones(2).double()),
+    ],
+    ids=["normal", "box"],
+)
+def test_unconstrained_transform_with_float64_prior_and_float32_data(builder, prior):
+    """A float64 prior is cast to the dtype of the float32 training data."""
+    batch_x = prior.sample((100,)).float()
+    estimator = _build_unconstrained_nflows(builder, prior, batch_x)
+    condition = torch.randn(1, 3)
+
+    log_prob = estimator.log_prob(batch_x[:5].unsqueeze(1), condition=condition)
+    samples = estimator.sample((5,), condition=condition)
+
+    assert log_prob.dtype == samples.dtype == torch.float32
+    assert torch.isfinite(log_prob).all()
+
+
 @pytest.mark.parametrize("builder", NFLOWS_BUILDERS)
 def test_unconstrained_nflows_samples_stay_in_prior_support(builder):
     """With `transform_to_unconstrained`, every sample lies in the box, so rejection

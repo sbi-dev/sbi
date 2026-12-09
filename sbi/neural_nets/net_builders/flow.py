@@ -22,6 +22,7 @@ from sbi.sbi_types import TorchTransform
 from sbi.utils.nn_utils import MADEMoGWrapper, get_numel
 from sbi.utils.sbiutils import (
     NFlowsTorchTransform,
+    _apply_to_transform,
     assert_transform_to_unconstrained_supported,
     biject_transform_zuko,
     build_z_scored_embedding_net,
@@ -1219,7 +1220,7 @@ def _prepare_x_transforms(
     z_score_x_bool, structured_x = z_score_parser(z_score_x)
     if z_score_x == "transform_to_unconstrained":
         transform_to_unconstrained = biject_transform_zuko(
-            _unconstraining_transform(x_dist, batch_x.device)
+            _unconstraining_transform(x_dist, batch_x)
         )
         transforms = (transform_to_unconstrained,)
     elif z_score_x_bool:
@@ -1230,9 +1231,12 @@ def _prepare_x_transforms(
 
 
 def _unconstraining_transform(
-    x_dist: Optional[Distribution], device: torch.device
+    x_dist: Optional[Distribution], batch_x: Tensor
 ) -> TorchTransform:
     """Return the bijection from the support of `x_dist` to unconstrained space.
+
+    The bijection lives on the device and has the dtype of `batch_x`, so a float64
+    prior can be used with float32 data.
 
     Raises:
         ValueError: If `x_dist` is missing or has no `.support`.
@@ -1247,7 +1251,12 @@ def _unconstraining_transform(
             "`x_dist` requires a `.support` attribute for "
             "an unconstrained transformation."
         )
-    return mcmc_transform(x_dist, device=device)
+    transform = mcmc_transform(x_dist, device=batch_x.device)
+    _apply_to_transform(
+        transform,
+        lambda t: t.to(batch_x.dtype) if t.is_floating_point() else t,
+    )
+    return transform
 
 
 def _prepare_nflows_x_transforms(
@@ -1268,9 +1277,7 @@ def _prepare_nflows_x_transforms(
         List of transforms to prepend (empty if no preprocessing).
     """
     if z_score_x == "transform_to_unconstrained":
-        unconstrain = NFlowsTorchTransform(
-            _unconstraining_transform(x_dist, batch_x.device)
-        )
+        unconstrain = NFlowsTorchTransform(_unconstraining_transform(x_dist, batch_x))
         with torch.no_grad():
             unconstrained_x, _ = unconstrain(batch_x)
         return [unconstrain, standardizing_transform(unconstrained_x)]

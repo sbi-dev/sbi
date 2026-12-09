@@ -44,7 +44,8 @@ Important:
 - Zuko density configs, the nflows density configs (`MAFConfig`, `MAFRQSConfig`,
 `NSFConfig`, `MADEConfig`), and `MDNConfig` support this transformation. The
 nflows configs z-score θ in unconstrained space after the map. The Zuko configs
-and `MDNConfig` use the map instead of z-scoring.
+and `MDNConfig` add no z-score after the map. For a prior with unbounded support
+the map itself is a z-score based on the prior's mean and standard deviation.
 - For MNPE and MNLE, `x_dist` must cover only the continuous columns, and the
 transformation cannot be combined with `log_transform_x=True`.
 - Marginal configs, classifier configs, and vector-field configs do not offer
