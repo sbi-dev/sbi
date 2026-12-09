@@ -126,7 +126,7 @@ class VIPosterior(NeuralPosterior):
         self,
         potential_fn: Union[BasePotential, CustomPotential],
         prior: Optional[TorchDistribution] = None,  # type: ignore
-        q: QType = "nsf",
+        q: Optional[QType] = None,
         theta_transform: Optional[TorchTransform] = None,
         vi_method: Optional[Literal["rKL", "fKL", "IW", "alpha"]] = None,
         device: Union[str, torch.device] = "cpu",
@@ -155,7 +155,8 @@ class VIPosterior(NeuralPosterior):
                 sospf, gf] via Zuko, and Gaussian families [gaussian, gaussian_diag].
                 Note: For 1D problems, prefer "gf" (mixture of Gaussians) or "gaussian"
                 as autoregressive flows may be unstable. A flow given here is also
-                the flow that `train_amortized()` builds.
+                the flow that `train_amortized()` builds, except "gf", for which it
+                builds an NSF. `None` means "nsf".
                 You can also specify your own variational family by passing a
                 `torch.distributions.Distribution`. Additionally, we allow a `Callable`
                 with signature `(event_shape: torch.Size, link_transform:
@@ -200,38 +201,36 @@ class VIPosterior(NeuralPosterior):
                 (train_amortized). Use "structured" for structured data like images.
         """
         super().__init__(potential_fn, theta_transform, device)
+        if q is None:
+            q = "nsf"
 
         # Especially the prior may be on another device -> move it...
         device = self._device
-        if isinstance(q, VIPosterior):
-            # A copy takes its source's prior in `set_q()`. Its potential may hold
-            # that prior (as from `build_posterior()`), and moving the potential to
-            # `device` moves its prior in place, so the copy's potential gets its own.
+        # A copy takes its source's prior and link transform in `set_q()`.
+        is_copy = isinstance(q, VIPosterior)
+        if is_copy:
+            # Its potential may hold the source's prior (as from `build_posterior()`),
+            # and moving the potential to `device` moves its prior in place.
             self.potential_fn = copy(self.potential_fn)
             potential_prior = getattr(self.potential_fn, "prior", None)
             if isinstance(potential_prior, Distribution):
                 self.potential_fn.prior = detach_and_deepcopy(potential_prior)
-            prior = None
         self.potential_fn.device = device
         self.potential_fn.to(device)
 
-        # Get prior and previous builds
-        if prior is not None:
-            self._prior = prior
-        elif hasattr(self.potential_fn, "prior") and isinstance(
-            self.potential_fn.prior, Distribution
-        ):
-            self._prior = self.potential_fn.prior
-        elif isinstance(q, VIPosterior) and isinstance(q._prior, Distribution):
-            # A copy, since moving it to `device` below can move it in place.
-            self._prior = detach_and_deepcopy(q._prior)
-        else:
-            raise ValueError(
-                "We could not find a suitable prior distribution within `potential_fn` "
-                "or `q` (if a VIPosterior is given). Please explicitly specify a prior."
-            )
-
-        self._prior = move_distribution_to_device(self._prior, device)
+        if not is_copy:
+            if prior is not None:
+                self._prior = prior
+            elif hasattr(self.potential_fn, "prior") and isinstance(
+                self.potential_fn.prior, Distribution
+            ):
+                self._prior = self.potential_fn.prior
+            else:
+                raise ValueError(
+                    "We could not find a suitable prior distribution within "
+                    "`potential_fn`. Please explicitly specify a prior."
+                )
+            self._prior = move_distribution_to_device(self._prior, device)
         self._optimizer = None
 
         # Mode tracking: None (not trained), "single_x", or "amortized"
@@ -247,11 +246,12 @@ class VIPosterior(NeuralPosterior):
         )
         self._z_score_x: Literal["none", "independent", "structured"] = z_score_x
 
-        # In contrast to MCMC we want to project into constrained space.
-        if theta_transform is None:
-            self.link_transform = mcmc_transform(self._prior, device=device).inv
-        else:
-            self.link_transform = theta_transform.inv
+        if not is_copy:
+            # In contrast to MCMC we want to project into constrained space.
+            if theta_transform is None:
+                self.link_transform = mcmc_transform(self._prior, device=device).inv
+            else:
+                self.link_transform = theta_transform.inv
 
         if parameters is None:
             parameters = []
@@ -1160,10 +1160,12 @@ class VIPosterior(NeuralPosterior):
             max_num_iters: Maximum training iterations.
             clip_value: Gradient clipping threshold.
             batch_size: Number of x values per training batch.
-            validation_fraction: Fraction of data to use for validation.
-            validation_batch_size: Number of validation observations for the
+            validation_fraction: Largest fraction of data to hold out for
+                validation.
+            validation_batch_size: Number of observations held out for the
                 validation loss, drawn once so that every iteration is compared on
-                the same observations. Defaults to `batch_size`.
+                the same observations. Defaults to `batch_size`, at most
+                `validation_fraction` of the data.
             validation_n_particles: Number of particles for validation loss.
                 Defaults to `n_particles`.
             stop_after_iters: Stop training after this many iterations without
@@ -1173,7 +1175,7 @@ class VIPosterior(NeuralPosterior):
             flow_type: Flow architecture for the variational distribution.
                 Use ZukoFlowType.NSF, ZukoFlowType.MAF, etc., or a string.
                 If None, uses `params.q`, else the flow passed as `q` to the
-                posterior, else NSF (for a Gaussian or custom `q`).
+                posterior, else NSF (for "gf", a Gaussian or a custom `q`).
             num_transforms: Number of transforms in the flow. If None, uses value
                 from params or instance default.
             hidden_features: Hidden-layer widths of each transform's network (an
@@ -1189,8 +1191,8 @@ class VIPosterior(NeuralPosterior):
             params: Optional VIPosteriorParameters dataclass. Values are used as
                 fallbacks when explicit arguments are None. Priority order:
                 explicit args > params > instance attributes (from __init__).
-                So `params.q`, also at its default "nsf", replaces the posterior's
-                `q` as the flow to build.
+                `params.q` replaces the posterior's `q` as the flow to build only
+                when it is set.
 
         Returns:
             self for method chaining.
@@ -1214,7 +1216,7 @@ class VIPosterior(NeuralPosterior):
         # Resolve parameters: explicit args > params dataclass > instance attrs
         if params is not None:
             # `params.q` is used only when it names the flow to build.
-            if flow_type is None and builds_q:
+            if flow_type is None and builds_q and params.q is not None:
                 # Amortized VI only supports string flow types (not VIPosterior or
                 # Callable)
                 if not isinstance(params.q, str):
@@ -1236,7 +1238,8 @@ class VIPosterior(NeuralPosterior):
         # Fall back to instance attributes (set in __init__ from VIPosteriorParameters)
         if flow_type is None:
             spec = self._q_spec
-            is_flow = spec.kind == "flow"
+            # A conditional GF goes NaN within a few iterations, so it gets NSF too.
+            is_flow = spec.kind == "flow" and spec.flow_type != "gf"
             flow_type = spec.flow_type if is_flow else ZukoFlowType.NSF
         if num_transforms is None:
             num_transforms = self._num_transforms
@@ -1327,7 +1330,8 @@ class VIPosterior(NeuralPosterior):
 
         # Split into training and validation sets
         num_examples = len(theta)
-        num_val = int(validation_fraction * num_examples)
+        # Hold out only the observations that the validation loss uses.
+        num_val = min(int(validation_fraction * num_examples), validation_batch_size)
         num_train = num_examples - num_val
 
         if num_val == 0:
@@ -1347,7 +1351,7 @@ class VIPosterior(NeuralPosterior):
 
         theta_train, x_train = theta[train_indices], x[train_indices]
         # One fixed subset, so that validation losses compare across iterations.
-        x_val = x[val_indices[:validation_batch_size]]
+        x_val = x[val_indices]
 
         # A separate flow (z-scored on training data), so a failed fit changes nothing.
         if builds_q:

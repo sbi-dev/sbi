@@ -394,7 +394,8 @@ class VIPosteriorParameters(PosteriorParameters):
             supported. If q is already a `VIPosterior`, arguments are copied
             from it (relevant for multi-round training). Note: For 1D problems,
             prefer "gf" (mixture of Gaussians) or "gaussian" as autoregressive
-            flows may be unstable.
+            flows may be unstable. Defaults to "nsf"; `train_amortized()`
+            replaces the posterior's flow only with a `q` set here.
         vi_method: Variational method for fitting q to the posterior. Options:
             [rKL, fKL, IW, alpha]. Some are "mode seeking" (rKL, alpha > 1) and
             some are "mass covering" (fKL, IW, alpha < 1). Amortized VI
@@ -421,22 +422,24 @@ class VIPosteriorParameters(PosteriorParameters):
         pass these via `VIPosterior.set_q(q, parameters=..., modules=...)` instead.
     """
 
-    q: Union[
-        Literal[
-            "maf",
-            "nsf",
-            "naf",
-            "unaf",
-            "nice",
-            "sospf",
-            "gf",
-            "gaussian",
-            "gaussian_diag",
-        ],
-        Distribution,
-        "VIPosterior",
-        Callable,
-    ] = "nsf"
+    q: Optional[
+        Union[
+            Literal[
+                "maf",
+                "nsf",
+                "naf",
+                "unaf",
+                "nice",
+                "sospf",
+                "gf",
+                "gaussian",
+                "gaussian_diag",
+            ],
+            Distribution,
+            "VIPosterior",
+            Callable,
+        ]
+    ] = None
     vi_method: Optional[Literal["rKL", "fKL", "IW", "alpha"]] = None
     num_transforms: int = 5
     hidden_features: Union[int, Sequence[int]] = 50
@@ -459,7 +462,9 @@ class VIPosteriorParameters(PosteriorParameters):
 
         if isinstance(self.q, str) and self.q not in valid_q:
             raise ValueError(f"If `q` is a string, it must be one of {valid_q}")
-        elif not isinstance(self.q, (Distribution, VIPosterior, Callable, str)):
+        elif self.q is not None and not isinstance(
+            self.q, (Distribution, VIPosterior, Callable, str)
+        ):
             raise TypeError(
                 "q must be either of type Distribution, VIPosterior, or Callable"
             )

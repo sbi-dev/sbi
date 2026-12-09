@@ -1682,12 +1682,14 @@ def test_amortized_vi_validates_on_fixed_observations(monkeypatch):
     [
         ("maf", None, ZukoFlowType.MAF),
         ("nsf", VIPosteriorParameters(q="maf"), ZukoFlowType.MAF),
+        ("maf", VIPosteriorParameters(num_transforms=1), ZukoFlowType.MAF),
         ("gaussian", None, ZukoFlowType.NSF),
+        ("gf", None, ZukoFlowType.NSF),
     ],
 )
 def test_amortized_vi_builds_the_flow_given_as_q(monkeypatch, q, params, expected):
-    """`train_amortized()` builds the flow passed as `q` or `params.q`, and NSF for
-    a `q` that is no flow."""
+    """`train_amortized()` builds the flow passed as `q`, or as `params.q` when set,
+    and NSF for a `q` that is no flow or a GF, which goes NaN."""
     prior = MultivariateNormal(zeros(2), eye(2))
     theta = prior.sample((100,))
     built = []
