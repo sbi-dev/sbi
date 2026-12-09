@@ -1285,6 +1285,20 @@ def test_renyi_dreg_gradient_matches_plain_gradient_in_expectation(alpha: float)
     assert (diff.mean(0).abs() < 4 * std_error).all()
 
 
+def test_warm_up_leaves_no_optimizer_state():
+    """Training starts with fresh Adam moments, not those of the warm-up loss."""
+    prior = MultivariateNormal(zeros(1), eye(1))
+    opt = RenyiDivergenceOptimizer(
+        potential_fn=FakePotential(prior=prior),
+        q=LearnableGaussian(dim=1),
+        prior=prior,
+        lr=1e-3,
+        gamma=0.999,
+    )
+    opt.warm_up(5)
+    assert not opt._optimizer.state
+
+
 def test_vi_posterior_interface():
     """Test VIPosterior interface: hyperparameters, training, evaluation."""
     num_dim = 2

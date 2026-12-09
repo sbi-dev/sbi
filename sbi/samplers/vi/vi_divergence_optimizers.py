@@ -221,6 +221,9 @@ class DivergenceOptimizer(ABC):
             loss.backward(retain_graph=self.retain_graph)
             self._optimizer.step()
 
+        # Adam's moments from the warm-up loss would scale the first steps of the
+        # actual loss, which can have much smaller gradients.
+        self._reset_optimizer_state()
         # Denote that warmup was already done
         self.warm_up_was_done = True
 
@@ -241,16 +244,19 @@ class DivergenceOptimizer(ABC):
         """
         for state_para, para in zip(self.state_dict, self.q.parameters(), strict=False):
             para.data = state_para.data.clone().to(para.device)
-        # The state from before any step (Adagrad builds one in its constructor), a
-        # copy as the optimizer updates it in place, with the current settings,
-        # including a scheduler's. The live parameter groups stay.
+        self._reset_optimizer_state()
+        if self.prior is not None:
+            self.warm_up(warm_up_rounds)
+
+    def _reset_optimizer_state(self) -> None:
+        """Restores the optimizer's state from before any step, with its settings."""
+        # A copy, as the optimizer updates it in place (Adagrad builds one in its
+        # constructor). The live parameter groups stay, with a scheduler's settings.
         param_groups = self._optimizer.param_groups
         optimizer_state = deepcopy(self._fresh_optimizer_state)
         optimizer_state["param_groups"] = self._optimizer.state_dict()["param_groups"]
         self._optimizer.load_state_dict(optimizer_state)
         self._optimizer.param_groups = param_groups
-        if self.prior is not None:
-            self.warm_up(warm_up_rounds)
 
     def loss(self, x_o: Tensor) -> Tuple[Tensor, Tensor]:
         """Computes the loss function which is optimized.
