@@ -5,7 +5,7 @@
 ### 🐛 Bug Fixes
 
 * **Priors and posteriors that hold a Python module work with VI and device moves** ([#2326](https://github.com/sbi-dev/sbi/pull/2326) by @janfb): the tensor walks behind device detection and device moves no longer enter Python modules, so a prior with, e.g., an array namespace `xp = numpy` no longer fails.
-* **Alpha VI with `dreg=True` uses the right gradient weights** ([#2273](https://github.com/sbi-dev/sbi/pull/2273) by @Rohan-Dedhia): the gradients were `n_particles` times too large, and biased for alpha other than 0. `unbiased=True` with `dreg=True` now raises a ValueError.
+* **Alpha VI with `dreg=True` uses the right gradient weights** ([#2273](https://github.com/sbi-dev/sbi/pull/2273) by @Rohan-Dedhia): the gradients were `n_particles` times too large at alpha=0, and biased for alpha other than 0 and 1. `unbiased=True` with `dreg=True` now raises a ValueError. The VI warm-up now ends with a fresh optimizer state, so its Adam moments no longer slow down losses with small gradients, such as IW or alpha=0 VI with `dreg=True`.
 
 ## v0.28.0
 
