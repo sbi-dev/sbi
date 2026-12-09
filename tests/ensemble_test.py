@@ -145,6 +145,11 @@ def test_c2st_posterior_ensemble_on_linearGaussian(
         ({"w1": 0.5, "w2": 0.5}, TypeError),
         (0.5, TypeError),
         ((0.5, 0.5), TypeError),
+        ([0.2, 0.3, 0.5], ValueError),
+        ([-1.0, 2.0], ValueError),
+        ([0.0, 0.0], ValueError),
+        ([float("nan"), 1.0], ValueError),
+        (ones(2, 1), ValueError),
     ],
 )
 def test_ensemble_posterior_weights(weights, expected_exception):
@@ -355,3 +360,18 @@ def test_ensemble_raises_for_partial_samples(method: str):
 
     with pytest.raises(ValueError, match="of 100 samples"):
         getattr(ensemble, method)((10, 10), x=zeros(1, 1))
+
+
+@pytest.mark.parametrize("method", ["sample", "sample_batched"])
+def test_ensemble_zero_samples(method: str):
+    """A zero-sample request returns an empty tensor shaped like a non-empty one."""
+    gaussian = MultivariateNormal(zeros(2), eye(2))
+    estimator = posterior_nn("maf", hidden_features=8, num_transforms=1)(
+        gaussian.sample((10,)), torch.randn(10, 2)
+    )
+    ensemble = EnsemblePosterior([DirectPosterior(estimator, gaussian)] * 2)
+    x = zeros(3, 2) if method == "sample_batched" else zeros(1, 2)
+
+    samples = getattr(ensemble, method)((0, 5), x=x)
+
+    assert samples.shape == (0, 5, *getattr(ensemble, method)((1,), x=x).shape[1:])

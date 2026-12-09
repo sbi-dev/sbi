@@ -8,6 +8,7 @@ from typing import Tuple
 import pytest
 import torch
 from torch import Tensor, nn
+from torch.optim.adam import Adam
 
 from sbi.analysis.sensitivity_analysis import (
     ActiveSubspace,
@@ -95,7 +96,7 @@ def test_destandardize_and_destandardizing_net_forward() -> None:
     # Create a batch with near-zero variance in one dim to exercise min-std flooring
     n, d = 50, 2
     col0 = torch.randn(n, 1)
-    col1 = torch.zeros(n, 1)
+    col1 = 1e-3 * torch.randn(n, 1)
     batch = torch.cat([col0, col1], dim=1)
 
     min_std = 0.5
@@ -308,3 +309,14 @@ def test_project_after_find_directions(
     assert proj2.shape == (theta.shape[0], 2)
     # Different dimensionality gives different projections
     assert not torch.allclose(proj1, proj2[:, :1])
+
+
+@pytest.mark.parametrize("posterior_stub", [True], indirect=True)
+def test_train_steps_with_fewer_rows_than_batch_size(posterior_stub, monkeypatch):
+    """Fewer training rows than `training_batch_size` still train the network."""
+    steps = []
+    monkeypatch.setattr(Adam, "step", lambda *a, **kw: steps.append(1))
+    a = ActiveSubspace(posterior_stub)
+    a.add_property(theta=torch.randn(20, 3), emergent_property=torch.randn(20, 1))
+    a.train(training_batch_size=200, max_num_epochs=1)
+    assert steps
