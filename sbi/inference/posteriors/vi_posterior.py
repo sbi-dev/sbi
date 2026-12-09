@@ -1056,7 +1056,7 @@ class VIPosterior(NeuralPosterior):
         if (
             reset_optimizer
             or self._optimizer is None
-            or not isinstance(self._optimizer, self._optimizer_builder)
+            or type(self._optimizer) is not self._optimizer_builder
         ):
             self._optimizer = self._optimizer_builder(
                 self.potential_fn,
