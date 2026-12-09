@@ -4,11 +4,11 @@
 
 ### ⚠️ Breaking Changes
 
-* **Reverse-KL VI raises when q draws a parameter where the potential is -inf** ([#PRNUM](https://github.com/sbi-dev/sbi/pull/PRNUM)), for example outside a `RestrictedPrior`, instead of returning an untrained q. Use `vi_method="IW"`, `"fKL"` or `"alpha"` with alpha < 1 for such potentials.
+* **Reverse-KL VI raises when q draws a parameter where the potential is -inf** ([#2343](https://github.com/sbi-dev/sbi/pull/2343)), for example outside a `RestrictedPrior`, instead of returning an untrained q. Use `vi_method="IW"`, `"fKL"` or `"alpha"` with alpha < 1 for such potentials.
 
 ### 🐛 Bug Fixes
 
-* **Posteriors respect a `RestrictedPrior`** ([#PRNUM](https://github.com/sbi-dev/sbi/pull/PRNUM)): `VIPosterior` and NPE sample within the restriction and normalize their densities over it.
+* **Posteriors respect a `RestrictedPrior`** ([#2343](https://github.com/sbi-dev/sbi/pull/2343)): `VIPosterior` and NPE sample within the restriction and normalize their densities over it.
 * **Priors and posteriors that hold a Python module work with VI and device moves** ([#2326](https://github.com/sbi-dev/sbi/pull/2326) by @janfb): the tensor walks behind device detection and device moves no longer enter Python modules, so a prior with, e.g., an array namespace `xp = numpy` no longer fails.
 * **Alpha VI with `dreg=True` uses the right gradient weights** ([#2273](https://github.com/sbi-dev/sbi/pull/2273) by @Rohan-Dedhia): the gradients were `n_particles` times too large at alpha=0, and biased for alpha other than 0 and 1. `unbiased=True` with `dreg=True` now raises a ValueError. The VI warm-up now ends with a fresh optimizer state, so its Adam moments no longer slow down losses with small gradients, such as IW or alpha=0 VI with `dreg=True`.
 * **`plot_summary` draws into a passed `fig` or `axes` alone, keeps a `label` in `plot_kwargs` and warns about subsampling for every tag** ([#2290](https://github.com/sbi-dev/sbi/pull/2290) by @janfb)
