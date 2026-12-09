@@ -1261,8 +1261,10 @@ class VIPosterior(NeuralPosterior):
         if flow_type is None:
             if q_name is None and self._q_spec.kind == "flow":
                 q_name = self._q_spec.flow_type
-            # A conditional GF goes NaN within a few iterations, so a GF q gets NSF.
-            flow_type = ZukoFlowType.NSF if q_name in (None, "gf") else q_name
+            # A Gaussian q has no conditional flow, and a conditional GF goes NaN
+            # within a few iterations, so both get NSF.
+            no_flow = (None, "gf", "gaussian", "gaussian_diag")
+            flow_type = ZukoFlowType.NSF if q_name in no_flow else q_name
         if num_transforms is None:
             num_transforms = self._num_transforms
         if hidden_features is None:
