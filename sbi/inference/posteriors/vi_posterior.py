@@ -20,7 +20,7 @@ from typing import (
 import numpy as np
 import torch
 from torch import Tensor, nn
-from torch.distributions import Distribution
+from torch.distributions import Distribution, biject_to
 from torch.optim import Adam
 from torch.optim.lr_scheduler import ExponentialLR
 
@@ -59,11 +59,14 @@ from sbi.utils.restriction_estimator import RestrictedPrior
 from sbi.utils.sbiutils import (
     _apply_to_transform,
     mcmc_transform,
+    prior_support_is_bounded,
     within_support,
 )
 from sbi.utils.torchutils import (
     atleast_2d_float32_tensor,
+    infer_tensor_device,
     move_tensors,
+    unwrap_mixture_support,
 )
 from sbi.utils.user_input_checks import maybe_wrap_batched_1d_prior, process_x
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
@@ -78,6 +81,29 @@ VariationalFamily = Literal[
 
 # Type for the q parameter in VIPosterior
 QType = Union[VariationalFamily, Distribution, "VIPosterior", Callable]
+
+
+def _same_support(prior: Distribution, other: Distribution) -> bool:
+    """Return whether two priors have the same support.
+
+    Bounded supports are compared through their bijection from the real space, the
+    map that `mcmc_transform()` builds, on a grid of points.
+    """
+    if prior.event_shape != other.event_shape:
+        return False
+    bounded = [prior_support_is_bounded(p) for p in (prior, other)]
+    if not any(bounded):
+        return True
+    if not all(bounded):
+        return False
+    num_dims = prior.event_shape.numel()
+    z = torch.linspace(-5.0, 5.0, 11).unsqueeze(-1).expand(-1, num_dims)
+    mapped = []
+    for p in (prior, other):
+        device = infer_tensor_device(p) or "cpu"
+        support = unwrap_mixture_support(p.support, p.event_shape, device)
+        mapped.append(biject_to(support)(z.to(device)).cpu())
+    return torch.allclose(*mapped)
 
 
 @dataclass
@@ -158,8 +184,8 @@ class VIPosterior(NeuralPosterior):
                 sospf, gf] via Zuko, and Gaussian families [gaussian, gaussian_diag].
                 Note: For 1D problems, prefer "gf" (mixture of Gaussians) or "gaussian"
                 as autoregressive flows may be unstable. A flow given here is also
-                the flow that `train_amortized()` builds, except "gf", for which it
-                builds an NSF. `None` means "nsf".
+                the flow that `train_amortized()` builds; with "gf", a Gaussian or a
+                custom q, pass `flow_type` there. `None` means "nsf".
                 You can also specify your own variational family by passing a
                 `torch.distributions.Distribution`. Additionally, we allow a `Callable`
                 with signature `(event_shape: torch.Size, link_transform:
@@ -237,6 +263,12 @@ class VIPosterior(NeuralPosterior):
             raise ValueError(
                 "We could not find a suitable prior distribution within "
                 "`potential_fn`. Please explicitly specify a prior."
+            )
+        if is_copy and not _same_support(prior, q._prior):
+            raise ValueError(
+                "q is a VIPosterior, whose q and link transform fit its prior's "
+                "support, but this posterior's prior has another support. Start "
+                "with a new q, e.g. q='nsf', instead of copying it."
             )
 
         if isinstance(prior, RestrictedPrior):
@@ -1144,6 +1176,43 @@ class VIPosterior(NeuralPosterior):
             return error
         return None
 
+    def _resolve_amortized_flow_type(
+        self,
+        flow_type: Optional[Union[ZukoFlowType, str]],
+        params: Optional["VIPosteriorParameters"],
+    ) -> Union[ZukoFlowType, str]:
+        """Return the conditional flow that `train_amortized()` builds.
+
+        `flow_type` wins, else `params.q` when set, else the posterior's `q`. A
+        Gaussian or custom `q` has no conditional version, and a conditional GF goes
+        NaN within a few iterations, so these raise instead of training another flow.
+        """
+        if flow_type is not None:
+            requested = flow_type
+        elif params is not None and params.q is not None:
+            requested = params.q
+        elif self._q_spec.kind == "flow":
+            requested = self._q_spec.flow_type
+        else:
+            requested = None
+        name = requested.value if isinstance(requested, ZukoFlowType) else requested
+        if isinstance(name, str) and name.lower() not in (
+            "gf",
+            "gaussian",
+            "gaussian_diag",
+        ):
+            return requested  # type: ignore[return-value]
+        if isinstance(name, str):
+            what = f"{'flow_type' if flow_type is not None else 'q'}={name!r}"
+        elif requested is None:
+            what = f"a {self._q_spec.kind} q"
+        else:
+            what = f"a q of type {type(requested).__name__}"
+        raise ValueError(
+            f"train_amortized() builds a conditional flow, and {what} has none that "
+            "trains. Pass the flow to build, e.g. flow_type='nsf'."
+        )
+
     def train_amortized(
         self,
         theta: Tensor,
@@ -1197,7 +1266,8 @@ class VIPosterior(NeuralPosterior):
             flow_type: Flow architecture for the variational distribution.
                 Use ZukoFlowType.NSF, ZukoFlowType.MAF, etc., or a string.
                 If None, uses `params.q`, else the flow passed as `q` to the
-                posterior, else NSF (for "gf", a Gaussian or a custom `q`).
+                posterior. Raises for "gf", a Gaussian or a custom `q`, which have
+                no conditional flow that trains.
             num_transforms: Number of transforms in the flow. If None, uses value
                 from params or instance default.
             hidden_features: Hidden-layer widths of each transform's network (an
@@ -1236,19 +1306,9 @@ class VIPosterior(NeuralPosterior):
 
         builds_q = self._amortized_q is None or retrain_from_scratch
         # Resolve parameters: explicit args > params dataclass > instance attrs
-        q_name = None
+        if builds_q:
+            flow_type = self._resolve_amortized_flow_type(flow_type, params)
         if params is not None:
-            # `params.q` is used only when it names the flow to build.
-            if flow_type is None and builds_q and params.q is not None:
-                # Amortized VI only supports string flow types (not VIPosterior or
-                # Callable)
-                if not isinstance(params.q, str):
-                    raise ValueError(
-                        "train_amortized() only supports string flow types "
-                        f"(e.g., 'nsf', 'maf'), not {type(params.q).__name__}. "
-                        "Use set_q() to pass custom distributions for single-x VI."
-                    )
-                q_name = params.q
             if num_transforms is None:
                 num_transforms = params.num_transforms
             if hidden_features is None:
@@ -1258,14 +1318,6 @@ class VIPosterior(NeuralPosterior):
             if z_score_x is None:
                 z_score_x = params.z_score_x
 
-        # Fall back to instance attributes (set in __init__ from VIPosteriorParameters)
-        if flow_type is None:
-            if q_name is None and self._q_spec.kind == "flow":
-                q_name = self._q_spec.flow_type
-            # A Gaussian q has no conditional flow, and a conditional GF goes NaN
-            # within a few iterations, so both get NSF.
-            no_flow = (None, "gf", "gaussian", "gaussian_diag")
-            flow_type = ZukoFlowType.NSF if q_name in no_flow else q_name
         if num_transforms is None:
             num_transforms = self._num_transforms
         if hidden_features is None:

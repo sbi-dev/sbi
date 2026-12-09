@@ -81,7 +81,9 @@ def test_amortized_vi_map_starts_from_amortized_q(toy):
     posterior = VIPosterior(
         potential_fn, prior, q=MultivariateNormal(loc, torch.eye(2)), parameters=[loc]
     )
-    posterior.train_amortized(theta, x, max_num_iters=2, show_progress_bar=False)
+    posterior.train_amortized(
+        theta, x, max_num_iters=2, show_progress_bar=False, flow_type="nsf"
+    )
     posterior.set_default_x(torch.zeros(1, 2))
     theta_map = posterior.map(init_method="proposal", **MAP_KWARGS)
     assert theta_map.abs().max() < 10

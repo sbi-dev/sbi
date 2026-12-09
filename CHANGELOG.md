@@ -4,7 +4,8 @@
 
 ### ⚠️ Breaking Changes
 
-* **VI trains an NSF by default, and `train_amortized()` trains longer and builds the flow named in `q`** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): for the old behavior of `train()`, pass `q="maf"`; for that of `train_amortized()`, which built an NSF for every `q`, keep `q="nsf"` and pass `max_num_iters=500, stop_after_iters=20`.
+* **VI trains an NSF by default, and `train_amortized()` trains longer and builds the flow named in `q`** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): for the old behavior of `train()`, pass `q="maf"`; for that of `train_amortized()`, which built an NSF for every `q`, keep `q="nsf"` and pass `max_num_iters=500, stop_after_iters=20`. With `q="gf"`, a Gaussian or a custom `q`, `train_amortized()` raises: pass `flow_type="nsf"`.
+* **A VI copy (`q=<VIPosterior>`) keeps the prior it is given and raises when that prior has another support than its source's** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): start with a new `q`, e.g. `q="nsf"`.
 
 ### 🐛 Bug Fixes
 

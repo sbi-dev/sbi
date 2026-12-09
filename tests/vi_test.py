@@ -533,13 +533,14 @@ def test_multi_round_q_is_an_independent_warm_start():
 
 def test_copied_posterior_keeps_the_prior_it_is_given():
     """A `q=` copy warm-starts from its source but keeps its own prior, the one its
-    potential uses, e.g. a narrower or restricted prior in a later round."""
-    source = VIPosterior(FakePotential(prior=BoxUniform(zeros(2), ones(2))))
-    prior = BoxUniform(zeros(2), 0.5 * ones(2))
+    potential uses, e.g. another prior on the same support in a later round."""
+    source_prior = MultivariateNormal(zeros(2), eye(2))
+    source = VIPosterior(FakePotential(prior=source_prior), source_prior)
+    prior = MultivariateNormal(ones(2), 4 * eye(2))
 
     copy = VIPosterior(FakePotential(prior=prior), prior, q=source)
 
-    assert torch.equal(copy._prior.base_dist.high, prior.base_dist.high)
+    assert torch.equal(copy._prior.mean, prior.mean)
 
 
 def test_copied_posterior_rebuilds_q_like_its_source():
@@ -1742,14 +1743,11 @@ def test_amortized_vi_validates_on_fixed_observations(monkeypatch):
         ("maf", None, ZukoFlowType.MAF),
         ("nsf", VIPosteriorParameters(q="maf"), ZukoFlowType.MAF),
         ("maf", VIPosteriorParameters(num_transforms=1), ZukoFlowType.MAF),
-        ("gaussian", None, ZukoFlowType.NSF),
-        ("gf", None, ZukoFlowType.NSF),
-        ("nsf", VIPosteriorParameters(q="gf"), ZukoFlowType.NSF),
     ],
 )
 def test_amortized_vi_builds_the_flow_given_as_q(monkeypatch, q, params, expected):
-    """`train_amortized()` builds the flow passed as `q`, or as `params.q` when set,
-    and NSF for a `q` that is no flow or a GF, which goes NaN."""
+    """`train_amortized()` builds the flow passed as `q`, or as `params.q` when
+    set."""
     prior = MultivariateNormal(zeros(2), eye(2))
     theta = prior.sample((100,))
     built = []
@@ -1869,6 +1867,7 @@ def test_amortized_vi_ignores_the_x_of_an_earlier_single_x_fit():
     posterior.train_amortized(
         theta=theta,
         x=theta,
+        flow_type="nsf",
         max_num_iters=3,
         show_progress_bar=False,
         num_transforms=1,
