@@ -310,3 +310,14 @@ def test_mnpe_accuracy():
         posterior_ref_samples,
         alg="MNPE",
     )
+
+
+def test_mnpe_rejects_unconstrained_transform_with_log_transform():
+    """The log-transform would hide the support of `x_dist` from the transform."""
+    with pytest.raises(ValueError, match="log_transform_x"):
+        posterior_nn(
+            "mnpe",
+            z_score_theta="transform_to_unconstrained",
+            x_dist=BoxUniform(0.5 * torch.ones(2), torch.ones(2)),
+            log_transform_x=True,
+        )

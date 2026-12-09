@@ -44,6 +44,8 @@ Important:
 - Zuko density configs, the nflows density configs (`MAFConfig`, `MAFRQSConfig`,
 `NSFConfig`, `MADEConfig`), and `MDNConfig` support this transformation. It
 replaces z-scoring of the modeled variable.
+- For MNPE and MNLE, `x_dist` must cover only the continuous columns, and the
+transformation cannot be combined with `log_transform_x=True`.
 - Marginal configs, classifier configs, and vector-field configs do not offer
 `"transform_to_unconstrained"` as an input z-scoring mode.
 - The transform is rebuilt from `x_dist` and is not part of `state_dict()`.

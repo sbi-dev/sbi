@@ -689,11 +689,16 @@ def test_unconstrained_nflows_samples_stay_in_prior_support(builder):
     prior = BoxUniform(-2 * torch.ones(2), torch.tensor([1.0, 3.0]))
     estimator = _build_unconstrained_nflows(builder, prior)
 
-    samples = estimator.sample((2000,), torch.randn(4, 3))
+    condition = torch.randn(4, 3)
+    samples = estimator.sample((2000,), condition)
 
     assert samples.shape == (2000, 4, 2)
     assert (samples > prior.base_dist.low).all()
     assert (samples < prior.base_dist.high).all()
+
+    # The inverse log-det must agree with the forward one.
+    samples, log_probs = estimator.sample_and_log_prob((100,), condition)
+    assert torch.allclose(log_probs, estimator.log_prob(samples, condition), atol=1e-3)
 
 
 @pytest.mark.parametrize("builder", NFLOWS_BUILDERS)

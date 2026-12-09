@@ -614,8 +614,9 @@ class NFlowsTorchTransform(nflows_tf.Transform):
     """nflows wrapper of a PyTorch bijection, e.g. the map to unconstrained space.
 
     The bijection is owned by a `CallableTransform`, so it follows `.to()`, dtype
-    casts and pickling. Like there, its tensors are not in `state_dict`: rebuild the
-    estimator from the same distribution before loading weights.
+    casts and pickling. As with `CallableTransform`, its tensors are not in
+    `state_dict`: rebuild the estimator from the same distribution before loading
+    weights.
     """
 
     def __init__(self, transform: TorchTransform):
