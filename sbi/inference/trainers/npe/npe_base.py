@@ -177,6 +177,26 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
             return None
         return default_x.detach().clone()
 
+    @staticmethod
+    def _tensors_equal_with_nan(left: Tensor, right: Tensor) -> bool:
+        """Compare two tensors elementwise while treating matching NaNs as equal."""
+        if left.shape != right.shape or left.dtype != right.dtype:
+            return False
+        left_on_device = left.to(right.device)
+        if left_on_device.is_floating_point():
+            return bool(
+                ((left_on_device == right) | (left_on_device.isnan() & right.isnan()))
+                .all()
+                .item()
+            )
+        if left_on_device.is_complex():
+            return PosteriorEstimatorTrainer._tensors_equal_with_nan(
+                left_on_device.real, right.real
+            ) and PosteriorEstimatorTrainer._tensors_equal_with_nan(
+                left_on_device.imag, right.imag
+            )
+        return equal(left_on_device, right)
+
     def _matches_previous_proposal(
         self, proposal: Any, default_x_snapshot: Optional[Tensor]
     ) -> bool:
@@ -189,11 +209,7 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
         prev_x = default_xs[-1]
         if prev_x is None or default_x_snapshot is None:
             return prev_x is default_x_snapshot
-        return (
-            prev_x.shape == default_x_snapshot.shape
-            and prev_x.dtype == default_x_snapshot.dtype
-            and equal(prev_x.to(default_x_snapshot.device), default_x_snapshot)
-        )
+        return self._tensors_equal_with_nan(prev_x, default_x_snapshot)
 
     @abstractmethod
     def _log_prob_proposal_posterior(

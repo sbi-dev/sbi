@@ -1266,3 +1266,41 @@ def test_chunked_append_mutated_default_x_starts_new_round():
     chunk_c = proposal.sample((20,), show_progress_bars=False)
     inference.append_simulations(chunk_c, chunk_c, proposal=proposal)
     assert inference._data_round_index == [0, 1, 2, 2]
+
+
+def test_chunked_append_nan_padded_default_x_preserves_round():
+    """NaN-padded default_x with identical values keeps the current proposal round."""
+    from sbi.inference.trainers.npe import PosteriorEstimatorTrainer
+
+    x_nan = ones(1, 3, 2)
+    x_nan[0, 1:] = float("nan")
+    x_same = x_nan.clone()
+    x_diff_finite = x_nan.clone()
+    x_diff_finite[0, 0, 0] = 2.0
+    x_diff_mask = ones(1, 3, 2)
+    x_diff_mask[0, 2:] = float("nan")
+
+    assert PosteriorEstimatorTrainer._tensors_equal_with_nan(x_nan, x_same)
+    assert not PosteriorEstimatorTrainer._tensors_equal_with_nan(x_nan, x_diff_finite)
+    assert not PosteriorEstimatorTrainer._tensors_equal_with_nan(x_nan, x_diff_mask)
+
+    class _DummyProposal:
+        def __init__(self, x):
+            self._x = x
+
+    prior = MultivariateNormal(zeros(2), eye(2))
+    inference = NPE_C(prior, density_estimator=MDNConfig(), show_progress_bars=False)
+    theta0 = prior.sample((40,))
+    inference.append_simulations(theta0, theta0).train(max_num_epochs=1)
+
+    proposal = _DummyProposal(x_nan.clone())
+    chunk_a = prior.sample((20,))
+    inference.append_simulations(chunk_a, chunk_a, proposal=proposal)  # type: ignore[arg-type]
+    chunk_b = prior.sample((30,))
+    inference.append_simulations(chunk_b, chunk_b, proposal=proposal)  # type: ignore[arg-type]
+    assert inference._data_round_index == [0, 1, 1]
+
+    proposal._x = x_diff_mask
+    chunk_c = prior.sample((15,))
+    inference.append_simulations(chunk_c, chunk_c, proposal=proposal)  # type: ignore[arg-type]
+    assert inference._data_round_index == [0, 1, 1, 2]
