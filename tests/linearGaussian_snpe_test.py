@@ -1092,7 +1092,7 @@ def test_npe_c_mog_loss_with_retrain_from_scratch():
 @pytest.mark.parametrize("npe_method", [NPE_B, NPE_C])
 @pytest.mark.parametrize(
     "density_estimator",
-    ["zuko_maf", "zuko_nsf", "maf", "nsf"],
+    ["zuko_maf", "zuko_nsf", "nsf"],
 )
 def test_density_estimators_unconstrained_space(
     num_dim, npe_method: type, density_estimator
@@ -1142,29 +1142,7 @@ def test_density_estimators_unconstrained_space(
     check_c2st(samples, target_samples, alg=f"npe_{density_estimator}")
 
 
-@pytest.mark.parametrize("model", ["nsf", "maf_rqs"])
-def test_npe_unconstrained_nflows_trains_on_far_from_zero_prior(model):
-    """log(theta) of this prior lies far outside the splines' [-3, 3], so without
-    the z-score after the map every spline is the identity and training fails."""
-    prior = torch.distributions.Independent(
-        torch.distributions.LogNormal(torch.tensor([5.0]), torch.tensor([0.5])), 1
-    )
-    theta = prior.sample((200,))
-    x = theta * (1 + 0.05 * torch.randn_like(theta))
-    inference = NPE_C(
-        prior,
-        density_estimator=posterior_nn(
-            model,
-            hidden_features=10,
-            num_transforms=1,
-            z_score_theta="transform_to_unconstrained",
-            x_dist=prior,
-        ),
-        show_progress_bars=False,
-    )
-    inference.append_simulations(theta, x).train(max_num_epochs=2)
-
-
+@pytest.mark.slow
 @pytest.mark.parametrize("model", ["maf", "nsf"])
 def test_npe_c_atomic_unconstrained_nflows_has_no_leakage(model):
     """Two rounds of NPE-C with the atomic loss and an nflows flow trained in

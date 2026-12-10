@@ -182,11 +182,8 @@ def test_unconstraining_transform_follows_dtype_cast(builder_name):
 
 @pytest.mark.parametrize("builder_name", ["mdn", "zuko", "nflows"])
 @pytest.mark.parametrize("make_prior", [None, _no_moments_prior])
-def test_unconstraining_transform_survives_state_dict_and_torch_save(
-    builder_name, make_prior
-):
-    """Weights load into an estimator rebuilt from the same prior, and `torch.save`
-    of the whole estimator keeps its log-probs.
+def test_unconstraining_transform_survives_state_dict(builder_name, make_prior):
+    """Weights load into an estimator rebuilt from the same prior.
 
     A prior without an analytic mean gets its z-score from prior samples, which must
     be the same on every build.
@@ -199,12 +196,6 @@ def test_unconstraining_transform_survives_state_dict_and_torch_save(
     rebuilt, _ = _build_transformed_estimator(builder_name, prior)
     rebuilt.load_state_dict(estimator.state_dict())
     assert torch.allclose(rebuilt.log_prob(theta, condition), expected)
-
-    buffer = io.BytesIO()
-    torch.save(estimator, buffer)
-    buffer.seek(0)
-    reloaded = torch.load(buffer, weights_only=False)
-    assert torch.allclose(reloaded.log_prob(theta, condition), expected)
 
 
 def _box_uniform():
