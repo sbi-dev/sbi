@@ -30,6 +30,7 @@ from sbi.neural_nets.embedding_nets import (
     SpectralConvEmbedding,
     TransformerEmbedding,
 )
+from sbi.neural_nets.embedding_nets.causal_cnn import WaveNetSRLikeAggregator
 from sbi.neural_nets.embedding_nets.lru import LRU, _SCAN_SUPPORTED, LRUBlock
 from sbi.neural_nets.net_builders.mixed_nets import build_mnle
 from sbi.simulators.linear_gaussian import (
@@ -224,6 +225,43 @@ def test_cnn_embedding_rejects_kernel_larger_than_input():
     """In 2D, two negative output sizes have a positive product; still raise."""
     with pytest.raises(ValueError, match="smaller kernel_size"):
         CNNEmbedding((4, 4), kernel_size=9)
+
+
+def test_wavenet_aggregator_supports_strided_convolutions():
+    """Strides above one are documented, but `padding='same'` rejects them."""
+    aggregator = WaveNetSRLikeAggregator(
+        in_channels=16, num_timepoints=32, output_dim=20, stride_sizes=2
+    )
+
+    assert aggregator(torch.randn(3, 16, 32)).shape == (3, 20, 1)
+
+
+def test_wavenet_aggregator_stride_one_keeps_layer_layout():
+    """Saved weights load again: only a stride above one adds a padding layer."""
+    aggregator = WaveNetSRLikeAggregator(
+        in_channels=16, num_timepoints=32, output_dim=20, stride_sizes=1
+    )
+    conv_indices = [
+        index for index, layer in enumerate(aggregator) if isinstance(layer, nn.Conv1d)
+    ]
+
+    assert conv_indices == [0, 3]
+    assert not any(isinstance(layer, nn.ConstantPad1d) for layer in aggregator)
+
+    strided = WaveNetSRLikeAggregator(
+        in_channels=16, num_timepoints=32, output_dim=20, stride_sizes=2
+    )
+    assert any(isinstance(layer, nn.ConstantPad1d) for layer in strided)
+
+
+def test_causal_cnn_embedding_with_strided_aggregator():
+    """A strided aggregator works through `CausalCNNEmbedding`."""
+    aggregator = WaveNetSRLikeAggregator(
+        in_channels=16, num_timepoints=16, output_dim=20, stride_sizes=[1, 2]
+    )
+    embedding_net = CausalCNNEmbedding((64,), pool_kernel_size=2, aggregator=aggregator)
+
+    assert embedding_net(torch.randn(4, 64)).shape == (4, 20)
 
 
 def test_causal_cnn_embedding_rejects_dilation_list_longer_than_layers():

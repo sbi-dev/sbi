@@ -5,10 +5,7 @@ from typing import List, Optional, Tuple, Union
 
 from torch import Tensor, nn
 
-from sbi.neural_nets.embedding_nets.cnn import (
-    _validate_cnn_input_shape,
-    calculate_filter_output_size,
-)
+from sbi.neural_nets.embedding_nets.cnn import _validate_cnn_input_shape
 
 
 def causalConv1d(
@@ -109,29 +106,32 @@ def WaveNetSRLikeAggregator(
         stride_sizes = [stride_sizes] * len(kernel_sizes)
 
     non_causal_layers = []
+    num_timepoints_left = aggregator_out_shape[-1]
     for ll in range(len(kernel_sizes)):
+        kernel_size, stride = kernel_sizes[ll], stride_sizes[ll]
+        # A stride above one forbids `padding='same'`, so the convolution is
+        # padded by a separate layer. A stride of one keeps the `'same'` padding:
+        # the layer list stays as it is, so saved weights keep their keys.
+        if stride > 1:
+            left_padding = (kernel_size - 1) // 2
+            non_causal_layers.append(
+                nn.ConstantPad1d((left_padding, kernel_size - 1 - left_padding), 0.0)
+            )
+            conv_padding: Union[int, str] = 0
+        else:
+            conv_padding = 'same'
         conv_layer = nn.Conv1d(
             in_channels=in_channels if ll == 0 else intermediate_channel_sizes[ll - 1],
             out_channels=intermediate_channel_sizes[ll],
-            kernel_size=kernel_sizes[ll],
-            stride=stride_sizes[ll],
-            padding='same',
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=conv_padding,
         )
-        maxpool = nn.MaxPool1d(kernel_size=2 if aggregator_out_shape[-1] > 2 else 1)
+        num_timepoints_left = (num_timepoints_left - 1) // stride + 1
+        maxpool_size = 2 if num_timepoints_left > 2 else 1
+        maxpool = nn.MaxPool1d(kernel_size=maxpool_size)
+        num_timepoints_left //= maxpool_size
         non_causal_layers += [conv_layer, activation, maxpool]
-        aggregator_out_shape = (
-            intermediate_channel_sizes[ll],
-            int(
-                calculate_filter_output_size(
-                    aggregator_out_shape[-1],
-                    (kernel_sizes[ll] - 1) / 2,
-                    1,
-                    kernel_sizes[ll],
-                    stride_sizes[ll],
-                )
-                / 2
-            ),
-        )
     aggregator = nn.Sequential(*non_causal_layers, nn.AdaptiveAvgPool1d(1))
     return aggregator
 
