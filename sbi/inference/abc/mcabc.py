@@ -215,6 +215,15 @@ class MCABC(ABCBASE):
                     stacklevel=2,
                 )
             accepted_idx = finite_idx[distances[finite_idx].argsort()[:num_top_samples]]
+            if kde and len(finite_idx) < num_top_samples:
+                sample_weights = kde_kwargs.get("sample_weights")
+                if (
+                    sample_weights is not None
+                    and len(sample_weights) == num_top_samples
+                ):
+                    kde_kwargs = dict(
+                        kde_kwargs, sample_weights=sample_weights[: len(accepted_idx)]
+                    )
             theta_accepted = theta[accepted_idx]
             distances_accepted = distances[accepted_idx]
             x_accepted = x[accepted_idx]
