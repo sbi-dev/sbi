@@ -1020,7 +1020,7 @@ def test_mdn_device_transform():
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("builder_name", ["build_zuko_maf", "build_nsf"])
+@pytest.mark.parametrize("builder_name", ["build_zuko_maf", "build_nsf", "build_made"])
 def test_flow_device_transform(builder_name):
     """Zuko's and nflows' unconstraining transform follows accelerator device moves."""
     from sbi.neural_nets.net_builders import flow

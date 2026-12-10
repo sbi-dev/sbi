@@ -13,7 +13,7 @@ from nflows.transforms.splines import (
     rational_quadratic,  # pyright: ignore[reportAttributeAccessIssue]
 )
 from torch import Tensor, nn, relu, tanh, tensor, uint8
-from torch.distributions import Distribution
+from torch.distributions import Distribution, constraints
 from zuko.lazy import Flow, LazyDistribution
 
 from sbi.neural_nets.estimators import NFlowsFlow, ZukoFlow, ZukoUnconditionalFlow
@@ -1233,14 +1233,8 @@ def _prepare_x_transforms(
 def _unconstraining_transform(
     x_dist: Optional[Distribution], batch_x: Tensor
 ) -> TorchTransform:
-    """Return the bijection from the support of `x_dist` to unconstrained space.
-
-    The bijection lives on the device and has the dtype of `batch_x`, so a float64
-    prior can be used with float32 data.
-
-    Raises:
-        ValueError: If `x_dist` is missing or has no `.support`.
-    """
+    """Return the map from the support of `x_dist` to unconstrained space, on the
+    device and with the dtype of `batch_x`."""
     if x_dist is None:
         raise ValueError(
             "`z_score_x='transform_to_unconstrained'` requires a distribution "
@@ -1251,6 +1245,18 @@ def _unconstraining_transform(
             "`x_dist` requires a `.support` attribute for "
             "an unconstrained transformation."
         )
+    # The shape of `x_dist` must broadcast to the shape of one modeled value.
+    dist_shape, x_shape = x_dist.batch_shape + x_dist.event_shape, batch_x.shape[1:]
+    try:
+        fits = torch.broadcast_shapes(dist_shape, x_shape) == x_shape
+    except RuntimeError:
+        fits = False
+    if not fits:
+        raise ValueError(
+            f"`x_dist` has shape {tuple(dist_shape)}, but the modeled "
+            f"variable has shape {tuple(batch_x.shape[1:])}. For MNPE and MNLE, "
+            "`x_dist` must cover only the continuous columns."
+        )
     transform = mcmc_transform(x_dist, device=batch_x.device)
     _apply_to_transform(
         transform,
@@ -1259,27 +1265,38 @@ def _unconstraining_transform(
     return transform
 
 
+def _on_support_bound(support: constraints.Constraint, x: Tensor) -> Tensor:
+    """Return where `x` lies exactly on a lower or upper bound of `support`."""
+    while hasattr(support, "base_constraint"):
+        support = support.base_constraint
+    if isinstance(support, constraints._Cat):
+        lengths = support.lengths or [1] * len(support.cseq)
+        parts = x.split(lengths, dim=support.dim)
+        pairs = zip(support.cseq, parts, strict=True)
+        return torch.cat([_on_support_bound(c, p) for c, p in pairs], dim=support.dim)
+    on_bound = torch.zeros_like(x, dtype=torch.bool)
+    for name in ("lower_bound", "upper_bound"):
+        bound = getattr(support, name, None)
+        if bound is not None:
+            on_bound |= x == torch.as_tensor(bound, dtype=x.dtype, device=x.device)
+    return on_bound
+
+
 def _prepare_nflows_x_transforms(
     z_score_x: Optional[str], batch_x: Tensor, x_dist: Optional[Distribution]
 ) -> List[transforms.Transform]:
-    """Return the nflows transforms to prepend for x processing.
-
-    With `transform_to_unconstrained`, x is mapped to unconstrained space and then
-    z-scored there, so that the flow, e.g. splines acting on [-3, 3], sees data of
-    unit scale whatever the support.
-
-    Args:
-        z_score_x: Type of x preprocessing.
-        batch_x: Batch of x data, for z-scoring.
-        x_dist: Distribution for the unconstrained transformation.
-
-    Returns:
-        List of transforms to prepend (empty if no preprocessing).
-    """
+    """Return the nflows transforms for x, e.g. the map to unconstrained space
+    followed by a z-score there, so splines on [-3, 3] see data of unit scale."""
     if z_score_x == "transform_to_unconstrained":
         unconstrain = NFlowsTorchTransform(_unconstraining_transform(x_dist, batch_x))
         with torch.no_grad():
             unconstrained_x, _ = unconstrain(batch_x)
+        # A value on a bound maps to about -87 in float32 and would dominate the
+        # z-score, so rows with one are left out of the statistics.
+        on_bound = _on_support_bound(x_dist.support, batch_x)  # type: ignore[union-attr]
+        inside = ~on_bound.reshape(len(batch_x), -1).any(dim=1)
+        if inside.any():
+            unconstrained_x = unconstrained_x[inside]
         return [unconstrain, standardizing_transform(unconstrained_x)]
     z_score_x_bool, structured_x = z_score_parser(z_score_x)
     if z_score_x_bool:

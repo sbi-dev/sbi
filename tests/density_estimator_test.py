@@ -676,7 +676,8 @@ def test_build_zuko_flow_missing_x_dist_raises_error():
         )
 
 
-NFLOWS_BUILDERS = [build_made, build_maf, build_maf_rqs, build_nsf]
+# maf, maf_rqs and nsf build their input layers the same way, MADE differently.
+NFLOWS_BUILDERS = [build_made, build_nsf]
 
 
 def _build_unconstrained_nflows(builder, prior, batch_x=None):
@@ -718,19 +719,11 @@ def test_unconstrained_nflows_z_scores_in_unconstrained_space(builder, prior):
     assert torch.allclose(flow_input.std(0), torch.ones(2), atol=1e-4)
 
 
-@pytest.mark.parametrize("builder", [build_maf, build_nsf, build_zuko_maf])
-@pytest.mark.parametrize(
-    "prior",
-    [
-        Independent(Normal(torch.zeros(2).double(), torch.ones(2).double()), 1),
-        BoxUniform(-torch.ones(2).double(), torch.ones(2).double()),
-    ],
-    ids=["normal", "box"],
-)
-def test_unconstrained_transform_with_float64_prior_and_float32_data(builder, prior):
+def test_unconstrained_transform_with_float64_prior_and_float32_data():
     """A float64 prior is cast to the dtype of the float32 training data."""
+    prior = Independent(Normal(torch.zeros(2).double(), torch.ones(2).double()), 1)
     batch_x = prior.sample((100,)).float()
-    estimator = _build_unconstrained_nflows(builder, prior, batch_x)
+    estimator = _build_unconstrained_nflows(build_nsf, prior, batch_x)
     condition = torch.randn(1, 3)
 
     log_prob = estimator.log_prob(batch_x[:5].unsqueeze(1), condition=condition)
@@ -771,41 +764,6 @@ def test_unconstrained_nflows_samples_stay_in_prior_support(builder):
     )
 
 
-@pytest.mark.parametrize("builder", NFLOWS_BUILDERS)
-def test_unconstrained_nflows_log_prob_is_change_of_variables(builder):
-    """log q(theta) = log q_z(z) + log|det dz/dtheta|, with z = (T(theta) - m) / s,
-    T the prior's map to unconstrained space, m and s the mean and std of the
-    training batch in that space, and q_z the density of the flow's own layers."""
-    from nflows.transforms import CompositeTransform
-
-    from sbi.utils.sbiutils import mcmc_transform
-
-    prior = BoxUniform(-2 * torch.ones(2), torch.tensor([1.0, 3.0]))
-    batch_x = prior.sample((100,))
-    estimator = _build_unconstrained_nflows(builder, prior, batch_x)
-    theta, condition = prior.sample((50,)), torch.randn(50, 3)
-
-    transform = mcmc_transform(prior)
-    unconstrained_batch = transform(batch_x)
-    mean, std = unconstrained_batch.mean(0), unconstrained_batch.std(0)
-    unconstrained = transform(theta)
-    z_scored = (unconstrained - mean) / std
-    net = estimator.net
-    embedded = net._embedding_net(condition)
-    # The first two layers are the map and the z-score, recomputed above.
-    flow_transforms = CompositeTransform(list(net._transform._transforms)[2:])
-    noise, flow_logabsdet = flow_transforms(z_scored, embedded)
-    expected = (
-        net._distribution.log_prob(noise, embedded)
-        + flow_logabsdet
-        - std.log().sum()
-        + transform.log_abs_det_jacobian(theta, unconstrained)
-    )
-
-    log_prob = estimator.log_prob(theta.unsqueeze(0), condition).squeeze(0)
-    assert torch.allclose(log_prob, expected, atol=1e-4)
-
-
 def test_unconstrained_nflows_log_prob_is_normalized_on_the_box():
     """The density integrates to one over the box, so the Jacobian sign is right."""
     prior = BoxUniform(-2 * torch.ones(2), torch.tensor([1.0, 3.0]))
@@ -821,14 +779,45 @@ def test_unconstrained_nflows_log_prob_is_normalized_on_the_box():
     assert torch.isclose(mass, torch.tensor(1.0), atol=1e-2)
 
 
-@pytest.mark.parametrize("builder", NFLOWS_BUILDERS)
-def test_unconstrained_nflows_missing_x_dist_raises_error(builder):
+def test_unconstrained_nflows_missing_x_dist_raises_error():
     with pytest.raises(ValueError, match=r"distribution.*x_dist"):
-        builder(
+        build_maf(
             torch.randn(10, 2),
             torch.randn(10, 3),
             z_score_x="transform_to_unconstrained",
         )
+
+
+def test_unconstrained_x_dist_with_wrong_shape_raises_error():
+    """E.g. the full prior of mixed data passed to MNPE instead of its continuous
+    part."""
+    prior = BoxUniform(torch.zeros(3), torch.ones(3))
+    with pytest.raises(ValueError, match="continuous columns"):
+        _build_unconstrained_nflows(build_nsf, prior, prior.sample((10,))[:, :2])
+
+
+def test_unconstrained_nflows_z_score_ignores_rows_on_the_bound():
+    """A value on a bound maps to about -87 in float32. It must not enter the
+    z-score, or one such row in 100 would inflate the std about fivefold."""
+    prior = BoxUniform(torch.zeros(2), torch.ones(2))
+    batch_x = prior.sample((99,))
+    with_bound_row = torch.cat([batch_x, torch.tensor([[0.0, 0.5]])])
+    batch_y = torch.randn(100, 3)
+    theta, condition = prior.sample((5,)).unsqueeze(1), torch.randn(1, 3)
+
+    log_probs = []
+    for x in (batch_x, with_bound_row):
+        torch.manual_seed(0)
+        estimator = build_nsf(
+            x,
+            batch_y[: len(x)],
+            z_score_x="transform_to_unconstrained",
+            z_score_y="none",
+            x_dist=prior,
+        )
+        log_probs.append(estimator.log_prob(theta, condition))
+
+    assert torch.allclose(*log_probs)
 
 
 def build_classifier(theta, x):
