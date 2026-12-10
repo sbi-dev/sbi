@@ -39,7 +39,11 @@ from sbi.neural_nets.net_builders import (
     build_zuko_sospf,
     build_zuko_unaf,
 )
-from sbi.neural_nets.net_builders.flow import ContextSplineMap, build_zuko_flow
+from sbi.neural_nets.net_builders.flow import (
+    ContextSplineMap,
+    _infer_tabpfn_discrete_dims,
+    build_zuko_flow,
+)
 from sbi.neural_nets.ratio_estimators import RatioEstimator
 from sbi.utils.torchutils import BoxUniform
 
@@ -820,7 +824,8 @@ def test_trainers_with_valid_and_invalid_estimator_builders(
 @pytest.mark.slow
 @pytest.mark.parametrize("batch_dim", [1, 5])
 @pytest.mark.parametrize("input_sample_dim", [1, 2])
-def test_tabpfn_flow_shapes(batch_dim, input_sample_dim):
+@pytest.mark.parametrize("mixed", [False, True], ids=["continuous", "mixed"])
+def test_tabpfn_flow_shapes(batch_dim, input_sample_dim, mixed):
     pytest.importorskip("tabpfn")
     """TabPFNFlow log_prob, sample, and sample_and_log_prob follow shape conventions."""
     input_shape = (2,)
@@ -828,6 +833,8 @@ def test_tabpfn_flow_shapes(batch_dim, input_sample_dim):
     context_size = 20
 
     context_input = torch.randn(context_size, *input_shape)
+    if mixed:
+        context_input[:, 1] = torch.randint(0, 3, (context_size,)).float()
     context_condition = torch.randn(context_size, *condition_shape)
     estimator = build_tabpfn_flow(
         batch_x=context_input,
@@ -851,6 +858,42 @@ def test_tabpfn_flow_shapes(batch_dim, input_sample_dim):
 
     with pytest.raises(NotImplementedError):
         estimator.loss(inputs[0], condition=condition)
+    assert estimator.discrete_dims == ([1] if mixed else [])
+    if mixed:
+        assert set(samples[..., 1].unique().tolist()) <= {0.0, 1.0, 2.0}
+
+
+@pytest.mark.slow
+def test_tabpfn_flow_discrete_dim_is_normalized_mass():
+    """A discrete dimension gets a pmf over the context classes, zero elsewhere."""
+    pytest.importorskip("tabpfn")
+    context_condition = torch.randn(100, 1)
+    context_input = (context_condition > 0).float() + torch.randint(0, 2, (100, 1))
+    estimator = build_tabpfn_flow(batch_x=context_input, batch_y=context_condition)
+    assert estimator.discrete_dims == [0]
+
+    condition = torch.tensor([[0.5]])
+    classes = torch.tensor([0.0, 1.0, 2.0]).reshape(3, 1, 1)
+    probs = estimator.log_prob(classes, condition=condition).exp()
+    assert torch.allclose(probs.sum(), torch.tensor(1.0), atol=1e-4)
+    # Class 0 needs condition <= 0, so it is unlikely here.
+    assert probs[0] < probs[1] and probs[0] < probs[2]
+
+    unseen = estimator.log_prob(torch.tensor([[[7.0]]]), condition=condition)
+    assert unseen.item() < -30
+
+
+def test_infer_tabpfn_discrete_dims():
+    """Integer columns with at most 10 values are discrete, others continuous."""
+    batch_x = torch.stack(
+        [
+            torch.randn(200),
+            torch.randint(0, 3, (200,)).float(),
+            torch.arange(200).float(),  # Integer, but too many classes.
+        ],
+        dim=1,
+    )
+    assert _infer_tabpfn_discrete_dims(batch_x) == [1]
 
 
 def test_context_spline_map_hidden_layers_have_their_own_weights():

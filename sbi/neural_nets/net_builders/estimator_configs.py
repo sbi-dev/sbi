@@ -839,12 +839,20 @@ class TabPFNConfig(PretrainedConfigBase):
     Args:
         regressor_init_kwargs: Keyword arguments passed to `TabPFNRegressor`.
         max_context_size: Maximum number of context samples to store.
+        discrete_dims: Indices of the (flattened) input dimensions modeled with
+            `TabPFNClassifier` instead of `TabPFNRegressor`. If `None`, every
+            integer-valued dimension with at most 10 distinct values (the
+            classifier's class limit) is treated as discrete. Pass `()` to model
+            all dimensions as continuous.
+        classifier_init_kwargs: Keyword arguments passed to `TabPFNClassifier`.
     """
 
     z_score_input: Literal["none"] = "none"
     z_score_condition: Literal["none", "independent", "structured"] = "none"
     regressor_init_kwargs: Optional[dict] = None
     max_context_size: int = 10_000
+    discrete_dims: Optional[Sequence[int]] = None
+    classifier_init_kwargs: Optional[dict] = None
 
     _BUILD_FN: ClassVar[Callable] = staticmethod(build_tabpfn_flow)
     _REJECTION_HINT: ClassVar[str] = (

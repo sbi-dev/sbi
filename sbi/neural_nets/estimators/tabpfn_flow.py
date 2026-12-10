@@ -5,13 +5,13 @@ import logging
 import warnings
 from itertools import chain
 from pathlib import Path
-from typing import Mapping, Optional, Tuple, Union
+from typing import Mapping, Optional, Sequence, Tuple, Union
 
 import torch
 from torch import Tensor, nn
 
 try:
-    from tabpfn import TabPFNRegressor
+    from tabpfn import TabPFNClassifier, TabPFNRegressor
     from tabpfn.model_loading import prepend_cache_path
 
     _TABPFN_AVAILABLE = True
@@ -31,7 +31,10 @@ class TabPFNFlow(ConditionalDensityEstimator):
 
     This estimator keeps a context dataset and evaluates
     :math:`p(\theta \mid x)` by autoregressive factorization over dimensions of
-    :math:`\theta`.
+    :math:`\theta`. Continuous dimensions are modeled with `TabPFNRegressor`,
+    discrete dimensions (`discrete_dims`) with `TabPFNClassifier`; the returned
+    log-probability is then a density for continuous and a mass for discrete
+    dimensions.
     """
 
     def __init__(
@@ -41,6 +44,8 @@ class TabPFNFlow(ConditionalDensityEstimator):
         embedding_net: Optional[nn.Module] = None,
         regressor_init_kwargs: Optional[Mapping] = None,
         max_context_size: int = 10_000,
+        discrete_dims: Sequence[int] = (),
+        classifier_init_kwargs: Optional[Mapping] = None,
     ) -> None:
         r"""Initialize a TabPFN-based conditional density estimator.
 
@@ -55,6 +60,12 @@ class TabPFNFlow(ConditionalDensityEstimator):
                 (default), ``"v2.5"`` / ``"2.5"``, ``"v2.6"`` / ``"2.6"``, full
                 checkpoint filenames, or ``"auto"`` for the latest version.
             max_context_size: Maximum number of context pairs that can be stored.
+            discrete_dims: Indices of the flattened input dimensions that are
+                discrete. These are modeled with `TabPFNClassifier`, which supports
+                at most 10 classes per dimension.
+            classifier_init_kwargs: Optional keyword arguments forwarded to
+                `TabPFNClassifier`. By default, the classifier uses the same TabPFN
+                version and device as the regressor.
         """
         if not _TABPFN_AVAILABLE:
             raise ImportError(
@@ -85,6 +96,22 @@ class TabPFNFlow(ConditionalDensityEstimator):
             self._model.model_path, self.max_context_size
         )
         self._input_numel = int(torch.Size(input_shape).numel())
+        self.discrete_dims = sorted(int(dim) for dim in discrete_dims)
+        if any(not 0 <= dim < self._input_numel for dim in self.discrete_dims):
+            raise ValueError(
+                f"`discrete_dims` must lie in [0, {self._input_numel}), "
+                f"got {self.discrete_dims}."
+            )
+        # Built only when needed, so continuous problems never load its checkpoint.
+        self._classifier = None
+        if self.discrete_dims:
+            classifier_kwargs = dict(classifier_init_kwargs or {})
+            classifier_kwargs.setdefault(
+                "model_path",
+                str(self._model.model_path).replace("regressor", "classifier"),
+            )
+            classifier_kwargs.setdefault("device", self._model.device)
+            self._classifier = TabPFNClassifier(**classifier_kwargs)
         # Plain CPU tensors — not buffers. TabPFN's numpy API requires CPU, so these
         # must never be moved with the module to another device.
         self._context_input: Optional[Tensor] = None
@@ -108,6 +135,8 @@ class TabPFNFlow(ConditionalDensityEstimator):
         super().to(device)
         # Sync TabPFNRegressor so its next fit() call uses the correct device.
         self._model.device = device
+        if self._classifier is not None:
+            self._classifier.device = device
         return self
 
     def set_context(
@@ -214,6 +243,57 @@ class TabPFNFlow(ConditionalDensityEstimator):
         self._context_condition = condition_context_flat.to("cpu")
         return self
 
+    def _dim_log_prob_and_sample(
+        self,
+        dim_idx: int,
+        train_features: Tensor,
+        train_target: Tensor,
+        test_features: Tensor,
+        test_target: Optional[Tensor],
+        eps: float,
+    ) -> Tuple[Tensor, Tensor]:
+        r"""Fit TabPFN for one dimension and evaluate its conditional distribution.
+
+        Args:
+            dim_idx: Index of the modeled input dimension.
+            train_features: Context features of shape `(context_batch, features)`.
+            train_target: Context values of this dimension, shape `(context_batch,)`.
+            test_features: Query features of shape `(batch, features)`.
+            test_target: Values to evaluate, shape `(batch,)`. If `None`, values are
+                sampled and evaluated instead.
+            eps: Small positive value used to replace `-inf` log-probabilities.
+
+        Returns:
+            A tuple `(values, log_probs)`, both of shape `(batch,)` and on CPU.
+        """
+        if dim_idx in self.discrete_dims:
+            assert self._classifier is not None
+            self._classifier.fit(train_features, train_target.round().long())
+            probs = torch.as_tensor(self._classifier.predict_proba(test_features))
+            classes = torch.as_tensor(self._classifier.classes_).to(test_features)
+            if test_target is None:
+                test_target = classes[torch.multinomial(probs, 1).squeeze(1)]
+            # Values that never occur in the context get probability zero.
+            matches = test_target.round()[:, None] == classes[None, :]
+            log_prob = torch.log((probs * matches).sum(dim=1).to(test_features))
+        else:
+            self._model.fit(train_features, train_target)
+            pred_dist = self._model.predict(
+                test_features, output_type="full", quantiles=[]
+            )
+            bar_dist = pred_dist["criterion"]
+            logits = pred_dist["logits"].to(bar_dist.borders.device)
+            if test_target is None:
+                # Since tabpfn 9.1, samples keep the criterion's device and dtype.
+                test_target = bar_dist.sample(logits).to(test_features)
+            log_prob = -bar_dist(logits, test_target.to(bar_dist.borders))
+            log_prob = log_prob.to(test_features)
+
+        log_prob = torch.where(
+            log_prob == float("-inf"), torch.log(torch.tensor(eps)), log_prob
+        )
+        return test_target, log_prob
+
     def _autoregressive_log_prob(
         self, input_flat: Tensor, condition_flat: Tensor, eps: float = 1e-15
     ) -> Tensor:
@@ -232,93 +312,55 @@ class TabPFNFlow(ConditionalDensityEstimator):
         joint_data = torch.cat([context_condition, context_input], dim=1)
 
         # Conditions arrive on CPU from `_embed_condition`, inputs from the caller.
-        input_flat = input_flat.to("cpu")
+        test_joint = torch.cat([condition_flat, input_flat.to("cpu")], dim=1)
 
         dim_condition = context_condition.shape[1]
         log_prob = torch.zeros(input_flat.shape[0])
-        test_joint = torch.cat([condition_flat, input_flat], dim=1)
-        log_eps = torch.log(torch.tensor(eps))
-
         for dim_idx in range(self._input_numel):
-            features_end = dim_condition + dim_idx
             target_idx = dim_condition + dim_idx
-
-            self._model.fit(joint_data[:, :features_end], joint_data[:, target_idx])
-            pred_dist = self._model.predict(
-                test_joint[:, :features_end], output_type="full", quantiles=[]
-            )
-
-            bar_dist = pred_dist["criterion"]
-            dim_log_prob = -bar_dist(
-                pred_dist["logits"].to(bar_dist.borders.device),
-                test_joint[:, target_idx].to(bar_dist.borders),
-            )
-            dim_log_prob = dim_log_prob.to(log_prob)
-
-            dim_log_prob = torch.where(
-                dim_log_prob == float("-inf"),
-                log_eps,
-                dim_log_prob,
+            _, dim_log_prob = self._dim_log_prob_and_sample(
+                dim_idx,
+                train_features=joint_data[:, :target_idx],
+                train_target=joint_data[:, target_idx],
+                test_features=test_joint[:, :target_idx],
+                test_target=test_joint[:, target_idx],
+                eps=eps,
             )
             log_prob += dim_log_prob
 
         return log_prob
 
     def _autoregressive_sample(
-        self, condition_flat: Tensor, with_log_prob: bool = False, eps: float = 1e-15
+        self, condition_flat: Tensor, eps: float = 1e-15
     ) -> tuple[Tensor, Tensor]:
         r"""Draw autoregressive samples for flattened embedded conditions.
 
         Args:
             condition_flat: Flattened embedded conditions of shape
                 `(batch, condition_embed_numel)`.
-            with_log_prob: Whether to accumulate and return sample log-probabilities.
             eps: Small positive value used to replace `-inf` log-probabilities.
 
         Returns:
-            A tuple `(samples_flat, log_probs)` where `samples_flat` has shape
-            `(batch, input_numel)` and `log_probs` is `None` unless
-            `with_log_prob=True`.
+            A tuple `(samples_flat, log_probs)` with shapes `(batch, input_numel)`
+            and `(batch,)`.
         """
         context_input, context_condition = self._require_context()
         joint_data = torch.cat([context_condition, context_input], dim=1)
 
         dim_condition = context_condition.shape[1]
         autoregressive_inputs = condition_flat
-        log_prob = torch.zeros(condition_flat.shape[0]) if with_log_prob else None
-        log_eps = torch.log(torch.tensor(eps))
-
+        log_prob = torch.zeros(condition_flat.shape[0])
         for dim_idx in range(self._input_numel):
-            features_end = dim_condition + dim_idx
             target_idx = dim_condition + dim_idx
-
-            self._model.fit(joint_data[:, :features_end], joint_data[:, target_idx])
-            pred_dist = self._model.predict(
-                autoregressive_inputs[:, :features_end],
-                output_type="full",
-                quantiles=[],
+            sampled_dim, dim_log_prob = self._dim_log_prob_and_sample(
+                dim_idx,
+                train_features=joint_data[:, :target_idx],
+                train_target=joint_data[:, target_idx],
+                test_features=autoregressive_inputs,
+                test_target=None,
+                eps=eps,
             )
-
-            sampled_dim = pred_dist["criterion"].sample(pred_dist["logits"])
-
-            if with_log_prob and log_prob is not None:
-                bar_dist = pred_dist["criterion"]
-                dim_log_prob = -bar_dist(
-                    pred_dist["logits"].to(bar_dist.borders.device),
-                    sampled_dim.to(bar_dist.borders),
-                )
-                dim_log_prob = dim_log_prob.to(log_prob)
-
-                dim_log_prob = torch.where(
-                    dim_log_prob == float("-inf"),
-                    log_eps,
-                    dim_log_prob,
-                )
-                log_prob += dim_log_prob
-
-            # predict() needs CPU inputs; since tabpfn 9.1, samples keep the
-            # criterion's device and dtype.
-            sampled_dim = sampled_dim.to(autoregressive_inputs)
+            log_prob += dim_log_prob
             autoregressive_inputs = torch.cat(
                 [autoregressive_inputs, sampled_dim[:, None]], dim=1
             )
@@ -378,9 +420,7 @@ class TabPFNFlow(ConditionalDensityEstimator):
 
         repeated_condition = condition_flat.repeat(num_samples, 1)
 
-        samples_flat, _ = self._autoregressive_sample(
-            repeated_condition, with_log_prob=False, eps=eps
-        )
+        samples_flat, _ = self._autoregressive_sample(repeated_condition, eps=eps)
 
         samples = samples_flat.reshape((*sample_shape, batch_dim, *self.input_shape))
         return samples.to(device=condition.device)
@@ -409,10 +449,8 @@ class TabPFNFlow(ConditionalDensityEstimator):
         repeated_condition = condition_flat.repeat(num_samples, 1)
 
         samples_flat, log_probs_flat = self._autoregressive_sample(
-            repeated_condition, with_log_prob=True, eps=eps
+            repeated_condition, eps=eps
         )
-        if log_probs_flat is None:
-            raise RuntimeError("Expected log probabilities when with_log_prob=True.")
 
         samples = samples_flat.reshape((*sample_shape, batch_dim, *self.input_shape))
         log_probs = log_probs_flat.reshape((*sample_shape, batch_dim))
