@@ -1309,7 +1309,7 @@ class VIPosterior(NeuralPosterior):
 
         builds_q = self._amortized_q is None or retrain_from_scratch
         # Resolve parameters: explicit args > params dataclass > instance attrs
-        if builds_q or flow_type is not None:
+        if builds_q or flow_type is not None or (params is not None and params.q):
             flow_type = self._resolve_amortized_flow_type(flow_type, params)
         if params is not None:
             if num_transforms is None:
