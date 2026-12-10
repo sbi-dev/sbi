@@ -103,8 +103,8 @@ def _same_support(prior: Distribution, other: Distribution) -> bool:
     for p in (prior, other):
         device = infer_tensor_device(p) or "cpu"
         support = unwrap_mixture_support(p.support, p.event_shape, device)
-        mapped.append(biject_to(support)(z.to(device)).cpu())
-    return torch.allclose(*mapped)
+        mapped.append(biject_to(support)(z.to(device)).cpu().double())
+    return torch.allclose(*mapped, rtol=1e-6)
 
 
 @dataclass
@@ -312,6 +312,8 @@ class VIPosterior(NeuralPosterior):
         if modules is None:
             modules = []
         default_method = q.vi_method if isinstance(q, VIPosterior) else "rKL"
+        # MAP follows the link, unless a copy was given a `theta_transform` for it.
+        self._map_follows_link = not (is_copy and theta_transform is not None)
         self.set_q(
             q,
             parameters=parameters,
@@ -482,7 +484,7 @@ class VIPosterior(NeuralPosterior):
         self,
         theta: Tensor,
         x: Tensor,
-        flow_type: Union[ZukoFlowType, str] = ZukoFlowType.NSF,
+        flow_type: ZukoFlowType = ZukoFlowType.NSF,
         num_transforms: int = 2,
         hidden_features: Union[int, Sequence[int]] = 32,
         z_score_theta: Literal["none", "independent", "structured"] = "independent",
@@ -493,7 +495,7 @@ class VIPosterior(NeuralPosterior):
         Args:
             theta: Sample of θ values for z-scoring (batch_size, θ_dim).
             x: Sample of x values for z-scoring (batch_size, x_dim).
-            flow_type: Type of flow. Can be a ZukoFlowType enum or string.
+            flow_type: Type of flow.
             num_transforms: Number of flow transforms.
             hidden_features: Hidden-layer widths of each transform's network (an
                 int gives two layers).
@@ -505,20 +507,7 @@ class VIPosterior(NeuralPosterior):
 
         Returns:
             TransformedConditionalZukoFlow: The conditional flow q(θ|x) in prior space.
-
-        Raises:
-            ValueError: If flow_type is not supported.
         """
-        # Convert string to ZukoFlowType if needed
-        if isinstance(flow_type, str):
-            try:
-                flow_type = ZukoFlowType[flow_type.upper()]
-            except KeyError as e:
-                raise ValueError(
-                    f"Unknown flow type '{flow_type}'. "
-                    f"Supported types: {[t.name for t in ZukoFlowType]}."
-                ) from e
-
         # The flow models θ in unconstrained space; the wrapper maps it to the prior
         # support so that bounded priors are not evaluated outside their support.
         flow = build_zuko_flow(
@@ -671,11 +660,9 @@ class VIPosterior(NeuralPosterior):
             self._hidden_features = q._hidden_features
             self._z_score_theta = q._z_score_theta
             self._z_score_x = q._z_score_x
-            # MAP follows the link, unless a copy was given a `theta_transform` for it.
-            follows = self.theta_transform.inv is getattr(self, "link_transform", None)
             self.link_transform = detach_and_deepcopy(q.link_transform)
             _apply_to_transform(self.link_transform, lambda t: t.to(self._device))
-            if follows:
+            if getattr(self, "_map_follows_link", True):
                 self.theta_transform = self.link_transform.inv
             q = detach_and_deepcopy(q.q)
             # Move copied q to self's device (source may be on a different device).
