@@ -1276,7 +1276,19 @@ def mcmc_transform(
                     "estimated from prior samples for z-scoring.",
                     stacklevel=2,
                 )
-                theta = prior.sample(torch.Size((num_prior_samples_for_zscoring,)))
+                # A fixed seed gives the same transform on every build, so saved
+                # weights still fit after a rebuild; the fork keeps the global RNG.
+                # Uninitialized CUDA means a CPU prior, so only the CPU RNG is seeded.
+                cuda_devices = (
+                    list(range(torch.cuda.device_count()))
+                    if torch.cuda.is_initialized()
+                    else []
+                )
+                with torch.random.fork_rng(devices=cuda_devices):
+                    torch.default_generator.manual_seed(0)
+                    if cuda_devices:
+                        torch.cuda.manual_seed_all(0)
+                    theta = prior.sample(torch.Size((num_prior_samples_for_zscoring,)))
                 prior_mean = theta.mean(dim=0)
                 prior_std = theta.std(dim=0)
             prior_mean, prior_std = prior_mean.detach(), prior_std.detach()
