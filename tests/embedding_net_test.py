@@ -256,6 +256,7 @@ def test_cnn_embedding_default_keeps_plain_layers():
     [
         ({"normalization": "instance"}, "normalization must be"),
         ({"normalization": "group", "num_groups": 4}, "num_groups=4 must divide"),
+        ({"normalization": "group", "num_groups": 0}, "at least 1"),
         ({"residual": True, "kernel_size": 4}, "odd kernel_size"),
     ],
 )

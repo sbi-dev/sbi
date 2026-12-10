@@ -243,6 +243,8 @@ class CNNEmbedding(nn.Module):
                 "normalization must be None, 'layer', 'group' or 'batch', but got "
                 f"{normalization!r}."
             )
+        if normalization == "group" and num_groups < 1:
+            raise ValueError(f"num_groups must be at least 1, but got {num_groups}.")
         if normalization == "group" and any(
             channels % num_groups != 0 for channels in out_channels_per_layer
         ):
