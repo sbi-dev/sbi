@@ -6,7 +6,7 @@ import warnings
 import pytest
 import torch
 from torch import eye, zeros
-from torch.distributions import MultivariateNormal
+from torch.distributions import Independent, MultivariateNormal, Normal
 
 from sbi.inference import BNRE, NRE_A, NRE_B, NRE_C
 from sbi.neural_nets import classifier_nn
@@ -117,3 +117,50 @@ def test_train_with_config():
 def test_check_estimator_arg_accepts_valid_inputs(estimator):
     """check_estimator_arg accepts classifier configs, strings, and callables."""
     check_estimator_arg(estimator)
+
+
+@pytest.mark.parametrize(
+    "trainer_cls", _NRE_TRAINERS, ids=["nre_a", "nre_b", "nre_c", "bnre"]
+)
+def test_nre_multidim_theta_event_shape(trainer_cls):
+    """NRE trainers preserve multi-dim theta event shapes in _classifier_logits."""
+    prior = Independent(Normal(zeros(2, 3), torch.ones(2, 3)), 2)
+    theta = prior.sample((40,))
+    x = theta.reshape(40, -1) + 0.1 * torch.randn(40, 6)
+
+    config = MLPClassifierConfig(
+        hidden_features=8, embedding_net_theta=torch.nn.Flatten()
+    )
+    inference = trainer_cls(prior=prior, classifier=config, show_progress_bars=False)
+    estimator = inference.append_simulations(theta, x).train(
+        max_num_epochs=1, training_batch_size=20
+    )
+    assert estimator.input_shape == torch.Size([2, 3])
+    log_ratios = estimator.unnormalized_log_ratio(theta[:4], x[:4])
+    assert log_ratios.shape == (4,)
+    assert torch.isfinite(log_ratios).all()
+
+
+@pytest.mark.parametrize("trainer_cls", [NRE_B, NRE_C], ids=["nre_b", "nre_c"])
+def test_nre_small_tail_batch_and_batch_size_one(trainer_cls):
+    """NRE_B/NRE_C handle tail batches < num_atoms and reject batch_size < 2."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    # 43 samples -> ~38 train samples; with batch_size=35 and drop_last=False,
+    # the tail batch has 3 samples (< default num_atoms=10 / num_classes+1=6).
+    theta = prior.sample((43,))
+    x = theta + 0.1 * torch.randn_like(theta)
+
+    inference = trainer_cls(
+        prior=prior,
+        classifier=MLPClassifierConfig(hidden_features=8),
+        show_progress_bars=False,
+    )
+    estimator = inference.append_simulations(theta, x).train(
+        max_num_epochs=1,
+        training_batch_size=35,
+        dataloader_kwargs={"drop_last": False},
+    )
+    assert isinstance(estimator, RatioEstimator)
+
+    with pytest.raises(ValueError, match="batch_size >= 2"):
+        inference._classifier_logits(theta[:1], x[:1], num_atoms=2)
