@@ -541,6 +541,10 @@ def test_copied_posterior_keeps_the_prior_it_is_given():
     copy = VIPosterior(FakePotential(prior=prior), prior, q=source)
 
     assert torch.equal(copy._prior.mean, prior.mean)
+    wide, narrow = BoxUniform(zeros(2), ones(2)), BoxUniform(zeros(2), 0.5 * ones(2))
+    source = VIPosterior(FakePotential(prior=wide), wide)
+    with pytest.raises(ValueError, match="another support"):
+        VIPosterior(FakePotential(prior=narrow), narrow, q=source)
 
 
 def test_copied_posterior_rebuilds_q_like_its_source():
@@ -1742,7 +1746,7 @@ def test_amortized_vi_validates_on_fixed_observations(monkeypatch):
     [
         ("maf", None, ZukoFlowType.MAF),
         ("nsf", VIPosteriorParameters(q="maf"), ZukoFlowType.MAF),
-        ("maf", VIPosteriorParameters(num_transforms=1), ZukoFlowType.MAF),
+        ("nsf", VIPosteriorParameters(num_transforms=1), ZukoFlowType.NSF),
     ],
 )
 def test_amortized_vi_builds_the_flow_given_as_q(monkeypatch, q, params, expected):

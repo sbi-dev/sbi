@@ -27,7 +27,6 @@ from sbi.inference.posteriors.posterior_parameters import (
     VIPosteriorParameters,
     VectorFieldPosteriorParameters,
 )
-from sbi.inference.potentials.base_potential import CustomPotentialWrapper
 from sbi.utils import BoxUniform
 from sbi.utils.torchutils import process_device
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
@@ -281,13 +280,17 @@ def _quadratic_potential(theta, x_o):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("potential_holds_prior", [False, True])
-def test_vi_copy_on_another_device_leaves_the_source_prior(potential_holds_prior):
-    """A copy on another device leaves the source's prior in place, also when the
-    source's potential holds it, as from `build_posterior()`."""
-    prior = BoxUniform(torch.zeros(NUM_DIM), torch.ones(NUM_DIM))
-    potential = _quadratic_potential
+def test_vi_copy_on_another_device_leaves_the_source_prior(
+    trained_on_cpu, potential_holds_prior
+):
+    """A copy on another device leaves the source's prior and estimator in place,
+    also when the source's potential holds them, as from `build_posterior()`."""
     if potential_holds_prior:
-        potential = CustomPotentialWrapper(_quadratic_potential, prior=prior)
+        potential = trained_on_cpu("box")[0].build_posterior().potential_fn
+        prior = potential.prior
+    else:
+        potential = _quadratic_potential
+        prior = BoxUniform(torch.zeros(NUM_DIM), torch.ones(NUM_DIM))
     source = VIPosterior(potential, prior, q="gaussian")
 
     VIPosterior(source.potential_fn, prior, q=source, device=process_device("gpu"))
@@ -295,3 +298,5 @@ def test_vi_copy_on_another_device_leaves_the_source_prior(potential_holds_prior
     assert prior.base_dist.low.device.type == "cpu"
     if potential_holds_prior:
         assert source.potential_fn.prior is prior
+        estimator = source.potential_fn.posterior_estimator
+        assert all(p.device.type == "cpu" for p in estimator.parameters())

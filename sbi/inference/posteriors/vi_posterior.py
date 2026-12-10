@@ -671,8 +671,12 @@ class VIPosterior(NeuralPosterior):
             self._hidden_features = q._hidden_features
             self._z_score_theta = q._z_score_theta
             self._z_score_x = q._z_score_x
+            # MAP follows the link, unless a copy was given a `theta_transform` for it.
+            follows = self.theta_transform.inv is getattr(self, "link_transform", None)
             self.link_transform = detach_and_deepcopy(q.link_transform)
             _apply_to_transform(self.link_transform, lambda t: t.to(self._device))
+            if follows:
+                self.theta_transform = self.link_transform.inv
             q = detach_and_deepcopy(q.q)
             # Move copied q to self's device (source may be on a different device).
             if hasattr(q, "to"):
@@ -1186,7 +1190,7 @@ class VIPosterior(NeuralPosterior):
         self,
         flow_type: Optional[Union[ZukoFlowType, str]],
         params: Optional["VIPosteriorParameters"],
-    ) -> Union[ZukoFlowType, str]:
+    ) -> ZukoFlowType:
         """Return the conditional flow that `train_amortized()` builds.
 
         `flow_type` wins, else `params.q` when set, else the posterior's `q`. A
@@ -1207,7 +1211,13 @@ class VIPosterior(NeuralPosterior):
             "gaussian",
             "gaussian_diag",
         ):
-            return requested  # type: ignore[return-value]
+            try:
+                return ZukoFlowType(name.lower())
+            except ValueError:
+                raise ValueError(
+                    f"Unknown flow type '{name}'. "
+                    f"Supported types: {[t.name for t in ZukoFlowType]}."
+                ) from None
         if isinstance(name, str):
             what = f"{'flow_type' if flow_type is not None else 'q'}={name!r}"
         elif requested is None:
@@ -1312,7 +1322,7 @@ class VIPosterior(NeuralPosterior):
 
         builds_q = self._amortized_q is None or retrain_from_scratch
         # Resolve parameters: explicit args > params dataclass > instance attrs
-        if builds_q:
+        if builds_q or flow_type is not None:
             flow_type = self._resolve_amortized_flow_type(flow_type, params)
         if params is not None:
             if num_transforms is None:
@@ -1386,16 +1396,6 @@ class VIPosterior(NeuralPosterior):
             raise ValueError(f"learning_rate must be positive, got {learning_rate}")
         if not 0 < gamma <= 1:
             raise ValueError(f"gamma must be in (0, 1], got {gamma}")
-
-        # Validate flow_type early to fail fast
-        if isinstance(flow_type, str):
-            try:
-                flow_type = ZukoFlowType[flow_type.upper()]
-            except KeyError:
-                raise ValueError(
-                    f"Unknown flow type '{flow_type}'. "
-                    f"Supported types: {[t.name for t in ZukoFlowType]}."
-                ) from None
 
         if validation_batch_size is None:
             validation_batch_size = batch_size
