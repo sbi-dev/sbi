@@ -242,6 +242,10 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
                 # This catches a pretty specific case: if, in the first round, one
                 # passes data that does not come from the prior.
                 current_round = 1
+            elif self._proposal_roundwise and proposal is self._proposal_roundwise[-1]:
+                # Keep the same round index when simulations for one proposal are
+                # appended in multiple chunks.
+                current_round = self._data_round_index[-1]
             else:
                 current_round = max(self._data_round_index) + 1
 
