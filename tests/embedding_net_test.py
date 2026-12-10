@@ -1083,3 +1083,27 @@ def test_lru_forward_rejects_invalid_mode():
 
     with pytest.raises(ValueError, match="mode"):
         layer.forward(torch.randn(2, 6, LRU_DEFAULTS["input_dim"]), mode="invalid")
+
+
+@pytest.mark.parametrize("head_dim", [2, 8])
+def test_transformer_embedding_custom_head_dim(head_dim: int):
+    """Custom `head_dim` where `num_heads * head_dim != feature_space_dim` works."""
+    bsz, seq_len, feature_space_dim, final_emb_dim = 2, 5, 16, 10
+    net = TransformerEmbedding(
+        feature_space_dim=feature_space_dim,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=head_dim,
+        num_hidden_layers=1,
+        final_emb_dimension=final_emb_dim,
+    )
+    x = torch.randn(bsz, seq_len, feature_space_dim, requires_grad=True)
+    out = net(x)
+    assert out.shape == (bsz, final_emb_dim)
+
+    out.sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    attn_grads = [p.grad for name, p in net.named_parameters() if "self_attn" in name]
+    assert attn_grads and all(
+        g is not None and torch.isfinite(g).all() for g in attn_grads
+    )
