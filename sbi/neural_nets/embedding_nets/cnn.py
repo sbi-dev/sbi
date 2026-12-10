@@ -2,7 +2,7 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 from math import prod
-from typing import List, Optional, Tuple, Union
+from typing import List, Literal, Optional, Tuple, Union
 
 import torch
 from torch import Tensor, nn
@@ -88,6 +88,44 @@ def get_new_cnn_output_size(
     return tuple(out_after_pool)  # pyright: ignore[reportReturnType]
 
 
+class _ConvBlock(nn.Module):
+    """Convolution, optional normalization and ReLU, optionally with a skip."""
+
+    def __init__(
+        self, conv: Union[nn.Conv1d, nn.Conv2d], norm: nn.Module, residual: bool
+    ):
+        super().__init__()
+        self.conv = conv
+        self.norm = norm
+        self.skip = None
+        if residual:
+            c_in, c_out = conv.in_channels, conv.out_channels
+            # A 1x1 convolution matches the channels when the block changes them.
+            self.skip = (
+                nn.Identity()
+                if c_in == c_out
+                else type(conv)(c_in, c_out, kernel_size=1)
+            )
+
+    def forward(self, x: Tensor) -> Tensor:
+        y = torch.relu(self.norm(self.conv(x)))
+        return y if self.skip is None else y + self.skip(x)
+
+
+def _make_norm(
+    normalization: Optional[str], num_groups: int, channels: int, use_2d_cnn: bool
+) -> nn.Module:
+    """Returns the normalization layer for a block with `channels` channels."""
+    if normalization == "layer":
+        # One group normalizes over channels and spatial dimensions jointly.
+        return nn.GroupNorm(1, channels)
+    if normalization == "group":
+        return nn.GroupNorm(num_groups, channels)
+    if normalization == "batch":
+        return nn.BatchNorm2d(channels) if use_2d_cnn else nn.BatchNorm1d(channels)
+    return nn.Identity()
+
+
 class CNNEmbedding(nn.Module):
     """Convolutional embedding network with channel-first 1D or 2D inputs.
 
@@ -123,6 +161,9 @@ class CNNEmbedding(nn.Module):
         output_dim: int = 20,
         kernel_size: int = 5,
         pool_kernel_size: int = 2,
+        normalization: Optional[Literal["layer", "group", "batch"]] = None,
+        num_groups: int = 1,
+        residual: bool = False,
     ):
         """Convolutional embedding network.
 
@@ -149,6 +190,20 @@ class CNNEmbedding(nn.Module):
             kernel_size: Kernel size of every convolutional layer.
             pool_kernel_size: Kernel size of the max pooling after every
                 convolutional layer.
+            normalization: Normalization between each convolution and its ReLU:
+                `"layer"` (over channels and spatial dimensions), `"group"`
+                (`num_groups` groups of channels), `"batch"`, or None for none.
+            num_groups: Number of channel groups for `normalization="group"`. Must
+                divide every entry of `out_channels_per_layer`.
+            residual: Whether to add a skip connection around each convolution
+                block, with a 1x1 convolution where the number of channels
+                changes. Convolutions then use same padding, so the spatial size
+                changes only through pooling, and `kernel_size` must be odd.
+
+        For wide or deep convolution stacks, `normalization="layer"` (or
+        `"group"`) together with `residual=True` usually trains more reliably.
+        The defaults build the plain network of earlier versions, so saved
+        weights still load.
         """
         super(CNNEmbedding, self).__init__()
 
@@ -183,6 +238,23 @@ class CNNEmbedding(nn.Module):
                 f"but num_conv_layers is {num_conv_layers}. Pass one entry per "
                 "convolutional layer."
             )
+        if normalization not in (None, "layer", "group", "batch"):
+            raise ValueError(
+                "normalization must be None, 'layer', 'group' or 'batch', but got "
+                f"{normalization!r}."
+            )
+        if normalization == "group" and any(
+            channels % num_groups != 0 for channels in out_channels_per_layer
+        ):
+            raise ValueError(
+                f"num_groups={num_groups} must divide every entry of "
+                f"out_channels_per_layer={out_channels_per_layer}."
+            )
+        if residual and kernel_size % 2 == 0:
+            raise ValueError(
+                "residual=True needs an odd kernel_size to keep the spatial size, "
+                f"but got kernel_size={kernel_size}."
+            )
 
         # define input shape with channel
         self.input_shape = (in_channels, *input_shape)
@@ -191,7 +263,9 @@ class CNNEmbedding(nn.Module):
         cnn_layers = []
         cnn_output_size = input_shape
         stride = 1
-        padding = 1
+        # A skip needs the convolution to keep the size; without one, keep the
+        # padding of earlier versions.
+        padding = kernel_size // 2 if residual else 1
 
         for ii in range(num_conv_layers):
             conv_layer = conv_module(
@@ -202,7 +276,14 @@ class CNNEmbedding(nn.Module):
                 padding=padding,
             )
             pool = pool_module(kernel_size=pool_kernel_size)
-            cnn_layers += [conv_layer, nn.ReLU(inplace=True), pool]
+            if normalization is None and not residual:
+                # Plain layers keep the state_dict keys of earlier versions.
+                cnn_layers += [conv_layer, nn.ReLU(inplace=True), pool]
+            else:
+                norm = _make_norm(
+                    normalization, num_groups, out_channels_per_layer[ii], use_2d_cnn
+                )
+                cnn_layers += [_ConvBlock(conv_layer, norm, residual), pool]
             # Calculate change of output size of each CNN layer
             cnn_output_size = get_new_cnn_output_size(cnn_output_size, conv_layer, pool)
 
