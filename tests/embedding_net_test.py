@@ -228,9 +228,8 @@ def test_cnn_embedding_rejects_kernel_larger_than_input():
 
 @pytest.mark.parametrize("input_shape", [(32,), (16, 16)])
 @pytest.mark.parametrize("normalization", [None, "layer", "group", "batch"])
-@pytest.mark.parametrize("residual", [False, True])
-def test_cnn_embedding_normalization_and_residual(input_shape, normalization, residual):
-    """Every normalization and skip combination embeds a batch to output_dim."""
+def test_cnn_embedding_normalization(input_shape, normalization):
+    """Every normalization embeds a batch to output_dim."""
     embedding_net = CNNEmbedding(
         input_shape,
         in_channels=2,
@@ -239,7 +238,6 @@ def test_cnn_embedding_normalization_and_residual(input_shape, normalization, re
         kernel_size=3,
         normalization=normalization,
         num_groups=4,
-        residual=residual,
     )
     embedding = embedding_net(torch.randn(5, 2, *input_shape))
     assert embedding.shape == (5, 20)
@@ -257,11 +255,10 @@ def test_cnn_embedding_default_keeps_plain_layers():
         ({"normalization": "instance"}, "normalization must be"),
         ({"normalization": "group", "num_groups": 4}, "num_groups=4 must divide"),
         ({"normalization": "group", "num_groups": 0}, "at least 1"),
-        ({"residual": True, "kernel_size": 4}, "odd kernel_size"),
     ],
 )
 def test_cnn_embedding_rejects_invalid_block_options(kwargs, match):
-    """Invalid normalization, group count or residual kernel size raise."""
+    """Invalid normalization or group count raise."""
     with pytest.raises(ValueError, match=match):
         CNNEmbedding((32,), **kwargs)
 

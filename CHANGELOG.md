@@ -4,7 +4,7 @@
 
 ### ✨ Features
 
-* **`CNNEmbedding` gets `normalization`, `num_groups` and `residual` options** ([#2354](https://github.com/sbi-dev/sbi/pull/2354) by @manuelgloeckler): `normalization="layer"`, `"group"` or `"batch"` adds a norm between each convolution and its ReLU, and `residual=True` adds a skip connection around each block. The defaults build the previous network, so saved weights still load.
+* **`CNNEmbedding` gets `normalization` and `num_groups` options** ([#2354](https://github.com/sbi-dev/sbi/pull/2354) by @manuelgloeckler): `normalization="layer"`, `"group"` or `"batch"` adds a norm between each convolution and its ReLU. The default builds the previous network, so saved weights still load.
 
 ### 🐛 Bug Fixes
 
