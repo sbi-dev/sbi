@@ -16,6 +16,7 @@ from sbi.neural_nets.net_builders.estimator_configs import (
     ClassifierConfigBase,
     DensityConfigBase,
     LinearClassifierConfig,
+    MADEConfig,
     MAFConfig,
     MDNConfig,
     MLPClassifierConfig,
@@ -443,3 +444,41 @@ def test_zuko_hidden_features_set_the_hidden_layers(
         estimator = config.build(batch_input=theta, batch_condition=x)
 
     assert zuko_hidden_layer_widths(estimator) == [widths] * 5
+
+
+@pytest.mark.parametrize(
+    "config_cls, kwargs, message",
+    [
+        (MAFConfig, {"hidden_features": 0}, "hidden_features must be >= 1, got 0"),
+        (MAFConfig, {"hidden_features": -5}, "hidden_features must be >= 1, got -5"),
+        (MAFConfig, {"num_transforms": 0}, "num_transforms must be >= 1, got 0"),
+        (NSFConfig, {"num_bins": 0}, "num_bins must be >= 1, got 0"),
+        (ZukoNSFConfig, {"num_bins": 0}, "num_bins must be >= 1, got 0"),
+        (ZukoNSFConfig, {"num_transforms": -1}, "num_transforms must be >= 1, got -1"),
+        (ZukoMAFConfig, {"hidden_features": []}, "must not be an empty sequence"),
+        (ZukoMAFConfig, {"hidden_features": [32, 0]}, r"hidden_features must be >= 1"),
+        (MDNConfig, {"num_components": 0}, "num_components must be >= 1, got 0"),
+        (
+            MADEConfig,
+            {"num_mixture_components": 0},
+            "num_mixture_components must be >= 1, got 0",
+        ),
+        (MarginalMAFConfig, {"num_transforms": 0}, "num_transforms must be >= 1"),
+        (
+            ResNetClassifierConfig,
+            {"hidden_features": 0},
+            "hidden_features must be >= 1, got 0",
+        ),
+    ],
+)
+def test_config_rejects_non_positive_sizes(config_cls, kwargs, message):
+    """Size settings below 1 raise at construction, not at build or training."""
+    with pytest.raises(ValueError, match=message):
+        config_cls(**kwargs)
+
+
+def test_config_accepts_positive_sizes():
+    """The smallest valid sizes still construct."""
+    MAFConfig(hidden_features=1, num_transforms=1)
+    ZukoNSFConfig(hidden_features=[1], num_bins=1)
+    MDNConfig(num_components=1)
