@@ -17,7 +17,6 @@ from torch.distributions import Distribution
 from zuko.lazy import Flow, LazyDistribution
 
 from sbi.neural_nets.estimators import NFlowsFlow, ZukoFlow, ZukoUnconditionalFlow
-from sbi.neural_nets.estimators.mixed_density_estimator import _is_discrete
 from sbi.neural_nets.estimators.tabpfn_flow import TabPFNFlow
 from sbi.utils.nn_utils import MADEMoGWrapper, get_numel
 from sbi.utils.sbiutils import (
@@ -1170,10 +1169,12 @@ def _infer_tabpfn_discrete_dims(batch_x: Tensor) -> list[int]:
     """Return the integer-valued dimensions that TabPFNClassifier can model."""
     max_num_classes = 10  # TabPFNClassifier's limit.
     batch_x = batch_x.reshape(batch_x.shape[0], -1)
+    # Exact check: `_is_discrete`'s relative tolerance passes large fractional values.
+    is_integer = (batch_x == batch_x.round()).all(dim=0)
     return [
         dim
-        for dim, is_discrete in enumerate(_is_discrete(batch_x).tolist())
-        if is_discrete and batch_x[:, dim].unique().numel() <= max_num_classes
+        for dim in range(batch_x.shape[1])
+        if is_integer[dim] and batch_x[:, dim].unique().numel() <= max_num_classes
     ]
 
 

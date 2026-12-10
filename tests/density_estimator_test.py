@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Callable, Dict, Tuple
 
 import pytest
@@ -879,8 +880,47 @@ def test_tabpfn_flow_discrete_dim_is_normalized_mass():
     # Class 0 needs condition <= 0, so it is unlikely here.
     assert probs[0] < probs[1] and probs[0] < probs[2]
 
-    unseen = estimator.log_prob(torch.tensor([[[7.0]]]), condition=condition)
-    assert unseen.item() < -30
+    # Neither an unseen class nor a value between classes gets mass.
+    unseen = estimator.log_prob(torch.tensor([[[7.0]], [[0.4]]]), condition=condition)
+    assert (unseen < -30).all()
+
+
+@pytest.mark.slow
+def test_tabpfn_flow_non_integer_discrete_dim():
+    """An explicit discrete dimension keeps its exact, non-integer values."""
+    pytest.importorskip("tabpfn")
+    context_condition = torch.randn(100, 1)
+    context_input = torch.tensor([0.5, 1.5])[torch.randint(0, 2, (100, 1))]
+    estimator = build_tabpfn_flow(
+        batch_x=context_input, batch_y=context_condition, discrete_dims=[0]
+    )
+
+    samples = estimator.sample((50,), condition=torch.tensor([[0.0]]))
+    assert set(samples.unique().tolist()) <= {0.5, 1.5}
+    probs = estimator.log_prob(
+        torch.tensor([0.5, 1.5]).reshape(2, 1, 1), condition=torch.tensor([[0.0]])
+    ).exp()
+    assert torch.allclose(probs.sum(), torch.tensor(1.0), atol=1e-4)
+
+
+def test_tabpfn_classifier_path_matches_regressor_version():
+    """Each regressor gets a classifier checkpoint that TabPFN actually provides."""
+    pytest.importorskip("tabpfn")
+    from tabpfn.model_loading import ModelSource
+
+    from sbi.neural_nets.estimators.tabpfn_flow import TabPFNFlow
+
+    v2_5 = ModelSource.get_classifier_v2_5()
+    default = TabPFNFlow._classifier_path_for(
+        "/cache/tabpfn-v2.5-regressor-v2.5_default.ckpt"
+    )
+    assert Path(default).name == "tabpfn-v2.5-classifier-v2.5_default.ckpt"
+    # No `..._quantiles` classifier exists, so the version's default is used.
+    quantiles = TabPFNFlow._classifier_path_for(
+        "tabpfn-v2.5-regressor-v2.5_quantiles.ckpt"
+    )
+    assert Path(quantiles).name == v2_5.default_filename
+    assert TabPFNFlow._classifier_path_for("auto") == "auto"
 
 
 def test_infer_tabpfn_discrete_dims():
@@ -890,6 +930,8 @@ def test_infer_tabpfn_discrete_dims():
             torch.randn(200),
             torch.randint(0, 3, (200,)).float(),
             torch.arange(200).float(),  # Integer, but too many classes.
+            # Fractional; a relative tolerance would round it to integers.
+            100_000.25 + torch.randint(0, 2, (200,)).float(),
         ],
         dim=1,
     )

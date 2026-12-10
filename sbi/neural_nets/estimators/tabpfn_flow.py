@@ -12,7 +12,7 @@ from torch import Tensor, nn
 
 try:
     from tabpfn import TabPFNClassifier, TabPFNRegressor
-    from tabpfn.model_loading import prepend_cache_path
+    from tabpfn.model_loading import ModelSource, prepend_cache_path
 
     _TABPFN_AVAILABLE = True
 except ImportError:
@@ -107,8 +107,7 @@ class TabPFNFlow(ConditionalDensityEstimator):
         if self.discrete_dims:
             classifier_kwargs = dict(classifier_init_kwargs or {})
             classifier_kwargs.setdefault(
-                "model_path",
-                str(self._model.model_path).replace("regressor", "classifier"),
+                "model_path", self._classifier_path_for(self._model.model_path)
             )
             classifier_kwargs.setdefault("device", self._model.device)
             self._classifier = TabPFNClassifier(**classifier_kwargs)
@@ -268,13 +267,20 @@ class TabPFNFlow(ConditionalDensityEstimator):
         """
         if dim_idx in self.discrete_dims:
             assert self._classifier is not None
-            self._classifier.fit(train_features, train_target.round().long())
+            # Fit on class indices so that any discrete values, not just integers,
+            # map exactly back to the context values; `probs[:, k]` is `classes[k]`.
+            classes = train_target.unique()  # Sorted.
+            labels = torch.searchsorted(classes, train_target)
+            self._classifier.fit(train_features, labels)
             probs = torch.as_tensor(self._classifier.predict_proba(test_features))
-            classes = torch.as_tensor(self._classifier.classes_).to(test_features)
-            if test_target is None:
-                test_target = classes[torch.multinomial(probs, 1).squeeze(1)]
+            classes = classes.to(test_features)
+            values = (
+                classes[torch.multinomial(probs, 1).squeeze(1)]
+                if test_target is None
+                else test_target
+            )
             # Values that never occur in the context get probability zero.
-            matches = test_target.round()[:, None] == classes[None, :]
+            matches = values[:, None] == classes[None, :]
             log_prob = torch.log((probs * matches).sum(dim=1).to(test_features))
         else:
             self._model.fit(train_features, train_target)
@@ -283,16 +289,19 @@ class TabPFNFlow(ConditionalDensityEstimator):
             )
             bar_dist = pred_dist["criterion"]
             logits = pred_dist["logits"].to(bar_dist.borders.device)
-            if test_target is None:
-                # Since tabpfn 9.1, samples keep the criterion's device and dtype.
-                test_target = bar_dist.sample(logits).to(test_features)
-            log_prob = -bar_dist(logits, test_target.to(bar_dist.borders))
+            # Since tabpfn 9.1, samples keep the criterion's device and dtype.
+            values = (
+                bar_dist.sample(logits).to(test_features)
+                if test_target is None
+                else test_target
+            )
+            log_prob = -bar_dist(logits, values.to(bar_dist.borders))
             log_prob = log_prob.to(test_features)
 
         log_prob = torch.where(
             log_prob == float("-inf"), torch.log(torch.tensor(eps)), log_prob
         )
-        return test_target, log_prob
+        return values, log_prob
 
     def _autoregressive_log_prob(
         self, input_flat: Tensor, condition_flat: Tensor, eps: float = 1e-15
@@ -508,6 +517,26 @@ class TabPFNFlow(ConditionalDensityEstimator):
         if resolved != "auto" and not Path(resolved).is_absolute():
             return prepend_cache_path(resolved)
         return resolved
+
+    @staticmethod
+    def _classifier_path_for(regressor_path: str | Path) -> str:
+        """Return the classifier checkpoint of the regressor's TabPFN version.
+
+        Uses the classifier with the regressor's name when TabPFN has one (e.g. both
+        `..._default.ckpt`), otherwise that version's default classifier. A
+        regressor of unknown version (`"auto"`, a custom file) gets `"auto"`.
+        """
+        name = Path(regressor_path).name
+        for version in ("v2", "v2_5", "v2_6", "v3"):
+            get_regressor = getattr(ModelSource, f"get_regressor_{version}", None)
+            if get_regressor is None or name not in get_regressor().filenames:
+                continue
+            classifier = getattr(ModelSource, f"get_classifier_{version}")()
+            same_named = name.replace("regressor", "classifier")
+            if same_named in classifier.filenames:
+                return prepend_cache_path(same_named)
+            return prepend_cache_path(classifier.default_filename)
+        return "auto"
 
     def _log_license(self, model_path: str | Path) -> None:
         # remove ckpt suffix if present for cleaner logging
