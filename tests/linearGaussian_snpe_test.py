@@ -1241,3 +1241,28 @@ def test_chunked_non_prior_first_round_keeps_round_index():
 
     inference.train(max_num_epochs=1)
     assert len(inference.train_indices) + len(inference.val_indices) == 100
+
+
+def test_chunked_append_mutated_default_x_starts_new_round():
+    """Mutating proposal default_x between appends starts a new proposal round."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    inference = NPE_C(prior, density_estimator=MDNConfig(), show_progress_bars=False)
+
+    theta0 = prior.sample((100,))
+    inference.append_simulations(theta0, theta0).train(max_num_epochs=1)
+
+    x1 = zeros(1, 2)
+    x2 = ones(1, 2)
+    proposal = inference.build_posterior().set_default_x(x1)
+    chunk_a = proposal.sample((40,), show_progress_bars=False)
+    inference.append_simulations(chunk_a, chunk_a, proposal=proposal)
+
+    proposal.set_default_x(x2)
+    chunk_b = proposal.sample((60,), show_progress_bars=False)
+    inference.append_simulations(chunk_b, chunk_b, proposal=proposal)
+    assert inference._data_round_index == [0, 1, 2]
+
+    # Re-appending with unchanged default_x keeps the current round index.
+    chunk_c = proposal.sample((20,), show_progress_bars=False)
+    inference.append_simulations(chunk_c, chunk_c, proposal=proposal)
+    assert inference._data_round_index == [0, 1, 2, 2]

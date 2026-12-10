@@ -16,7 +16,7 @@ from typing import (
     Union,
 )
 
-from torch import Tensor, ones
+from torch import Tensor, equal, ones
 from torch.distributions import Distribution, MultivariateNormal, Uniform
 
 from sbi.inference.posteriors import DirectPosterior
@@ -166,7 +166,34 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
             self._build_neural_net = density_estimator
 
         self._proposal_roundwise = []
+        self._proposal_default_x_roundwise: list[Optional[Tensor]] = []
         self.use_non_atomic_loss = False
+
+    @staticmethod
+    def _proposal_conditioning_snapshot(proposal: Optional[Any]) -> Optional[Tensor]:
+        """Snapshot mutable conditioning state (`_x`) at append time."""
+        default_x: Any = getattr(proposal, "_x", None)
+        if default_x is None or not isinstance(default_x, Tensor):
+            return None
+        return default_x.detach().clone()
+
+    def _matches_previous_proposal(
+        self, proposal: Any, default_x_snapshot: Optional[Tensor]
+    ) -> bool:
+        """Return whether `proposal` matches the latest round and its `_x`."""
+        if not self._proposal_roundwise or proposal is not self._proposal_roundwise[-1]:
+            return False
+        default_xs = getattr(self, "_proposal_default_x_roundwise", None)
+        if not default_xs:
+            return default_x_snapshot is None
+        prev_x = default_xs[-1]
+        if prev_x is None or default_x_snapshot is None:
+            return prev_x is default_x_snapshot
+        return (
+            prev_x.shape == default_x_snapshot.shape
+            and prev_x.dtype == default_x_snapshot.dtype
+            and equal(prev_x.to(default_x_snapshot.device), default_x_snapshot)
+        )
 
     @abstractmethod
     def _log_prob_proposal_posterior(
@@ -226,6 +253,7 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
         Returns:
             NeuralInference object (returned so that this function is chainable).
         """
+        proposal_default_x = self._proposal_conditioning_snapshot(proposal)
         if (
             proposal is None
             or proposal is self._prior
@@ -242,9 +270,9 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
                 # This catches a pretty specific case: if, in the first round, one
                 # passes data that does not come from the prior.
                 current_round = 1
-            elif self._proposal_roundwise and proposal is self._proposal_roundwise[-1]:
+            elif self._matches_previous_proposal(proposal, proposal_default_x):
                 # Keep the same round index when simulations for one proposal are
-                # appended in multiple chunks.
+                # appended in multiple chunks with unchanged conditioning state.
                 current_round = self._data_round_index[-1]
             else:
                 current_round = max(self._data_round_index) + 1
@@ -289,6 +317,9 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
         self._prior_masks.append(prior_masks)
 
         self._proposal_roundwise.append(proposal)
+        if not hasattr(self, "_proposal_default_x_roundwise"):
+            self._proposal_default_x_roundwise = []
+        self._proposal_default_x_roundwise.append(proposal_default_x)
 
         if self._prior is None or isinstance(self._prior, ImproperEmpirical):
             if proposal is not None:
