@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### ✨ Features
+
+* **`CNNEmbedding` gets `normalization`, `num_groups` and `residual` options** ([#2354](https://github.com/sbi-dev/sbi/pull/2354) by @manuelgloeckler): `normalization="layer"`, `"group"` or `"batch"` adds a norm between each convolution and its ReLU, and `residual=True` adds a skip connection around each block. The defaults build the previous network, so saved weights still load.
+
 ### 🐛 Bug Fixes
 
 * **Priors and posteriors that hold a Python module work with VI and device moves** ([#2326](https://github.com/sbi-dev/sbi/pull/2326) by @janfb): the tensor walks behind device detection and device moves no longer enter Python modules, so a prior with, e.g., an array namespace `xp = numpy` no longer fails.
