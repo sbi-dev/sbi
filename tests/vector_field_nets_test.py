@@ -13,6 +13,7 @@ from sbi.neural_nets.embedding_nets import CNNEmbedding
 from sbi.neural_nets.net_builders.vector_field_nets import (
     AdaMLPConfig,
     FlowMatchingConfig,
+    TransformerConfig,
     VectorFieldSimformer,
     build_adamlp_network,
     build_simformer_network,
@@ -199,6 +200,15 @@ def test_mlp_ratio_reaches_the_ada_mlp_global_mlp():
     """`mlp_ratio` controls the width of the global MLP's intermediate blocks."""
     estimator = FlowMatchingConfig(
         net=AdaMLPConfig(num_intermediate_mlp_layers=1, mlp_ratio=8)
+    ).build(torch.randn(10, 2), torch.randn(10, 3))
+    expand = estimator.net.global_mlp.mlp_blocks[0][1]
+    assert expand.out_features == 8 * expand.in_features
+
+
+def test_global_mlp_settings_reach_the_transformer():
+    """The transformer builder dropped the settings of its global MLP."""
+    estimator = FlowMatchingConfig(
+        net=TransformerConfig(num_intermediate_mlp_layers=1, global_mlp_ratio=8)
     ).build(torch.randn(10, 2), torch.randn(10, 3))
     expand = estimator.net.global_mlp.mlp_blocks[0][1]
     assert expand.out_features == 8 * expand.in_features

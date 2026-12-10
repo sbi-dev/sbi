@@ -1384,6 +1384,9 @@ def build_transformer_network(
     fourier_scale: float = 30.0,
     activation: type[nn.Module] = nn.GELU,
     is_x_emb_seq: bool = False,
+    global_mlp_ratio: int = 4,
+    num_intermediate_mlp_layers: int = 0,
+    positional_encoding: Optional[nn.Module] = None,
     **kwargs,
 ) -> VectorFieldTransformer:
     """Builds a vector field transformer network.
@@ -1401,6 +1404,10 @@ def build_transformer_network(
         fourier_scale: Scale for random fourier embeddings.
         activation: Activation function.
         is_x_emb_seq: Whether x embedding is a sequence (uses cross-attention).
+        global_mlp_ratio: Ratio for the global MLP hidden dimension.
+        num_intermediate_mlp_layers: Number of intermediate layers in the global MLP.
+        positional_encoding: Custom positional encoding module. If None, uses
+            nn.Embedding.
 
     Returns:
         A vector field transformer network.
@@ -1437,6 +1444,9 @@ def build_transformer_network(
         fourier_scale=fourier_scale,
         activation=activation,
         is_x_emb_seq=is_x_emb_seq,
+        global_mlp_ratio=global_mlp_ratio,
+        num_intermediate_mlp_layers=num_intermediate_mlp_layers,
+        positional_encoding=positional_encoding,
     )
 
     return vectorfield_net
@@ -1814,11 +1824,16 @@ class TransformerConfig(VectorFieldNetConfigBase):
         mlp_ratio: Ratio of the hidden dimension in each block's MLP.
         is_x_emb_seq: Whether the embedded condition is a sequence, which
             selects cross-attention instead of adaptive layer normalization.
+        num_intermediate_mlp_layers: Number of intermediate blocks in the global
+            embedding MLP.
+        global_mlp_ratio: Ratio of the hidden dimension in the global embedding MLP.
     """
 
     num_heads: int = 10
     mlp_ratio: int = 4
     is_x_emb_seq: bool = False
+    num_intermediate_mlp_layers: int = 0
+    global_mlp_ratio: int = 4
 
     _BUILD_FN: ClassVar[Callable[..., VectorFieldNet]] = staticmethod(
         build_transformer_network
