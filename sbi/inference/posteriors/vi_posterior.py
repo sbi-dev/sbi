@@ -104,7 +104,7 @@ def _same_support(prior: Distribution, other: Distribution) -> bool:
         device = infer_tensor_device(p) or "cpu"
         support = unwrap_mixture_support(p.support, p.event_shape, device)
         mapped.append(biject_to(support)(z.to(device)).cpu().double())
-    return torch.allclose(*mapped, rtol=1e-6)
+    return torch.allclose(*mapped, rtol=1e-6, atol=0.0)
 
 
 @dataclass
