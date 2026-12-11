@@ -254,6 +254,16 @@ def test_wavenet_aggregator_stride_one_keeps_layer_layout():
     assert any(isinstance(layer, nn.ConstantPad1d) for layer in strided)
 
 
+def test_wavenet_aggregator_stride_one_keeps_pooling():
+    """An even kernel keeps the pooling kernels of the previous layout."""
+    aggregator = WaveNetSRLikeAggregator(in_channels=2, num_timepoints=6, output_dim=4)
+    pool_sizes = [
+        layer.kernel_size for layer in aggregator if isinstance(layer, nn.MaxPool1d)
+    ]
+
+    assert pool_sizes == [2, 1]
+
+
 def test_causal_cnn_embedding_with_strided_aggregator():
     """A strided aggregator works through `CausalCNNEmbedding`."""
     aggregator = WaveNetSRLikeAggregator(
