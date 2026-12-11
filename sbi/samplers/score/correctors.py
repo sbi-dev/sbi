@@ -125,7 +125,7 @@ class LangevinCorrector(Corrector):
         Evaluates the score at the samples' current time ``t0``. Skips the correction
         at ``t0 == 0``, where the VP and sub-VP scores diverge.
         """
-        if t0.ndim == 0:
+        if t0.numel() == 1:
             if t0 == 0:
                 return theta
 
