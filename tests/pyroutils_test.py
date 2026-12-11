@@ -10,6 +10,7 @@ from pyro.infer.predictive import Predictive
 from torch.distributions import constraints
 
 from sbi.inference import NLE, NPE, NRE
+from sbi.neural_nets import likelihood_nn
 from sbi.utils.metrics import check_c2st
 from sbi.utils.pyroutils import (
     ConditionalDensityEstimatorDistribution,
@@ -217,6 +218,38 @@ def test_to_pyro_distribution(
         estimator_dist = to_pyro_distribution(density_estimator, theta)
         assert isinstance(estimator_dist, distribution_cls)
         assert torch.equal(estimator_dist.condition, theta)
+
+
+@pytest.mark.mcmc
+def test_pyro_log_prob_without_plate():
+    prior = single_level_prior_theta(num_dim=2)
+    theta = prior.sample((10,))
+    x = torch.distributions.Normal(theta, 1.0).sample()
+    likelihood = likelihood_nn("mdn", hidden_features=8, num_components=2)(theta, x)
+    observation = x[0]
+
+    def model():
+        condition = pyro.sample("theta", prior)
+        pyro.sample("x", to_pyro_distribution(likelihood, condition), obs=observation)
+
+    trace = pyro.poutine.trace(model).get_trace()
+    trace.compute_log_prob()
+    log_prob = trace.nodes["x"]["log_prob"]
+    assert log_prob.shape == torch.Size([])
+    condition = trace.nodes["theta"]["value"].unsqueeze(0)
+    expected = likelihood.log_prob(observation[None, None], condition=condition)
+    torch.testing.assert_close(log_prob, expected.reshape(()))
+
+    mcmc = MCMC(
+        NUTS(model, max_tree_depth=2),
+        num_samples=2,
+        warmup_steps=2,
+        disable_progbar=True,
+    )
+    mcmc.run()
+    samples = mcmc.get_samples()["theta"]
+    assert samples.shape == (2, 2)
+    assert torch.isfinite(samples).all()
 
 
 @pytest.mark.parametrize("num_dim", [2, 5])

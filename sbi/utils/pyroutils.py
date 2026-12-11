@@ -132,7 +132,7 @@ class ConditionalDensityEstimatorDistribution(EstimatorDistribution):
         x = x.reshape(-1, self.batch_shape.numel(), *self.event_shape)
         lp = self.estimator.log_prob(x, condition=self._condition_reshaped)
         # reshape (sample_dim, batch_dim,) -> (*sample_shape, *batch_shape)
-        return lp.reshape(*sample_shape, *self.batch_shape)
+        return lp.reshape(sample_shape + self.batch_shape)
 
     def sample(self, sample_shape: torch.Size = torch.Size()) -> torch.Tensor:
         """Generate samples from the conditioned estimator."""
