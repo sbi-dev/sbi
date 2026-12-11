@@ -354,6 +354,63 @@ def test_box_uniform_never_inherits_the_global_validation_default() -> None:
         distributions.Distribution._validate_args = default
 
 
+def _gaussian_kde_reference(samples: torch.Tensor, query: torch.Tensor) -> torch.Tensor:
+    """Equal-weight Gaussian mixture used as the KDE reference."""
+    n_samples, dim = samples.shape
+    bandwidth = n_samples ** (-1.0 / (dim + 4))
+    weights = torch.ones(n_samples, dtype=samples.dtype, device=samples.device)
+    kde = torch.distributions.MixtureSameFamily(
+        torch.distributions.Categorical(weights / n_samples),
+        torch.distributions.Independent(
+            torch.distributions.Normal(samples, bandwidth), 1
+        ),
+    )
+    return kde.log_prob(query)
+
+
+def test_gaussian_kde_log_eval_scores_every_query() -> None:
+    """Each query gets one log probability, including when the counts match."""
+    torch.manual_seed(0)
+    samples = torch.randn(5, 2)
+
+    same_count = torch.randn(5, 2)
+    other_count = torch.randn(3, 2)
+    batched = torch.randn(2, 4, 2)
+    one_point = torch.randn(2)
+
+    for query in (same_count, other_count, batched, one_point):
+        log_prob = torchutils.gaussian_kde_log_eval(samples, query)
+        expected = _gaussian_kde_reference(samples, query)
+        assert log_prob.shape == query.shape[:-1]
+        assert torch.allclose(log_prob, expected, atol=1e-5, rtol=1e-5)
+
+    double_samples = samples.double()
+    double_query = torch.randn(4, 2, dtype=torch.float64)
+    double_log_prob = torchutils.gaussian_kde_log_eval(double_samples, double_query)
+    assert double_log_prob.dtype == torch.float64
+    assert torch.allclose(
+        double_log_prob,
+        _gaussian_kde_reference(double_samples, double_query),
+        atol=1e-8,
+        rtol=1e-8,
+    )
+
+    query = same_count.clone().requires_grad_(True)
+    torchutils.gaussian_kde_log_eval(samples, query).sum().backward()
+    assert query.grad is not None
+    assert torch.isfinite(query.grad).all()
+
+
+def test_gaussian_kde_log_eval_rejects_a_bad_shape() -> None:
+    """A flat sample tensor and an empty sample set are not a KDE."""
+    with pytest.raises(ValueError, match="shape"):
+        torchutils.gaussian_kde_log_eval(torch.randn(5), torch.randn(2))
+    with pytest.raises(ValueError, match="at least one sample"):
+        torchutils.gaussian_kde_log_eval(torch.empty(0, 2), torch.randn(1, 2))
+    with pytest.raises(ValueError, match="last dimension"):
+        torchutils.gaussian_kde_log_eval(torch.randn(4, 2), torch.randn(3, 3))
+
+
 @pytest.mark.parametrize(
     "device_input, expected",
     (

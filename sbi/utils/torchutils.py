@@ -3,6 +3,7 @@
 
 """Various PyTorch utility functions."""
 
+import math
 import os
 import warnings
 from itertools import chain
@@ -604,26 +605,40 @@ def get_temperature(max_value: float, bound: float = 1 - 1e-3) -> Tensor:
 def gaussian_kde_log_eval(samples: Tensor, query: Tensor) -> Tensor:
     """Evaluates the log probability of query points under a Gaussian KDE.
 
-    Fits a Gaussian kernel density estimator to `samples` using
-    Silverman's rule of thumb for bandwidth selection, then evaluates
-    the log probability at each point in `query`.
+    Fits an isotropic Gaussian kernel density estimator to `samples` and
+    evaluates it at every point in `query`. The bandwidth is
+    ``n ** (-1 / (d + 4))``, with ``n`` the number of samples and ``d`` their
+    dimension. Each query is scored against every sample.
 
     Args:
         samples: Tensor of shape (N, D) used to fit the KDE.
         query: Tensor of shape (..., D) of points to evaluate.
 
     Returns:
-        Tensor of log probabilities for each query point.
+        Tensor of log probabilities with shape ``query.shape[:-1]``.
+
+    Raises:
+        ValueError: If `samples` is not a matrix, has no rows, or does not
+            match the last dimension of `query`.
     """
-    N, D = samples.shape[0], samples.shape[-1]
-    std = N ** (-1 / (D + 4))
-    precision = (1 / (std**2)) * torch.eye(D)
-    a = query - samples
-    b = a @ precision
-    c = -0.5 * torch.sum(a * b, dim=-1)
-    d = -np.log(N) - (D / 2) * np.log(2 * np.pi) - D * np.log(std)
-    c += d
-    return torch.logsumexp(c, dim=-1)
+    if samples.ndim != 2:
+        raise ValueError(f"Samples must have shape (N, D). Got {tuple(samples.shape)}.")
+    n_samples, dim = samples.shape
+    if n_samples == 0:
+        raise ValueError("The KDE needs at least one sample.")
+    if query.shape[-1] != dim:
+        raise ValueError(
+            "The last dimension of query must match the sample dimension. "
+            f"Got query {tuple(query.shape)} and samples {tuple(samples.shape)}."
+        )
+
+    bandwidth = n_samples ** (-1.0 / (dim + 4))
+    difference = query.unsqueeze(-2) - samples
+    squared_distance = torch.sum(difference * difference, dim=-1)
+    log_component = -0.5 * squared_distance / (bandwidth**2)
+    log_component = log_component - 0.5 * dim * math.log(2.0 * math.pi)
+    log_component = log_component - dim * math.log(bandwidth) - math.log(n_samples)
+    return torch.logsumexp(log_component, dim=-1)
 
 
 class BoxUniform(Independent):
