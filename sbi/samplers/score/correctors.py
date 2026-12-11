@@ -130,11 +130,17 @@ class LangevinCorrector(Corrector):
                 return theta
 
             for _ in range(self.num_steps):
-                score = self.predictor.potential_fn.gradient(theta, t0)
+                score = self.potential_fn.gradient(theta, t0)
                 eps = self.std * torch.randn_like(theta, device=self.device)
                 theta = theta + self.step_size * score + eps
 
             return theta
+
+        if t0.ndim != 1 or t0.shape[0] != theta.shape[-2]:
+            raise ValueError(
+                "Batched time must be one-dimensional and match "
+                "the penultimate dimension of theta."
+            )
 
         active = t0 != 0
 
@@ -142,12 +148,29 @@ class LangevinCorrector(Corrector):
             return theta
 
         theta = theta.clone()
+        potential_fn = self.potential_fn
+
+        if (
+            hasattr(potential_fn, "x_o")
+            and not potential_fn.x_is_iid
+            and potential_fn.x_o.shape[0] == t0.numel()
+            and potential_fn.x_o.shape[0] > 1
+        ):
+            potential_fn = potential_fn.bind(
+                potential_fn.x_o[active.to(potential_fn.x_o.device)],
+                x_is_iid=False,
+                iid_method=potential_fn.iid_method,
+                iid_params=potential_fn.iid_params,
+                guidance_method=potential_fn.guidance_method,
+                guidance_params=potential_fn.guidance_params,
+            )
 
         for _ in range(self.num_steps):
-            theta_active = theta[active]
-            score = self.predictor.potential_fn.gradient(theta_active, t0[active])
+            theta_active = theta[..., active, :]
+            score = potential_fn.gradient(theta_active, t0[active])
             eps = self.std * torch.randn_like(theta_active, device=self.device)
-            theta[active] = theta_active + self.step_size * score + eps
+
+            theta[..., active, :] = theta_active + self.step_size * score + eps
 
         return theta
 
