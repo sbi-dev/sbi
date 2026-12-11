@@ -109,9 +109,6 @@ def WaveNetSRLikeAggregator(
     num_timepoints_left = aggregator_out_shape[-1]
     for ll in range(len(kernel_sizes)):
         kernel_size, stride = kernel_sizes[ll], stride_sizes[ll]
-        # A stride above one forbids `padding='same'`, so the convolution is
-        # padded by a separate layer. A stride of one keeps the `'same'` padding:
-        # the layer list stays as it is, so saved weights keep their keys.
         if stride > 1:
             left_padding = (kernel_size - 1) // 2
             non_causal_layers.append(
