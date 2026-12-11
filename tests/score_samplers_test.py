@@ -760,3 +760,61 @@ def test_langevin_corrector_scores_at_current_time():
     corrector(torch.zeros(1, 2), t0=torch.tensor(0.3), t1=torch.tensor(0.5))
 
     assert [float(t) for t in queried_times] == [pytest.approx(0.3)]
+
+
+def test_langevin_corrector_skips_batched_zero_time():
+    """The Langevin corrector skips correction for batched zero times."""
+    from sbi.samplers.score.correctors import LangevinCorrector
+
+    queried_times = []
+
+    class _RecordingGradient:
+        def gradient(self, theta: Tensor, t: Tensor) -> Tensor:
+            queried_times.append(t)
+            return torch.zeros_like(theta)
+
+    class _RecordingPredictor:
+        device = "cpu"
+        potential_fn = _RecordingGradient()
+
+    corrector = LangevinCorrector(
+        predictor=_RecordingPredictor(),
+        num_steps=1,
+        step_size=0.1,
+    )
+
+    theta = torch.ones(4, 2)
+    result = corrector(theta, t0=torch.zeros(4), t1=torch.ones(4))
+
+    assert result is theta
+    assert queried_times == []
+
+
+def test_langevin_corrector_accepts_batched_nonzero_time():
+    """The Langevin corrector supports batched nonzero times."""
+    from sbi.samplers.score.correctors import LangevinCorrector
+
+    queried_times = []
+
+    class _RecordingGradient:
+        def gradient(self, theta: Tensor, t: Tensor) -> Tensor:
+            queried_times.append(t)
+            return torch.zeros_like(theta)
+
+    class _RecordingPredictor:
+        device = "cpu"
+        potential_fn = _RecordingGradient()
+
+    corrector = LangevinCorrector(
+        predictor=_RecordingPredictor(),
+        num_steps=1,
+        step_size=0.1,
+    )
+
+    theta = torch.ones(4, 2)
+    t0 = torch.full((4,), 0.3)
+    result = corrector(theta, t0=t0, t1=torch.full((4,), 0.5))
+
+    assert result.shape == theta.shape
+    assert len(queried_times) == 1
+    torch.testing.assert_close(queried_times[0], t0)
