@@ -452,7 +452,8 @@ class DirectPosterior(NeuralPosterior):
         `max_num_draws` draws are made. Without any draw inside, the factor is 0, with
         a warning, and `log_prob()` is NaN inside the prior support. The factor is
         saved for the last `x` and re-estimated whenever `x`, `num_rejection_samples`
-        or `max_num_draws` changes. It is 1 for unbounded priors.
+        or `max_num_draws` changes. It is 1 for unbounded priors without a
+        `RestrictedPrior` restriction.
 
         Arguments:
             x: Observation at which to estimate the factor.

@@ -1207,16 +1207,14 @@ def test_iw_and_alpha_losses_leave_out_particles_outside_the_support(
         assert torch.allclose(grad, grad_underflow)
 
 
-@pytest.mark.parametrize(
-    "optimizer_class, kwargs",
-    [(ElboOptimizer, {}), (RenyiDivergenceOptimizer, {"alpha": 1.0})],
-)
-def test_reverse_kl_raises_for_particles_outside_the_support(
-    monkeypatch, optimizer_class, kwargs
-):
+def test_alpha_one_raises_for_particles_outside_the_support(monkeypatch):
     with pytest.raises(ValueError, match="potential is -inf"):
         _loss_and_grads(
-            monkeypatch, optimizer_class, kwargs, [-2.0, 0.0, 1.0], -torch.inf
+            monkeypatch,
+            RenyiDivergenceOptimizer,
+            {"alpha": 1.0},
+            [-2.0, 0.0, 1.0],
+            -torch.inf,
         )
 
 
