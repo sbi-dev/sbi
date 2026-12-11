@@ -56,3 +56,23 @@ def test_get_posterior_samples_leaves_vi_posterior_unchanged():
     assert torch.equal(posterior.default_x, x_o)
     torch.manual_seed(0)
     assert torch.equal(posterior.sample((10,)), samples)
+
+
+def test_get_posterior_samples_accepts_default_x_with_grad():
+    """A default x that requires grad (not a leaf) must not break the copy."""
+    prior = MultivariateNormal(torch.zeros(2), torch.eye(2))
+
+    def potential_fn(theta, x_o):
+        likelihood = MultivariateNormal(theta, torch.eye(2))
+        return likelihood.log_prob(x_o) + prior.log_prob(theta)
+
+    x_o = 2 * torch.ones(1, 2, requires_grad=True)
+    posterior = VIPosterior(potential_fn, prior, q="gaussian_diag")
+    posterior.set_default_x(x_o)
+
+    samples = get_posterior_samples_on_batch(
+        -torch.ones(1, 2), posterior, (2,), use_batched_sampling=False
+    )
+
+    assert samples.shape == (2, 1, 2)
+    assert posterior.default_x.requires_grad
