@@ -264,6 +264,19 @@ def test_wavenet_aggregator_stride_one_keeps_pooling():
     assert pool_sizes == [2, 1]
 
 
+def test_wavenet_aggregator_strided_pooling_fits_convolution_output():
+    """The pool kernel must fit the strided convolution output, not its input."""
+    aggregator = WaveNetSRLikeAggregator(
+        in_channels=16, num_timepoints=18, output_dim=20, stride_sizes=3
+    )
+    pool_sizes = [
+        layer.kernel_size for layer in aggregator if isinstance(layer, nn.MaxPool1d)
+    ]
+
+    assert pool_sizes == [2, 1]
+    assert aggregator(torch.randn(2, 16, 18)).shape == (2, 20, 1)
+
+
 def test_causal_cnn_embedding_with_strided_aggregator():
     """A strided aggregator works through `CausalCNNEmbedding`."""
     aggregator = WaveNetSRLikeAggregator(

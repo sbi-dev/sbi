@@ -123,11 +123,18 @@ def WaveNetSRLikeAggregator(
             stride=stride,
             padding=0 if stride > 1 else 'same',
         )
-        maxpool = nn.MaxPool1d(kernel_size=2 if aggregator_out_shape[-1] > 2 else 1)
+        conv_out_timepoints = aggregator_out_shape[-1]
+        if stride > 1:
+            conv_out_timepoints = (
+                aggregator_out_shape[-1] + (kernel_size - 1) - kernel_size
+            ) // stride + 1
+        pool_kernel_size = 2 if conv_out_timepoints > 2 else 1
+        maxpool = nn.MaxPool1d(kernel_size=pool_kernel_size)
         non_causal_layers += [conv_layer, activation, maxpool]
-        aggregator_out_shape = (
-            intermediate_channel_sizes[ll],
-            int(
+        if stride > 1:
+            pooled_timepoints = conv_out_timepoints // pool_kernel_size
+        else:
+            pooled_timepoints = int(
                 calculate_filter_output_size(
                     aggregator_out_shape[-1],
                     (kernel_sizes[ll] - 1) / 2,
@@ -136,8 +143,8 @@ def WaveNetSRLikeAggregator(
                     stride_sizes[ll],
                 )
                 / 2
-            ),
-        )
+            )
+        aggregator_out_shape = (intermediate_channel_sizes[ll], pooled_timepoints)
     aggregator = nn.Sequential(*non_causal_layers, nn.AdaptiveAvgPool1d(1))
     return aggregator
 
