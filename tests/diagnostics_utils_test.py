@@ -3,7 +3,9 @@
 
 import pytest
 import torch
+from torch.distributions import MultivariateNormal
 
+from sbi.inference import VIPosterior
 from sbi.utils.diagnostics_utils import get_posterior_samples_on_batch
 
 
@@ -32,3 +34,25 @@ def test_get_posterior_samples_preserves_sample_shape(
     )
 
     assert samples.shape == (*sample_shape, len(xs), DummyPosterior.parameter_dim)
+
+
+def test_get_posterior_samples_leaves_vi_posterior_unchanged():
+    """Fitting q to each x must not change the default x or the fit of the caller."""
+    prior = MultivariateNormal(torch.zeros(2), torch.eye(2))
+
+    def potential_fn(theta, x_o):
+        likelihood = MultivariateNormal(theta, torch.eye(2))
+        return likelihood.log_prob(x_o) + prior.log_prob(theta)
+
+    x_o = torch.ones(1, 2)
+    posterior = VIPosterior(potential_fn, prior, q="gaussian_diag")
+    posterior.set_default_x(x_o)
+    posterior.train(max_num_iters=5, quality_control=False, show_progress_bar=False)
+    torch.manual_seed(0)
+    samples = posterior.sample((10,))
+
+    get_posterior_samples_on_batch(-x_o, posterior, (2,), use_batched_sampling=False)
+
+    assert torch.equal(posterior.default_x, x_o)
+    torch.manual_seed(0)
+    assert torch.equal(posterior.sample((10,)), samples)

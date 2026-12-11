@@ -2,6 +2,7 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 import warnings
+from copy import deepcopy
 from typing import Tuple
 
 import torch
@@ -60,6 +61,8 @@ def get_posterior_samples_on_batch(
         ) -> Tensor:
             # An amortized q covers every x; training would replace it.
             if isinstance(posterior, VIPosterior) and posterior._mode != "amortized":
+                # Train a copy, so that the caller's posterior keeps its fit and x.
+                posterior = deepcopy(posterior)
                 posterior.set_default_x(x)
                 posterior.train()
             torch.manual_seed(seed)
