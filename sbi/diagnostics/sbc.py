@@ -92,9 +92,10 @@ def run_sbc(
 
             def wrapped_reduce_fn(theta: Tensor, x: Tensor) -> Tensor:
                 """Wrap reduce function to ensure VIPosterior is trained."""
-                # Train the posterior on the current x if needed
-                posterior.set_default_x(x)
-                posterior.train(show_progress_bar=False)
+                # An amortized q covers every x; training would replace it.
+                if posterior._mode != "amortized":
+                    posterior.set_default_x(x)
+                    posterior.train(show_progress_bar=False)
                 return original_reduce_fn(theta, x)
 
             return wrapped_reduce_fn

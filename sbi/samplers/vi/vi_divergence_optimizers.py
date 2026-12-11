@@ -292,7 +292,14 @@ class DivergenceOptimizer(ABC):
         """
         self._optimizer.zero_grad()
         surrogate_loss, loss = self.loss(x_o.to(self.device))
-        surrogate_loss.backward(retain_graph=self.retain_graph)
+        # Gradients for q only, not for parameters of the potential.
+        q_params = [
+            p
+            for group in self._optimizer.param_groups
+            for p in group["params"]
+            if p.requires_grad
+        ]
+        surrogate_loss.backward(retain_graph=self.retain_graph, inputs=q_params)
         grad_norm = nn.utils.clip_grad.clip_grad_norm_(
             self.q.parameters(), self.clip_value
         )

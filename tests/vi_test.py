@@ -531,6 +531,55 @@ def test_multi_round_q_is_an_independent_warm_start():
     )
 
 
+def test_copied_posterior_keeps_the_prior_it_is_given():
+    """A `q=` copy warm-starts from its source but keeps its own prior, the one its
+    potential uses, e.g. another prior on the same support in a later round."""
+    source_prior = MultivariateNormal(zeros(2), eye(2))
+    source = VIPosterior(FakePotential(prior=source_prior), source_prior)
+    prior = MultivariateNormal(ones(2), 4 * eye(2))
+
+    copy = VIPosterior(FakePotential(prior=prior), prior, q=source)
+
+    assert torch.equal(copy._prior.mean, prior.mean)
+    wide, narrow = BoxUniform(zeros(2), ones(2)), BoxUniform(zeros(2), 0.5 * ones(2))
+    source = VIPosterior(FakePotential(prior=wide), wide)
+    with pytest.raises(ValueError, match="another support"):
+        VIPosterior(FakePotential(prior=narrow), narrow, q=source)
+
+
+def test_copied_posterior_rebuilds_q_like_its_source():
+    """A `q=` copy trains with the source's VI method unless given one, and
+    `retrain_from_scratch` builds the source's flow and link, not the copy's
+    defaults. A `theta_transform` passed to the copy only sets the space of MAP."""
+    num_dim = 2
+    prior = MultivariateNormal(ones(num_dim), 4 * eye(num_dim))
+    source = VIPosterior(
+        FakePotential(prior=prior),
+        prior,
+        q="maf",
+        theta_transform=torch_tf.identity_transform,
+        num_transforms=1,
+        hidden_features=4,
+        vi_method="fKL",
+    )
+    map_transform = torch_tf.AffineTransform(0.0, 2.0)
+    copy = VIPosterior(
+        FakePotential(prior=prior), prior, q=source, theta_transform=map_transform
+    )
+    assert copy.vi_method == "fKL" and copy.theta_transform is map_transform
+    explicit = VIPosterior(FakePotential(prior=prior), prior, q=source, vi_method="IW")
+    assert explicit.vi_method == "IW"
+    copy.set_default_x(zeros(1, num_dim))
+
+    copy.train(**TRAIN_KWARGS, retrain_from_scratch=True)
+
+    theta = prior.sample((10,))
+    assert torch.equal(copy.link_transform(theta), theta)
+    assert sum(p.numel() for p in copy.q.parameters()) == sum(
+        p.numel() for p in source.q.parameters()
+    )
+
+
 def test_amortized_posterior_survives_roundtrip():
     """Pickling, deepcopy and `q=` cloning keep the trained amortized flow."""
     num_dim = 2
@@ -1358,10 +1407,11 @@ def test_vi_posterior_interface():
     potential_fn = FakePotential(prior=prior)
     theta_transform = torch_tf.identity_transform
 
-    posterior = VIPosterior(potential_fn, theta_transform=theta_transform)
+    # MAF trains faster than the default NSF.
+    posterior = VIPosterior(potential_fn, q="maf", theta_transform=theta_transform)
     posterior.set_default_x(torch.zeros((1, num_dim)))
 
-    posterior2 = VIPosterior(potential_fn)
+    posterior2 = VIPosterior(potential_fn, q="maf")
 
     # Check support compatibility (if available)
     if hasattr(posterior.q, "support") and hasattr(posterior2.q, "support"):
@@ -1691,6 +1741,128 @@ def _fast_amortized_posterior():
     return posterior, prior
 
 
+@pytest.mark.parametrize("invalid", [-torch.inf, torch.inf])
+def test_failed_amortized_fit_raises_and_keeps_the_trained_q(monkeypatch, invalid):
+    """A fit whose validation loss is never finite has no weights to keep: it must
+    raise, and leave the trained q and its weights as they were."""
+    posterior, prior = _fast_amortized_posterior()
+    trained_q = posterior._amortized_q
+    trained_weights = deepcopy(trained_q.state_dict())
+
+    def finite_only_with_grad(self, theta, **kwargs):
+        log_prob = self.prior.log_prob(theta)
+        return (
+            log_prob if torch.is_grad_enabled() else torch.full_like(log_prob, invalid)
+        )
+
+    monkeypatch.setattr(FakePotential, "__call__", finite_only_with_grad)
+    theta = prior.sample((100,))
+    with pytest.raises(RuntimeError, match="validation loss was not finite"):
+        posterior.train_amortized(theta, theta, max_num_iters=3)
+    assert posterior._amortized_q is trained_q
+    for name, weights in trained_q.state_dict().items():
+        assert torch.equal(weights, trained_weights[name])
+
+
+def test_amortized_vi_validates_on_fixed_observations(monkeypatch):
+    """Every iteration's validation loss is computed on the same observations, so
+    early stopping compares q, not which observations a new subset happened to hold."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    theta = prior.sample((200,))
+    validation_x = []
+    elbo_loss = VIPosterior._compute_amortized_elbo_loss
+
+    def record_validation_x(self, q, x_batch, n_particles):
+        if not torch.is_grad_enabled():
+            validation_x.append(x_batch.clone())
+        return elbo_loss(self, q, x_batch, n_particles)
+
+    monkeypatch.setattr(
+        VIPosterior, "_compute_amortized_elbo_loss", record_validation_x
+    )
+    VIPosterior(FakePotential(prior=prior), prior=prior).train_amortized(
+        theta,
+        theta,
+        max_num_iters=3,
+        validation_batch_size=5,
+        show_progress_bar=False,
+        num_transforms=1,
+        hidden_features=8,
+    )
+    assert len(validation_x) == 3 and validation_x[0].shape[0] == 5
+    assert all(torch.equal(x, validation_x[0]) for x in validation_x)
+
+
+@pytest.mark.parametrize(
+    "q, params, expected",
+    [
+        ("maf", None, ZukoFlowType.MAF),
+        ("nsf", VIPosteriorParameters(q="maf"), ZukoFlowType.MAF),
+        ("nsf", VIPosteriorParameters(num_transforms=1), ZukoFlowType.NSF),
+    ],
+)
+def test_amortized_vi_builds_the_flow_given_as_q(monkeypatch, q, params, expected):
+    """`train_amortized()` builds the flow passed as `q`, or as `params.q` when
+    set."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    theta = prior.sample((100,))
+    built = []
+    build = VIPosterior._build_conditional_flow
+
+    def record_flow_type(self, *args, flow_type, **kwargs):
+        built.append(flow_type)
+        return build(self, *args, flow_type=flow_type, **kwargs)
+
+    monkeypatch.setattr(VIPosterior, "_build_conditional_flow", record_flow_type)
+    VIPosterior(FakePotential(prior=prior), prior=prior, q=q).train_amortized(
+        theta, theta, max_num_iters=1, show_progress_bar=False, params=params
+    )
+    assert built == [expected]
+
+
+@pytest.mark.parametrize("amortized", [False, True])
+def test_vi_leaves_the_gradients_of_the_potential_untouched(amortized):
+    """VI trains q only; a potential with its own parameters, such as a likelihood
+    estimator, keeps no gradients from it."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    shift = torch.nn.Parameter(zeros(2))
+
+    def potential(theta, x_o):
+        return prior.log_prob(theta - shift) - ((theta - x_o) ** 2).sum(-1)
+
+    posterior = VIPosterior(potential, prior=prior)
+    if amortized:
+        theta = prior.sample((100,))
+        posterior.train_amortized(
+            theta, theta, max_num_iters=2, show_progress_bar=False
+        )
+    else:
+        posterior.set_default_x(zeros(1, 2))
+        posterior.train(
+            max_num_iters=2,
+            warm_up_rounds=0,
+            quality_control=False,
+            show_progress_bar=False,
+        )
+    assert shift.grad is None
+
+
+@pytest.mark.parametrize(
+    "arg", ["clip_value", "learning_rate", "gamma", "stop_after_iters"]
+)
+def test_amortized_vi_rejects_a_nonpositive_step_size(arg):
+    """A zero `clip_value`, `learning_rate`, decay `gamma` or patience
+    `stop_after_iters` stops updating q at once or after one step, so the fit would
+    return an untrained q as trained."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    theta = prior.sample((100,))
+    posterior = VIPosterior(FakePotential(prior=prior), prior=prior)
+    with pytest.raises(ValueError, match=f"{arg} must be"):
+        posterior.train_amortized(
+            theta, theta, max_num_iters=2, show_progress_bar=False, **{arg: 0}
+        )
+
+
 def test_amortized_vi_takes_one_observation():
     """Amortized q, alone or in an ensemble, takes one observation in `sample()`,
     `log_prob()` and `potential()`, instead of one posterior per observation or iid
@@ -1751,6 +1923,7 @@ def test_amortized_vi_ignores_the_x_of_an_earlier_single_x_fit():
     posterior.train_amortized(
         theta=theta,
         x=theta,
+        flow_type="nsf",
         max_num_iters=3,
         show_progress_bar=False,
         num_transforms=1,

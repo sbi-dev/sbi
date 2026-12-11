@@ -94,6 +94,8 @@ class VectorFieldPosterior(NeuralPosterior):
         )
         # Set the potential function type.
         self.potential_fn: VectorFieldBasedPotential = potential_fn
+        self._initial_iid_method = potential_fn.iid_method
+        self._initial_iid_params = potential_fn.iid_params
 
         self.prior = prior
         self.enable_transform = enable_transform
@@ -109,6 +111,21 @@ class VectorFieldPosterior(NeuralPosterior):
 
         self._purpose = """It samples from the vector field model given the \
             vector_field_estimator."""
+
+    def __setstate__(self, state_dict: Dict):
+        """Sets the state when being loaded from pickle.
+
+        Posteriors saved by sbi 0.28.0 or earlier lack the `_initial_iid_*` fields;
+        they are taken from the saved potential, which holds the config of the last
+        `sample()` call.
+
+        Args:
+            state_dict: State to be restored.
+        """
+        potential_fn = state_dict["potential_fn"]
+        state_dict.setdefault("_initial_iid_method", potential_fn.iid_method)
+        state_dict.setdefault("_initial_iid_params", potential_fn.iid_params)
+        super().__setstate__(state_dict)
 
     def _check_x(
         self, x: Tensor, guidance_method: Optional[str] = None, **kwargs: Any
@@ -197,9 +214,13 @@ class VectorFieldPosterior(NeuralPosterior):
                 "auto_gauss" for these reasons. Note that in order to use the iid
                 method, the vector field estimator must support it and have
                 SCORE_DEFINED and MARGINALS_DEFINED class attributes set to True.
-                iid methods need a posterior built with `sample_with="sde"`.
-            iid_params: Additional parameters passed to the iid method. See the specific
-                `IIDScoreFunction` child class for details.
+                iid methods need a posterior built with `sample_with="sde"`. An override
+                applies to this call only; without it, the constructor method is used.
+            iid_params: Additional parameters passed to the iid method. An override
+                applies to this call only; without it, the constructor configuration is
+                used, unless `iid_method` switches to another method, which then runs
+                with its defaults. See the specific `IIDScoreFunction` child class for
+                details.
             guidance_method: Method to guide the diffusion process. If None, no guidance
                 is used. `affine_classifier_free` scales and shifts the "likelihood" or
                 "prior" score contribution, e.g. to shrink the variance of the
@@ -233,11 +254,20 @@ class VectorFieldPosterior(NeuralPosterior):
         x = self._x_else_default_x(x)
         self._check_x(x, guidance_method=guidance_method)
         is_iid = x.shape[0] > 1
+        effective_iid_method = (
+            iid_method if iid_method is not None else self._initial_iid_method
+        )
+        if iid_params is not None:
+            effective_iid_params = iid_params
+        elif effective_iid_method != self._initial_iid_method:
+            effective_iid_params = {}
+        else:
+            effective_iid_params = self._initial_iid_params or {}
         self.potential_fn = self.potential_fn.bind(
             x,
             x_is_iid=is_iid,
-            iid_method=iid_method or self.potential_fn.iid_method,
-            iid_params=iid_params,
+            iid_method=effective_iid_method,
+            iid_params=effective_iid_params,
             guidance_method=guidance_method,
             guidance_params=guidance_params,
         )
@@ -527,6 +557,61 @@ class VectorFieldPosterior(NeuralPosterior):
             log_prob = _normalize_by_support_mass(log_prob, mass)
         return log_prob
 
+    def log_prob_batched(
+        self,
+        theta: Tensor,
+        x: Optional[Tensor] = None,
+        norm_posterior: bool = True,
+        track_gradients: bool = False,
+        leakage_correction_params: Optional[dict] = None,
+        ode_kwargs: Optional[Dict] = None,
+    ) -> Tensor:
+        r"""Return $\log p(\theta_i|x_i)$ for each pair of parameters and observation.
+
+        Args:
+            theta: Parameters of shape `(*sample_shape, batch_dim, *theta_shape)`. A
+                `(batch_dim, *theta_shape)` theta is one sample. An observation axis
+                of length one broadcasts over `x`.
+            x: Observations of shape `(batch_dim, *condition_shape)`. If None, the
+                default $x_o$ is used.
+            norm_posterior: Whether to divide each value by the mass of its own ODE
+                density inside the prior support, estimated with ODE samples (see
+                `leakage_correction()`).
+            track_gradients: Whether the returned tensor supports tracking gradients.
+            leakage_correction_params: A `dict` of keyword arguments to override the
+                default values of `leakage_correction()`.
+            ode_kwargs: Additional keyword arguments for the ODE solver.
+
+        Returns:
+            `(*sample_shape, batch_dim)`-shaped log posterior probability, with
+            `sample_shape = (1,)` for a theta without sample axis. It is -inf outside
+            the prior support.
+        """
+        x = self._x_else_default_x(x)
+        if self.vector_field_estimator.compose_enabled:
+            raise NotImplementedError(
+                "compose_standardization does not yet support log_prob_batched. Use "
+                "a single observation via log_prob(), or disable "
+                "compose_standardization."
+            )
+        theta = self._theta_batched(theta).to(self._device)
+        if theta.ndim == 2:
+            theta = theta[None]
+        if theta.shape[-2] == 1:
+            theta = theta.expand(*theta.shape[:-2], x.shape[0], theta.shape[-1])
+        if theta.numel() == 0:
+            return torch.empty(theta.shape[:-1], device=self._device, dtype=theta.dtype)
+        self.potential_fn = self.potential_fn.bind(x, **(ode_kwargs or {}))
+
+        log_prob = self.potential_fn(theta, track_gradients=track_gradients)
+
+        if norm_posterior:
+            mass = self.leakage_correction(
+                x=x, ode_kwargs=ode_kwargs, **(leakage_correction_params or {})
+            )
+            log_prob = _normalize_by_support_mass(log_prob, mass)
+        return log_prob
+
     def leakage_correction(
         self,
         x: Tensor,
@@ -541,12 +626,14 @@ class VectorFieldPosterior(NeuralPosterior):
         support. It draws until `num_rejection_samples` samples are inside or
         `max_num_draws` samples are drawn. Without any sample inside, the mass is 0,
         with a warning, and `log_prob()` is NaN inside the prior support. It is 1 for
-        unbounded priors. The factor is saved for the last `x` and re-estimated
-        whenever `x`, `num_rejection_samples` or `max_num_draws` changes, or for any
-        call with `ode_kwargs`.
+        unbounded priors. With several observations, each gets its own mass. The
+        factors are saved for the last `x` and re-estimated whenever `x`,
+        `num_rejection_samples` or `max_num_draws` changes, or for any call with
+        `ode_kwargs`.
 
         Args:
-            x: A single observation.
+            x: Observations of shape `(num_observations, *condition_shape)`, or a
+                single observation.
             num_rejection_samples: Number of ODE samples inside the prior support
                 after which the estimate stops.
             force_update: Whether to re-estimate the factor even if it is saved.
@@ -557,31 +644,37 @@ class VectorFieldPosterior(NeuralPosterior):
                 `num_rejection_samples` and 10_000.
 
         Returns:
-            Saved or newly-estimated correction factor (as a scalar `Tensor`).
+            Saved or newly-estimated correction factor: a scalar `Tensor` for one
+            observation, a `Tensor` of shape `(num_observations,)` for several.
         """
         x = self._x_else_default_x(x)
-        _require_one_observation(
-            x.shape[0],
-            "`leakage_correction()` of a vector field posterior",
-            "Pass one observation.",
-        )
         if max_num_draws is None:
             max_num_draws = max(num_rejection_samples, 10_000)
+        num_observations = x.shape[0]
 
         def counts() -> Tuple[Tensor, Tensor]:
-            self.potential_fn = self.potential_fn.bind(x, **(ode_kwargs or {}))
-            return rejection.count_accepted(
-                proposal=lambda num_draws, _: self.sample_via_ode(
-                    (num_draws,), **(ode_kwargs or {})
-                ),
-                accept_reject_fn=lambda theta: within_support(self.prior, theta),
-                num_xos=1,
-                target_accepted=num_rejection_samples,
-                max_num_draws=max_num_draws,
-                max_sampling_batch_size=self.max_sampling_batch_size,
-            )
+            all_observations = self.potential_fn.bind(x, **(ode_kwargs or {}))
 
-        return self._cached_leakage_factor(
+            def proposal(num_draws, indices):
+                self.potential_fn = all_observations.bind(
+                    x[indices], **(ode_kwargs or {})
+                )
+                return self.sample_via_ode((num_draws,), **(ode_kwargs or {}))
+
+            try:
+                return rejection.count_accepted(
+                    proposal=proposal,
+                    accept_reject_fn=lambda theta: within_support(self.prior, theta),
+                    num_xos=num_observations,
+                    target_accepted=num_rejection_samples,
+                    max_num_draws=max_num_draws,
+                    max_sampling_batch_size=self.max_sampling_batch_size,
+                )
+            finally:
+                # Leave all observations bound, not the last chunk.
+                self.potential_fn = all_observations
+
+        result = self._cached_leakage_factor(
             x,
             (num_rejection_samples, max_num_draws),
             self.prior,
@@ -589,7 +682,8 @@ class VectorFieldPosterior(NeuralPosterior):
             _LEAKAGE_HINT,
             force_update,
             use_cache=not ode_kwargs,
-        ).reshape(())
+        )
+        return result.expand(num_observations).squeeze(0)
 
     def sample_batched(
         self,
