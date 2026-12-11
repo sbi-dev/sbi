@@ -59,14 +59,17 @@ def simulate_for_sbi(
     Returns:
         Sampled parameters $\theta$ and simulation outputs $x$, both float32
         tensors on the device of $\theta$. One number per simulation gives $x$ of
-        shape (num_simulations, 1).
+        shape (num_simulations, 1). With `num_simulations=0`, $\theta$ has shape
+        `(0, *parameter_shape)` and $x$ has shape `(0,)`, because the simulator
+        is not called and the width of $x$ is unknown.
     """
     if num_simulations == 0:
-        return torch.tensor([], dtype=float32), torch.tensor([], dtype=float32)
-
-    seed = None if seed is None else int(seed)
-    seed_all_backends(seed)
-    theta = proposal.sample((num_simulations,))
+        # An empty sample draws no random numbers, so leave the random state alone.
+        theta = proposal.sample((0,))
+    else:
+        seed = None if seed is None else int(seed)
+        seed_all_backends(seed)
+        theta = proposal.sample((num_simulations,))
     if theta.ndim < 2:
         raise ValueError(
             f"The proposal samples parameters of shape {tuple(theta.shape)}, but "
@@ -74,6 +77,10 @@ def simulate_for_sbi(
             "proposal over one parameter needs the event shape (1,), e.g. "
             "`BoxUniform(torch.zeros(1), torch.ones(1))`."
         )
+    if num_simulations == 0:
+        theta = torch.as_tensor(theta, dtype=float32)
+        # The simulator is not called, so the width of x is unknown.
+        return theta, torch.zeros(0, dtype=float32, device=theta.device)
     x = simulate_from_theta(
         simulator,
         theta,
