@@ -126,9 +126,7 @@ def WaveNetSRLikeAggregator(
         )
         conv_out_timepoints = aggregator_out_shape[-1]
         if is_strided:
-            conv_out_timepoints = (
-                aggregator_out_shape[-1] + (kernel_size - 1) - kernel_size
-            ) // stride + 1
+            conv_out_timepoints = (conv_out_timepoints - 1) // stride + 1
         pool_kernel_size = 2 if conv_out_timepoints > 2 else 1
         maxpool = nn.MaxPool1d(kernel_size=pool_kernel_size)
         non_causal_layers += [conv_layer, activation, maxpool]

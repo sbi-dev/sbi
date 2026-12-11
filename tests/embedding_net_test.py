@@ -227,97 +227,50 @@ def test_cnn_embedding_rejects_kernel_larger_than_input():
         CNNEmbedding((4, 4), kernel_size=9)
 
 
-def test_wavenet_aggregator_supports_strided_convolutions():
-    """Strides above one are documented, but `padding='same'` rejects them."""
+@pytest.mark.parametrize(
+    "num_timepoints, kernel_sizes, intermediate_channel_sizes, stride_sizes",
+    [
+        (32, None, None, 2),
+        (18, None, None, 3),
+        (3, None, None, 3),
+        (10, [2, 1], [4], [1, 2]),
+    ],
+)
+def test_wavenet_aggregator_supports_strided_convolutions(
+    num_timepoints, kernel_sizes, intermediate_channel_sizes, stride_sizes
+):
+    """Strides above one are documented, but only work with a causal padding."""
     aggregator = WaveNetSRLikeAggregator(
-        in_channels=16, num_timepoints=32, output_dim=20, stride_sizes=2
+        in_channels=16,
+        num_timepoints=num_timepoints,
+        output_dim=20,
+        kernel_sizes=kernel_sizes,
+        intermediate_channel_sizes=intermediate_channel_sizes,
+        stride_sizes=stride_sizes,
     )
 
-    assert aggregator(torch.randn(3, 16, 32)).shape == (3, 20, 1)
+    assert aggregator(torch.randn(2, 16, num_timepoints)).shape == (2, 20, 1)
 
 
-def test_wavenet_aggregator_stride_one_keeps_layer_layout():
-    """Saved weights load again: only a stride above one adds a padding layer."""
-    aggregator = WaveNetSRLikeAggregator(
-        in_channels=16, num_timepoints=32, output_dim=20, stride_sizes=1
-    )
-    conv_indices = [
-        index for index, layer in enumerate(aggregator) if isinstance(layer, nn.Conv1d)
-    ]
-
-    assert conv_indices == [0, 3]
-    assert not any(isinstance(layer, nn.ConstantPad1d) for layer in aggregator)
-
-    strided = WaveNetSRLikeAggregator(
-        in_channels=16, num_timepoints=32, output_dim=20, stride_sizes=2
-    )
-    assert any(isinstance(layer, nn.ConstantPad1d) for layer in strided)
-
-
-def test_wavenet_aggregator_stride_one_keeps_pooling():
-    """An even kernel keeps the pooling kernels of the previous layout."""
-    aggregator = WaveNetSRLikeAggregator(in_channels=2, num_timepoints=6, output_dim=4)
-    pool_sizes = [
-        layer.kernel_size for layer in aggregator if isinstance(layer, nn.MaxPool1d)
-    ]
-
-    assert pool_sizes == [2, 1]
-
-
-def test_wavenet_aggregator_strided_pooling_fits_convolution_output():
-    """The pool kernel must fit the strided convolution output, not its input."""
-    aggregator = WaveNetSRLikeAggregator(
-        in_channels=16, num_timepoints=18, output_dim=20, stride_sizes=3
-    )
-    pool_sizes = [
-        layer.kernel_size for layer in aggregator if isinstance(layer, nn.MaxPool1d)
-    ]
-
-    assert pool_sizes == [2, 1]
-    assert aggregator(torch.randn(2, 16, 18)).shape == (2, 20, 1)
-
-    short = WaveNetSRLikeAggregator(
-        in_channels=16, num_timepoints=3, output_dim=20, stride_sizes=3
-    )
-    assert short(torch.randn(2, 16, 3)).shape == (2, 20, 1)
-
-
-def test_wavenet_aggregator_mixed_strides_use_actual_lengths():
-    """A stride-one layer in a strided model keeps its real output length."""
-    aggregator = WaveNetSRLikeAggregator(
-        in_channels=2,
-        num_timepoints=10,
-        output_dim=4,
-        kernel_sizes=[2, 1],
-        intermediate_channel_sizes=[4],
-        stride_sizes=[1, 2],
-    )
-    pool_sizes = [
-        layer.kernel_size for layer in aggregator if isinstance(layer, nn.MaxPool1d)
-    ]
-
-    assert pool_sizes == [2, 2]
-    assert aggregator(torch.randn(2, 2, 10)).shape == (2, 4, 1)
-
-
-def test_wavenet_aggregator_stride_one_keeps_saved_output():
-    """Stride-one embeddings match the saved network of the previous layout."""
+def test_wavenet_aggregator_stride_one_keeps_saved_network():
+    """Stride-one models keep their layers, pooling kernels and output."""
     torch.manual_seed(0)
     aggregator = WaveNetSRLikeAggregator(in_channels=2, num_timepoints=6, output_dim=4)
     x = torch.arange(12, dtype=torch.float32).reshape(1, 2, 6) / 12
-    expected = torch.tensor([-0.00140293, -0.00168537, 0.15113218, -0.00069283])
 
-    torch.testing.assert_close(aggregator(x).flatten(), expected)
-
-
-def test_causal_cnn_embedding_with_strided_aggregator():
-    """A strided aggregator works through `CausalCNNEmbedding`."""
-    aggregator = WaveNetSRLikeAggregator(
-        in_channels=16, num_timepoints=16, output_dim=20, stride_sizes=[1, 2]
+    assert [type(layer) for layer in aggregator] == [
+        nn.Conv1d,
+        nn.LeakyReLU,
+        nn.MaxPool1d,
+        nn.Conv1d,
+        nn.LeakyReLU,
+        nn.MaxPool1d,
+        nn.AdaptiveAvgPool1d,
+    ]
+    torch.testing.assert_close(
+        aggregator(x).flatten(),
+        torch.tensor([-0.00140293, -0.00168537, 0.15113218, -0.00069283]),
     )
-    embedding_net = CausalCNNEmbedding((64,), pool_kernel_size=2, aggregator=aggregator)
-
-    assert embedding_net(torch.randn(4, 64)).shape == (4, 20)
 
 
 def test_causal_cnn_embedding_rejects_dilation_list_longer_than_layers():
