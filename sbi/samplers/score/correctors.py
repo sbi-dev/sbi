@@ -125,12 +125,29 @@ class LangevinCorrector(Corrector):
         Evaluates the score at the samples' current time ``t0``. Skips the correction
         at ``t0 == 0``, where the VP and sub-VP scores diverge.
         """
-        if torch.all(t0 == 0):
+        if t0.ndim == 0:
+            if t0 == 0:
+                return theta
+
+            for _ in range(self.num_steps):
+                score = self.predictor.potential_fn.gradient(theta, t0)
+                eps = self.std * torch.randn_like(theta, device=self.device)
+                theta = theta + self.step_size * score + eps
+
             return theta
+
+        active = t0 != 0
+
+        if not torch.any(active):
+            return theta
+
+        theta = theta.clone()
+
         for _ in range(self.num_steps):
-            score = self.predictor.potential_fn.gradient(theta, t0)
-            eps = self.std * torch.randn_like(theta, device=self.device)
-            theta = theta + self.step_size * score + eps
+            theta_active = theta[active]
+            score = self.predictor.potential_fn.gradient(theta_active, t0[active])
+            eps = self.std * torch.randn_like(theta_active, device=self.device)
+            theta[active] = theta_active + self.step_size * score + eps
 
         return theta
 

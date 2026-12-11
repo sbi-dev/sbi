@@ -818,3 +818,35 @@ def test_langevin_corrector_accepts_batched_nonzero_time():
     assert result.shape == theta.shape
     assert len(queried_times) == 1
     torch.testing.assert_close(queried_times[0], t0)
+
+
+def test_langevin_corrector_preserves_zero_time_rows_in_mixed_batch():
+    """Zero-time rows are skipped in batches containing nonzero times."""
+    from sbi.samplers.score.correctors import LangevinCorrector
+
+    queried_times = []
+
+    class _RecordingGradient:
+        def gradient(self, theta: Tensor, t: Tensor) -> Tensor:
+            queried_times.append(t.clone())
+            return torch.zeros_like(theta)
+
+    class _RecordingPredictor:
+        device = "cpu"
+        potential_fn = _RecordingGradient()
+
+    corrector = LangevinCorrector(
+        predictor=_RecordingPredictor(),
+        num_steps=1,
+        step_size=0.1,
+    )
+
+    theta = torch.ones(2, 2)
+    t0 = torch.tensor([0.0, 0.3])
+
+    result = corrector(theta, t0=t0, t1=torch.tensor([0.1, 0.5]))
+
+    torch.testing.assert_close(result[0], theta[0])
+
+    assert len(queried_times) == 1
+    torch.testing.assert_close(queried_times[0], torch.tensor([0.3]))
