@@ -66,6 +66,7 @@ from sbi.sbi_types import (
 from sbi.utils.restriction_estimator import RestrictedPrior
 from sbi.utils.sbiutils import (
     _apply_to_transform,
+    _within_base_support,
     has_prior_restriction,
     mcmc_transform,
     prior_support_is_bounded,
@@ -932,8 +933,10 @@ class VIPosterior(NeuralPosterior):
                 return theta.to(dtype).sum(-1)
             # The inverse link clamps θ outside the support onto its boundary, which
             # would give such θ a finite density. Check before casting to the flow's
-            # dtype, which could round θ onto the boundary.
-            in_support = within_support(self._prior, theta.reshape(-1, theta_dim))
+            # dtype, which could round θ onto the boundary. Amortized sample() does
+            # not reject outside a `RestrictedPrior`'s restriction, so neither does
+            # the density.
+            in_support = _within_base_support(self._prior, theta.reshape(-1, theta_dim))
             num_samples = torch.Size(sample_shape).numel()
             log_probs = self._amortized_q.log_prob(
                 theta.to(dtype).reshape(num_samples, x.shape[0], theta_dim), condition=x

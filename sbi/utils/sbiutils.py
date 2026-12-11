@@ -1102,7 +1102,11 @@ def within_support(distribution: Any, samples: Tensor) -> Tensor:
             for dist, part in zip(distribution.dists, parts, strict=True)
         ]
         return torch.stack(masks).all(dim=0)
+    return _within_base_support(distribution, samples)
 
+
+def _within_base_support(distribution: Any, samples: Tensor) -> Tensor:
+    """Like `within_support()`, but ignores the restriction of a `RestrictedPrior`."""
     # Try to check using the support property, use log prob method otherwise.
     # Before torch v1.7.0, `support.check()` returned bools for every element.
     # From v1.8.0 on, it directly considers all dimensions of a sample. E.g.,
