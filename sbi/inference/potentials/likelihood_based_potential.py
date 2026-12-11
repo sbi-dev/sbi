@@ -88,6 +88,11 @@ class LikelihoodBasedPotential(BasePotential):
         self.likelihood_estimator.eval()
         super().__init__(prior, x_o, device)
 
+    def log_normalization_constant(self, num_samples: int) -> Optional[Tensor]:
+        r"""The likelihood times the prior misses the evidence `p(x_o)`, which the
+        ensemble estimates by importance sampling from the prior."""
+        return None
+
     @property
     def x_event_shape(self) -> torch.Size:
         """Shape of one observation: the input shape of the likelihood estimator."""

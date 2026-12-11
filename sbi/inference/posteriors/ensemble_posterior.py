@@ -1,8 +1,9 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
+import math
 import warnings
-from typing import Any, List, Optional, Self, Tuple, Union
+from typing import Any, List, Optional, Self, Sequence, Tuple, Union
 
 import torch
 from torch import Tensor
@@ -12,7 +13,6 @@ from sbi.inference.posteriors.base_posterior import (
     _IID_SAMPLERS,
     _ONE_AT_A_TIME,
     NeuralPosterior,
-    _require_one_observation,
 )
 from sbi.inference.potentials.base_potential import (
     _UNSET,
@@ -20,9 +20,10 @@ from sbi.inference.potentials.base_potential import (
     _DeprecatedXo,
     resolve_track_gradients,
 )
+from sbi.samplers.importance.importance_sampling import importance_sample
 from sbi.sbi_types import Shape, TorchTransform
 from sbi.utils.sbiutils import gradient_ascent, mcmc_transform
-from sbi.utils.torchutils import ensure_theta_batched, process_device
+from sbi.utils.torchutils import ensure_theta_batched, move_tensors, process_device
 
 
 class EnsemblePosterior(NeuralPosterior):
@@ -80,6 +81,7 @@ class EnsemblePosterior(NeuralPosterior):
         weights: Optional[Union[List[float], Tensor]] = None,
         theta_transform: Optional[TorchTransform] = None,
         device: Optional[Union[str, torch.device]] = None,
+        num_normalization_samples: int = 10_000,
     ):
         r"""
         Args:
@@ -95,6 +97,10 @@ class EnsemblePosterior(NeuralPosterior):
             device: Device of the component posteriors. If None, infer it from them.
                 To move an ensemble, construct it on its components' device and then
                 call `.to(device)`.
+            num_normalization_samples: Number of samples used to estimate the
+                normalization constant of a component whose potential is known only up
+                to a constant, e.g. an SNLE or SNRE potential. The estimate is cached
+                per observation.
 
         Raises:
             ValueError: If device differs from the component posteriors' device.
@@ -102,6 +108,7 @@ class EnsemblePosterior(NeuralPosterior):
         """
         self.posteriors = posteriors
         self.num_components = len(posteriors)
+        self.num_normalization_samples = num_normalization_samples
         # Take first prior as reference
         self.prior = posteriors[0].potential_fn.prior
         component_device = self.ensure_same_device(posteriors)
@@ -136,6 +143,12 @@ class EnsemblePosterior(NeuralPosterior):
         self._weights = self.potential_fn._weights
         return self
 
+    def __setstate__(self, state_dict: dict):
+        """Restore the state, including ensembles pickled before their components
+        were normalized."""
+        state_dict.setdefault("num_normalization_samples", 10_000)
+        super().__setstate__(state_dict)
+
     def _build_potential_fns(self):
         potential_fns = []
         for posterior in self.posteriors:
@@ -148,7 +161,11 @@ class EnsemblePosterior(NeuralPosterior):
             )
 
         potential_fn = EnsemblePotential(
-            potential_fns, self._weights, self.prior, device=self.device
+            potential_fns,
+            self._weights,
+            self.prior,
+            device=self.device,
+            num_normalization_samples=self.num_normalization_samples,
         )
 
         super().__init__(
@@ -360,45 +377,69 @@ class EnsemblePosterior(NeuralPosterior):
         individually: bool = False,
         **kwargs,
     ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
-        r"""Returns the average log-probability of the posterior ensemble
+        r"""Returns the log-probability of the posterior ensemble
 
-        $\sum_{i}^{N} w_{i} p_i(\theta|x)$.
+        $\log \sum_{i}^{N} w_{i} p_i(\theta|x)$.
 
-        All kwargs are passed directly through to `posterior.log_prob()`.
+        The components are normalized before they are mixed: a component whose
+        density is known only up to a constant is divided by an estimate of that
+        constant, so that its weight is not skewed by it (issue #2135). This makes
+        `log_prob()` agree with `potential()` and `sample()`.
+
+        Each component contributes the density its own `log_prob()` returns, so a
+        fitted `q` of a `VIPosterior` or a filtered NPE-PFN context is preserved.
+        A component whose `log_prob()` is not a normalized density, e.g. an
+        `MCMCPosterior`, is evaluated through its potential, which is divided by
+        its normalization constant.
 
         Args:
             theta: Parameters $\theta$.
             x: Conditioning context. If None, the default `x` of the ensemble, else
-                the `x` that all its posteriors use. The mixture of an ensemble with
-                NPE or vector field posteriors takes one observation, unless
-                `individually=True`.
-            individually: If true, returns log weights and log_probs individually.
-
-        Raises:
-            AssertionError if posterior estimators are a mixture of different methods.
+                the `x` that all its posteriors use. Several observations are combined
+                as iid trials if the components support it.
+            individually: If true, returns log weights and the normalized log-probs of
+                the components individually.
+            kwargs: Only `track_gradients` is used, because the ensemble evaluates the
+                component densities. Other arguments are ignored with a warning.
 
         Returns:
-            `(len(θ),)`-shaped average log posterior probability $\log p(\theta|x)$ for
-            θ in the support of the prior, -∞ (corresponding to 0 probability) outside.
+            `(len(θ),)`-shaped log posterior probability $\log p(\theta|x)$ for θ in
+            the support of the prior, -∞ (corresponding to 0 probability) outside.
         """
-        assert all(
-            isinstance(posterior, type(self.posteriors[0]))
-            for posterior in self.posteriors
-        ), "`log_prob()` only works for ensembles of the same type of posterior."
-        x = self._x_else_default_x(x)
-        self._check_num_observations(x.shape[0])
-        if not individually:
-            self._check_mixture_observations(x.shape[0], "log_prob")
+        x = self._bind_mixture(x)
 
-        log_probs = torch.stack([
-            posterior.log_prob(theta, x=x, **kwargs) for posterior in self.posteriors
-        ])
-        log_weights = torch.log(self._weights).reshape(-1, *[1] * (log_probs.ndim - 1))
+        theta = self._theta_batched(theta)
+        track_gradients = kwargs.pop("track_gradients", False)
+        if kwargs:
+            warnings.warn(
+                "The ensemble mixes the component densities, so these arguments are "
+                f"ignored: {sorted(kwargs)}.",
+                stacklevel=2,
+            )
 
+        normalized = [
+            posterior.log_prob_is_normalized(x) for posterior in self.posteriors
+        ]
+        log_probs = []
+        for posterior, is_normalized in zip(self.posteriors, normalized, strict=True):
+            if is_normalized:
+                log_prob = posterior.log_prob(
+                    theta, x=x, track_gradients=track_gradients
+                )
+            else:
+                log_prob = posterior.potential(
+                    theta, x=x, track_gradients=track_gradients
+                )
+            log_probs.append(log_prob)
+        log_probs = torch.stack(log_probs)
+        log_probs = log_probs - self.potential_fn.log_normalizers(
+            estimate_for=[not is_normalized for is_normalized in normalized]
+        ).reshape(-1, 1)
+
+        log_weights = torch.log(self._weights).reshape(-1, 1)
         if individually:
             return log_weights, log_probs
-        else:
-            return torch.logsumexp(log_weights.expand_as(log_probs) + log_probs, dim=0)
+        return torch.logsumexp(log_weights.expand_as(log_probs) + log_probs, dim=0)
 
     def set_default_x(self, x: Tensor) -> "NeuralPosterior":
         r"""Set new default x for `.sample(), .log_prob()` as conditioning context.
@@ -433,32 +474,9 @@ class EnsemblePosterior(NeuralPosterior):
         for posterior in self.posteriors:
             posterior._check_x(posterior._process_x(x), **kwargs)
 
-    def _check_mixture_observations(self, num_observations: int, method: str) -> None:
-        """Raise if a weighted mixture of NPE or vector field components gets several
-        observations.
-
-        For several observations, the iid potential of each such component has its
-        own normalizing constant, which the mixture would count as part of its
-        weight. Components that take one observation are left to their own check.
-        """
-        if any(
-            posterior.potential_fn.iid_breaks_normalization
-            and posterior._one_observation_hint is None
-            for posterior in self.posteriors
-        ):
-            _require_one_observation(
-                num_observations,
-                f"`{method}()` of an ensemble with NPE or vector field posteriors",
-                "The normalizing constants of the components would skew the ensemble "
-                "weights (issue #2135). Use `sample()`, or `individually=True` where "
-                "available (see the how-to guide on iid sampling).",
-            )
-
-    def _bind_mixture(self, x: Optional[Tensor], method: str) -> Tensor:
+    def _bind_mixture(self, x: Optional[Tensor]) -> Tensor:
         """Bind the mixture of component potentials to `x`, else the default `x`."""
         x = self._x_else_default_x(x)
-        self._check_num_observations(x.shape[0])
-        self._check_mixture_observations(x.shape[0], method)
         self.potential_fn = self._bind_iid(x)
         return x
 
@@ -466,19 +484,22 @@ class EnsemblePosterior(NeuralPosterior):
         self, theta: Tensor, x: Optional[Tensor] = None, track_gradients: bool = False
     ) -> Tensor:
         r"""Evaluates $\theta$ under the potential that is used to sample the posterior.
-        The potential is the unnormalized log-probability of $\theta$ under the
-        posterior.
+
+        The potential is the log-probability of the posterior ensemble. Components
+        whose potential is known only up to a normalization constant are divided by
+        an estimate of it before they are mixed, so the weights are not skewed by that
+        constant (issue #2135).
+
         Args:
             theta: Parameters $\theta$, each evaluated given all of `x`.
             x: Observation. If None, the default `x` of the ensemble, else the `x`
-                that all its posteriors use. Several observations are combined as
-                iid trials; an ensemble with NPE or vector field posteriors
-                raises.
+                that all its posteriors use. Several observations are combined as iid
+                trials if the components support it.
             track_gradients: Whether the returned tensor supports tracking gradients.
                 This can be helpful for e.g. sensitivity analysis, but increases memory
                 consumption.
         """
-        self._bind_mixture(x, "potential")
+        self._bind_mixture(x)
 
         theta = self._theta_batched(theta)
 
@@ -515,10 +536,9 @@ class EnsemblePosterior(NeuralPosterior):
         Args:
             x: No longer supported; use `.set_default_x()` before `.map()`. The
                 joint MAP uses the default `x` of the ensemble, else the `x` that all
-                its posteriors use. The joint MAP of an ensemble with NPE or vector
-                field posteriors takes one observation. With `individually=True`,
-                each posterior uses its default `x`, which must be the same for all
-                of them.
+                its posteriors use. Several observations are combined as iid trials
+                if the components support it. With `individually=True`, each posterior
+                uses its default `x`, which must be the same for all of them.
             num_iter: Number of optimization steps that the algorithm takes
                 to find the MAP.
             num_to_optimize: From the drawn `num_init_samples`, use the
@@ -582,7 +602,7 @@ class EnsemblePosterior(NeuralPosterior):
             return log_weights, maps
 
         else:
-            x = self._bind_mixture(None, "map")
+            x = self._bind_mixture(None)
             inits = self._map_inits(
                 init_method, num_init_samples, x, show_progress_bars
             )
@@ -638,11 +658,30 @@ def _resolve_x_event_shape(potentials: List) -> Optional[torch.Size]:
     return torch.Size(known_shapes.pop())
 
 
+def _estimate_log_normalization_constant(
+    potential: BasePotential, prior: Distribution, num_samples: int
+) -> Tensor:
+    r"""Return the log normalizing constant of `potential` by importance sampling.
+
+    Args:
+        potential: Potential bound to the observation, which is not normalized.
+        prior: Prior of the potential, used as the proposal.
+        num_samples: Number of samples drawn from the prior.
+
+    Returns:
+        The log normalizing constant of the potential.
+    """
+    _, log_weights = importance_sample(potential, prior, num_samples)
+    return torch.logsumexp(log_weights, dim=0) - math.log(num_samples)
+
+
 class EnsemblePotential(BasePotential):
     r"""Provides `EnsemblePosterior` with a `potential_fn` attribute.
 
-    The potential is the same as the sum of the weighted log-probabilities of each
-    component posterior.
+    The potential is the log-sum-exp of the weighted log-probabilities of each
+    component posterior. A component whose potential is known only up to a
+    normalization constant is divided by an estimate of that constant before it is
+    mixed, so that the mixture weights are not skewed by it (issue #2135).
 
     This class was modelled off of `PosteriorBasedPotential` and should provide similar
     functionality.
@@ -659,6 +698,7 @@ class EnsemblePotential(BasePotential):
         prior: Distribution,
         x_o: _DeprecatedXo = _UNSET,
         device: Union[str, torch.device] = "cpu",
+        num_normalization_samples: int = 10_000,
     ):
         r"""
         Args:
@@ -667,9 +707,15 @@ class EnsemblePotential(BasePotential):
             prior: Prior distribution.
             x_o: Deprecated, will be removed in sbi 0.29. Use `bind(x_o)` instead.
             device: Device which the component distributions sit on.
+            num_normalization_samples: Number of samples used to estimate the
+                normalization constant of a component whose potential is known only
+                up to a constant.
         """
         self._weights = weights
         self.potential_fns = potential_fns
+        self.num_normalization_samples = num_normalization_samples
+        self._log_normalizer_cache: Optional[Tuple[Tensor, Any, Tensor]] = None
+        self._normalization_iid: Optional[bool] = None
         _resolve_x_event_shape(potential_fns)
         super().__init__(prior, x_o, device)
         if self._x_o is not None:  # Deprecated `x_o`, removed in sbi 0.29.
@@ -688,7 +734,18 @@ class EnsemblePotential(BasePotential):
         for potential_fn in self.potential_fns:
             potential_fn.to(self.device)
         self._weights = self._weights.to(self.device)
+        self._log_normalizer_cache = move_tensors(
+            self._log_normalizer_cache, self.device
+        )
         return self
+
+    def __setstate__(self, state_dict: dict):
+        """Restore the state of ensembles pickled before they normalized their
+        components."""
+        state_dict.setdefault("num_normalization_samples", 10_000)
+        state_dict.setdefault("_log_normalizer_cache", None)
+        state_dict.setdefault("_normalization_iid", None)
+        self.__dict__ = state_dict
 
     @property
     def x_event_shape(self) -> Optional[torch.Size]:
@@ -702,8 +759,8 @@ class EnsemblePotential(BasePotential):
 
     @property
     def iid_breaks_normalization(self) -> bool:
-        """Whether any component is normalized for one observation only."""
-        return any(p.iid_breaks_normalization for p in self.potential_fns)
+        """The ensemble normalizes its components before it mixes them."""
+        return False
 
     def set_x(self, x_o: Optional[Tensor]):
         """Check the shape of the observed data and, if valid, set it.
@@ -749,9 +806,107 @@ class EnsemblePotential(BasePotential):
             weights=self._weights,
             prior=self.prior,
             device=self.device,
+            num_normalization_samples=self.num_normalization_samples,
         )
         bound._x_o = x_o
+        bound._normalization_iid = x_is_iid
+        bound._log_normalizer_cache = self._log_normalizer_cache
         return bound
+
+    @torch.no_grad()
+    def log_normalizers(self, estimate_for: Optional[Sequence[bool]] = None) -> Tensor:
+        """Returns the log constant that each component's potential misses.
+
+        A normalized component adds zero. The others are known only up to a
+        constant, which a mixture would otherwise add to their weights (issue
+        #2135). A component that cannot estimate its own constant gets it estimated
+        by importance sampling from the prior. The constants are cached for the
+        bound observation and `num_normalization_samples`.
+
+        Args:
+            estimate_for: One flag per component. A `False` component adds zero
+                without an estimate. Defaults to estimating every component.
+
+        Raises:
+            ValueError: If a constant must be estimated by importance sampling, but
+                the ensemble has no prior or no bound observation.
+            ValueError: If an estimate is not finite, e.g. because all prior draws
+                miss a component's support. The estimate is not cached then.
+
+        Returns:
+            One log normalizing constant per component.
+        """
+        num_components = len(self.potential_fns)
+        if estimate_for is None:
+            estimate_for = (True,) * num_components
+        else:
+            estimate_for = tuple(bool(needed) for needed in estimate_for)
+            if len(estimate_for) != num_components:
+                raise ValueError(
+                    f"`estimate_for` has {len(estimate_for)} entries, but the "
+                    f"ensemble potential has {num_components} components."
+                )
+
+        x_o = self.return_x_o()
+        key = (self.num_normalization_samples, self._normalization_iid, estimate_for)
+        if x_o is not None:
+            cached = NeuralPosterior._cached_value(self._log_normalizer_cache, x_o, key)
+            if cached is not None:
+                return cached
+
+        normalizers = []
+        for potential, needed in zip(self.potential_fns, estimate_for, strict=True):
+            constant = torch.zeros((), device=self.device)
+            if needed:
+                constant = potential.log_normalization_constant(
+                    self.num_normalization_samples
+                )
+                if constant is None:
+                    if self.prior is None or x_o is None:
+                        raise ValueError(
+                            "Cannot estimate the normalizing constants of the "
+                            "ensemble components without a prior and an observation "
+                            "bound with `bind()`."
+                        )
+                    constant = _estimate_log_normalization_constant(
+                        potential, self.prior, self.num_normalization_samples
+                    )
+            normalizers.append(constant)
+        normalizers = torch.stack(normalizers).to(self.device)
+        if not torch.isfinite(normalizers).all():
+            bad = torch.nonzero(~torch.isfinite(normalizers)).flatten().tolist()
+            raise ValueError(
+                "Could not estimate a finite log normalizing constant for ensemble "
+                f"component(s) {bad}. All importance samples from the prior may miss "
+                "the component's support. Increase `num_normalization_samples`, or "
+                "make the component's potential normalized."
+            )
+        if x_o is not None:
+            self._log_normalizer_cache = (x_o.clone(), key, normalizers)
+        return normalizers
+
+    def component_log_probs(
+        self, theta: Tensor, track_gradients: Optional[bool] = None
+    ) -> Tensor:
+        """Return the normalized log-probability of each component at `theta`.
+
+        Args:
+            theta: The parameter set at which to evaluate the components.
+            track_gradients: Whether to track the gradients. `None` keeps the
+                caller's grad mode.
+
+        Returns:
+            One row of log-probabilities per component.
+        """
+        track_gradients = resolve_track_gradients(track_gradients)
+        with torch.set_grad_enabled(track_gradients):
+            theta = ensure_theta_batched(torch.as_tensor(theta))
+            theta = theta.to(self.device)
+            log_probs = [
+                fn(theta, track_gradients=track_gradients) for fn in self.potential_fns
+            ]
+            log_probs = torch.vstack(log_probs)
+            return log_probs - self.log_normalizers().reshape(-1, 1)
 
     def __call__(self, theta: Tensor, track_gradients: Optional[bool] = None) -> Tensor:
         r"""Returns the potential for posterior-based methods.
@@ -766,12 +921,7 @@ class EnsemblePotential(BasePotential):
         """
         track_gradients = resolve_track_gradients(track_gradients)
         with torch.set_grad_enabled(track_gradients):
-            theta = ensure_theta_batched(torch.as_tensor(theta))
-            theta = theta.to(self.device)
-            log_probs = [
-                fn(theta, track_gradients=track_gradients) for fn in self.potential_fns
-            ]
-            log_probs = torch.vstack(log_probs)
+            log_probs = self.component_log_probs(theta, track_gradients=track_gradients)
             return torch.logsumexp(
                 torch.log(self._weights.reshape(-1, 1)).expand_as(log_probs)
                 + log_probs,

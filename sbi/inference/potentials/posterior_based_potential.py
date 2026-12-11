@@ -21,9 +21,11 @@ from sbi.neural_nets.estimators.shape_handling import (
     reshape_to_batch_event,
     reshape_to_sample_batch_event,
 )
+from sbi.samplers.rejection.rejection import count_accepted
 from sbi.sbi_types import TorchTransform
 from sbi.utils.sbiutils import (
     mcmc_transform,
+    prior_support_is_bounded,
     within_support,
 )
 from sbi.utils.torchutils import ensure_theta_batched, infer_module_device
@@ -109,6 +111,40 @@ class PosteriorBasedPotential(BasePotential):
     def iid_breaks_normalization(self) -> bool:
         """The product of NPE posteriors for several observations is unnormalized."""
         return True
+
+    @torch.no_grad()
+    def log_normalization_constant(self, num_samples: int) -> Optional[Tensor]:
+        """Return the log mass of the potential inside the prior support.
+
+        The estimator density is normalized, but `__call__` masks it to the prior
+        support, which leaves the truncated mass. Drawing from the estimator gives
+        that mass directly, and stays accurate when the posterior is much narrower
+        than a bounded prior. Returns None for several observations, whose product
+        the ensemble estimates from the prior instead, and if no estimator draw
+        reaches the support.
+        """
+        if self._x_o is None or (self.x_is_iid and self._x_o.shape[0] > 1):
+            return None
+        if prior_support_is_bounded(self.prior) is False:
+            return torch.zeros((), device=self.device)
+
+        condition = reshape_to_batch_event(
+            self.x_o, event_shape=self.posterior_estimator.condition_shape
+        )
+        accepted, drawn = count_accepted(
+            proposal=lambda num_draws, indices: self.posterior_estimator.sample(
+                torch.Size((num_draws,)),
+                condition=condition[indices.to(condition.device)],
+            ),
+            accept_reject_fn=lambda theta: within_support(self.prior, theta),
+            num_xos=condition.shape[0],
+            target_accepted=num_samples,
+            max_num_draws=max(num_samples, 1_000_000),
+        )
+        mass = accepted.float() / drawn.float()
+        if not (mass > 0).all():
+            return None
+        return mass.log().mean().to(self.device)
 
     @property
     def x_event_shape(self) -> torch.Size:
