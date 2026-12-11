@@ -923,7 +923,52 @@ def test_hist_of_a_spike_uses_fallback_bins(plot, spread):
     samples = torch.cat([spread * torch.randn(80, 1), torch.randn(20, 1)])
     _, axes = plot(samples)
     edges = np.unique(np.ravel(axes)[0].patches[0].get_path().vertices[:, 0])
-    assert len(edges) == plt._FALLBACK_NUM_BINS
+    assert len(edges) - 1 == plt._FALLBACK_NUM_BINS
+    close()
+
+
+@pytest.mark.parametrize("bins", (10, np.int64(10)), ids=["int", "numpy_int"])
+@pytest.mark.parametrize("plot", (pairplot, marginal_plot))
+def test_hist_int_bins_is_the_number_of_bins(plot, bins):
+    """An integer `bins` gives that many bins over the limits, as in matplotlib and
+    the 2D histogram."""
+    samples = torch.rand(1000, 2)
+    diag_kwargs = {"mpl_kwargs": {"bins": bins, "histtype": "bar"}}
+    _, axes = plot(samples, limits=[[0, 1]], diag_kwargs=diag_kwargs)
+    bars = np.ravel(axes)[0].patches
+    assert len(bars) == 10
+    assert bars[0].get_x() == pytest.approx(0.0, abs=1e-12)
+    assert bars[-1].get_x() + bars[-1].get_width() == pytest.approx(1.0)
+    close()
+
+
+@pytest.mark.parametrize("bins", (0, -1, np.int64(0)))
+def test_hist_rejects_non_positive_int_bins(bins):
+    """A non-positive integer `bins` raises, as in matplotlib."""
+    diag_kwargs = {"mpl_kwargs": {"bins": bins}}
+    with pytest.raises(ValueError, match="bins must be a positive integer"):
+        pairplot(torch.rand(100, 1), limits=[[0, 1]], diag_kwargs=diag_kwargs)
+    close()
+
+
+@pytest.mark.parametrize(
+    "bins, num_bins",
+    ((10, 10), (np.int64(10), 10), (None, plt._FALLBACK_NUM_BINS)),
+    ids=["int", "numpy_int", "default"],
+)
+def test_hist_of_constant_samples_has_bins_of_positive_width(bins, num_bins):
+    """Constant samples give equal inferred limits, which are widened so that the
+    bins have positive width and the density is finite."""
+    mpl_kwargs = {"histtype": "bar", "density": True}
+    if bins is not None:
+        mpl_kwargs["bins"] = bins
+    _, axes = pairplot(
+        torch.full((100, 1), 0.5), diag_kwargs={"mpl_kwargs": mpl_kwargs}
+    )
+    bars = np.ravel(axes)[0].patches
+    assert len(bars) == num_bins
+    assert all(bar.get_width() > 0 for bar in bars)
+    assert np.isfinite([bar.get_height() for bar in bars]).all()
     close()
 
 
