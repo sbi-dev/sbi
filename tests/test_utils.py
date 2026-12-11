@@ -190,6 +190,10 @@ class PosteriorPotential(BasePotential):
         super().__init__(prior, device=device)
         self.posterior = posterior
 
+    def log_normalization_constant(self, num_samples: int) -> Tensor:
+        """Return zero: the closed-form posterior is normalized inside the support."""
+        return torch.zeros((), device=self.device)
+
     def __call__(self, theta: Tensor, track_gradients: bool = True) -> Tensor:
         r"""Returns the potential for posterior-based methods.
 

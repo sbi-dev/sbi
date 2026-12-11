@@ -161,6 +161,10 @@ class MCMCPosterior(NeuralPosterior):
         self.potential_ = self._prepare_potential(self.method)
         return self
 
+    def log_prob_is_normalized(self, x: Optional[Tensor] = None) -> bool:
+        """`log_prob()` returns the potential, known only up to a constant."""
+        return False
+
     @property
     def mcmc_method(self) -> str:
         """Returns MCMC method."""

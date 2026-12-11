@@ -108,6 +108,28 @@ class BasePotential(metaclass=ABCMeta):
         """
         return False
 
+    @torch.no_grad()
+    def log_normalization_constant(self, num_samples: int) -> Optional[Tensor]:
+        r"""Return the log constant that the potential misses, or None if unknown.
+
+        An ensemble divides each component by this constant before it mixes the
+        components, so that their weights are not skewed by it. A normalized
+        potential misses nothing and returns zero. A potential that knows its own
+        constant returns it, one value per observation if it pairs `theta` with
+        several observations. Return None to have the ensemble estimate the
+        constant by importance sampling from the prior. Without a prior, the
+        ensemble can only count the component as normalized.
+
+        The default is None, because a custom potential can be unnormalized. The
+        likelihood and ratio potentials return None, because they miss the evidence.
+        The posterior and vector field potentials return their truncated mass, and
+        None for several observations, whose product the ensemble estimates instead.
+
+        Args:
+            num_samples: Number of draws the potential may use for the estimate.
+        """
+        return None
+
     @property
     def x_event_shape(self) -> Optional[torch.Size]:
         """Shape of one observation `x`, without batch dimension.

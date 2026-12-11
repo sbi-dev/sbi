@@ -75,6 +75,11 @@ class RatioBasedPotential(BasePotential):
         self.ratio_estimator.eval()
         super().__init__(prior, x_o, device)
 
+    def log_normalization_constant(self, num_samples: int) -> Optional[Tensor]:
+        r"""The ratio times the prior misses the evidence, which the ensemble
+        estimates by importance sampling from the prior."""
+        return None
+
     @property
     def x_embedding_net(self) -> Optional[nn.Module]:
         """Return the net embedding `x` in the ratio estimator."""

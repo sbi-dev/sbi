@@ -26,8 +26,14 @@ from sbi.neural_nets.estimators.shape_handling import (
     reshape_to_sample_batch_event,
 )
 from sbi.samplers.ode_solvers import build_neural_ode
+from sbi.samplers.rejection.rejection import count_accepted
 from sbi.sbi_types import TorchTransform
-from sbi.utils.sbiutils import ImproperEmpirical, mcmc_transform, within_support
+from sbi.utils.sbiutils import (
+    ImproperEmpirical,
+    mcmc_transform,
+    prior_support_is_bounded,
+    within_support,
+)
 from sbi.utils.torchutils import ensure_theta_batched
 
 
@@ -101,6 +107,40 @@ class VectorFieldBasedPotential(BasePotential):
         """The density combined from the iid scores of several observations is
         unnormalized."""
         return True
+
+    @torch.no_grad()
+    def log_normalization_constant(self, num_samples: int) -> Optional[Tensor]:
+        """Return the log mass of the potential inside the prior support.
+
+        The flow density is normalized, but `__call__` masks it to the prior
+        support, which leaves the truncated mass. Drawing from the flow gives that
+        mass directly, and stays accurate when the flow is much narrower than a
+        bounded prior. Returns None for several observations, whose product the
+        ensemble estimates from the prior instead, and if no flow draw reaches the
+        support.
+        """
+        if self._x_o is None or self.num_iid_observations > 1:
+            return None
+        if prior_support_is_bounded(self.prior) is False:
+            return torch.zeros((), device=self.device)
+
+        def proposal(num_draws: int, indices: Tensor) -> Tensor:
+            draws = self.flow.sample((num_draws,))
+            if self.vector_field_estimator.compose_enabled:
+                draws = self.vector_field_estimator.from_z(draws)
+            return draws[:, None, :].expand(-1, indices.numel(), -1)
+
+        accepted, drawn = count_accepted(
+            proposal=proposal,
+            accept_reject_fn=lambda theta: within_support(self.prior, theta),
+            num_xos=1,
+            target_accepted=num_samples,
+            max_num_draws=max(num_samples, 1_000_000),
+        )
+        mass = accepted.float() / drawn.float()
+        if not (mass > 0).all():
+            return None
+        return mass.log().mean().to(self.device)
 
     @property
     def x_event_shape(self) -> torch.Size:

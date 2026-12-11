@@ -997,11 +997,13 @@ def test_direct_posterior_takes_one_observation(ensemble, method, npe_for_iid_x)
         calls[method]()
 
 
-@pytest.mark.parametrize("method", ["potential", "map", "log_prob"])
 @pytest.mark.parametrize("estimator", ["npe", "fmpe"])
-def test_ensemble_mixture_takes_one_observation(method, estimator, request):
-    """For several observations, the normalizing constants of the NPE and vector
-    field components would skew the weights of the mixture."""
+def test_ensemble_mixture_normalizes_components_for_several_observations(
+    estimator, request
+):
+    """Several iid observations leave a constant in each NPE or vector field
+    component. The ensemble divides it out before mixing, so `potential()`,
+    `log_prob()` and `map()` follow the weights instead of raising."""
     _, trainer = request.getfixturevalue(f"{estimator}_for_iid_x")
     component = (
         trainer.build_posterior(sample_with="rejection")
@@ -1010,13 +1012,17 @@ def test_ensemble_mixture_takes_one_observation(method, estimator, request):
     )
     posterior = EnsemblePosterior([component, component])
     x_o = zeros(3, 2)
-    calls = {
-        "potential": lambda: posterior.potential(zeros(4, 2), x=x_o),
-        "map": lambda: posterior.set_default_x(x_o).map(),
-        "log_prob": lambda: posterior.log_prob(zeros(4, 2), x=x_o),
-    }
-    with pytest.raises(ValueError, match=f"`{method}\\(\\)` of an ensemble"):
-        calls[method]()
+    theta = zeros(4, 2)
+
+    log_prob = posterior.log_prob(theta, x=x_o)
+    assert log_prob.shape == theta.shape[:1]
+    assert torch.isfinite(log_prob).all()
+    assert torch.allclose(posterior.potential(theta, x=x_o), log_prob)
+
+    map_ = posterior.set_default_x(x_o).map(
+        init_method=zeros(4, 2), show_progress_bars=False
+    )
+    assert torch.isfinite(map_).all()
 
 
 def test_ensemble_raises_when_its_posteriors_use_different_observations(

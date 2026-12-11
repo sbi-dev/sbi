@@ -66,6 +66,10 @@ class RejectionPosterior(NeuralPosterior):
             "can evaluate the _unnormalized_ posterior density with .potential()."
         )
 
+    def log_prob_is_normalized(self, x: Optional[Tensor] = None) -> bool:
+        """`log_prob()` returns the potential, known only up to a constant."""
+        return False
+
     def log_prob(
         self, theta: Tensor, x: Optional[Tensor] = None, track_gradients: bool = False
     ) -> Tensor:
