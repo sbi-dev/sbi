@@ -617,8 +617,8 @@ def gaussian_kde_log_eval(samples: Tensor, query: Tensor) -> Tensor:
     """
     N, D = samples.shape[0], samples.shape[-1]
     std = N ** (-1 / (D + 4))
-    precision = (1 / (std**2)) * torch.eye(D)
-    a = query - samples
+    a = query.unsqueeze(-2) - samples
+    precision = (1 / (std**2)) * torch.eye(D, dtype=a.dtype, device=a.device)
     b = a @ precision
     c = -0.5 * torch.sum(a * b, dim=-1)
     d = -np.log(N) - (D / 2) * np.log(2 * np.pi) - D * np.log(std)

@@ -413,3 +413,30 @@ def test_process_device_warns_on_mps_without_fallback(device_input, monkeypatch)
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         torchutils.process_device(device_input)
+
+
+@pytest.mark.parametrize("query_batch_shape", ((), (1,), (7,), (10,), (2, 3)))
+@pytest.mark.parametrize("dtype", (torch.float32, torch.float64))
+def test_gaussian_kde_log_eval_matches_mixture_reference(
+    query_batch_shape: tuple[int, ...], dtype: torch.dtype
+) -> None:
+    """Test Gaussian KDE log evaluation across query batch shapes and dtypes."""
+    torch.manual_seed(0)
+    num_samples, dim = 10, 3
+    samples = torch.randn(num_samples, dim, dtype=dtype)
+    query = torch.randn(*query_batch_shape, dim, dtype=dtype)
+
+    std = num_samples ** (-1 / (dim + 4))
+    reference_kde = distributions.MixtureSameFamily(
+        distributions.Categorical(torch.ones(num_samples, dtype=dtype)),
+        distributions.Independent(
+            distributions.Normal(samples, torch.full_like(samples, std)), 1
+        ),
+    )
+
+    actual = torchutils.gaussian_kde_log_eval(samples, query)
+    expected = reference_kde.log_prob(query)
+
+    assert actual.shape == query_batch_shape
+    assert actual.dtype == dtype
+    assert_close(actual, expected)
