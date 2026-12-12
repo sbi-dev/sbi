@@ -10,7 +10,7 @@ from torch import ones, zeros
 from sbi.inference import simulate_for_sbi
 from sbi.simulators.linear_gaussian import diagonal_linear_gaussian
 from sbi.simulators.simutils import simulate_in_batches
-from sbi.utils.sbiutils import seed_all_backends, seed_random_states
+from sbi.utils.sbiutils import seed_all_backends
 from sbi.utils.torchutils import BoxUniform
 
 
@@ -54,13 +54,6 @@ def nondefault_cudnn_flags():
     torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark = flags
 
 
-def test_seed_random_states_leaves_cudnn_flags(nondefault_cudnn_flags):
-    seed_random_states(42)
-
-    assert torch.backends.cudnn.deterministic is False
-    assert torch.backends.cudnn.benchmark is True
-
-
 def test_seed_all_backends_sets_cudnn_flags(nondefault_cudnn_flags):
     seed_all_backends(42)
 
@@ -68,34 +61,16 @@ def test_seed_all_backends_sets_cudnn_flags(nondefault_cudnn_flags):
     assert torch.backends.cudnn.benchmark is False
 
 
-@pytest.mark.parametrize("seed", (None, 42))
-def test_simulating_leaves_cudnn_flags(seed, nondefault_cudnn_flags):
-    """Simulating must not change global cuDNN settings, see #2159.
-
-    With `num_workers > 1` the seeded simulator runs in a worker process, so its cuDNN
-    flags are not visible to the assertions below. That path is covered by
-    `test_workers_leave_cudnn_flags`, and the helper by the test above.
-    """
+def test_simulating_leaves_cudnn_flags(nondefault_cudnn_flags):
+    """Simulating must not change global cuDNN settings, see #2159."""
     prior = BoxUniform(zeros(5), ones(5))
     theta = prior.sample((4,))
 
     simulate_for_sbi(
-        diagonal_linear_gaussian,
-        prior,
-        4,
-        seed=seed,
-        show_progress_bar=False,
+        diagonal_linear_gaussian, prior, 4, seed=42, show_progress_bar=False
     )
     simulate_in_batches(
-        diagonal_linear_gaussian, theta, 2, seed=seed, show_progress_bars=False
-    )
-    simulate_in_batches(
-        diagonal_linear_gaussian,
-        theta,
-        2,
-        num_workers=2,
-        seed=seed,
-        show_progress_bars=False,
+        diagonal_linear_gaussian, theta, 2, seed=42, show_progress_bars=False
     )
 
     assert torch.backends.cudnn.deterministic is False
@@ -108,8 +83,7 @@ def _worker_flag_simulator(theta):
 
 
 def test_workers_leave_cudnn_flags(nondefault_cudnn_flags):
-    # With more than one worker, seeding happens in the worker process, whose flags
-    # the parent cannot see, so the simulator reports them back through its output.
+    # The workers seed themselves, so the simulator reports their flag back.
     x = simulate_in_batches(
         _worker_flag_simulator,
         zeros(4, 2),

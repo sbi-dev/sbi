@@ -343,8 +343,8 @@ def _check_backend(seed: Optional[int]) -> bool:
 def _seed_cpu_random_states(seed: int) -> None:
     """Seeds Python's `random`, numpy and PyTorch's CPU generator.
 
-    Unlike `seed_all_backends`, it leaves cuDNN alone and skips PyTorch's GPU
-    generators, which take ten times as long to seed.
+    Unlike `seed_random_states`, it skips PyTorch's GPU generators, which take ten
+    times as long to seed.
     """
     random.seed(seed)
     np.random.seed([seed & 0xFFFFFFFF, seed >> 32])  # It takes 32-bit words.
