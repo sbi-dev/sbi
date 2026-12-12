@@ -408,7 +408,7 @@ def test_transformer_embedding_attention_mask_cache():
     padded = mask.clone()
     padded[:, 4:] = 0
 
-    for attention_mask in (mask, mask, padded, mask):
+    for attention_mask in (mask, mask, padded, None, padded, mask):
         out = net(x, attention_mask=attention_mask)
         expected = net(x, attention_mask=attention_mask, cache_attention_mask=False)
         assert torch.allclose(out, expected)

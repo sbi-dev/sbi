@@ -858,7 +858,9 @@ class TransformerEmbedding(nn.Module):
             feature_space_dim,
             final_emb_dimension,
         )
-        self.causal_mask_cache_ = (None, None, None)
+        self.causal_mask_cache_: Tuple[
+            Optional[torch.Tensor], Optional[torch.Tensor], Optional[tuple]
+        ] = (None, None, None)
 
     def causal_mask(
         self,
@@ -919,11 +921,11 @@ class TransformerEmbedding(nn.Module):
     def forward(
         self,
         input: torch.Tensor,
-        attention_mask: Optional[torch.tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
-        cache_attention_mask: Optional[bool] = True,
+        cache_attention_mask: bool = True,
         **kwargs,
-    ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
+    ) -> torch.Tensor:
         """
         Args:
             input:
@@ -931,13 +933,14 @@ class TransformerEmbedding(nn.Module):
                 or `(batch, num_channels, height, width)` if using ViT
             attention_mask:
                 attention mask of size `(batch_size, sequence_length)`
-            output_attentions:
-                Whether or not to return the attention tensors
             cache_attention_mask:
                 Whether or not to cache the expanded attention mask, useful if using
                 multiple batched with identical input shapes
             kwargs:
                 Arbitrary kwargs
+
+        Returns:
+            Embedding of shape `(batch, final_emb_dimension)`.
         """
 
         input = self.preprocess(input)
@@ -949,31 +952,34 @@ class TransformerEmbedding(nn.Module):
         if self.is_causal:
             dtype, device = input.dtype, input.device
 
-            cached_attn_mask, cached_mask, cached_shape = self.causal_mask_cache_
-            if attention_mask is None or cached_attn_mask is None:
-                same_attn_mask = attention_mask is cached_attn_mask
-            else:
-                same_attn_mask = attention_mask.device == cached_attn_mask.device and (
-                    torch.equal(attention_mask, cached_attn_mask)
-                )
-            if cache_attention_mask and input.shape == cached_shape and same_attn_mask:
+            cached_attn_mask, cached_mask, cached_key = self.causal_mask_cache_
+            key = (input.shape, dtype, device)
+            cache_hit = False
+            if cache_attention_mask and key == cached_key:
+                if attention_mask is None or cached_attn_mask is None:
+                    cache_hit = attention_mask is cached_attn_mask
+                else:
+                    cache_hit = attention_mask.device == cached_attn_mask.device and (
+                        torch.equal(attention_mask, cached_attn_mask)
+                    )
+            if cache_hit:
                 attention_mask = cached_mask
             else:
-                cache = (
-                    (attention_mask.clone(),) if attention_mask is not None else (None,)
-                )
+                padding_mask = attention_mask
                 attention_mask = self.causal_mask(
                     sequence_length=input.shape[1],
-                    attention_mask=attention_mask,
+                    attention_mask=padding_mask,
                     dtype=input.dtype,
                     device=device,
                     batch_size=input.shape[0],
                     min_dtype=torch.finfo(dtype).min,
                 )
-                cache += (attention_mask,)
-                cache += (input.shape,)
                 if cache_attention_mask:
-                    self.causal_mask_cache_ = cache
+                    self.causal_mask_cache_ = (
+                        None if padding_mask is None else padding_mask.clone(),
+                        attention_mask,
+                        key,
+                    )
         else:
             attention_mask = None
 
