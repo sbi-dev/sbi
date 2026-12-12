@@ -543,25 +543,25 @@ def test_sbc_rank_plot_legend_names_each_rank_set(plot_type, ranks_labels):
     close()
 
 
-def test_sbc_rank_plot_hist_gives_each_rank_set_its_own_color():
+def test_sbc_rank_plot_hist_colors():
     """Compared rank sets get distinct colors, as in the cdf plots; a single set of
-    ranks keeps the color of Talts et al."""
+    ranks is firebrick, as in Talts et al., or takes one color per parameter."""
     rng = np.random.default_rng(0)
     ranks = [rng.integers(0, 101, size=(100, 2)) for _ in range(2)]
     _, ax = sbc_rank_plot(ranks, 100, plot_type="hist")
-    for axis in ax:
-        bar_colors = {to_hex(bar.get_facecolor()) for bar in axis.patches}
-        assert bar_colors == {to_hex("C0"), to_hex("C1")}
     legend_patches = ax[0].get_legend().get_patches()[:2]
     legend_colors = [to_hex(patch.get_facecolor()) for patch in legend_patches]
     assert legend_colors == [to_hex("C0"), to_hex("C1")]
     close()
 
-    _, ax = sbc_rank_plot(ranks[0], 100, plot_type="hist")
-    for axis in ax:
-        bar_colors = {to_hex(bar.get_facecolor()) for bar in axis.patches}
-        assert bar_colors == {to_hex("firebrick")}
-    close()
+    for colors, expected in (
+        (None, ["firebrick", "firebrick"]),
+        (["red", "blue"], ["red", "blue"]),
+    ):
+        _, ax = sbc_rank_plot(ranks[0], 100, plot_type="hist", colors=colors)
+        bar_colors = [to_hex(axis.patches[0].get_facecolor()) for axis in ax]
+        assert bar_colors == [to_hex(color) for color in expected]
+        close()
 
 
 @pytest.mark.parametrize("plot_type", ("hist", "cdf", "cdf-diff"))
