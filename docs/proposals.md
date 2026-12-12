@@ -20,6 +20,17 @@ This page serves as an entry point to all EPs and explains how they are organize
 
 - [EP-00: Enhancement Proposal Process](proposals/ep-00-process.md)
 - [EP-01: Pluggable Training Infrastructure for sbi](proposals/ep-01-pluggable-training.md)
+- [EP-02: A standalone training loop](proposals/ep-02-training-loop.md)
+- [EP-03: Training on datasets larger than memory](proposals/ep-03-dataset-support.md)
+
+```{toctree}
+:hidden:
+
+proposals/ep-00-process
+proposals/ep-01-pluggable-training
+proposals/ep-02-training-loop
+proposals/ep-03-dataset-support
+```
 
 If you would like to propose a new EP, open a discussion and a PR adding a new
 `proposals/ep-XX-<short-title>.md` file.

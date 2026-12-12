@@ -75,7 +75,13 @@ def _build(kind: str, npe, fmpe):
     if kind == "direct":
         return npe.build_posterior()
     if kind == "rejection":
-        return npe.build_posterior(posterior_parameters=RejectionPosteriorParameters())
+        # NPE can have wider tails than the Gaussian prior, so a long search for the
+        # envelope finds one that accepts almost no draw.
+        return npe.build_posterior(
+            posterior_parameters=RejectionPosteriorParameters(
+                num_samples_to_find_max=100, num_iter_to_find_max=0
+            )
+        )
     if kind == "importance":
         return npe.build_posterior(
             posterior_parameters=ImportanceSamplingPosteriorParameters()
@@ -266,3 +272,31 @@ def test_vi_posterior_with_user_q_retrains_after_move(trained_on_cpu, device: st
     copy.train(retrain_from_scratch=True, **train_kwargs)
     samples = copy.sample((2,), show_progress_bars=False)
     assert samples.device.type == torch.device(device).type
+
+
+def _quadratic_potential(theta, x_o):
+    return -(theta**2).sum(-1)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("potential_holds_prior", [False, True])
+def test_vi_copy_on_another_device_leaves_the_source_prior(
+    trained_on_cpu, potential_holds_prior
+):
+    """A copy on another device leaves the source's prior and estimator in place,
+    also when the source's potential holds them, as from `build_posterior()`."""
+    if potential_holds_prior:
+        potential = trained_on_cpu("box")[0].build_posterior().potential_fn
+        prior = potential.prior
+    else:
+        potential = _quadratic_potential
+        prior = BoxUniform(torch.zeros(NUM_DIM), torch.ones(NUM_DIM))
+    source = VIPosterior(potential, prior, q="gaussian")
+
+    VIPosterior(source.potential_fn, prior, q=source, device=process_device("gpu"))
+
+    assert prior.base_dist.low.device.type == "cpu"
+    if potential_holds_prior:
+        assert source.potential_fn.prior is prior
+        estimator = source.potential_fn.posterior_estimator
+        assert all(p.device.type == "cpu" for p in estimator.parameters())
