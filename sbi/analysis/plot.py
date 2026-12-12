@@ -1782,10 +1782,12 @@ def sbc_rank_plot(
         parameter_labels: list of labels for each parameter dimension.
         ranks_labels: list of labels for each set of ranks.
         colors: list of colors for each parameter dimension, or each set of ranks.
-        fig: figure object to plot in, defaults to the figure of `ax`.
+        fig: figure object to plot in, defaults to the figure of `ax`. Without
+            `ax`, the subplots are created on it.
         ax: Axes to plot in: a single Axes, or an array with at least as many
             subplots as parameters when they are plotted in separate subplots.
         figsize: dimensions of figure object, default (8, 5) or (len(ranks) * 4, 5).
+            Ignored when `fig` or `ax` is passed.
 
     Returns:
         fig, ax: figure and axis objects.
@@ -1861,10 +1863,12 @@ def _sbc_rank_plot(
             all in one.
         show_ylabel: whether to show ylabels and ticks.
         sharey: whether to share the y-labels, ticks, and limits across subplots.
-        fig: figure object to plot in, defaults to the figure of `ax`.
+        fig: figure object to plot in, defaults to the figure of `ax`. Without
+            `ax`, the subplots are created on it.
         ax: Axes to plot in: a single Axes, or an array with at least as many
             subplots as parameters when they are plotted in separate subplots.
         figsize: dimensions of figure object, default (8, 5) or (len(ranks) * 4, 5).
+            Ignored when `fig` or `ax` is passed.
 
     Returns:
         fig, ax: figure and axis objects.
@@ -1935,12 +1939,9 @@ def _sbc_rank_plot(
     # Plot one row subplot for each parameter, different "methods" on top of each other.
     if params_in_subplots:
         if ax is None:
-            fig, ax = plt.subplots(
-                num_rows,
-                min(num_parameters, num_cols),
-                figsize=figsize,
-                sharey=sharey,
-            )
+            if fig is None:
+                fig = plt.figure(figsize=figsize)
+            ax = fig.subplots(num_rows, min(num_parameters, num_cols), sharey=sharey)
             ax = np.atleast_1d(ax)  # type: ignore
             for unused_ax in ax.flat[num_parameters:]:
                 unused_ax.axis("off")
@@ -2009,7 +2010,9 @@ def _sbc_rank_plot(
     # Only "cdf" and "cdf-diff" get here: "hist" always uses subplots.
     else:
         if ax is None:
-            fig, ax = plt.subplots(1, 1, figsize=figsize)
+            if fig is None:
+                fig = plt.figure(figsize=figsize)
+            ax = fig.subplots()
         elif fig is None:
             fig = ax.figure
 

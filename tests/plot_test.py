@@ -464,6 +464,19 @@ def test_sbc_rank_plot_into_passed_axes():
     close()
 
 
+@pytest.mark.parametrize("plot_type", ("hist", "cdf"))
+def test_sbc_rank_plot_into_passed_fig(plot_type):
+    """A passed fig without ax gets the subplots."""
+    fig = figure()
+    ranks = np.random.default_rng(0).integers(0, 101, size=(100, 2))
+
+    fig_out, ax = sbc_rank_plot(ranks, 100, plot_type=plot_type, fig=fig)
+
+    assert fig_out is fig
+    assert all(axis.figure is fig for axis in np.atleast_1d(ax))
+    close()
+
+
 @pytest.mark.parametrize("plot_type", ("hist", "cdf", "cdf-diff"))
 def test_sbc_rank_plot_bins_over_full_rank_range(plot_type):
     """Ranks, curves and bands use [0, N]; ranks are not stretched to fill it."""
