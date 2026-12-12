@@ -6,6 +6,7 @@ from typing import Optional
 from warnings import warn
 
 import nflows.nn.nde.made as made
+import nflows.transforms.made as transform_made
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -127,6 +128,25 @@ class MADEWrapper(made.MADE):
         # the final layer of MADE produces self.output_multiplier outputs for each
         # input dimension, in order. We only want the outputs corresponding to the
         # real inputs, so we discard the first self.output_multiplier outputs.
+        return outputs[..., self.output_multiplier :]
+
+
+class TransformMADEWrapper(transform_made.MADE):
+    """The MADE of nflows' autoregressive transforms, patched like `MADEWrapper`.
+
+    A zero dummy input in front gives every real input's outputs a path to the
+    context.
+    """
+
+    def __init__(self, features: int, *args, output_multiplier: int = 1, **kwargs):
+        super().__init__(
+            features + 1, *args, output_multiplier=output_multiplier, **kwargs
+        )
+        self.output_multiplier = output_multiplier
+
+    def forward(self, inputs: Tensor, context: Optional[Tensor] = None) -> Tensor:
+        dummy_input = inputs.new_zeros(inputs.shape[:-1] + (1,))
+        outputs = super().forward(torch.cat((dummy_input, inputs), dim=-1), context)
         return outputs[..., self.output_multiplier :]
 
 

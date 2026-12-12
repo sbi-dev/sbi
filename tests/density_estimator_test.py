@@ -906,3 +906,19 @@ def test_inverse_transform_with_embedding_net_broadcasts_condition_batch_shapes(
     assert torch.allclose(noise_unbatched, noise_batched, atol=1e-6)
     assert noise_2d.shape == (2, 3, 2)
     assert torch.allclose(noise_2d.reshape(6, 2), noise_paired, atol=1e-6)
+
+
+@pytest.mark.parametrize("build_fn", (build_made, build_maf, build_maf_rqs))
+def test_every_input_dimension_depends_on_the_condition(build_fn):
+    """nflows' MADE leaves the first dimension unconditioned unless sbi patches it."""
+    torch.manual_seed(0)
+    estimator = build_fn(torch.randn(50, 3), torch.randn(50, 2), num_transforms=1)
+    condition = torch.randn(2, 2)
+
+    torch.manual_seed(1)
+    samples_1 = estimator.sample((10,), condition[:1])
+    torch.manual_seed(1)
+    samples_2 = estimator.sample((10,), condition[1:])
+
+    # Spline tails are the identity, so only some draws need to move.
+    assert (samples_1 != samples_2).any(dim=0).all()
