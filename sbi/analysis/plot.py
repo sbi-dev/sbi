@@ -2107,9 +2107,14 @@ def _plot_ranks_as_hist(
     else:
         # tick_params keeps the ticks of axes sharing this y-axis.
         ax.tick_params(
-            axis="y", left=False, right=False, labelleft=False, labelright=False
+            axis="y",
+            which="both",
+            left=False,
+            right=False,
+            labelleft=False,
+            labelright=False,
         )
-        ax.grid(False, axis="y")
+        ax.grid(False, axis="y", which="both")
 
     ax.set_xlim(-xlim_offset, num_posterior_samples + xlim_offset)
     ax.set_xticks(np.linspace(0, num_posterior_samples, num_ticks))
