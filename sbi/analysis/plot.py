@@ -2027,8 +2027,7 @@ def _sbc_rank_plot(
                 ranks_label=parameter_labels[jj],
                 color=f"C{jj}" if colors is None else colors[jj],
                 xlabel="posterior rank",
-                # Show the y label with the last curve.
-                show_ylabel=jj == num_parameters - 1 and show_ylabel is not False,
+                show_ylabel=show_ylabel is None or bool(show_ylabel),
                 alpha=line_alpha,
                 diff=diff,
                 ylim=cdf_ylim,
@@ -2160,8 +2159,6 @@ def _plot_ranks_as_cdf(
 
     if show_ylabel:
         ax.set_yticks(yticks)
-        # Earlier curves on the same axes may have hidden the labels.
-        ax.tick_params(axis="y", labelleft=True)
         ax.set_ylabel(ylabel)
     else:
         # Plot ticks only; tick_params keeps the labels of axes sharing this y-axis.
