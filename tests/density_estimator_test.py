@@ -16,7 +16,7 @@ from sbi.inference.trainers.vfpe.fmpe import FMPE
 from sbi.inference.trainers.vfpe.npse import NPSE
 from sbi.neural_nets import FlowMatchingConfig, VEScoreConfig
 from sbi.neural_nets.embedding_nets import CNNEmbedding
-from sbi.neural_nets.estimators import UnconditionalDensityEstimator
+from sbi.neural_nets.estimators import CategoricalMADE, UnconditionalDensityEstimator
 from sbi.neural_nets.estimators.shape_handling import (
     reshape_to_batch_event,
     reshape_to_sample_batch_event,
@@ -536,9 +536,12 @@ def _build_density_estimator_and_tensors(
         # Add MNPE test cases (note: x and y roles are swapped)
         (build_mnpe, 1, (2,), (7,), 1),
         (build_mnpe, 1, (2,), (7,), 10),
+        # Single observation with a 2D condition.
+        [build_mnpe, 1, (2,), (7, 7), 1],
         [build_mnpe, 1, (2,), (7, 7), 10],
         [build_mnpe, 1, (2,), (2, 7), 10],
         [build_mnpe, 1, (2,), (7, 2), 10],
+        [build_categoricalmassestimator, 1, (1,), (7, 7), 1],
         [build_categoricalmassestimator, 1, (1,), (7, 7), 10],
         [build_categoricalmassestimator, 2, (1,), (7, 7), 10],
         pytest.param(
@@ -559,16 +562,6 @@ def _build_density_estimator_and_tensors(
             10,
             marks=pytest.mark.xfail(
                 reason="Sample dim > 1 not supported for Mixed Density Estimation"
-            ),
-        ),
-        pytest.param(
-            build_categoricalmassestimator,
-            1,
-            (4,),
-            (7,),
-            10,
-            marks=pytest.mark.xfail(
-                reason="Event shape > 1 not supported for categorical"
             ),
         ),
     ),
@@ -636,6 +629,41 @@ def test_categorical_mass_estimator_log_prob_of_own_samples():
     condition = torch.zeros(1, 1)
     samples = estimator.sample((10,), condition=condition)
     assert torch.isfinite(estimator.log_prob(samples, condition=condition)).all()
+
+
+def test_categorical_estimator_rejects_incomplete_category_values():
+    """A declared category that the training data lacks must not be sampled silently."""
+    estimator = build_categoricalmassestimator(
+        torch.ones(20, 1),
+        torch.randn(20, 2),
+        num_categories_per_variable=torch.tensor([3]),
+    )
+    with pytest.raises(ValueError, match="categories"):
+        estimator.sample(torch.Size([5]), condition=torch.randn(1, 2))
+
+
+@pytest.mark.parametrize("use_batch_norm", [False, True])
+def test_categorical_made_samples_follow_their_own_condition(use_batch_norm: bool):
+    """Samples for each observation follow that observation's probabilities."""
+    torch.manual_seed(0)
+    net = CategoricalMADE(
+        num_categories=torch.tensor([2, 3]),
+        num_hidden_features=16,
+        num_context_features=4,
+        use_batch_norm=use_batch_norm,
+    )
+    net.eval()
+
+    # Opposite conditions, so that swapped observations change the probabilities.
+    context = torch.stack([torch.full((4,), 3.0), torch.full((4,), -3.0)])
+    num_samples = 4000
+    samples = net.sample(torch.Size([num_samples]), context=context)
+
+    grid = torch.tensor([[i, j] for i in range(2) for j in range(3)]).float()
+    for b in range(2):
+        exact_probs = net.log_prob(grid, condition=context[b].expand(6, -1)).exp()
+        empirical_probs = (samples[:, b].unsqueeze(1) == grid).all(-1).float().mean(0)
+        assert torch.allclose(empirical_probs, exact_probs, atol=0.04)
 
 
 @pytest.mark.parametrize(
