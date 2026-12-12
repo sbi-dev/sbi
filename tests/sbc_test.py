@@ -12,7 +12,7 @@ from torch.distributions import MultivariateNormal, Uniform
 
 from sbi.analysis import sbc_rank_plot
 from sbi.diagnostics import check_sbc, get_nltp, run_sbc
-from sbi.inference import NLE, NPE, NPSE
+from sbi.inference import NLE, NPE, NPSE, VIPosterior
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.inference.posteriors.posterior_parameters import (
     MCMCPosteriorParameters,
@@ -112,7 +112,8 @@ def test_running_sbc(
         posterior_kwargs = {
             "posterior_parameters": mcmc_params_fast
             if sampler == "mcmc"
-            else VIPosteriorParameters()
+            # MAF trains faster than the default NSF.
+            else VIPosteriorParameters(q="maf")
         }
 
     posterior = train_inference_method(
@@ -359,3 +360,29 @@ def test_check_sbc_1d_inputs():
     )
 
     assert all(value.shape == (1,) for value in checks.values())
+
+
+def test_sbc_keeps_an_amortized_vi_posterior():
+    """Expected coverage scores the amortized q it was asked to check, instead of
+    replacing it with a q trained on each x."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+
+    def potential(theta, x_o):
+        return prior.log_prob(theta) - ((theta - x_o) ** 2).sum(-1)
+
+    posterior = VIPosterior(potential, prior)
+    theta = prior.sample((100,))
+    posterior.train_amortized(theta, theta, max_num_iters=2, show_progress_bar=False)
+    amortized_q = posterior._amortized_q
+
+    run_sbc(
+        theta[:3],
+        theta[:3],
+        posterior,
+        num_posterior_samples=10,
+        reduce_fns=posterior.log_prob,
+        use_batched_sampling=False,
+        show_progress_bar=False,
+    )
+
+    assert posterior._amortized_q is amortized_q

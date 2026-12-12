@@ -5,7 +5,7 @@ import time
 import warnings
 from abc import ABC, abstractmethod
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
 from typing import (
@@ -82,6 +82,7 @@ from sbi.utils.pbar import end_progress_line, print_progress
 from sbi.utils.removed_names import RENAMED_METHODS
 from sbi.utils.sbiutils import (
     ImproperEmpirical,
+    _split_train_validation,
     _stacklevel_to_caller,
     get_simulations_since_round,
     load_with_version,
@@ -409,7 +410,7 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
 
         Raises:
             ValueError: If `resume_training` is True but the samples differ from those
-                of the last call.
+                of the last call, or if the training or validation split is empty.
         """
 
         #
@@ -421,12 +422,8 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         num_examples = simulation_data[0].size(0)
 
         if not resume_training:
-            # Separate indices for training and validation
-            num_training_examples = int((1 - validation_fraction) * num_examples)
-            permuted_indices = torch.randperm(num_examples)
-            self.train_indices, self.val_indices = (
-                permuted_indices[:num_training_examples],
-                permuted_indices[num_training_examples:],
+            self.train_indices, self.val_indices = _split_train_validation(
+                num_examples, validation_fraction, "append_simulations"
             )
             self._split_starting_round = starting_round
         else:
@@ -640,6 +637,15 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
                 posterior_parameters, **kwargs
             )
         self._raise_deprecation_warning(deprecated_params, **kwargs)
+        # An unset `vi_method` in the parameters takes the one passed directly.
+        if (
+            isinstance(posterior_parameters, VIPosteriorParameters)
+            and posterior_parameters.vi_method is None
+            and kwargs.get("vi_method") is not None
+        ):
+            posterior_parameters = replace(
+                posterior_parameters, vi_method=kwargs["vi_method"]
+            )
         if posterior_parameters is None:
             posterior_parameters = self._build_posterior_parameters(
                 sample_with, **kwargs
@@ -816,7 +822,8 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
                 )
         elif isinstance(posterior_parameters, VIPosteriorParameters):
             vi_method = kwargs.get("vi_method")
-            if vi_method is not None and posterior_parameters.vi_method != vi_method:
+            set_method = posterior_parameters.vi_method
+            if vi_method is not None and set_method not in (None, vi_method):
                 warnings.warn(
                     f"Conflicting vi_method='{vi_method}' ignored in favor of "
                     f"posterior_parameters.vi_method='{posterior_parameters.vi_method}'",

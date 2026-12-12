@@ -21,6 +21,7 @@ from sbi.inference import (
     MCMCPosterior,
     RejectionPosterior,
     VIPosterior,
+    VectorFieldPosterior,
     likelihood_estimator_based_potential,
     ratio_estimator_based_potential,
 )
@@ -474,6 +475,61 @@ def test_bind_preserves_estimator(potential_type: str):
 
     assert bound is not potential
     assert bound.x_o is not None
+
+
+def _constant_weight(value: float):
+    return lambda t: torch.full_like(t, value)
+
+
+def test_vector_field_bind_keeps_iid_params():
+    """bind() without iid params keeps the configured ones."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    estimator = posterior_score_nn()(prior.sample((20,)), torch.randn(20, 2))
+    iid_params = {"prior_score_weight": _constant_weight(3.0)}
+    potential = VectorFieldBasedPotential(
+        estimator, prior, iid_method="fnpe", iid_params=iid_params
+    )
+    reference = VectorFieldBasedPotential(estimator, prior)
+    x_o = torch.randn(2, 2)
+    theta = torch.randn(3, 1, 2)
+    time = torch.tensor([0.1])
+
+    gradient = potential.bind(x_o, x_is_iid=True).gradient(theta, time)
+    expected = reference.bind(
+        x_o, x_is_iid=True, iid_method="fnpe", iid_params=iid_params
+    ).gradient(theta, time)
+    assert torch.allclose(gradient, expected)
+
+
+def test_vector_field_sample_uses_configured_iid_params():
+    """sample() uses the constructor's iid params; overrides apply to one call."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    estimator = posterior_score_nn()(prior.sample((20,)), torch.randn(20, 2))
+    x_o = torch.randn(2, 2)
+
+    def make_posterior(**iid_kwargs):
+        return VectorFieldPosterior(
+            prior=prior,
+            vector_field_estimator=estimator,
+            sample_with="sde",
+            iid_method="fnpe",
+            **iid_kwargs,
+        )
+
+    def draw(posterior, **sample_kwargs):
+        torch.manual_seed(0)
+        return posterior.sample(
+            (10,), x=x_o, steps=5, show_progress_bars=False, **sample_kwargs
+        )
+
+    posterior = make_posterior(iid_params={"prior_score_weight": _constant_weight(3.0)})
+    reference = draw(posterior)
+    assert not torch.allclose(reference, draw(make_posterior()))
+
+    draw(posterior, iid_params={})
+    assert torch.equal(draw(posterior), reference)
+    draw(posterior, iid_method="gauss")
+    assert torch.equal(draw(posterior), reference)
 
 
 def test_vector_field_potential_marginalizes_1d_prior_exactly():

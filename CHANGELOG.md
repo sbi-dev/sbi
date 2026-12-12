@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### ⚠️ Breaking Changes
+
+* **VI trains an NSF by default, and `train_amortized()` trains longer and builds the flow named in `q`** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): for the old behavior of `train()`, pass `q="maf"`; for that of `train_amortized()`, keep `q="nsf"` and pass `max_num_iters=500, stop_after_iters=20`. With `q="gf"`, a Gaussian or a custom `q`, `train_amortized()` raises: pass `flow_type="nsf"`.
+* **`train_amortized()` raises when no validation loss is finite, and `evaluate()` raises for an amortized posterior** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): the first used to return an untrained flow, the second failed inside a metric.
+* **A VI copy (`q=<VIPosterior>`) keeps the prior it is given and raises when that prior has another support than its source's** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): start with a new `q`, e.g. `q="nsf"`.
+
+### 🐛 Bug Fixes
+
+* **`VIPosterior` copies, `map()` on bounded priors and amortized VI training** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb)
+* **Priors and posteriors that hold a Python module work with VI and device moves** ([#2326](https://github.com/sbi-dev/sbi/pull/2326) by @janfb): the tensor walks behind device detection and device moves no longer enter Python modules, so a prior with, e.g., an array namespace `xp = numpy` no longer fails.
+* **Alpha VI with `dreg=True` uses the right gradient weights** ([#2273](https://github.com/sbi-dev/sbi/pull/2273) by @Rohan-Dedhia): the gradients were `n_particles` times too large at alpha=0, and biased for alpha other than 0 and 1. `unbiased=True` with `dreg=True` now raises a ValueError. The VI warm-up now ends with a fresh optimizer state, so its Adam moments no longer slow down losses with small gradients, such as IW or alpha=0 VI with `dreg=True`.
+* **`plot_summary` draws into a passed `fig` or `axes` alone, keeps a `label` in `plot_kwargs` and warns about subsampling for every tag** ([#2290](https://github.com/sbi-dev/sbi/pull/2290) by @janfb)
+
 ## v0.28.0
 
 sbi 0.28 brings the Simformer, typed per-model configs for every network, `save()` and `load()` for trainers and posteriors, parallel simulation with `simulate_from_theta`, and the `bind()` API for potentials. Most of the release is a large correctness sweep: about 100 bug-fix PRs across training, sampling, diagnostics and plotting, many of them found and fixed by 25 new contributors. It also removes the aliases deprecated in v0.27.0 (`SNPE`, `SNLE`, `SNRE` and friends) and the deprecations due in this release, and requires Python 3.11, torch 2.5 and zuko 1.3. Please read the breaking changes before you upgrade: several fixes change numbers you may have saved, e.g. z-scoring, the default zuko networks, the TARP p-value and multi-round NPE-A.

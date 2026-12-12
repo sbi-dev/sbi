@@ -944,8 +944,10 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
         Returns:
             Estimated marginal posterior precision.
         """
-        del inputs
-        precisions_posteriors = self.posterior_precision_est_fn(conditions)
+        # A preset precision may be float64 while the score is float32.
+        precisions_posteriors = self.posterior_precision_est_fn(conditions).to(
+            inputs.dtype
+        )
 
         # Denoising posterior via Bayes rule
         m = self.vector_field_estimator.mean_t_fn(time)

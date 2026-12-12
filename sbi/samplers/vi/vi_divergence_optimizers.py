@@ -221,6 +221,9 @@ class DivergenceOptimizer(ABC):
             loss.backward(retain_graph=self.retain_graph)
             self._optimizer.step()
 
+        # Adam's moments from the warm-up loss would scale the first steps of the
+        # actual loss, which can have much smaller gradients.
+        self._reset_optimizer_state()
         # Denote that warmup was already done
         self.warm_up_was_done = True
 
@@ -241,16 +244,19 @@ class DivergenceOptimizer(ABC):
         """
         for state_para, para in zip(self.state_dict, self.q.parameters(), strict=False):
             para.data = state_para.data.clone().to(para.device)
-        # The state from before any step (Adagrad builds one in its constructor), a
-        # copy as the optimizer updates it in place, with the current settings,
-        # including a scheduler's. The live parameter groups stay.
+        self._reset_optimizer_state()
+        if self.prior is not None:
+            self.warm_up(warm_up_rounds)
+
+    def _reset_optimizer_state(self) -> None:
+        """Restores the optimizer's state from before any step, with its settings."""
+        # A copy, as the optimizer updates it in place (Adagrad builds one in its
+        # constructor). The live parameter groups stay, with a scheduler's settings.
         param_groups = self._optimizer.param_groups
         optimizer_state = deepcopy(self._fresh_optimizer_state)
         optimizer_state["param_groups"] = self._optimizer.state_dict()["param_groups"]
         self._optimizer.load_state_dict(optimizer_state)
         self._optimizer.param_groups = param_groups
-        if self.prior is not None:
-            self.warm_up(warm_up_rounds)
 
     def loss(self, x_o: Tensor) -> Tuple[Tensor, Tensor]:
         """Computes the loss function which is optimized.
@@ -274,7 +280,14 @@ class DivergenceOptimizer(ABC):
         """
         self._optimizer.zero_grad()
         surrogate_loss, loss = self.loss(x_o.to(self.device))
-        surrogate_loss.backward(retain_graph=self.retain_graph)
+        # Gradients for q only, not for parameters of the potential.
+        q_params = [
+            p
+            for group in self._optimizer.param_groups
+            for p in group["params"]
+            if p.requires_grad
+        ]
+        surrogate_loss.backward(retain_graph=self.retain_graph, inputs=q_params)
         grad_norm = nn.utils.clip_grad.clip_grad_norm_(
             self.q.parameters(), self.clip_value
         )
@@ -706,9 +719,9 @@ class ForwardKLOptimizer(DivergenceOptimizer):
 
 @register_VI_method(name="alpha")
 class RenyiDivergenceOptimizer(ElboOptimizer):
-    r"""This learns the variational posterior by minimizing Renyi alpha divergences. For
-    alpha=0 we obtain this is equivalent to the IWELBO with n_particles=1 and
-    K=n_particles. For alpha=1 this is equivalent to the `ElboOptimizer`.
+    r"""This learns the variational posterior by minimizing Rényi alpha divergences. For
+    alpha=0 this is equivalent to the IWELBO with n_particles=1 and K=n_particles.
+    For alpha=1 this is equivalent to the `ElboOptimizer`.
 
     NOTE: For alpha < 1 the divergence is more mass covering, for alpha > 1 the
     divergence is more mode seeking.
@@ -717,8 +730,8 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
     makes the alpha loss nan, so the step rolls back, as for the reverse KL. Use
     alpha < 1 for such potentials.
 
-    NOTE: For small alpha, you i.e. alpha=0.1 you may require to
-    turn on stick_the_landing or dreg.
+    NOTE: For small alpha, for example alpha=0.1, you may need to turn on
+    stick_the_landing or dreg.
 
     References:
         [1] _Rényi Divergence Variational Inference_, Yingzhen Li, Richard E. Turner,
@@ -743,10 +756,10 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
                 biased estimate of the bound [1], use an unbiased estimate of
                 exp((1 - alpha) * bound). Its gradient is the biased one, scaled by
                 (1 - alpha) times that estimate, so the step size depends on the
-                potential's normalizing constant. Only for alpha < 1.
-            dreg: Doubly reparmeterized gradient estimator as proposed in [2]. It is
-                based on the `reduced_variance` already present, but leads to an
-                unbiased estimate on this objective in contrast.
+                potential's normalizing constant. Only for alpha < 1, without `dreg`.
+            dreg: Doubly reparameterized gradient estimator [2], with the weights of
+                [3] for the bound. Unlike `stick_the_landing`, its gradient is
+                unbiased.
 
         Reference:
             [1] _Rényi Divergence Variational Inference_, Yingzhen Li, Richard E.
@@ -754,6 +767,10 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
             [2] _Doubly Reparameterized Gradient Estimators for Monte Carlo Objectives_,
                 George Tucker, Dieterich Lawson, Shixiang Gu, Chris J. Maddison, 2018,
                 https://arxiv.org/abs/1810.04152.
+            [3] _Alpha-divergence Variational Inference Meets Importance Weighted
+                Auto-Encoders: Methodology and Asymptotics_, Kamélia Daudel, Joe
+                Benton, Yuyang Shi, Arnaud Doucet, 2022,
+                https://arxiv.org/abs/2210.06226.
 
         """
         self.alpha = alpha
@@ -778,13 +795,15 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
         """Unbiased estimate of a surrogate RVB.
 
         Raises:
-            ValueError: If alpha >= 1.
+            ValueError: If alpha >= 1, or with `dreg=True`.
         """
         if self.alpha >= 1:
             raise ValueError(
                 f"`unbiased=True` needs alpha < 1, got alpha={self.alpha}: for "
                 "alpha > 1 the estimate can be infinite, for alpha = 1 constant."
             )
+        if self.dreg:
+            raise ValueError("`unbiased=True` does not support `dreg=True`.")
         warnings.warn(
             "`unbiased=True` is deprecated since sbi v0.28.0 and will be removed in "
             "v0.30.0: its gradient is the biased one, scaled by a factor that "
@@ -800,7 +819,7 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
         return surrogate_loss, loss.clone().detach()
 
     def loss_alpha(self, x_o: Tensor) -> Tuple[Tensor, Tensor]:
-        """Renjy variation bound (RVB)."""
+        """Rényi variational bound (RVB)."""
         elbo_particles = self.generate_elbo_particles(x_o)
         weights, mean_log_weights = self.get_importance_weight(
             elbo_particles.clone().detach()
@@ -809,7 +828,7 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
         # For alpha >= 1 it is nan there, so the step rolls back.
         outside = (weights == 0) & torch.isneginf(elbo_particles.detach())
         elbo_particles_masked = torch.where(outside, 0.0, elbo_particles)
-        surrogate_loss = -torch.mean(weights * elbo_particles_masked)
+        surrogate_loss = -torch.sum(weights * elbo_particles_masked)
         if self.alpha == 1:  # The bound is the ELBO, where the formula gives 0 / 0.
             loss = -elbo_particles.detach().mean()
         else:
@@ -817,11 +836,11 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
         return surrogate_loss, loss
 
     def get_importance_weight(self, elbo_particles: Tensor) -> Tuple[Tensor, Tensor]:
-        """Computes the importance weights for the gradients"""
+        """Computes normalized importance weights for the RVB gradients."""
         logweights = (1 - self.alpha) * elbo_particles
         mean_log_weights = torch.logsumexp(logweights, 0) - np.log(self.n_particles)
-        normed_logweights = logweights - mean_log_weights
-        weights = normed_logweights.exp()
+        weights = torch.softmax(logweights, 0)
         if self.dreg:
-            weights = weights**2
+            # DReG weights of the VR bound [3].
+            weights = self.alpha * weights + (1 - self.alpha) * weights**2
         return weights, mean_log_weights

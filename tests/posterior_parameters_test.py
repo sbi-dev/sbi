@@ -512,3 +512,11 @@ def test_inference_method_with_valid_sample_with(inference_method, sample_with):
         samples = posterior.sample((num_samples,), x=x[0])
 
     assert samples.shape == torch.Size([num_samples, dim_theta])
+
+
+def test_build_posterior_passes_vi_method_to_unset_parameters(get_inference):
+    """An unset `VIPosteriorParameters.vi_method` takes the `vi_method` passed."""
+    posterior = get_inference.build_posterior(
+        sample_with="vi", vi_method="fKL", posterior_parameters=VIPosteriorParameters()
+    )
+    assert posterior.vi_method == "fKL"

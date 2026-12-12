@@ -31,7 +31,7 @@ from sbi.neural_nets.net_builders.estimator_configs import (
 from sbi.sbi_types import Tracker
 from sbi.utils import check_estimator_arg, get_log_root
 from sbi.utils.pbar import end_progress_line, print_progress
-from sbi.utils.sbiutils import _stacklevel_to_caller
+from sbi.utils.sbiutils import _split_train_validation, _stacklevel_to_caller
 from sbi.utils.torchutils import assert_all_finite, process_device
 from sbi.utils.tracking import TensorBoardTracker
 
@@ -191,16 +191,11 @@ class MarginalTrainer:
 
         # Get total number of training examples.
         num_examples = x.size(0)
-        # Select random train and validation splits from (theta, x) pairs.
-        num_training_examples = int((1 - validation_fraction) * num_examples)
-        num_validation_examples = num_examples - num_training_examples
-
-        # Separate indices for training and validation
-        permuted_indices = torch.randperm(num_examples)
-        self.train_indices, self.val_indices = (
-            permuted_indices[:num_training_examples],
-            permuted_indices[num_training_examples:],
+        self.train_indices, self.val_indices = _split_train_validation(
+            num_examples, validation_fraction, "append_samples"
         )
+        num_training_examples = len(self.train_indices)
+        num_validation_examples = len(self.val_indices)
 
         train_loader_kwargs = {
             "batch_size": min(training_batch_size, num_training_examples),
