@@ -881,3 +881,18 @@ def test_inverse_transform_maps_samples_to_the_base_distribution(build_fn):
 
     assert torch.allclose(noise.mean(0), torch.zeros(2), atol=0.15)
     assert torch.allclose(noise.std(0), torch.ones(2), atol=0.15)
+
+
+@pytest.mark.parametrize("build_fn", (build_made, build_maf, build_maf_rqs))
+def test_every_input_dimension_depends_on_the_condition(build_fn):
+    """nflows' MADE leaves the first dimension unconditioned unless sbi patches it."""
+    torch.manual_seed(0)
+    estimator = build_fn(torch.randn(50, 3), torch.randn(50, 2), num_transforms=1)
+    condition = torch.randn(2, 2)
+
+    torch.manual_seed(1)
+    samples_1 = estimator.sample((10,), condition[:1])
+    torch.manual_seed(1)
+    samples_2 = estimator.sample((10,), condition[1:])
+
+    assert (samples_1 != samples_2).all()

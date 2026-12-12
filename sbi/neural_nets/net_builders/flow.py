@@ -9,6 +9,7 @@ import zuko
 from nflows import distributions as distributions_
 from nflows import flows, transforms
 from nflows.nn import nets
+from nflows.transforms.autoregressive import AutoregressiveTransform
 from nflows.transforms.splines import (
     rational_quadratic,  # pyright: ignore[reportAttributeAccessIssue]
 )
@@ -18,7 +19,7 @@ from zuko.lazy import Flow, LazyDistribution
 
 from sbi.neural_nets.estimators import NFlowsFlow, ZukoFlow, ZukoUnconditionalFlow
 from sbi.neural_nets.estimators.tabpfn_flow import TabPFNFlow
-from sbi.utils.nn_utils import MADEMoGWrapper, get_numel
+from sbi.utils.nn_utils import MADEMoGWrapper, TransformMADEWrapper, get_numel
 from sbi.utils.sbiutils import (
     assert_transform_to_unconstrained_supported,
     biject_transform_zuko,
@@ -111,6 +112,20 @@ def build_made(
     return flow
 
 
+def _condition_every_feature(
+    transform: AutoregressiveTransform, made_kwargs: dict
+) -> AutoregressiveTransform:
+    """Replace the transform's MADE so that the first feature also sees the context.
+
+    nflows' MADE gives the first feature's outputs only a bias.
+    """
+    transform.autoregressive_net = TransformMADEWrapper(
+        **made_kwargs,
+        output_multiplier=transform._output_dim_multiplier(),  # pyright: ignore[reportPrivateUsage]
+    )
+    return transform
+
+
 def build_maf(
     batch_x: Tensor,
     batch_y: Tensor,
@@ -164,19 +179,23 @@ def build_maf(
     )
     y_numel = get_numel(batch_y, embedding_net=embedding_net)
 
+    made_kwargs = dict(
+        features=x_numel,
+        hidden_features=hidden_features,
+        context_features=y_numel,
+        num_blocks=num_blocks,
+        use_residual_blocks=False,
+        random_mask=False,
+        activation=tanh,
+        dropout_probability=dropout_probability,
+        use_batch_norm=use_batch_norm,
+    )
     transform_list = []
     for _ in range(num_transforms):
         block = [
-            transforms.MaskedAffineAutoregressiveTransform(
-                features=x_numel,
-                hidden_features=hidden_features,
-                context_features=y_numel,
-                num_blocks=num_blocks,
-                use_residual_blocks=False,
-                random_mask=False,
-                activation=tanh,
-                dropout_probability=dropout_probability,
-                use_batch_norm=use_batch_norm,
+            _condition_every_feature(
+                transforms.MaskedAffineAutoregressiveTransform(**made_kwargs),
+                made_kwargs,
             ),
             transforms.RandomPermutation(features=x_numel),
         ]
@@ -273,25 +292,31 @@ def build_maf_rqs(
     )
     y_numel = get_numel(batch_y, embedding_net=embedding_net)
 
+    made_kwargs = dict(
+        features=x_numel,
+        hidden_features=hidden_features,
+        context_features=y_numel,
+        num_blocks=num_blocks,
+        use_residual_blocks=False,
+        random_mask=False,
+        activation=tanh,
+        dropout_probability=dropout_probability,
+        use_batch_norm=use_batch_norm,
+    )
     transform_list = []
     for _ in range(num_transforms):
         block = [
-            transforms.MaskedPiecewiseRationalQuadraticAutoregressiveTransform(
-                features=x_numel,
-                hidden_features=hidden_features,
-                context_features=y_numel,
-                num_bins=num_bins,
-                tails=tails,
-                tail_bound=tail_bound,
-                num_blocks=num_blocks,
-                use_residual_blocks=False,
-                random_mask=False,
-                activation=tanh,
-                dropout_probability=dropout_probability,
-                use_batch_norm=use_batch_norm,
-                min_bin_width=min_bin_width,
-                min_bin_height=min_bin_height,
-                min_derivative=min_derivative,
+            _condition_every_feature(
+                transforms.MaskedPiecewiseRationalQuadraticAutoregressiveTransform(
+                    **made_kwargs,
+                    num_bins=num_bins,
+                    tails=tails,
+                    tail_bound=tail_bound,
+                    min_bin_width=min_bin_width,
+                    min_bin_height=min_bin_height,
+                    min_derivative=min_derivative,
+                ),
+                made_kwargs,
             ),
             transforms.RandomPermutation(features=x_numel),
         ]
