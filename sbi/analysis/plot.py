@@ -1828,7 +1828,7 @@ def _sbc_rank_plot(
     xlim_offset_factor: float = 0.1,
     num_cols: int = 4,
     params_in_subplots: bool = False,
-    show_ylabel: bool = False,
+    show_ylabel: Optional[bool] = None,
     sharey: bool = False,
     fig: Optional[FigureBase] = None,
     legend_kwargs: Optional[Dict] = None,
@@ -1861,7 +1861,9 @@ def _sbc_rank_plot(
             parameters.
         params_in_subplots: whether to show each parameter in a separate subplot, or
             all in one.
-        show_ylabel: whether to show ylabels and ticks.
+        show_ylabel: whether to show y labels and tick labels in every subplot.
+            Defaults to showing them once for cdf and cdf-diff plots, and not
+            for histograms.
         sharey: whether to share the y-labels, ticks, and limits across subplots.
         fig: figure object to plot in, defaults to the figure of `ax`. Without
             `ax`, the subplots are created on it.
@@ -1965,8 +1967,7 @@ def _sbc_rank_plot(
                         ranks_label=ranks_labels[ii],
                         color=f"C{ii}" if colors is None else colors[ii],
                         xlabel=f"posterior ranks {parameter_labels[jj]}",
-                        # Show ylabel only in first subplot.
-                        show_ylabel=jj == 0,
+                        show_ylabel=jj == 0 if show_ylabel is None else show_ylabel,
                         alpha=line_alpha,
                         diff=diff,
                         ylim=cdf_ylim,
@@ -1990,7 +1991,7 @@ def _sbc_rank_plot(
                         ranks_label=ranks_labels[ii],
                         color="firebrick" if colors is None else colors[ii],
                         xlabel=f"posterior rank {parameter_labels[jj]}",
-                        show_ylabel=show_ylabel,
+                        show_ylabel=bool(show_ylabel),
                         alpha=line_alpha,
                         xlim_offset_factor=xlim_offset_factor,
                         ax=ax.flat[jj],
@@ -2026,8 +2027,8 @@ def _sbc_rank_plot(
                 ranks_label=parameter_labels[jj],
                 color=f"C{jj}" if colors is None else colors[jj],
                 xlabel="posterior rank",
-                # Plot ylabel and legend at last.
-                show_ylabel=jj == (num_parameters - 1),
+                # Show the y label with the last curve.
+                show_ylabel=jj == num_parameters - 1 and show_ylabel is not False,
                 alpha=line_alpha,
                 diff=diff,
                 ylim=cdf_ylim,

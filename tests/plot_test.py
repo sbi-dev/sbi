@@ -560,6 +560,19 @@ def test_sbc_rank_plot_single_axis_shows_y_tick_labels(plot_type):
     close()
 
 
+@pytest.mark.parametrize("params_in_subplots", (False, True))
+def test_sbc_rank_plot_cdf_hides_y_labels_on_request(params_in_subplots):
+    ranks = np.random.default_rng(0).integers(0, 101, size=(100, 2))
+    fig, ax = sbc_rank_plot(
+        ranks, 100, params_in_subplots=params_in_subplots, show_ylabel=False
+    )
+    fig.canvas.draw()
+    for axis in np.atleast_1d(ax):
+        assert axis.get_ylabel() == ""
+        assert not any(label.get_visible() for label in axis.get_yticklabels())
+    close()
+
+
 def test_sbc_rank_plot_cdf_diff_axis_keeps_default_for_small_deviations():
     ranks = np.random.default_rng(0).integers(0, 101, size=(1000, 2))
     _, ax = sbc_rank_plot(ranks, 100, plot_type="cdf-diff")
