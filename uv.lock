@@ -4603,6 +4603,7 @@ all = [
     { name = "pymc", version = "5.28.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "pymc", version = "6.4.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pyro-ppl" },
+    { name = "scikit-learn" },
     { name = "tabpfn" },
 ]
 dev = [
@@ -4622,6 +4623,7 @@ dev = [
     { name = "pytest-xdist" },
     { name = "pyyaml" },
     { name = "ruff" },
+    { name = "scikit-learn" },
     { name = "tabpfn" },
 ]
 doc = [
@@ -4651,6 +4653,7 @@ pyro = [
     { name = "pyro-ppl" },
 ]
 tabpfn = [
+    { name = "scikit-learn" },
     { name = "tabpfn" },
 ]
 
@@ -4688,6 +4691,7 @@ requires-dist = [
     { name = "sbi", extras = ["pyro"], marker = "extra == 'all'" },
     { name = "sbi", extras = ["tabpfn"], marker = "extra == 'all'" },
     { name = "scikit-learn" },
+    { name = "scikit-learn", marker = "extra == 'tabpfn'", specifier = "<1.10" },
     { name = "scipy" },
     { name = "skorch" },
     { name = "sphinx", marker = "extra == 'doc'" },
