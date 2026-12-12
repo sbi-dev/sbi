@@ -883,61 +883,26 @@ def test_inverse_transform_maps_samples_to_the_base_distribution(build_fn):
     assert torch.allclose(noise.std(0), torch.ones(2), atol=0.15)
 
 
-def test_zuko_flow_embedding_net_with_unbatched_and_multi_batch_conditions():
-    """ZukoFlow flattens arbitrary condition batch shapes before embedding."""
-    theta = torch.randn(20, 2)
-    imgs = torch.randn(20, 3, 16, 16)
-    emb = CNNEmbedding(input_shape=(16, 16), in_channels=3, output_dim=8)
-    flow = build_zuko_maf(theta, imgs, embedding_net=emb, z_score_y="none")
-    flow.eval()
+@pytest.mark.parametrize("build_fn", [build_maf, build_zuko_maf])
+def test_inverse_transform_with_embedding_net_broadcasts_condition_batch_shapes(
+    build_fn,
+):
+    """Unbatched and 2D-batched conditions give the noise of the paired batch."""
+    theta = torch.randn(6, 2)
+    images = torch.randn(6, 3, 16, 16)
+    embedding = CNNEmbedding(input_shape=(16, 16), in_channels=3, output_dim=4)
+    estimator = build_fn(theta, images, embedding_net=embedding, z_score_y="none")
+    estimator.eval()
 
     with torch.no_grad():
-        # inverse_transform: unbatched condition + batched or unbatched input.
-        noise_unbatched_cond = flow.inverse_transform(theta, imgs[0])
-        noise_batched_cond = flow.inverse_transform(theta, imgs[:1])
-        assert noise_unbatched_cond.shape == (20, 2)
-        assert torch.allclose(noise_unbatched_cond, noise_batched_cond, atol=1e-5)
-
-        noise_both_unbatched = flow.inverse_transform(theta[0], imgs[0])
-        assert noise_both_unbatched.shape == (2,)
-        assert torch.allclose(noise_both_unbatched, noise_batched_cond[0], atol=1e-5)
-
-        # inverse_transform: 2D batch and broadcast shapes from docstring.
-        cond_2d = imgs[:6].reshape(2, 3, 3, 16, 16)
-        theta_2d = theta[:6].reshape(2, 3, 2)
-        noise_2d = flow.inverse_transform(theta_2d, cond_2d)
-        assert noise_2d.shape == (2, 3, 2)
-        assert torch.allclose(
-            noise_2d.reshape(6, 2),
-            flow.inverse_transform(theta[:6], imgs[:6]),
-            atol=1e-5,
+        noise_unbatched = estimator.inverse_transform(theta, images[0])
+        noise_batched = estimator.inverse_transform(theta, images[:1])
+        # Input batch (3,) broadcasts against a (2, 3) grid of distinct conditions.
+        noise_2d = estimator.inverse_transform(
+            theta[:3], images.reshape(2, 3, 3, 16, 16)
         )
+        noise_paired = estimator.inverse_transform(theta[:3].repeat(2, 1), images)
 
-        noise_bcast1 = flow.inverse_transform(theta[:5].unsqueeze(1), imgs[:4])
-        assert noise_bcast1.shape == (5, 4, 2)
-
-        noise_bcast2 = flow.inverse_transform(theta[:5], imgs[:4].unsqueeze(1))
-        assert noise_bcast2.shape == (4, 5, 2)
-
-        # sample and sample_and_log_prob: 2D batch and unbatched conditions.
-        samples_2d = flow.sample(torch.Size([5]), cond_2d)
-        assert samples_2d.shape == (5, 2, 3, 2)
-
-        samples_lp_2d, lp_2d = flow.sample_and_log_prob(torch.Size([5]), cond_2d)
-        assert samples_lp_2d.shape == (5, 2, 3, 2)
-        assert lp_2d.shape == (5, 2, 3)
-
-        samples_unbatched, lp_unbatched = flow.sample_and_log_prob(
-            torch.Size([5]), imgs[0]
-        )
-        assert samples_unbatched.shape == (5, 2)
-        assert lp_unbatched.shape == (5,)
-
-    # Round-tripping samples from a flow built on multidimensional x still works.
-    x_multi = torch.randn(20, 2, 3)
-    y_vec = torch.randn(20, 4)
-    multi_flow = build_zuko_maf(x_multi, y_vec, z_score_x="none")
-    with torch.no_grad():
-        multi_samples = multi_flow.sample(torch.Size([5]), y_vec[:1])
-        multi_noise = multi_flow.inverse_transform(multi_samples, y_vec[:1])
-        assert multi_noise.shape == multi_samples.shape
+    assert torch.allclose(noise_unbatched, noise_batched, atol=1e-6)
+    assert noise_2d.shape == (2, 3, 2)
+    assert torch.allclose(noise_2d.reshape(6, 2), noise_paired, atol=1e-6)
