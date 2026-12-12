@@ -565,3 +565,13 @@ def test_lra_removes_parameters_outside_bounded_prior(
     assert len(summary[per_sample_key]) == len(samples)
     if method is SMCABC:
         assert torch.isclose(summary["final_weights"].exp().sum(), torch.tensor(1.0))
+
+
+@pytest.mark.parametrize("quantile", [-0.1, 0.0, 1.5, 0.05])
+def test_mcabc_invalid_quantile_raises(quantile):
+    """MCABC must reject out-of-range quantiles and quantiles accepting 0 samples."""
+    prior = BoxUniform(zeros(2), ones(2))
+    inferer = MCABC(lambda theta: theta, prior, show_progress_bars=False)
+
+    with pytest.raises(ValueError, match="quantile"):
+        inferer(zeros(2), num_simulations=10, quantile=quantile)
