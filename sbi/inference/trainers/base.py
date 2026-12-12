@@ -361,6 +361,8 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
                 return builder.build(batch_input=batch_theta, batch_condition=batch_x)
             return builder.build(batch_input=batch_x, batch_condition=batch_theta)
 
+        # Lets trainers check the condition's embedding before the net is built.
+        build_fn.condition_embedding_net = getattr(builder, "embedding_net", None)
         return build_fn
 
     @abstractmethod

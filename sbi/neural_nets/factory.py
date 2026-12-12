@@ -404,6 +404,8 @@ def posterior_nn(
         # NPE models p(theta|x), so the modeled variable is theta.
         return config.build(batch_input=batch_theta, batch_condition=batch_x)
 
+    # Lets trainers check the embedding of `x` before the net is built.
+    build_fn.condition_embedding_net = family_args["embedding_net"]
     return build_fn
 
 

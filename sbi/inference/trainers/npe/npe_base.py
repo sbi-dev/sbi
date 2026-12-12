@@ -16,7 +16,7 @@ from typing import (
     Union,
 )
 
-from torch import Tensor, ones
+from torch import Tensor, nn, ones
 from torch.distributions import Distribution, MultivariateNormal, Uniform
 
 from sbi.inference.posteriors import DirectPosterior
@@ -74,6 +74,7 @@ from sbi.utils.sbiutils import (
     ImproperEmpirical,
     check_dist_class,
     mask_sims_from_prior,
+    nan_tolerant_input_net,
 )
 from sbi.utils.torchutils import assert_all_finite
 
@@ -191,6 +192,18 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
         """
         return False
 
+    def _nan_tolerant_x_embedding(self) -> Optional[nn.Module]:
+        """Return the embedding net of `x` if it accepts NaN input, else None.
+
+        Before the net is built, the embedding net is read from the builder, which
+        `posterior_nn` and the estimator configs expose.
+        """
+        if self._neural_net is not None:
+            net = self._neural_net.embedding_net
+        else:
+            net = getattr(self._build_neural_net, "condition_embedding_net", None)
+        return nan_tolerant_input_net(net)
+
     def append_simulations(
         self,
         theta: Tensor,
@@ -273,7 +286,13 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
                 num_nans, num_infs, exclude_invalid_x, algorithm
             )
         else:
-            npe_msg_on_invalid_x(num_nans, num_infs, exclude_invalid_x, algorithm)
+            npe_msg_on_invalid_x(
+                num_nans,
+                num_infs,
+                exclude_invalid_x,
+                algorithm,
+                nan_padding=self._nan_tolerant_x_embedding() is not None,
+            )
 
         self._check_proposal(proposal)
 
