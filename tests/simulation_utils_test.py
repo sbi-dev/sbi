@@ -97,6 +97,15 @@ def test_simulate_for_sbi_returns_float32_tensors(
     assert x.dtype == torch.float32
 
 
+def test_simulate_for_sbi_zero_simulations_keeps_shape(prior):
+    theta, x = simulate_for_sbi(double, prior, 0, show_progress_bar=False)
+
+    assert theta.shape == (0, 3)
+    assert theta.dtype == torch.float32
+    assert x.shape == (0,)
+    assert x.device == theta.device
+
+
 @pytest.mark.parametrize(
     "device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu), "numpy"]
 )
