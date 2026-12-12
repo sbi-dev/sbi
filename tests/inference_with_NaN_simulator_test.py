@@ -584,3 +584,56 @@ def test_restriction_estimator_rejects_fewer_than_two_draws():
     with pytest.raises(ValueError, match="subsample_invalid_sims"):
         # Nine invalid training rows at weight 0.15 draw one row per epoch.
         restriction_estimator.train(subsample_invalid_sims=0.15)
+
+
+def test_restriction_estimator_returns_the_best_epoch_scored_on_all_rows():
+    """At `max_num_epochs`, `train()` returns the weights of its best epoch, and each
+    epoch is scored on every validation row."""
+    prior = utils.BoxUniform(-ones(2), ones(2))
+    theta = prior.sample((1000,))
+    label = (theta[:, 0] >= 0).long()
+    x = theta.clone()
+    x[label == 0] = float("nan")
+    estimator = RestrictionEstimator(prior=prior, model="mlp")
+    estimator.append_simulations(theta, x)
+    # 250 validation rows fill one batch of 200 and part of a second.
+    classifier = estimator.train(
+        training_batch_size=50,
+        learning_rate=5e-2,
+        validation_fraction=0.25,
+        max_num_epochs=5,
+        stop_after_epochs=50,
+    )
+
+    holdout = estimator._calibration_indices
+    with torch.no_grad():
+        logits = classifier.eval()(theta[holdout])
+    log_prob = -nn.functional.cross_entropy(logits, label[holdout]).item()
+    assert log_prob == pytest.approx(max(estimator._validation_log_probs), rel=1e-5)
+
+
+def test_restriction_estimator_never_trains_on_the_calibration_rows():
+    """The rows that tune the threshold stay out of training in later rounds."""
+    trained = []
+
+    def build(batch_theta):
+        net = nn.Sequential(nn.Linear(2, 10), nn.ReLU(), nn.Linear(10, 2))
+        net.register_forward_hook(
+            lambda module, inputs, _: (
+                trained.append(inputs[0]) if module.training else None
+            )
+        )
+        return net
+
+    prior = utils.BoxUniform(-ones(2), ones(2))
+    estimator = RestrictionEstimator(prior=prior, model=build)
+    for _ in range(2):
+        theta = prior.sample((500,))
+        x = theta.clone()
+        x[theta[:, 0] < 0] = float("nan")
+        estimator.append_simulations(theta, x)
+        estimator.train(training_batch_size=50, max_num_epochs=1)
+
+    calibration = torch.cat(estimator._theta_roundwise)[estimator._calibration_indices]
+    trained_rows = torch.cat(trained)
+    assert not (calibration[:, None] == trained_rows[None]).all(-1).any()

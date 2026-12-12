@@ -15,7 +15,7 @@ from torch.distributions import Distribution
 from torch.nn.utils.clip_grad import clip_grad_norm_
 from torch.optim.adam import Adam
 from torch.utils import data
-from torch.utils.data.sampler import SubsetRandomSampler, WeightedRandomSampler
+from torch.utils.data.sampler import WeightedRandomSampler
 
 from sbi.sbi_types import Shape
 from sbi.utils.pbar import end_progress_line, print_progress
@@ -145,6 +145,8 @@ class RestrictionEstimator:
         self._label_roundwise = []
         self._data_round_index = []
         self._validation_log_probs = []
+        # Indices into all simulations of the rows that tune the classifier threshold.
+        self._calibration_indices: Optional[Tensor] = None
 
     def build_resnet(self, theta) -> nn.Module:
         classifier = nets.ResidualNet(
@@ -237,7 +239,7 @@ class RestrictionEstimator:
         learning_rate: float = 5e-4,
         validation_fraction: float = 0.1,
         stop_after_epochs: int = 20,
-        max_num_epochs: int = 2**31 - 1,
+        max_num_epochs: Optional[int] = None,
         clip_max_norm: Optional[float] = 5.0,
         loss_importance_weights: Union[bool, float] = False,
         subsample_invalid_sims: Union[float, str] = 1.0,
@@ -262,6 +264,8 @@ class RestrictionEstimator:
                 simulations). If you want to reweigh with a custom weight, pass a
                 `float`. The value assigned will be the reweighing factor for invalid
                 simulations, (1-reweigh_factor) will be the factor for good simulations.
+                If `True` and all simulations are valid or all invalid, the loss is
+                not reweighed.
             subsample_invalid_sims: Sampling weight of invalid simulations. This can be
                 useful when the fraction of invalid simulations is extremely high and
                 one wants to train on a larger fraction of valid simulations. This
@@ -277,6 +281,13 @@ class RestrictionEstimator:
         train_indices, val_indices = _split_train_validation(
             num_examples, validation_fraction, "append_simulations"
         )
+        if self._calibration_indices is not None:
+            # Rows that tune the threshold must never be trained on.
+            in_val = torch.zeros(num_examples, dtype=torch.bool)
+            in_val[val_indices] = True
+            in_val[self._calibration_indices] = True
+            train_indices = torch.nonzero(~in_val).squeeze(1)
+            val_indices = torch.nonzero(in_val).squeeze(1)
         num_validation_examples = len(val_indices)
 
         # The ratio of `valid` and `invalid` simulation outputs might not be balanced.
@@ -330,19 +341,15 @@ class RestrictionEstimator:
                 replacement=False,
             ),
         )
+        # Every validation row in the same order, so that epochs are comparable.
         val_loader = data.DataLoader(
             dataset,
             batch_size=min(max(200, training_batch_size), num_validation_examples),
-            shuffle=False,
-            drop_last=True,
-            sampler=SubsetRandomSampler(val_indices.tolist()),
+            sampler=val_indices.tolist(),
         )
 
-        # Save the validation data to tune the classifier threshold: on the first
-        # training, and on each training on first-round data.
-        if self._classifier is None or max(self._data_round_index) == 0:
-            self._first_round_validation_theta = theta[val_indices]
-            self._first_round_validation_label = label[val_indices]
+        if self._calibration_indices is None:
+            self._calibration_indices = val_indices
 
         if self._classifier is None:
             self._classifier = self._build_nn(theta[train_indices])
@@ -352,15 +359,15 @@ class RestrictionEstimator:
             lr=learning_rate,
         )
 
-        # Compute the fraction of good simulations in dataset.
-        if loss_importance_weights:
-            if isinstance(loss_importance_weights, bool):
-                good_sim_fraction = torch.sum(label, dtype=torch.float) / label.shape[0]
-                importance_weights = good_sim_fraction
+        if isinstance(loss_importance_weights, bool):
+            valid_fraction = float(label.float().mean())
+            # With one class absent, its weight would zero out every loss.
+            if loss_importance_weights and 0.0 < valid_fraction < 1.0:
+                importance_weights = valid_fraction
             else:
-                importance_weights = loss_importance_weights
+                importance_weights = 0.5
         else:
-            importance_weights = 0.5
+            importance_weights = float(loss_importance_weights)
 
         # Factor of two such that the average learning rate remains the same.
         # Needed because the average of reweigh_factor and 1-reweigh_factor will be 0.5
@@ -372,6 +379,7 @@ class RestrictionEstimator:
 
         criterion = nn.CrossEntropyLoss(importance_weights, reduction="none")
 
+        max_num_epochs = 2**31 - 1 if max_num_epochs is None else max_num_epochs
         epoch, self._val_log_prob = 0, float("-Inf")
         while epoch <= max_num_epochs and not self._converged(epoch, stop_after_epochs):
             self._classifier.train()
@@ -403,6 +411,15 @@ class RestrictionEstimator:
             self._validation_log_probs.append(self._val_log_prob)
 
             print_progress(f"Training neural network. Epochs trained: {epoch}")
+
+        if epoch > max_num_epochs:
+            # The loop condition short-circuits, so `_converged` never scored the
+            # last epoch.
+            if self._val_log_prob > self._best_val_log_prob:
+                self._best_val_log_prob = self._val_log_prob
+                self._best_model_state_dict = deepcopy(self._classifier.state_dict())
+            else:
+                self._classifier.load_state_dict(self._best_model_state_dict)
 
         end_progress_line()
         return deepcopy(self._classifier)
@@ -460,8 +477,8 @@ class RestrictionEstimator:
 
         accept_reject_fn = AcceptRejectFunction(
             classifier_,
-            self._first_round_validation_theta,
-            self._first_round_validation_label,
+            torch.cat(self._theta_roundwise)[self._calibration_indices],
+            torch.cat(self._label_roundwise)[self._calibration_indices],
             allowed_false_negatives=allowed_false_negatives,
             reweigh_factor=reweigh_factor,
         )
@@ -633,6 +650,14 @@ class AcceptRejectFunction:
 
         valid_val_theta = validation_theta[validation_label.bool()]
         num_valid = valid_val_theta.shape[0]
+        if num_valid == 0 and reweigh_factor is None:
+            raise ValueError(
+                "The validation data hold no valid simulation, so the threshold for "
+                "`allowed_false_negatives` cannot be tuned. With "
+                "`RestrictionEstimator`, the first `train()` holds out these "
+                "simulations: start again with more simulations or a larger "
+                "`validation_fraction`, or pass `reweigh_factor`."
+            )
         classifier_device = infer_module_device(classifier, str(valid_val_theta.device))
         with torch.no_grad():
             logits = classifier.forward(valid_val_theta.to(classifier_device))

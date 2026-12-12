@@ -219,7 +219,7 @@ class ActiveSubspace:
         learning_rate: float = 5e-4,
         validation_fraction: float = 0.1,
         stop_after_epochs: int = 20,
-        max_num_epochs: int = 2**31 - 1,
+        max_num_epochs: Optional[int] = None,
         clip_max_norm: Optional[float] = 5.0,
     ) -> nn.Module:
         r"""Train a regression network to predict the specified property from $\theta$.
@@ -231,8 +231,8 @@ class ActiveSubspace:
             stop_after_epochs: The number of epochs to wait for improvement on the
                 validation set before terminating training.
             max_num_epochs: Maximum number of epochs to run. If reached, we stop
-                training even when the validation loss is still decreasing. Otherwise,
-                we train until validation loss increases (see also `stop_after_epochs`).
+                training even when the validation loss is still decreasing. If None, we
+                train until validation loss increases (see also `stop_after_epochs`).
             clip_max_norm: Value at which to clip the total gradient norm in order to
                 prevent exploding gradients. Use `None` for no clipping.
         """
@@ -257,12 +257,11 @@ class ActiveSubspace:
             drop_last=True,
             sampler=SubsetRandomSampler(train_indices.tolist()),
         )
+        # Every validation row in the same order, so that epochs are comparable.
         val_loader = data.DataLoader(
             dataset,
             batch_size=min(training_batch_size, num_validation_examples),
-            shuffle=False,
-            drop_last=True,
-            sampler=SubsetRandomSampler(val_indices.tolist()),
+            sampler=val_indices.tolist(),
         )
 
         if self._regression_net is None:
@@ -304,11 +303,22 @@ class ActiveSubspace:
                 for parameters, observations in val_loader:
                     outputs = self._regression_net(parameters.to(self._device))
                     loss = criterion(outputs, observations.to(self._device))
-                    val_loss += loss.item()
+                    val_loss += loss.item() * len(parameters)
             self._val_log_prob = -val_loss / num_validation_examples
             self._validation_log_probs.append(self._val_log_prob)
 
             print_progress(f"Training neural network. Epochs trained: {epoch}")
+
+        if epoch > max_num_epochs:
+            # The loop condition short-circuits, so `_converged` never scored the
+            # last epoch.
+            if self._val_log_prob > self._best_val_log_prob:
+                self._best_val_log_prob = self._val_log_prob
+                self._best_model_state_dict = deepcopy(
+                    self._regression_net.state_dict()
+                )
+            else:
+                self._regression_net.load_state_dict(self._best_model_state_dict)
 
         end_progress_line()
         return deepcopy(self._regression_net)
