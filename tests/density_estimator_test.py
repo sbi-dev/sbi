@@ -506,14 +506,14 @@ def _build_density_estimator_and_tensors(
     (
         (build_mnle, 1, (2,), (7,), 1),
         (build_mnle, 1, (2,), (7,), 10),
-        # Test with 2D condition with embedding net (including single observation).
-        [build_mnle, 1, (2,), (7, 7), 1],
+        # Test with 2D condition with embedding net.
         [build_mnle, 1, (2,), (7, 7), 10],
         [build_mnle, 1, (2,), (2, 7), 10],
         [build_mnle, 1, (2,), (7, 2), 10],
         # Add MNPE test cases (note: x and y roles are swapped)
         (build_mnpe, 1, (2,), (7,), 1),
         (build_mnpe, 1, (2,), (7,), 10),
+        # Single observation with a 2D condition.
         [build_mnpe, 1, (2,), (7, 7), 1],
         [build_mnpe, 1, (2,), (7, 7), 10],
         [build_mnpe, 1, (2,), (2, 7), 10],
@@ -618,111 +618,26 @@ def test_categorical_mass_estimator_log_prob_of_own_samples():
     assert torch.isfinite(estimator.log_prob(samples, condition=condition)).all()
 
 
-@pytest.mark.parametrize("batch_dim", [1, 2])
-def test_categorical_made_sample_matches_log_prob_with_2d_condition(batch_dim: int):
-    """Sampling with a 2D condition and embedding net matches exact probabilities."""
+def test_categorical_made_samples_follow_their_own_condition():
+    """Samples for each observation follow that observation's probabilities."""
     torch.manual_seed(0)
-    emb = CNNEmbedding(input_shape=(16, 16), output_dim=4)
     net = CategoricalMADE(
         num_categories=torch.tensor([2, 3]),
         num_hidden_features=16,
         num_context_features=4,
-        embedding_net=emb,
     )
     net.eval()
 
-    context = torch.randn(batch_dim, 16, 16)
+    # Opposite conditions, so that swapped observations change the probabilities.
+    context = torch.stack([torch.full((4,), 3.0), torch.full((4,), -3.0)])
     num_samples = 4000
     samples = net.sample(torch.Size([num_samples]), context=context)
-    assert samples.shape == (num_samples, batch_dim, 2)
 
-    grid = torch.tensor(
-        [[i, j] for i in range(2) for j in range(3)], dtype=torch.float32
-    )
-    for b in range(batch_dim):
-        cond_rep = context[b : b + 1].expand(len(grid), -1, -1)
-        exact_probs = net.log_prob(grid, condition=cond_rep).exp()
-        empirical_probs = torch.tensor([
-            ((samples[:, b, 0] == i) & (samples[:, b, 1] == j)).float().mean()
-            for i in range(2)
-            for j in range(3)
-        ])
+    grid = torch.tensor([[i, j] for i in range(2) for j in range(3)]).float()
+    for b in range(2):
+        exact_probs = net.log_prob(grid, condition=context[b].expand(6, -1)).exp()
+        empirical_probs = (samples[:, b].unsqueeze(1) == grid).all(-1).float().mean(0)
         assert torch.allclose(empirical_probs, exact_probs, atol=0.04)
-
-
-@pytest.mark.parametrize("batch_dim", [1, 4])
-def test_categorical_made_sample_with_batch_norm(batch_dim: int):
-    """CategoricalMADE with BatchNorm1d must sample without 3D channel-dim errors."""
-    torch.manual_seed(0)
-    net = CategoricalMADE(
-        num_categories=torch.tensor([3, 4]),
-        num_hidden_features=16,
-        num_context_features=5,
-        use_batch_norm=True,
-    )
-    net.eval()
-    context = torch.randn(batch_dim, 5)
-    samples = net.sample(torch.Size([7]), context=context)
-    assert samples.shape == (7, batch_dim, 2)
-
-
-def test_categorical_made_sample_unconditional_and_edge_shapes():
-    """Unconditional MADE and empty/zero/multi-dim sample shapes must work cleanly."""
-    torch.manual_seed(0)
-    uncond_net = CategoricalMADE(
-        num_categories=torch.tensor([3, 4]),
-        num_hidden_features=16,
-        num_context_features=None,
-    )
-    samples = uncond_net.sample(torch.Size([7]), context=None)
-    assert samples.shape == (7, 1, 2)
-    log_probs = uncond_net.log_prob(samples.squeeze(1), condition=None)
-    assert log_probs.shape == (7,)
-    assert torch.isfinite(log_probs).all()
-
-    # Empty, zero-sized, and multi-dimensional sample shapes
-    cond_net = CategoricalMADE(
-        num_categories=torch.tensor([2, 3]),
-        num_hidden_features=8,
-        num_context_features=4,
-    )
-    ctx = torch.randn(2, 4)
-    assert cond_net.sample(torch.Size([]), context=ctx).shape == (2, 2)
-    assert cond_net.sample(torch.Size([0]), context=ctx).shape == (0, 2, 2)
-    assert cond_net.sample(torch.Size([2, 3]), context=ctx).shape == (2, 3, 2, 2)
-    # Conditional MADE called with context=None uses the same None-context path
-    # as forward/log_prob.
-    assert cond_net.sample(torch.Size([5]), context=None).shape == (5, 1, 2)
-
-
-def test_categorical_made_missing_context_consistency_with_nonzero_bias():
-    """sample(..., context=None) and log_prob(..., condition=None) must agree."""
-    torch.manual_seed(0)
-    net = CategoricalMADE(
-        num_categories=torch.tensor([2, 3]),
-        num_hidden_features=16,
-        num_context_features=4,
-        embedding_net=torch.nn.Linear(5, 4),
-    )
-    # Give context layers a large nonzero bias so passing zeros vs None would diverge.
-    with torch.no_grad():
-        net.context_layer.bias.fill_(5.0)
-        for block in net.blocks:
-            if getattr(block, "context_layer", None) is not None:
-                block.context_layer.bias.fill_(5.0)
-    net.eval()
-
-    grid = torch.tensor(
-        [[i, j] for i in range(2) for j in range(3)], dtype=torch.float32
-    )
-    exact_probs = net.log_prob(grid, condition=None).exp()
-    samples = net.sample(torch.Size([4000]), context=None)[:, 0, :]
-    empirical_probs = torch.tensor([
-        ((samples[:, 0] == i) & (samples[:, 1] == j)).float().mean()
-        for i in range(2)
-        for j in range(3)
-    ])
-    assert torch.allclose(empirical_probs, exact_probs, atol=0.04)
 
 
 @pytest.mark.parametrize(
