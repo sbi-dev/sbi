@@ -10,7 +10,6 @@ from sbi.neural_nets.estimators import (
     CategoricalMADE,
     CategoricalMassEstimator,
 )
-from sbi.neural_nets.estimators.mixed_density_estimator import _is_discrete
 from sbi.utils.sbiutils import build_z_scored_embedding_net
 from sbi.utils.user_input_checks import check_data_device
 
@@ -66,14 +65,9 @@ def build_categoricalmassestimator(
 
     embedding_net = build_z_scored_embedding_net(batch_y, z_score_y, embedding_net)
 
-    if num_categories_per_variable is None:
-        batch_x_discrete = batch_x[:, _is_discrete(batch_x)]
-        inferred_categories = tensor([
-            unique(col).numel() for col in batch_x_discrete.T
-        ])
-        num_categories_per_variable = inferred_categories
-    # get all the unique values for each column
     categorical_values = [unique(col) for col in batch_x.T]
+    if num_categories_per_variable is None:
+        num_categories_per_variable = tensor([v.numel() for v in categorical_values])
 
     categorical_net = CategoricalMADE(
         num_categories=num_categories_per_variable,

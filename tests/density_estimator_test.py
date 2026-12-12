@@ -551,16 +551,6 @@ def _build_density_estimator_and_tensors(
                 reason="Sample dim > 1 not supported for Mixed Density Estimation"
             ),
         ),
-        pytest.param(
-            build_categoricalmassestimator,
-            1,
-            (4,),
-            (7,),
-            10,
-            marks=pytest.mark.xfail(
-                reason="Event shape > 1 not supported for categorical"
-            ),
-        ),
     ),
 )
 @pytest.mark.parametrize("sample_shape", ((10,), (1,)))
@@ -626,6 +616,17 @@ def test_categorical_mass_estimator_log_prob_of_own_samples():
     condition = torch.zeros(1, 1)
     samples = estimator.sample((10,), condition=condition)
     assert torch.isfinite(estimator.log_prob(samples, condition=condition)).all()
+
+
+def test_categorical_estimator_rejects_incomplete_category_values():
+    """A declared category that the training data lacks must not be sampled silently."""
+    estimator = build_categoricalmassestimator(
+        torch.ones(20, 1),
+        torch.randn(20, 2),
+        num_categories_per_variable=torch.tensor([3]),
+    )
+    with pytest.raises(ValueError, match="categories"):
+        estimator.sample(torch.Size([5]), condition=torch.randn(1, 2))
 
 
 @pytest.mark.parametrize("use_batch_norm", [False, True])

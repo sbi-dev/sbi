@@ -114,15 +114,38 @@ class CategoricalMADE(MADE):
             self.num_variables, self.max_num_categories, dtype=dtype
         )
         for i, categorical_vals in enumerate(self.categorical_values_per_var):
-            sorted_vals = torch.sort(categorical_vals).values
+            sorted_vals = torch.sort(categorical_vals).values.to(dtype)
             c = int(self.num_categories_per_var[i])
-            values_lookup[i, :c] = sorted_vals.to(dtype)
+            if len(sorted_vals) > c:
+                raise ValueError(
+                    f"Variable {i} has {len(sorted_vals)} distinct values, but "
+                    f"num_categories_per_variable allows only {c}."
+                )
+            # Pad unseen values with repeats: loading trained weights completes the
+            # lookup, and `_check_lookup_complete` rejects its use until then.
+            padding = sorted_vals[-1:].expand(c - len(sorted_vals))
+            values_lookup[i, :c] = torch.cat((sorted_vals, padding))
 
         # Register buffers for proper device moves and state_dict handling.
         self.register_buffer("values_lookup", values_lookup)
 
+    def _check_lookup_complete(self) -> None:
+        """Raise if a variable has fewer known values than categories."""
+        lookup = self.values_lookup
+        padded = (lookup[:, 1:] == lookup[:, :-1]) & self.mask[:, 1:].bool()
+        if padded.any():
+            i = int(padded.any(dim=1).nonzero()[0])
+            c = int(self.num_categories_per_var[i])
+            raise ValueError(
+                f"Variable {i} has {c} categories, but the training data showed "
+                f"only the values {lookup[i, :c].unique().tolist()}. Train with data "
+                "that contains every value, or load trained weights into this "
+                "estimator."
+            )
+
     def _map_values_to_indices(self, input: Tensor) -> Tensor:
         """Map user categorical values to 0-based indices."""
+        self._check_lookup_complete()
         lookup_values = input.to(self.values_lookup.dtype)
         mapped = lookup_values.clone()
         for i in range(self.num_variables):
@@ -150,6 +173,7 @@ class CategoricalMADE(MADE):
 
     def _map_indices_to_values(self, indices: Tensor) -> Tensor:
         """Map 0-based indices back to original categorical values."""
+        self._check_lookup_complete()
         mapped = indices.to(self.values_lookup.dtype, copy=True)
         for i in range(self.num_variables):
             c = int(self.num_categories_per_var[i])
