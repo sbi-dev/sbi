@@ -16,7 +16,7 @@ from sbi.inference.potentials.base_potential import (
 )
 from sbi.sbi_types import TorchTransform
 from sbi.utils.sbiutils import match_theta_and_x_batch_shapes, mcmc_transform
-from sbi.utils.torchutils import atleast_2d
+from sbi.utils.torchutils import atleast_2d, ensure_theta_batched, infer_module_device
 
 
 def ratio_estimator_based_potential(
@@ -42,7 +42,7 @@ def ratio_estimator_based_potential(
         to unconstrained space.
     """
 
-    device = str(next(ratio_estimator.parameters()).device)
+    device = infer_module_device(ratio_estimator, fallback="cpu")
 
     potential_fn = RatioBasedPotential(ratio_estimator, prior, x_o, device=device)
     theta_transform = mcmc_transform(
@@ -123,11 +123,12 @@ class RatioBasedPotential(BasePotential):
             The potential.
         """
         with torch.set_grad_enabled(resolve_track_gradients(track_gradients)):
+            theta = ensure_theta_batched(torch.as_tensor(theta)).to(self.device)
             if self.x_is_iid:
                 # For each theta, calculate likelihood ratio sum over all x in batch.
                 log_ratio_trial_sum = _log_ratios_over_trials(
                     x=self.x_o,
-                    theta=theta.to(self.device),
+                    theta=theta,
                     net=self.ratio_estimator,
                 )
 
