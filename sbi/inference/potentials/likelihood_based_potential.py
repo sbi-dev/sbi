@@ -16,7 +16,6 @@ from sbi.inference.potentials.base_potential import (
 )
 from sbi.neural_nets.estimators import ConditionalDensityEstimator
 from sbi.neural_nets.estimators.shape_handling import (
-    reshape_to_batch_event,
     reshape_to_sample_batch_event,
 )
 from sbi.sbi_types import TorchTransform
@@ -138,6 +137,11 @@ class LikelihoodBasedPotential(BasePotential):
         Returns:
             The potential $\log(p(x_o|\theta)p(\theta))$.
         """
+        if theta.dim() != len(self.likelihood_estimator.condition_shape) + 1:
+            raise ValueError(
+                "`theta` must have one batch dimension, `(batch_dim, *theta_shape)`, "
+                f"got shape {tuple(theta.shape)}."
+            )
         with torch.set_grad_enabled(resolve_track_gradients(track_gradients)):
             log_prior = self.prior.log_prob(theta)  # type: ignore
             if self.x_is_iid:
@@ -151,11 +155,6 @@ class LikelihoodBasedPotential(BasePotential):
             else:
                 # Calculate likelihood for each (theta,x) pair separately. A single x
                 # pairs with every theta.
-                if theta.dim() <= len(self.likelihood_estimator.condition_shape):
-                    raise ValueError(
-                        f"`theta` must have a batch dimension, got shape "
-                        f"{tuple(theta.shape)}."
-                    )
                 theta_batch_size = theta.shape[0]
                 x_batch_size = self.x_o.shape[0]
                 if x_batch_size not in (1, theta_batch_size):
@@ -327,15 +326,6 @@ def _log_likelihoods_over_trials(
     ), f"""device mismatch: estimator, x, theta: \
         {next(estimator.parameters()).device}, {x.device},
         {theta.device}."""
-
-    # Shape of `theta` is (batch_dim, *event_shape). Therefore, the call below should
-    # not change anything, and we just have it as "best practice" before calling
-    # `DensityEstimator.log_prob`.
-    if theta.dim() <= len(estimator.condition_shape):
-        raise ValueError(
-            f"`theta` must have a batch dimension, got shape {tuple(theta.shape)}."
-        )
-    theta = reshape_to_batch_event(theta, event_shape=theta.shape[1:])
 
     # Calculate likelihood in one batch, then sum over trial-log likelihoods.
     return estimator.log_prob(x, condition=theta).sum(0)
