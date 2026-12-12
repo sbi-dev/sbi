@@ -6,7 +6,13 @@ import pickle
 
 import pytest
 import torch
-from torch.distributions import MultivariateNormal
+from torch.distributions import (
+    AffineTransform,
+    Independent,
+    MultivariateNormal,
+    Normal,
+    TransformedDistribution,
+)
 
 from sbi import utils as utils
 from sbi.inference import FMPE, NLE, NPE, NPSE, NRE
@@ -104,14 +110,25 @@ def test_picklability(
         _ = pickle.load(handle)
 
 
-def _build_transformed_estimator(builder_name: str):
-    """Build an `"mdn"` or `"zuko"` estimator with an unconstraining input transform."""
-    from sbi.neural_nets.net_builders.flow import build_zuko_maf
+def _no_moments_prior():
+    """A prior on the real line without an analytic mean, so `mcmc_transform`
+    estimates the z-score from prior samples."""
+    base = Independent(Normal(torch.zeros(2), torch.ones(2)), 1)
+    return TransformedDistribution(base, AffineTransform(1.0, 2.0, event_dim=1))
+
+
+def _build_transformed_estimator(builder_name: str, prior=None):
+    """Build an `"mdn"`, `"zuko"` or `"nflows"` estimator with an unconstraining input
+    transform."""
+    from sbi.neural_nets.net_builders.flow import build_nsf, build_zuko_maf
     from sbi.neural_nets.net_builders.mdn import build_mdn
     from sbi.utils import BoxUniform
 
-    builder = build_mdn if builder_name == "mdn" else build_zuko_maf
-    prior = BoxUniform(-2 * torch.ones(2), 2 * torch.ones(2))
+    builder = {"mdn": build_mdn, "zuko": build_zuko_maf, "nflows": build_nsf}[
+        builder_name
+    ]
+    if prior is None:
+        prior = BoxUniform(-2 * torch.ones(2), 2 * torch.ones(2))
     batch_x, batch_y = prior.sample((256,)), torch.randn(256, 3)
     estimator = builder(
         batch_x, batch_y, z_score_x="transform_to_unconstrained", x_dist=prior
@@ -119,7 +136,7 @@ def _build_transformed_estimator(builder_name: str):
     return estimator, prior
 
 
-@pytest.mark.parametrize("builder_name", ["mdn", "zuko"])
+@pytest.mark.parametrize("builder_name", ["mdn", "zuko", "nflows"])
 def test_unconstraining_transform_survives_pickle(builder_name):
     """Pickling preserves the module-owned transform and leaves log-probs unchanged."""
     estimator, prior = _build_transformed_estimator(builder_name)
@@ -131,7 +148,7 @@ def test_unconstraining_transform_survives_pickle(builder_name):
     assert torch.allclose(reloaded.log_prob(theta, condition), expected)
 
 
-@pytest.mark.parametrize("builder_name", ["mdn", "zuko"])
+@pytest.mark.parametrize("builder_name", ["mdn", "zuko", "nflows"])
 def test_unconstraining_transform_follows_dtype_cast(builder_name):
     """`.double()` reaches the transform tensors, not only the weights.
 
@@ -161,6 +178,24 @@ def test_unconstraining_transform_follows_dtype_cast(builder_name):
     log_probs = estimator.log_prob(theta.double(), condition.double())
     assert log_probs.dtype == torch.float64
     assert torch.isfinite(log_probs).all()
+
+
+@pytest.mark.parametrize("builder_name", ["mdn", "zuko", "nflows"])
+@pytest.mark.parametrize("make_prior", [None, _no_moments_prior])
+def test_unconstraining_transform_survives_state_dict(builder_name, make_prior):
+    """Weights load into an estimator rebuilt from the same prior.
+
+    A prior without an analytic mean gets its z-score from prior samples, which must
+    be the same on every build.
+    """
+    prior = make_prior() if make_prior else None
+    estimator, prior = _build_transformed_estimator(builder_name, prior)
+    theta, condition = prior.sample((5,)).unsqueeze(1), torch.randn(1, 3)
+    expected = estimator.log_prob(theta, condition)
+
+    rebuilt, _ = _build_transformed_estimator(builder_name, prior)
+    rebuilt.load_state_dict(estimator.state_dict())
+    assert torch.allclose(rebuilt.log_prob(theta, condition), expected)
 
 
 def _box_uniform():

@@ -8,7 +8,14 @@ from typing import Callable, Dict, Tuple
 import pytest
 import torch
 from torch import Tensor, eye, zeros
-from torch.distributions import HalfNormal, MultivariateNormal
+from torch.distributions import (
+    HalfNormal,
+    Independent,
+    LogNormal,
+    MultivariateNormal,
+    Normal,
+    Uniform,
+)
 
 from sbi.inference import NLE, NPE, NRE
 from sbi.inference.trainers.base import NeuralInference
@@ -42,6 +49,7 @@ from sbi.neural_nets.net_builders import (
 from sbi.neural_nets.net_builders.flow import ContextSplineMap, build_zuko_flow
 from sbi.neural_nets.ratio_estimators import RatioEstimator
 from sbi.utils.torchutils import BoxUniform
+from sbi.utils.user_input_checks_utils import MultipleIndependent
 
 # List of all density estimator builders for testing.
 model_builders = [
@@ -666,6 +674,150 @@ def test_build_zuko_flow_missing_x_dist_raises_error():
             z_score_x="transform_to_unconstrained",
             x_dist=None,  # No distribution provided
         )
+
+
+# maf, maf_rqs and nsf build their input layers the same way, MADE differently.
+NFLOWS_BUILDERS = [build_made, build_nsf]
+
+
+def _build_unconstrained_nflows(builder, prior, batch_x=None):
+    if batch_x is None:
+        batch_x = prior.sample((100,))
+    return builder(
+        batch_x,
+        torch.randn(len(batch_x), 3),
+        z_score_x="transform_to_unconstrained",
+        x_dist=prior,
+        hidden_features=10,
+        num_transforms=2,
+    )
+
+
+@pytest.mark.parametrize("builder", NFLOWS_BUILDERS)
+@pytest.mark.parametrize(
+    "prior",
+    [
+        Independent(LogNormal(5 * torch.ones(2), 0.5 * torch.ones(2)), 1),
+        MultipleIndependent([
+            Uniform(torch.zeros(1), torch.ones(1)),
+            Normal(1000 * torch.ones(1), 100 * torch.ones(1)),
+        ]),
+    ],
+    ids=["lognormal", "uniform_and_wide_normal"],
+)
+def test_unconstrained_nflows_z_scores_in_unconstrained_space(builder, prior):
+    """The flow sees the training batch with zero mean and unit std after the map
+    to unconstrained space and the z-score that follows it."""
+    batch_x = prior.sample((500,))
+    estimator = _build_unconstrained_nflows(builder, prior, batch_x)
+    unconstrain, standardize = list(estimator.net._transform._transforms)[:2]
+
+    with torch.no_grad():
+        flow_input, _ = standardize(unconstrain(batch_x)[0])
+
+    assert torch.allclose(flow_input.mean(0), torch.zeros(2), atol=1e-4)
+    assert torch.allclose(flow_input.std(0), torch.ones(2), atol=1e-4)
+
+
+def test_unconstrained_transform_with_float64_prior_and_float32_data():
+    """A float64 prior is cast to the dtype of the float32 training data."""
+    prior = Independent(Normal(torch.zeros(2).double(), torch.ones(2).double()), 1)
+    batch_x = prior.sample((100,)).float()
+    estimator = _build_unconstrained_nflows(build_nsf, prior, batch_x)
+    condition = torch.randn(1, 3)
+
+    log_prob = estimator.log_prob(batch_x[:5].unsqueeze(1), condition=condition)
+    samples = estimator.sample((5,), condition=condition)
+
+    assert log_prob.dtype == samples.dtype == torch.float32
+    assert torch.isfinite(log_prob).all()
+
+
+@pytest.mark.parametrize("builder", NFLOWS_BUILDERS)
+def test_unconstrained_nflows_samples_stay_in_prior_support(builder):
+    """With `transform_to_unconstrained`, every sample lies in the box, so rejection
+    against the prior accepts all of them.
+
+    In float32 the sigmoid of a large output of an untrained flow can round onto
+    the bound, which the closed support of the prior still contains.
+    """
+    from sbi.utils.sbiutils import within_support
+
+    prior = BoxUniform(-2 * torch.ones(2), torch.tensor([1.0, 3.0]))
+    estimator = _build_unconstrained_nflows(builder, prior)
+
+    condition = torch.randn(4, 3)
+    samples = estimator.sample((2000,), condition)
+
+    assert samples.shape == (2000, 4, 2)
+    assert within_support(prior, samples.reshape(-1, 2)).all()
+
+    # The inverse log-det must agree with the forward one. Draws next to the bound
+    # lose float32 precision on the way back through the sigmoid, so skip them.
+    samples, log_probs = estimator.sample_and_log_prob((100,), condition)
+    low, high = prior.base_dist.low + 1e-3, prior.base_dist.high - 1e-3
+    interior = ((samples > low) & (samples < high)).all(-1)
+    assert torch.allclose(
+        log_probs[interior],
+        estimator.log_prob(samples, condition)[interior],
+        atol=1e-3,
+    )
+
+
+def test_unconstrained_nflows_log_prob_is_normalized_on_the_box():
+    """The density integrates to one over the box, so the Jacobian sign is right."""
+    prior = BoxUniform(-2 * torch.ones(2), torch.tensor([1.0, 3.0]))
+    estimator = _build_unconstrained_nflows(build_nsf, prior)
+    grid_0 = torch.linspace(-2, 1, 401)[1:-1]
+    grid_1 = torch.linspace(-2, 3, 401)[1:-1]
+    theta = torch.cartesian_prod(grid_0, grid_1)
+
+    with torch.no_grad():
+        log_prob = estimator.log_prob(theta.unsqueeze(1), torch.randn(1, 3))
+    mass = log_prob.exp().sum() * (grid_0[1] - grid_0[0]) * (grid_1[1] - grid_1[0])
+
+    assert torch.isclose(mass, torch.tensor(1.0), atol=1e-2)
+
+
+def test_unconstrained_nflows_missing_x_dist_raises_error():
+    with pytest.raises(ValueError, match=r"distribution.*x_dist"):
+        build_maf(
+            torch.randn(10, 2),
+            torch.randn(10, 3),
+            z_score_x="transform_to_unconstrained",
+        )
+
+
+def test_unconstrained_x_dist_with_wrong_shape_raises_error():
+    """E.g. the full prior of mixed data passed to MNPE instead of its continuous
+    part."""
+    prior = BoxUniform(torch.zeros(3), torch.ones(3))
+    with pytest.raises(ValueError, match="continuous columns"):
+        _build_unconstrained_nflows(build_nsf, prior, prior.sample((10,))[:, :2])
+
+
+def test_unconstrained_nflows_z_score_ignores_rows_on_the_bound():
+    """A value on a bound maps to about -87 in float32. It must not enter the
+    z-score, or one such row in 100 would inflate the std about fivefold."""
+    prior = BoxUniform(torch.zeros(2), torch.ones(2))
+    batch_x = prior.sample((99,))
+    with_bound_row = torch.cat([batch_x, torch.tensor([[0.0, 0.5]])])
+    batch_y = torch.randn(100, 3)
+    theta, condition = prior.sample((5,)).unsqueeze(1), torch.randn(1, 3)
+
+    log_probs = []
+    for x in (batch_x, with_bound_row):
+        torch.manual_seed(0)
+        estimator = build_nsf(
+            x,
+            batch_y[: len(x)],
+            z_score_x="transform_to_unconstrained",
+            z_score_y="none",
+            x_dist=prior,
+        )
+        log_probs.append(estimator.log_prob(theta, condition))
+
+    assert torch.allclose(*log_probs)
 
 
 def build_classifier(theta, x):

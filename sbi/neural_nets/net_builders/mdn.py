@@ -11,10 +11,10 @@ from sbi.neural_nets.estimators.mixture_density_estimator import (
     MixtureDensityEstimator,
     MultivariateGaussianMDN,
 )
+from sbi.neural_nets.net_builders.flow import _unconstraining_transform
 from sbi.utils.nn_utils import get_numel
 from sbi.utils.sbiutils import (
     build_z_scored_embedding_net,
-    mcmc_transform,
     z_score_parser,
     z_standardization,
 )
@@ -68,11 +68,7 @@ def build_mdn(
     prior_transform = None
     z_score_x_bool, structured_x = z_score_parser(z_score_x)
     if z_score_x == "transform_to_unconstrained":
-        if x_dist is None:
-            raise ValueError(
-                "x_dist must be provided when z_score_x='transform_to_unconstrained'."
-            )
-        prior_transform = mcmc_transform(x_dist, device=batch_x.device)
+        prior_transform = _unconstraining_transform(x_dist, batch_x)
     elif z_score_x_bool:
         x_mean, x_std = z_standardization(batch_x, structured_x)
         # Store as [shift, scale] tensor for the estimator
