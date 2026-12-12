@@ -724,9 +724,17 @@ def handle_invalid_x(
 
     Note: If `exclude_invalid_x` is False, then mask will be True everywhere, ignoring
         potential NaNs and Infs.
+
+    Raises:
+        ValueError: If `x` has no rows.
     """
 
     batch_size = x.shape[0]
+    if batch_size == 0:
+        raise ValueError(
+            "Got zero simulations. `append_simulations` needs at least one "
+            "simulation per batch."
+        )
 
     # Squeeze to cover all dimensions in case of multidimensional x.
     x = x.reshape(batch_size, -1)
