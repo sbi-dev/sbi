@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import logging
+from functools import partial
 from typing import Callable, Tuple
 
 import numpy as np
@@ -1171,3 +1173,63 @@ def test_proposal_wrapping_the_trainers_network_raises():
 
     with pytest.raises(ValueError, match="same object"):
         inference.append_simulations(theta, theta, proposal=unsafe_proposal)
+
+
+def _padded_trial_data(num_sims=200, max_trials=5, num_dim=2, complete=False):
+    """Parameters and NaN-padded iid trials. Without `complete`, every simulation
+    has padded trials."""
+    prior = BoxUniform(zeros(num_dim), ones(num_dim))
+    theta = prior.sample((num_sims,))
+    num_trials = torch.randint(1, max_trials + int(complete), size=(num_sims,))
+    x = theta[:, None, :] + 0.1 * torch.randn(num_sims, max_trials, num_dim)
+    x[torch.arange(max_trials)[None, :] >= num_trials[:, None]] = float("nan")
+    return prior, theta, x
+
+
+def _trial_npe(prior, num_dim=2):
+    embedding_net = PermutationInvariantEmbedding(
+        trial_net=FCEmbedding(input_dim=num_dim, output_dim=4),
+        trial_net_output_dim=4,
+        output_dim=4,
+    )
+    return NPE_C(
+        prior=prior,
+        density_estimator=posterior_nn(model="mdn", embedding_net=embedding_net),
+        show_progress_bars=False,
+    )
+
+
+def test_padded_trials_train_with_default_z_scoring():
+    """NPE trains with the default z-scoring when no simulation is complete, and
+    its posterior ignores the order of the trials."""
+    prior, theta, x = _padded_trial_data()
+    inference = _trial_npe(prior)
+
+    inference.append_simulations(theta, x, exclude_invalid_x=False).train(
+        max_num_epochs=1, training_batch_size=50
+    )
+    posterior = inference.build_posterior()
+
+    x_o = torch.full((5, 2), float("nan"))
+    x_o[:3] = 0.5 + 0.1 * torch.randn(3, 2)
+    thetas = prior.sample((10,))
+    log_prob = partial(posterior.log_prob, thetas, norm_posterior=False)
+    torch.testing.assert_close(log_prob(x=x_o.flip(0)), log_prob(x=x_o))
+
+
+@pytest.mark.parametrize("exclude_invalid_x", (False, True))
+def test_npe_message_on_nan_padding(exclude_invalid_x, caplog):
+    """Keeping NaN-padded simulations for an embedding that accepts NaN is not
+    warned about; excluding them is."""
+    prior, theta, x = _padded_trial_data(complete=True)
+    inference = _trial_npe(prior)
+
+    with caplog.at_level(logging.INFO, logger="sbi"):
+        inference.append_simulations(theta, x, exclude_invalid_x=exclude_invalid_x)
+
+    warnings = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
+    assert not any("likely fail" in m for m in warnings)
+    if exclude_invalid_x:
+        assert any("exclude_invalid_x=False" in m for m in warnings)
+    else:
+        assert not any("NaN" in m for m in warnings)
