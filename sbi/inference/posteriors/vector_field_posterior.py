@@ -497,6 +497,10 @@ class VectorFieldPosterior(NeuralPosterior):
 
         return samples
 
+    def log_prob_is_normalized(self, x: Optional[Tensor] = None) -> bool:
+        """`log_prob()` normalizes one observation, but not several iid trials."""
+        return x is not None and x.shape[0] == 1
+
     def log_prob(
         self,
         theta: Tensor,

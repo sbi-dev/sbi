@@ -14,6 +14,7 @@ from torch.testing import assert_close
 from sbi.inference import NLE_A, NPE_C, NRE_A
 from sbi.inference.posteriors import DirectPosterior, EnsemblePosterior
 from sbi.inference.posteriors.posterior_parameters import MCMCPosteriorParameters
+from sbi.inference.potentials.posterior_based_potential import PosteriorBasedPotential
 from sbi.neural_nets import posterior_nn
 from sbi.simulators.linear_gaussian import (
     linear_gaussian,
@@ -106,11 +107,10 @@ def test_c2st_posterior_ensemble_on_linearGaussian(
 
     # Checks for log_prob()
     # For the Gaussian prior, we compute the KLd between ground truth and posterior.
-    # This step is skipped for NLE since the probabilities are not normalised.
     if isinstance(inferer, (NPE_C, NRE_A)):
         dkl = get_dkl_gaussian_prior(
             posterior,
-            x_o[0],
+            x_o,
             likelihood_shift,
             likelihood_cov,
             prior_mean,
@@ -183,6 +183,41 @@ class _GaussianShiftPotential(PosteriorPotential):
 
     def __call__(self, theta, track_gradients=True):
         return -((theta - self.x_o) ** 2).sum(dim=-1)
+
+
+class _UnnormalizedPotential(PosteriorPotential):
+    """A normalized posterior potential plus a constant that it misses."""
+
+    def __init__(self, posterior, prior, missing_constant):
+        super().__init__(posterior, prior)
+        self.missing_constant = missing_constant
+
+    def __call__(self, theta, track_gradients=True):
+        return super().__call__(theta, track_gradients) + self.missing_constant
+
+    def log_normalization_constant(self, num_samples):
+        return torch.as_tensor(self.missing_constant, device=self.device)
+
+
+class _UnnormalizedLogProbPosterior(TractablePosterior):
+    """Emulates MCMC posteriors: `log_prob()` returns the raw potential."""
+
+    def log_prob_is_normalized(self, x=None):
+        return False
+
+    def log_prob(self, theta):
+        return self.potential_fn(torch.as_tensor(theta), track_gradients=False)
+
+
+class _DifferentDensityPosterior(TractablePosterior):
+    """A normalized density that is not its potential, like a fitted VI `q`."""
+
+    def __init__(self, density, prior, potential_density):
+        super().__init__(_UnnormalizedPotential(potential_density, prior, 0.0))
+        self.density = density
+
+    def log_prob(self, theta, x=None, track_gradients=False):
+        return self.density.log_prob(torch.as_tensor(theta))
 
 
 def test_ensemble_map_uses_default_x():
@@ -317,6 +352,85 @@ def test_ensemble_potential_follows_weight_change():
 
     expected = MixtureSameFamily(Categorical(tensor([1.0, 3.0])), components)
     assert_close(ensemble.potential(theta), expected.log_prob(theta))
+
+
+def test_ensemble_normalizes_components_before_mixing():
+    """Components with different missing constants must not skew the weights."""
+    prior = MultivariateNormal(zeros(1), 10 * eye(1))
+    components = MultivariateNormal(tensor([[-2.0], [2.0]]), 0.25 * eye(1))
+    component_dists = [
+        MultivariateNormal(tensor([mean]), 0.25 * eye(1)) for mean in (-2.0, 2.0)
+    ]
+    posteriors = [
+        _UnnormalizedLogProbPosterior(_UnnormalizedPotential(dist, prior, missing))
+        for dist, missing in zip(component_dists, [0.0, 3.0], strict=True)
+    ]
+    ensemble = EnsemblePosterior(posteriors, weights=[1.0, 3.0])
+    ensemble.set_default_x(zeros(1, 1))
+    theta = tensor([[-2.0], [0.0], [2.0]])
+
+    expected = MixtureSameFamily(Categorical(tensor([0.25, 0.75])), components)
+
+    assert_close(ensemble.potential(theta), expected.log_prob(theta))
+    assert_close(ensemble.log_prob(theta), expected.log_prob(theta))
+    log_weights, log_probs = ensemble.log_prob(theta, individually=True)
+    assert_close(log_weights, torch.log(tensor([[0.25], [0.75]])))
+    assert_close(
+        log_probs, torch.vstack([dist.log_prob(theta) for dist in component_dists])
+    )
+
+
+def test_ensemble_uses_component_density_not_its_potential():
+    """A normalized component density, like a fitted VI `q`, must not be replaced
+    by its potential, which can be a different distribution."""
+    prior = MultivariateNormal(zeros(1), 10 * eye(1))
+    densities = [
+        MultivariateNormal(tensor([[mean]]), 0.25 * eye(1)) for mean in [-2.0, 2.0]
+    ]
+    potential_densities = [densities[1], densities[0]]
+    posteriors = [
+        _DifferentDensityPosterior(density, prior, potential_density)
+        for density, potential_density in zip(
+            densities, potential_densities, strict=True
+        )
+    ]
+    ensemble = EnsemblePosterior(posteriors)
+    ensemble.set_default_x(zeros(1, 1))
+    theta = tensor([[-2.0], [0.0], [2.0]])
+
+    expected = torch.log(tensor([[0.5], [0.5]])) + torch.vstack([
+        density.log_prob(theta) for density in densities
+    ])
+
+    assert_close(ensemble.log_prob(theta), torch.logsumexp(expected, dim=0))
+
+
+def test_ensemble_raises_for_non_finite_component_normalizer():
+    """An unavailable normalizer must raise instead of poisoning the mixture."""
+    prior = MultivariateNormal(zeros(1), 10 * eye(1))
+    potential = _UnnormalizedPotential(
+        MultivariateNormal(zeros(1), 0.25 * eye(1)), prior, float("nan")
+    )
+    ensemble = EnsemblePosterior([_UnnormalizedLogProbPosterior(potential)])
+    ensemble.set_default_x(zeros(1, 1))
+
+    with pytest.raises(ValueError, match="finite log normalizing constant"):
+        ensemble.log_prob(zeros(1))
+
+
+def test_posterior_potential_leaves_iid_constant_to_the_ensemble():
+    """Several iid observations need one constant per observation, so no single
+    constant is returned, even under an unbounded prior."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    theta = prior.sample((20,))
+    estimator = posterior_nn("mdn")(theta, randn_like(theta))
+    potential = PosteriorBasedPotential(estimator, prior)
+
+    single = potential.bind(zeros(1, 2)).log_normalization_constant(10)
+    multi = potential.bind(zeros(3, 2), x_is_iid=True).log_normalization_constant(10)
+
+    assert_close(single, zeros(()))
+    assert multi is None
 
 
 class _BatchedTractablePosterior(TractablePosterior):
