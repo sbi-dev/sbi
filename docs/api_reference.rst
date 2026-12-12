@@ -34,6 +34,7 @@ Prior and simulator
    sbi.utils.RestrictedPrior
    sbi.utils.RestrictionEstimator
    sbi.inference.simulate_for_sbi
+   sbi.inference.simulate_from_theta
 
 
 Neural nets
@@ -116,7 +117,6 @@ Potentials
    :nosignatures:
 
    sbi.inference.likelihood_estimator_based_potential
-   sbi.inference.mixed_likelihood_estimator_based_potential
    sbi.inference.posterior_estimator_based_potential
    sbi.inference.ratio_estimator_based_potential
    sbi.inference.vector_field_estimator_based_potential

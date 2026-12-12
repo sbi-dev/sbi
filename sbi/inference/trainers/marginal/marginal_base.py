@@ -16,7 +16,6 @@ from torch.utils import data
 from torch.utils.data.sampler import SubsetRandomSampler
 from torch.utils.tensorboard.writer import SummaryWriter
 
-from sbi.inference.trainers.base import _stacklevel_to_caller
 from sbi.neural_nets.estimators import UnconditionalDensityEstimator
 from sbi.neural_nets.estimators.shape_handling import (
     reshape_to_batch_event,
@@ -32,6 +31,7 @@ from sbi.neural_nets.net_builders.estimator_configs import (
 from sbi.sbi_types import Tracker
 from sbi.utils import check_estimator_arg, get_log_root
 from sbi.utils.pbar import end_progress_line, print_progress
+from sbi.utils.sbiutils import _split_train_validation, _stacklevel_to_caller
 from sbi.utils.torchutils import assert_all_finite, process_device
 from sbi.utils.tracking import TensorBoardTracker
 
@@ -77,7 +77,8 @@ class MarginalTrainer:
         self,
         density_estimator: Optional[DensityEstimatorType] = None,
         device: str = "cpu",
-        summary_writer: Optional[SummaryWriter] = None,
+        *,
+        summary_writer: None = None,
         tracker: Optional[Tracker] = None,
         show_progress_bars: bool = True,
     ):
@@ -92,8 +93,8 @@ class MarginalTrainer:
                 that model. Alternatively, a function that takes a batch of $x$
                 and returns an `UnconditionalDensityEstimator` can be provided.
             device: Device to use for training. Can be "cpu" or "cuda".
-            summary_writer: Deprecated alias for the TensorBoard summary writer.
-                Use ``tracker`` instead.
+            summary_writer: Removed in sbi v0.28.0; passing it raises a `TypeError`.
+                Use `tracker=TensorBoardTracker(summary_writer)` instead.
             tracker: Tracking adapter used to log training progress. If None,
                 a TensorBoard tracker is created.
             show_progress_bars: Whether to show progress bars during training.
@@ -106,14 +107,11 @@ class MarginalTrainer:
         self._val_loss = float("Inf")
 
         if summary_writer is not None:
-            warn(
-                "summary_writer is deprecated. Use tracker instead.",
-                FutureWarning,
-                stacklevel=2,
+            raise TypeError(
+                "`summary_writer` was removed in sbi v0.28.0. Pass "
+                "`tracker=TensorBoardTracker(summary_writer)` instead, with "
+                "`from sbi.utils.tracking import TensorBoardTracker`."
             )
-            if tracker is not None:
-                raise ValueError("Pass only one of summary_writer or tracker.")
-            tracker = TensorBoardTracker(summary_writer)
 
         self._tracker = self._default_tracker() if tracker is None else tracker
 
@@ -149,8 +147,9 @@ class MarginalTrainer:
             )
         elif isinstance(density_estimator, ZukoFlowType):
             warn(
-                "Passing a ZukoFlowType is deprecated. Use a marginal config "
-                "instead, e.g. `from sbi.neural_nets import MarginalNSFConfig`.",
+                "Passing a ZukoFlowType is deprecated and will be removed in sbi "
+                "v0.29.0. Use a marginal config instead, e.g. "
+                "`from sbi.neural_nets import MarginalNSFConfig`.",
                 FutureWarning,
                 stacklevel=2,
             )
@@ -160,8 +159,8 @@ class MarginalTrainer:
             ).build
         elif isinstance(density_estimator, str):
             warn(
-                "Passing a string for `density_estimator` is deprecated. Use a "
-                "marginal config instead, e.g. "
+                "Passing a string for `density_estimator` is deprecated and will be "
+                "removed in sbi v0.30.0. Use a marginal config instead, e.g. "
                 "`from sbi.neural_nets import MarginalNSFConfig`.",
                 FutureWarning,
                 stacklevel=2,
@@ -192,16 +191,11 @@ class MarginalTrainer:
 
         # Get total number of training examples.
         num_examples = x.size(0)
-        # Select random train and validation splits from (theta, x) pairs.
-        num_training_examples = int((1 - validation_fraction) * num_examples)
-        num_validation_examples = num_examples - num_training_examples
-
-        # Separate indices for training and validation
-        permuted_indices = torch.randperm(num_examples)
-        self.train_indices, self.val_indices = (
-            permuted_indices[:num_training_examples],
-            permuted_indices[num_training_examples:],
+        self.train_indices, self.val_indices = _split_train_validation(
+            num_examples, validation_fraction, "append_samples"
         )
+        num_training_examples = len(self.train_indices)
+        num_validation_examples = len(self.val_indices)
 
         train_loader_kwargs = {
             "batch_size": min(training_batch_size, num_training_examples),

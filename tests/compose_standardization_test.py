@@ -15,6 +15,7 @@ from sbi.neural_nets import FlowMatchingConfig, VEScoreConfig
 from sbi.neural_nets.estimators.flowmatching_estimator import FlowMatchingEstimator
 from sbi.neural_nets.factory import posterior_flow_nn, posterior_score_nn
 from sbi.utils.sbiutils import z_standardization
+from sbi.utils.torchutils import process_device
 
 NUM_DIM = 3
 _COMPOSE_KEYS = ("_theta_shift", "_theta_scale", "_compose_standardization")
@@ -117,13 +118,13 @@ def test_compose_affine_rejects_invalid_values(affine_name, value):
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_affine_contract_cuda():
-    estimator = _build().cuda()
-    theta = (100.0 + 5.0 * torch.randn(10, NUM_DIM)).cuda()
+def test_affine_contract_gpu():
+    device = torch.device(process_device("gpu"))
+    estimator = _build().to(device)
+    theta = (100.0 + 5.0 * torch.randn(10, NUM_DIM)).to(device)
 
     reconstructed = estimator.from_z(estimator.to_z(theta))
-    assert reconstructed.is_cuda
+    assert reconstructed.device == device
     assert torch.allclose(reconstructed, theta, atol=1e-5)
 
 
@@ -209,8 +210,8 @@ def test_checkpoint_loading_rejects_invalid_compose_affine(
         ("sample_guidance", "guided"),
         ("log_prob_iid", "iid"),
         ("map", "MAP"),
-        ("set_x_iid", "iid"),
-        ("set_x_guidance", "guided"),
+        ("bind_iid", "iid"),
+        ("bind_guidance", "guided"),
         ("sample_batched", "sample_batched"),
     ],
 )
@@ -233,10 +234,10 @@ def test_unsupported_entrypoints_raise(entrypoint, error_match):
             posterior.log_prob(torch.zeros(1, NUM_DIM), x=x_iid)
         elif entrypoint == "map":
             posterior.map(show_progress_bars=False)
-        elif entrypoint == "set_x_iid":
-            potential.set_x(x_iid, x_is_iid=True)
-        elif entrypoint == "set_x_guidance":
-            potential.set_x(
+        elif entrypoint == "bind_iid":
+            potential.bind(x_iid, x_is_iid=True)
+        elif entrypoint == "bind_guidance":
+            potential.bind(
                 torch.zeros(1, NUM_DIM),
                 guidance_method="classifier_free",
             )
@@ -274,10 +275,9 @@ def test_single_observation_log_prob_jacobian_exact():
     theta, x = _batches(dim)
     estimator = FlowMatchingConfig(compose_standardization=True).build(theta, x)
     prior = Independent(Normal(torch.zeros(dim), 100.0 * torch.ones(dim)), 1)
-    potential = VectorFieldBasedPotential(
-        estimator, prior=prior, x_o=None, device="cpu"
+    potential = VectorFieldBasedPotential(estimator, prior=prior).bind(
+        torch.zeros(1, dim), x_is_iid=False
     )
-    potential.set_x(torch.zeros(1, dim), x_is_iid=False)
     estimator._theta_scale.copy_(torch.tensor([[2.0, 3.0]]))
     potential.flow.log_prob = lambda z: torch.full(z.shape[:-1], 7.0)
 

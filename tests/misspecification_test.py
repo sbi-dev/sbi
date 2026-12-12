@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +14,7 @@ from torch import nn
 from sbi.diagnostics.misspecification import (
     calc_misspecification_logprob,
     calc_misspecification_mmd,
+    compute_rbf_mmd,
 )
 from sbi.inference import NPE
 from sbi.inference.trainers.marginal import MarginalTrainer
@@ -265,6 +267,27 @@ def test_mmd_does_not_depend_on_the_order_of_x():
     # Over 200 seeds the ratio stayed below 2.9 with random rows and above 6.6 when
     # the observed MMD took the first rows of x.
     assert mmd < 4 * mmds_baseline.max()
+
+
+def test_unbiased_mmd_raises_for_a_single_observation():
+    """The unbiased MMD needs two samples per set: raise and point to the biased MMD."""
+    x = torch.randn(2000, 2)
+    x_obs = torch.tensor([[50.0, 50.0]])
+
+    with pytest.raises(ValueError, match="mmd_mode='biased'"):
+        calc_misspecification_mmd(x_obs=x_obs, x=x, n_shuffle=20, mmd_mode="unbiased")
+
+
+def test_unbiased_mmd_leaves_out_the_kernel_diagonal():
+    """The unbiased MMD averages the within-set kernels over pairs with i != j."""
+    x = torch.tensor([[0.0], [1.0]], dtype=torch.float64)
+    y = torch.tensor([[0.0], [0.0], [1.0]], dtype=torch.float64)
+    e = math.exp(-0.5)
+    expected = e + (2 + 4 * e) / 6 - 2 * (3 + 3 * e) / 6
+
+    mmd = compute_rbf_mmd(x, y, bandwidth=1.0, mode="unbiased")
+
+    assert mmd.item() == pytest.approx(expected, abs=1e-12)
 
 
 def test_mmd_raises_for_non_finite_mmd():

@@ -14,6 +14,8 @@ from __future__ import annotations
 import pickle
 import warnings
 from copy import deepcopy
+from dataclasses import asdict
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
@@ -21,7 +23,15 @@ import pytest
 import torch
 import torch.distributions.transforms as torch_tf
 from torch import eye, ones, zeros
-from torch.distributions import Beta, Binomial, Gamma, Independent, MultivariateNormal
+from torch.distributions import (
+    Beta,
+    Binomial,
+    Gamma,
+    Independent,
+    MultivariateNormal,
+    Normal,
+    Uniform,
+)
 
 from sbi.inference import (
     NLE,
@@ -48,20 +58,26 @@ from sbi.samplers.vi.vi_quality_control import (
     _METRIC_MESSAGE,
     _QUALITY_METRIC,
     QualityControlError,
+    psis_diagnostics,
 )
 from sbi.samplers.vi.vi_utils import AdaptedVariationalDistribution, LearnableGaussian
 from sbi.simulators.linear_gaussian import (
     linear_gaussian,
     true_posterior_linear_gaussian_mvn_prior,
 )
-from sbi.utils import BoxUniform, MultipleIndependent, mcmc_transform
-from sbi.utils.metrics import c2st, check_c2st
+from sbi.utils import BoxUniform, MultipleIndependent, RestrictedPrior, mcmc_transform
+from sbi.utils.metrics import check_c2st
 from sbi.utils.sbiutils import (
     CallableTransform,
     _apply_to_transform,
     within_support,
 )
 from sbi.utils.user_input_checks import process_x
+from tests.test_utils import (
+    ExactLinearGaussianLikelihood,
+    exact_linear_gaussian_ratio_estimator,
+    zuko_hidden_layer_widths,
+)
 
 # Supported variational families for VI
 FLOWS = ["maf", "nsf", "naf", "unaf", "nice", "sospf", "gaussian", "gaussian_diag"]
@@ -120,19 +136,21 @@ def make_tractable_potential(target_distribution, prior):
 # =============================================================================
 
 
-def _build_linear_gaussian_setup(trainer_type: str = "nle"):
-    """Helper to build linear Gaussian setup with specified trainer type.
+def _build_linear_gaussian_setup(estimator_type: str = "likelihood"):
+    """Helper to build a linear Gaussian setup with an exact estimator.
+
+    The estimator computes the true likelihood, so tests measure VI, not training.
 
     Args:
-        trainer_type: Either "nle" or "nre".
+        estimator_type: Either "likelihood" or "ratio".
 
     Returns a dict with:
     - prior: MultivariateNormal prior
-    - potential_fn: Trained potential function (NLE or NRE based)
+    - potential_fn: Potential function of the exact estimator
     - theta, x: Simulation data
     - likelihood_shift, likelihood_cov: Likelihood parameters
     - num_dim: Dimensionality
-    - trainer_type: The trainer type used
+    - estimator_type: The estimator type used
     """
     torch.manual_seed(42)
 
@@ -140,36 +158,25 @@ def _build_linear_gaussian_setup(trainer_type: str = "nle"):
     num_simulations = 7000
     prior = MultivariateNormal(zeros(num_dim), eye(num_dim))
     likelihood_shift = -1.0 * ones(num_dim)
-    likelihood_cov = 0.25 * eye(num_dim)
+    sigma = 0.5
+    likelihood_cov = sigma**2 * eye(num_dim)
 
-    def simulator(theta):
-        return linear_gaussian(theta, likelihood_shift, likelihood_cov)
-
-    # Generate simulation data
     theta = prior.sample((num_simulations,))
-    x = simulator(theta)
+    x = linear_gaussian(theta, likelihood_shift, likelihood_cov)
 
-    # Train estimator and create potential based on trainer type
-    if trainer_type == "nle":
-        trainer = NLE(prior=prior, show_progress_bars=False, density_estimator="nsf")
-        trainer.append_simulations(theta, x)
-        estimator = trainer.train()
+    exact = dict(scale=1.0, shift=likelihood_shift, sigma=sigma)
+    if estimator_type == "likelihood":
         potential_fn, _ = likelihood_estimator_based_potential(
-            likelihood_estimator=estimator,
+            likelihood_estimator=ExactLinearGaussianLikelihood(num_dim, **exact),
             prior=prior,
-            x_o=None,
         )
-    elif trainer_type == "nre":
-        trainer = NRE(prior=prior, show_progress_bars=False, classifier="mlp")
-        trainer.append_simulations(theta, x)
-        estimator = trainer.train()
+    elif estimator_type == "ratio":
         potential_fn, _ = ratio_estimator_based_potential(
-            ratio_estimator=estimator,
+            ratio_estimator=exact_linear_gaussian_ratio_estimator(num_dim, **exact),
             prior=prior,
-            x_o=None,
         )
     else:
-        raise ValueError(f"Unknown trainer_type: {trainer_type}")
+        raise ValueError(f"Unknown estimator_type: {estimator_type}")
 
     return {
         "prior": prior,
@@ -179,19 +186,19 @@ def _build_linear_gaussian_setup(trainer_type: str = "nle"):
         "likelihood_shift": likelihood_shift,
         "likelihood_cov": likelihood_cov,
         "num_dim": num_dim,
-        "trainer_type": trainer_type,
+        "estimator_type": estimator_type,
     }
 
 
 @pytest.fixture
 def linear_gaussian_setup():
-    """Setup for linear Gaussian test problem with trained NLE."""
-    return _build_linear_gaussian_setup("nle")
+    """Setup for the linear Gaussian test problem with the exact likelihood."""
+    return _build_linear_gaussian_setup("likelihood")
 
 
-@pytest.fixture(params=["nle", "nre"])
-def linear_gaussian_setup_trainers(request):
-    """Parametrized setup for linear Gaussian with NLE or NRE."""
+@pytest.fixture(params=["likelihood", "ratio"])
+def linear_gaussian_setup_estimators(request):
+    """Parametrized setup with the exact likelihood or the exact ratio."""
     return _build_linear_gaussian_setup(request.param)
 
 
@@ -461,6 +468,24 @@ def test_every_flow_family_pickles(q: str):
     assert torch.allclose(reloaded._q.sample((3,)), expected)
 
 
+@pytest.mark.parametrize(
+    "hidden_features, widths", [(24, [24, 24]), ([24] * 3, [24] * 3)]
+)
+def test_vi_hidden_features_set_the_hidden_layers(hidden_features, widths):
+    """An int gives two hidden layers; a list, as old checkpoints need, sets them."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    params = VIPosteriorParameters(
+        q="maf", num_transforms=3, hidden_features=hidden_features
+    )
+    posterior = VIPosterior(FakePotential(prior=prior), prior, **asdict(params))
+    posterior.train_amortized(
+        prior.sample((32,)), torch.randn(32, 2), max_num_iters=2, batch_size=16
+    )
+
+    assert zuko_hidden_layer_widths(posterior._q) == [widths] * 3
+    assert zuko_hidden_layer_widths(posterior._amortized_q) == [widths] * 3
+
+
 def test_vi_family_pickled_with_plain_link_attribute():
     """Families pickled by sbi 0.26 and 0.27 held the link as `_link_transform`."""
     link = mcmc_transform(BoxUniform(zeros(2), ones(2))).inv
@@ -500,6 +525,55 @@ def test_multi_round_q_is_an_independent_warm_start():
     assert all(
         torch.allclose(a, b)
         for a, b in zip(second._q.parameters(), first._q.parameters(), strict=True)
+    )
+
+
+def test_copied_posterior_keeps_the_prior_it_is_given():
+    """A `q=` copy warm-starts from its source but keeps its own prior, the one its
+    potential uses, e.g. another prior on the same support in a later round."""
+    source_prior = MultivariateNormal(zeros(2), eye(2))
+    source = VIPosterior(FakePotential(prior=source_prior), source_prior)
+    prior = MultivariateNormal(ones(2), 4 * eye(2))
+
+    copy = VIPosterior(FakePotential(prior=prior), prior, q=source)
+
+    assert torch.equal(copy._prior.mean, prior.mean)
+    wide, narrow = BoxUniform(zeros(2), ones(2)), BoxUniform(zeros(2), 0.5 * ones(2))
+    source = VIPosterior(FakePotential(prior=wide), wide)
+    with pytest.raises(ValueError, match="another support"):
+        VIPosterior(FakePotential(prior=narrow), narrow, q=source)
+
+
+def test_copied_posterior_rebuilds_q_like_its_source():
+    """A `q=` copy trains with the source's VI method unless given one, and
+    `retrain_from_scratch` builds the source's flow and link, not the copy's
+    defaults. A `theta_transform` passed to the copy only sets the space of MAP."""
+    num_dim = 2
+    prior = MultivariateNormal(ones(num_dim), 4 * eye(num_dim))
+    source = VIPosterior(
+        FakePotential(prior=prior),
+        prior,
+        q="maf",
+        theta_transform=torch_tf.identity_transform,
+        num_transforms=1,
+        hidden_features=4,
+        vi_method="fKL",
+    )
+    map_transform = torch_tf.AffineTransform(0.0, 2.0)
+    copy = VIPosterior(
+        FakePotential(prior=prior), prior, q=source, theta_transform=map_transform
+    )
+    assert copy.vi_method == "fKL" and copy.theta_transform is map_transform
+    explicit = VIPosterior(FakePotential(prior=prior), prior, q=source, vi_method="IW")
+    assert explicit.vi_method == "IW"
+    copy.set_default_x(zeros(1, num_dim))
+
+    copy.train(**TRAIN_KWARGS, retrain_from_scratch=True)
+
+    theta = prior.sample((10,))
+    assert torch.equal(copy.link_transform(theta), theta)
+    assert sum(p.numel() for p in copy.q.parameters()) == sum(
+        p.numel() for p in source.q.parameters()
     )
 
 
@@ -679,6 +753,58 @@ def _count_train_calls(monkeypatch) -> list:
     return calls
 
 
+def _gaussian_log_prob(theta, std=1.0, log_scale=0.0):
+    return MultivariateNormal(zeros(2), std**2 * eye(2)).log_prob(theta) + log_scale
+
+
+@pytest.mark.parametrize(
+    "N, potential_fn",
+    [
+        (4, _gaussian_log_prob),
+        (100, partial(_gaussian_log_prob, log_scale=float("-inf"))),
+        (1000, partial(_gaussian_log_prob, std=1e-4)),
+    ],
+    ids=["four-weights", "none-finite", "underflowing-weights"],
+)
+def test_psis_rejects_unusable_weights(N, potential_fn):
+    """Too few finite weights raised a cryptic error, and weights that underflow far
+    below the largest scored as good."""
+    torch.manual_seed(0)
+    q = MultivariateNormal(zeros(2), eye(2))
+
+    with pytest.raises(QualityControlError, match="PSIS diagnostic"):
+        psis_diagnostics(potential_fn, q, N=N)
+
+
+def test_psis_recovers_a_known_pareto_tail():
+    """Weights theta**-0.9 under a uniform proposal have Pareto shape 0.9; the fit to
+    the raw weights instead of their excesses over the cutoff gave about 0.4."""
+    torch.manual_seed(0)
+    q = Independent(Uniform(zeros(1), ones(1)), 1)
+
+    k = psis_diagnostics(lambda theta: -0.9 * torch.log(theta).squeeze(-1), q, N=50_000)
+
+    assert abs(k - 0.9) < 0.2
+
+
+@pytest.mark.parametrize(
+    "potential_fn",
+    [
+        Independent(Normal(zeros(2), ones(2)), 1).log_prob,
+        partial(_gaussian_log_prob, std=1.003, log_scale=-1e5),
+        partial(_gaussian_log_prob, std=0.99, log_scale=-1e4),
+    ],
+    ids=["rounding", "large-potential", "wider-q-large-potential"],
+)
+def test_psis_scores_q_close_to_the_target_as_good(potential_fn):
+    """Weights tied by rounding, also the coarse rounding of a large potential, left
+    the Pareto fit undefined."""
+    torch.manual_seed(0)
+    q = MultivariateNormal(zeros(2), eye(2))
+
+    assert psis_diagnostics(potential_fn, q, N=50_000) < 0.5
+
+
 def test_quality_control_checks_the_trained_observation():
     """The checks sampled at the default x, which differs from an `x` passed to
     `train`, and the failure retrained `q` on the default x instead."""
@@ -826,10 +952,6 @@ def test_elbo_differentiates_a_vector_field_potential():
     estimator = posterior_flow_nn(hidden_features=8, num_layers=1)(
         theta, theta + 0.1 * torch.randn_like(theta)
     )
-    potentials = {
-        "vector field": VectorFieldPosterior(estimator, prior).potential_fn,
-        "zero": _ZeroPotential(prior),
-    }
 
     def location_gradient(potential_fn):
         torch.manual_seed(0)
@@ -846,8 +968,8 @@ def test_elbo_differentiates_a_vector_field_potential():
         return torch.autograd.grad(surrogate, next(q.parameters()))[0]
 
     assert not torch.allclose(
-        location_gradient(potentials["vector field"]),
-        location_gradient(potentials["zero"]),
+        location_gradient(VectorFieldPosterior(estimator, prior).potential_fn),
+        location_gradient(_ZeroPotential(prior)),
     )
 
 
@@ -955,22 +1077,192 @@ def test_non_finite_losses_are_left_out_of_loss_stats():
     )
 
 
-def test_rolled_back_step_does_not_end_training(monkeypatch):
-    """A non-finite gradient loss rolls q back and warms it up towards the prior, so
-    training must not stop on that step."""
+@pytest.mark.parametrize("surrogate", ["nan", "nan gradient"])
+def test_rolled_back_step_does_not_end_training(monkeypatch, surrogate: str):
+    """A non-finite gradient loss, or a finite one with nan gradients (as from a
+    potential `log(density * mask)`), rolls q back and warms it up towards the prior.
+    The step makes no update with those gradients, restarts the loss statistics, and
+    counts towards the snapshot schedule without a snapshot of the rolled-back q."""
     optimizer = _optimizer_after_losses([2.0] * 60)
     assert optimizer.converged()
 
-    param = next(optimizer.q.parameters())
-    nan_surrogate = lambda x_o: (param.sum() * float("nan"), torch.tensor(2.0))
-    monkeypatch.setattr(optimizer, "loss", nan_surrogate)
-    optimizer.step(zeros(1))
-    assert not optimizer.converged()
+    loc = next(optimizer.q.parameters())  # zeros: sqrt has an infinite derivative
+    surrogates = {
+        "nan": lambda: loc.sum() * float("nan"),
+        "nan gradient": lambda: (loc.sqrt() * 0).sum(),
+    }
+    loss = lambda x_o: (surrogates[surrogate](), torch.tensor(2.0))
+    monkeypatch.setattr(optimizer, "loss", loss)
+    resolve_state, recovered = optimizer.resolve_state, []
 
-    finite_surrogate = lambda x_o: (param.sum() * 0 + 2.0, torch.tensor(2.0))
-    monkeypatch.setattr(optimizer, "loss", finite_surrogate)
+    def record_recovery():
+        resolve_state()
+        recovered.extend(p.detach().clone() for p in optimizer.q.parameters())
+
+    monkeypatch.setattr(optimizer, "resolve_state", record_recovery)
+    optimizer._num_updates = 49  # this step is due for a snapshot
+    snapshot = [p.clone() for p in optimizer.state_dict]
     optimizer.step(zeros(1))
-    assert optimizer.converged()
+    assert optimizer.num_step == 0
+    assert optimizer._num_updates == 50
+    for p, p_recovered in zip(optimizer.q.parameters(), recovered, strict=True):
+        assert torch.equal(p, p_recovered)
+    for p_snapshot, p_before in zip(optimizer.state_dict, snapshot, strict=True):
+        assert torch.equal(p_snapshot, p_before)
+
+
+def _loss_and_grads(monkeypatch, optimizer_class, kwargs, noise, outside_value):
+    """Gradient loss and its gradients for fixed reparameterized particles, under a
+    target whose log density is `outside_value` for theta < -1.5."""
+    prior = MultivariateNormal(zeros(1), eye(1))
+    shifted = MultivariateNormal(ones(1), 0.25 * eye(1))
+
+    def target_log_prob(theta):
+        outside = theta[..., 0] < -1.5
+        return torch.where(outside, outside_value, shifted.log_prob(theta))
+
+    target = SimpleNamespace(log_prob=target_log_prob)
+    optimizer = optimizer_class(
+        potential_fn=make_tractable_potential(target, prior),
+        q=LearnableGaussian(dim=1, full_covariance=False),
+        prior=prior,
+        lr=1e-3,
+        gamma=0.999,
+        **kwargs,
+    )
+    q = optimizer.q
+
+    def sample_and_log_prob(sample_shape):
+        # Reparameterized, so gradients also flow through the potential.
+        samples = q.loc + q.log_scale.exp() * torch.tensor(noise).unsqueeze(-1)
+        return samples, q.log_prob(samples)
+
+    monkeypatch.setattr(q, "sample_and_log_prob", sample_and_log_prob)
+    surrogate, _ = optimizer.loss(zeros(1))
+    return surrogate, torch.autograd.grad(surrogate, list(q.parameters()))
+
+
+@pytest.mark.parametrize(
+    "optimizer_class, kwargs",
+    [
+        (IWElboOptimizer, {"n_particles": 3, "K": 2}),
+        (RenyiDivergenceOptimizer, {"n_particles": 6}),
+    ],
+)
+def test_iw_and_alpha_losses_leave_out_particles_outside_the_support(
+    monkeypatch, optimizer_class, kwargs
+):
+    """A particle where the potential is -inf (as a `RestrictedPrior` gives) has
+    weight 0 and adds nothing to the IW or alpha gradient loss (0 * log 0 = 0), as a
+    particle whose weight underflows to 0."""
+    noise = [-2.0, -1.0, 0.0, 0.5, 1.0, 2.0]
+    args = (monkeypatch, optimizer_class, kwargs, noise)
+    surrogate, grads = _loss_and_grads(*args, -torch.inf)
+    surrogate_underflow, grads_underflow = _loss_and_grads(*args, -1e4)
+    assert torch.allclose(surrogate, surrogate_underflow)
+    for grad, grad_underflow in zip(grads, grads_underflow, strict=True):
+        assert torch.isfinite(grad).all()
+        assert torch.allclose(grad, grad_underflow)
+
+
+def test_iw_loss_leaves_out_groups_entirely_outside_the_support(monkeypatch):
+    """An IW group with every particle outside the support has no estimate, so the
+    loss leaves it out, as if it had not been drawn."""
+    inside = [0.0, 0.5, 1.0, 2.0]
+    surrogate, grads = _loss_and_grads(
+        monkeypatch,
+        IWElboOptimizer,
+        {"n_particles": 3, "K": 2},
+        [-2.0, -1.8, *inside],
+        -torch.inf,
+    )
+    surrogate_ref, grads_ref = _loss_and_grads(
+        monkeypatch, IWElboOptimizer, {"n_particles": 2, "K": 2}, inside, -torch.inf
+    )
+    assert torch.allclose(surrogate, surrogate_ref)
+    for grad, grad_ref in zip(grads, grads_ref, strict=True):
+        assert torch.allclose(grad, grad_ref)
+
+
+def test_rollback_keeps_the_optimizer_settings(monkeypatch):
+    """Recovery resets the optimizer's state, not its settings, including those a
+    scheduler has changed, nor hooks registered on it."""
+    prior = MultivariateNormal(zeros(1), eye(1))
+    optimizer = ForwardKLOptimizer(
+        potential_fn=FakePotential(prior=prior),
+        q=LearnableGaussian(dim=1, full_covariance=False),
+        prior=prior,
+        optimizer=torch.optim.SGD,
+        momentum=0.9,
+        weight_decay=0.1,
+        lr=1e-3,
+        gamma=0.999,
+    )
+    monkeypatch.setattr(optimizer, "warm_up", lambda num_steps: None)
+    hook_calls = []
+    optimizer._optimizer.register_step_post_hook(lambda *args: hook_calls.append(1))
+    for p in optimizer.q.parameters():
+        p.grad = torch.ones_like(p)
+    optimizer._optimizer.step()  # fills the momentum buffers
+    settings = optimizer._optimizer.param_groups[0]
+    settings.update(lr=1e-4, momentum=0.5)  # as a scheduler may set them
+    optimizer.resolve_state()
+    assert optimizer._optimizer.param_groups[0] is settings
+    kept = [settings[key] for key in ("lr", "momentum", "weight_decay")]
+    assert kept == [1e-4, 0.5, 0.1]
+    assert not optimizer._optimizer.state
+    optimizer._optimizer.step()
+    assert len(hook_calls) == 2
+
+
+def test_alpha_loss_at_alpha_one_is_the_elbo(monkeypatch):
+    """At alpha = 1 the displayed loss is the negative ELBO, not the formula's 0 / 0,
+    which would never let training converge."""
+    prior = MultivariateNormal(zeros(1), eye(1))
+    optimizer = RenyiDivergenceOptimizer(
+        potential_fn=FakePotential(prior=prior),
+        q=LearnableGaussian(dim=1, full_covariance=False),
+        prior=prior,
+        n_particles=4,
+        alpha=1.0,
+        lr=1e-3,
+        gamma=0.999,
+    )
+    elbo_particles = torch.tensor([-1.0, -2.0, -3.0, -4.0])
+    monkeypatch.setattr(
+        optimizer,
+        "generate_elbo_particles",
+        lambda x_o, num_samples=None: elbo_particles,
+    )
+    _, loss = optimizer.loss(zeros(1))
+    assert torch.allclose(loss, torch.tensor(2.5))
+
+
+def test_optimizer_without_lr_gets_the_default_lr():
+    """Without `lr`, the optimizer gets sbi's default, not torch's (1.0 for
+    Adadelta)."""
+    prior = MultivariateNormal(zeros(1), eye(1))
+    optimizer = ForwardKLOptimizer(
+        potential_fn=FakePotential(prior=prior),
+        q=LearnableGaussian(dim=1, full_covariance=False),
+        prior=prior,
+        optimizer=torch.optim.Adadelta,
+        gamma=0.999,
+    )
+    assert optimizer._optimizer.param_groups[0]["lr"] == 1e-3
+
+
+def test_reset_loss_stats_snapshots_the_current_q():
+    """Each `train` call starts with a snapshot of the current q, so a rollback in it
+    does not restore a q from an earlier call."""
+    optimizer = _optimizer_after_losses([2.0])
+    with torch.no_grad():
+        for p in optimizer.q.parameters():
+            p.add_(1.0)
+    optimizer.reset_loss_stats()
+    q_params = optimizer.q.parameters()
+    for p_snapshot, p in zip(optimizer.state_dict, q_params, strict=True):
+        assert torch.equal(p_snapshot, p)
 
 
 @pytest.mark.parametrize("optimizer_class", [IWElboOptimizer, RenyiDivergenceOptimizer])
@@ -1005,6 +1297,54 @@ def test_dreg_changed_by_update_matches_new_optimizer(
         assert torch.allclose(updated, new)
 
 
+@pytest.mark.parametrize("alpha", [0.0, 0.5, 1.5])
+def test_renyi_dreg_gradient_matches_plain_gradient_in_expectation(alpha: float):
+    """With `dreg=True`, the mean gradient of the Rényi bound matches the plain one."""
+    prior = MultivariateNormal(0.4 * ones(1), eye(1))
+
+    def gradients(dreg: bool) -> torch.Tensor:
+        opt = RenyiDivergenceOptimizer(
+            potential_fn=FakePotential(prior=prior),
+            q=LearnableGaussian(dim=1, full_covariance=False),
+            prior=prior,
+            n_particles=4,
+            alpha=alpha,
+            dreg=dreg,
+            lr=1e-3,
+            gamma=0.999,
+        )
+        grads = []
+        for draw in range(500):
+            torch.manual_seed(draw)
+            surrogate, _ = opt.loss(zeros(1))
+            grads.append(
+                torch.cat([
+                    g.flatten()
+                    for g in torch.autograd.grad(surrogate, list(opt.q.parameters()))
+                ])
+            )
+        return torch.stack(grads)
+
+    # Same seeds for both, so the paired difference has a small standard error.
+    diff = gradients(dreg=True) - gradients(dreg=False)
+    std_error = diff.std(0) / diff.shape[0] ** 0.5
+    assert (diff.mean(0).abs() < 4 * std_error).all()
+
+
+def test_warm_up_leaves_no_optimizer_state():
+    """Training starts with fresh Adam moments, not those of the warm-up loss."""
+    prior = MultivariateNormal(zeros(1), eye(1))
+    opt = RenyiDivergenceOptimizer(
+        potential_fn=FakePotential(prior=prior),
+        q=LearnableGaussian(dim=1),
+        prior=prior,
+        lr=1e-3,
+        gamma=0.999,
+    )
+    opt.warm_up(5)
+    assert not opt._optimizer.state
+
+
 def test_vi_posterior_interface():
     """Test VIPosterior interface: hyperparameters, training, evaluation."""
     num_dim = 2
@@ -1012,10 +1352,11 @@ def test_vi_posterior_interface():
     potential_fn = FakePotential(prior=prior)
     theta_transform = torch_tf.identity_transform
 
-    posterior = VIPosterior(potential_fn, theta_transform=theta_transform)
+    # MAF trains faster than the default NSF.
+    posterior = VIPosterior(potential_fn, q="maf", theta_transform=theta_transform)
     posterior.set_default_x(torch.zeros((1, num_dim)))
 
-    posterior2 = VIPosterior(potential_fn)
+    posterior2 = VIPosterior(potential_fn, q="maf")
 
     # Check support compatibility (if available)
     if hasattr(posterior.q, "support") and hasattr(posterior2.q, "support"):
@@ -1082,7 +1423,7 @@ def test_vi_with_multiple_independent_prior():
 
     trainer = NLE(prior)
     nle = trainer.append_simulations(theta, x).train()
-    potential, transform = likelihood_estimator_based_potential(nle, prior, x[0])
+    potential, transform = likelihood_estimator_based_potential(nle, prior)
     posterior = VIPosterior(
         potential,
         prior=prior,
@@ -1132,9 +1473,9 @@ def test_vi_flow_builders(num_dim: int, q_type: str):
 
 
 @pytest.mark.slow
-def test_amortized_vi_accuracy(linear_gaussian_setup_trainers):
-    """Test that amortized VI produces accurate posteriors (NLE and NRE)."""
-    setup = linear_gaussian_setup_trainers
+def test_amortized_vi_accuracy(linear_gaussian_setup_estimators):
+    """Test that amortized VI produces accurate posteriors (likelihood and ratio)."""
+    setup = linear_gaussian_setup_estimators
 
     posterior = VIPosterior(
         potential_fn=setup["potential_fn"],
@@ -1154,9 +1495,10 @@ def test_amortized_vi_accuracy(linear_gaussian_setup_trainers):
     # Verify training completed successfully
     assert posterior._mode == "amortized"
 
-    # Test on multiple observations
+    # Test on multiple observations; unequal coordinates catch a swapped x.
     test_x_os = [
         zeros(1, setup["num_dim"]),
+        torch.linspace(-1.0, 1.0, setup["num_dim"]).unsqueeze(0),
         ones(1, setup["num_dim"]),
         -ones(1, setup["num_dim"]),
     ]
@@ -1172,10 +1514,10 @@ def test_amortized_vi_accuracy(linear_gaussian_setup_trainers):
         true_samples = true_posterior.sample((1000,))
         vi_samples = posterior.sample((1000,), x=x_o)
 
-        c2st_score = c2st(true_samples, vi_samples).item()
-        assert c2st_score < 0.65, (
-            f"C2ST too high for {setup['trainer_type']}, "
-            f"x_o={x_o.squeeze().tolist()}: {c2st_score:.3f}"
+        check_c2st(
+            true_samples,
+            vi_samples,
+            alg=f"amortized VI ({setup['estimator_type']}, x_o={x_o.tolist()})",
         )
 
 
@@ -1235,15 +1577,16 @@ def test_amortized_vi_batched_sampling(linear_gaussian_setup):
     ],
     ids=["box_outside", "gamma_edge"],
 )
-def test_vi_with_bounded_prior(mode, make_prior, impossible):
+@pytest.mark.parametrize("trainer_cls", [NLE, NRE], ids=["nle", "nre"])
+def test_vi_with_bounded_prior(mode, make_prior, impossible, trainer_cls):
     """Samples stay in the support, and θ of density zero gets `-inf`, not a value or
     NaN, also on a `q=` copy whose source moved to another device."""
     prior = make_prior()  # one per case: moving the posterior moves it in place
     theta = prior.sample((300,))
     x = theta + 0.3 * torch.randn_like(theta)
-    nle = NLE(prior, show_progress_bars=False)
-    nle.append_simulations(theta, x).train(max_num_epochs=3)
-    posterior = nle.build_posterior(sample_with="vi")
+    trainer = trainer_cls(prior, show_progress_bars=False)
+    trainer.append_simulations(theta, x).train(max_num_epochs=3)
+    posterior = trainer.build_posterior(sample_with="vi")
     x_o = x[:1]
     if mode == "amortized":
         posterior.train_amortized(theta, x, max_num_iters=5, show_progress_bar=False)
@@ -1253,6 +1596,7 @@ def test_vi_with_bounded_prior(mode, make_prior, impossible):
     clone = VIPosterior(posterior.potential_fn, prior, q=posterior)
 
     samples = posterior.sample((50,), x=x_o, show_progress_bars=False)
+    assert samples.shape == (50, 2)
     assert within_support(prior, samples).all()
     assert torch.isfinite(posterior.log_prob(samples, x=x_o)).all()
     impossible = torch.tensor([impossible])
@@ -1314,7 +1658,6 @@ def test_amortized_vi_default_x(linear_gaussian_setup):
     assert samples.shape == (100, setup["num_dim"])
 
 
-@pytest.mark.slow
 def test_amortized_vi_requires_training(linear_gaussian_setup):
     """Test that sampling before training raises an error."""
     setup = linear_gaussian_setup
@@ -1336,7 +1679,7 @@ def _fast_amortized_posterior():
     posterior = VIPosterior(FakePotential(prior=prior), prior=prior)
     posterior.train_amortized(
         theta=theta,
-        x=theta + 0.1 * torch.randn_like(theta),
+        x=theta,
         max_num_iters=3,
         show_progress_bar=False,
         num_transforms=1,
@@ -1345,8 +1688,130 @@ def _fast_amortized_posterior():
     return posterior, prior
 
 
+@pytest.mark.parametrize("invalid", [-torch.inf, torch.inf])
+def test_failed_amortized_fit_raises_and_keeps_the_trained_q(monkeypatch, invalid):
+    """A fit whose validation loss is never finite has no weights to keep: it must
+    raise, and leave the trained q and its weights as they were."""
+    posterior, prior = _fast_amortized_posterior()
+    trained_q = posterior._amortized_q
+    trained_weights = deepcopy(trained_q.state_dict())
+
+    def finite_only_with_grad(self, theta, **kwargs):
+        log_prob = self.prior.log_prob(theta)
+        return (
+            log_prob if torch.is_grad_enabled() else torch.full_like(log_prob, invalid)
+        )
+
+    monkeypatch.setattr(FakePotential, "__call__", finite_only_with_grad)
+    theta = prior.sample((100,))
+    with pytest.raises(RuntimeError, match="validation loss was not finite"):
+        posterior.train_amortized(theta, theta, max_num_iters=3)
+    assert posterior._amortized_q is trained_q
+    for name, weights in trained_q.state_dict().items():
+        assert torch.equal(weights, trained_weights[name])
+
+
+def test_amortized_vi_validates_on_fixed_observations(monkeypatch):
+    """Every iteration's validation loss is computed on the same observations, so
+    early stopping compares q, not which observations a new subset happened to hold."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    theta = prior.sample((200,))
+    validation_x = []
+    elbo_loss = VIPosterior._compute_amortized_elbo_loss
+
+    def record_validation_x(self, q, x_batch, n_particles):
+        if not torch.is_grad_enabled():
+            validation_x.append(x_batch.clone())
+        return elbo_loss(self, q, x_batch, n_particles)
+
+    monkeypatch.setattr(
+        VIPosterior, "_compute_amortized_elbo_loss", record_validation_x
+    )
+    VIPosterior(FakePotential(prior=prior), prior=prior).train_amortized(
+        theta,
+        theta,
+        max_num_iters=3,
+        validation_batch_size=5,
+        show_progress_bar=False,
+        num_transforms=1,
+        hidden_features=8,
+    )
+    assert len(validation_x) == 3 and validation_x[0].shape[0] == 5
+    assert all(torch.equal(x, validation_x[0]) for x in validation_x)
+
+
+@pytest.mark.parametrize(
+    "q, params, expected",
+    [
+        ("maf", None, ZukoFlowType.MAF),
+        ("nsf", VIPosteriorParameters(q="maf"), ZukoFlowType.MAF),
+        ("nsf", VIPosteriorParameters(num_transforms=1), ZukoFlowType.NSF),
+    ],
+)
+def test_amortized_vi_builds_the_flow_given_as_q(monkeypatch, q, params, expected):
+    """`train_amortized()` builds the flow passed as `q`, or as `params.q` when
+    set."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    theta = prior.sample((100,))
+    built = []
+    build = VIPosterior._build_conditional_flow
+
+    def record_flow_type(self, *args, flow_type, **kwargs):
+        built.append(flow_type)
+        return build(self, *args, flow_type=flow_type, **kwargs)
+
+    monkeypatch.setattr(VIPosterior, "_build_conditional_flow", record_flow_type)
+    VIPosterior(FakePotential(prior=prior), prior=prior, q=q).train_amortized(
+        theta, theta, max_num_iters=1, show_progress_bar=False, params=params
+    )
+    assert built == [expected]
+
+
+@pytest.mark.parametrize("amortized", [False, True])
+def test_vi_leaves_the_gradients_of_the_potential_untouched(amortized):
+    """VI trains q only; a potential with its own parameters, such as a likelihood
+    estimator, keeps no gradients from it."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    shift = torch.nn.Parameter(zeros(2))
+
+    def potential(theta, x_o):
+        return prior.log_prob(theta - shift) - ((theta - x_o) ** 2).sum(-1)
+
+    posterior = VIPosterior(potential, prior=prior)
+    if amortized:
+        theta = prior.sample((100,))
+        posterior.train_amortized(
+            theta, theta, max_num_iters=2, show_progress_bar=False
+        )
+    else:
+        posterior.set_default_x(zeros(1, 2))
+        posterior.train(
+            max_num_iters=2,
+            warm_up_rounds=0,
+            quality_control=False,
+            show_progress_bar=False,
+        )
+    assert shift.grad is None
+
+
+@pytest.mark.parametrize(
+    "arg", ["clip_value", "learning_rate", "gamma", "stop_after_iters"]
+)
+def test_amortized_vi_rejects_a_nonpositive_step_size(arg):
+    """A zero `clip_value`, `learning_rate`, decay `gamma` or patience
+    `stop_after_iters` stops updating q at once or after one step, so the fit would
+    return an untrained q as trained."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    theta = prior.sample((100,))
+    posterior = VIPosterior(FakePotential(prior=prior), prior=prior)
+    with pytest.raises(ValueError, match=f"{arg} must be"):
+        posterior.train_amortized(
+            theta, theta, max_num_iters=2, show_progress_bar=False, **{arg: 0}
+        )
+
+
 def test_amortized_vi_takes_one_observation():
-    """Amortized q, like a direct posterior, takes one observation in `sample()`,
+    """Amortized q, alone or in an ensemble, takes one observation in `sample()`,
     `log_prob()` and `potential()`, instead of one posterior per observation or iid
     trials."""
     posterior, _ = _fast_amortized_posterior()
@@ -1357,6 +1822,8 @@ def test_amortized_vi_takes_one_observation():
         posterior.log_prob(zeros(3, 2), x=x_3)
     with pytest.raises(ValueError, match="takes one observation, but x holds 3"):
         posterior.potential(zeros(4, 2), x=x_3)
+    with pytest.raises(ValueError, match="takes one observation, but x holds 3"):
+        EnsemblePosterior([posterior, posterior]).log_prob(zeros(3, 2), x=x_3)
 
 
 def test_amortized_vi_checks_a_default_x_set_before_training():
@@ -1394,7 +1861,7 @@ def test_amortized_vi_log_prob_batched_matches_log_prob():
 
 def test_amortized_vi_ignores_the_x_of_an_earlier_single_x_fit():
     """Amortized q(theta|x) needs an x; it ignores the x and the MAP of a stale
-    single-x fit."""
+    single-x fit, and a later single-x fit takes several observations again."""
     prior = MultivariateNormal(zeros(2), eye(2))
     theta = prior.sample((100,))
     posterior = VIPosterior(FakePotential(prior=prior), prior, q="gaussian")
@@ -1403,6 +1870,7 @@ def test_amortized_vi_ignores_the_x_of_an_earlier_single_x_fit():
     posterior.train_amortized(
         theta=theta,
         x=theta,
+        flow_type="nsf",
         max_num_iters=3,
         show_progress_bar=False,
         num_transforms=1,
@@ -1411,22 +1879,6 @@ def test_amortized_vi_ignores_the_x_of_an_earlier_single_x_fit():
     assert posterior._map is None
     with pytest.raises(ValueError, match="Context `x` needed"):
         posterior.sample((5,))
-
-
-def test_single_x_fit_after_an_amortized_fit_takes_several_observations():
-    """While an amortized q is in place, the posterior takes one observation, but
-    `train(x)` fits a single-x q to all observations in x."""
-    prior = MultivariateNormal(zeros(2), eye(2))
-    theta = prior.sample((100,))
-    posterior = VIPosterior(FakePotential(prior=prior), prior, q="gaussian")
-    posterior.train_amortized(
-        theta=theta,
-        x=theta,
-        max_num_iters=3,
-        show_progress_bar=False,
-        num_transforms=1,
-        hidden_features=8,
-    )
     posterior.train(x=zeros(3, 2), **TRAIN_KWARGS)
     assert posterior.sample((5,)).shape == (5, 2)
 
@@ -1601,7 +2053,10 @@ def test_npe_vi_posterior_fits_several_observations(vi_method):
     trainer = NPE(prior, show_progress_bars=False)
     trainer.append_simulations(theta, theta + 0.3 * torch.randn_like(theta))
     trainer.train(max_num_epochs=1)
-    posterior = trainer.build_posterior(sample_with="vi", vi_method=vi_method)
+    posterior = trainer.build_posterior(
+        sample_with="vi",
+        posterior_parameters=VIPosteriorParameters(vi_method=vi_method),
+    )
 
     with pytest.warns(UserWarning, match="combined as iid trials"):
         posterior.train(x=zeros(3, 2), **TRAIN_KWARGS)
@@ -1640,25 +2095,6 @@ def test_ensemble_of_vi_fits_to_different_x_raises():
         weighted.sample((5,), x=2 * ones(1, 2))
 
 
-def test_ensemble_of_amortized_vi_takes_one_observation_in_log_prob():
-    """`log_prob()` of the ensemble raises like `sample()`, instead of pairing each
-    theta with one observation."""
-    prior = MultivariateNormal(zeros(2), eye(2))
-    theta = prior.sample((100,))
-    posterior = VIPosterior(FakePotential(prior=prior), prior, q="gaussian")
-    posterior.train_amortized(
-        theta=theta,
-        x=theta,
-        max_num_iters=3,
-        show_progress_bar=False,
-        num_transforms=1,
-        hidden_features=8,
-    )
-    ensemble = EnsemblePosterior([posterior, posterior])
-    with pytest.raises(ValueError, match="takes one observation, but x holds 3"):
-        ensemble.log_prob(zeros(3, 2), x=zeros(3, 2))
-
-
 def test_evaluate_scores_q_at_the_x_it_was_fit_to(capsys):
     """A potential evaluated at another x does not change the quality score of q."""
     prior = MultivariateNormal(zeros(2), eye(2))
@@ -1672,3 +2108,37 @@ def test_evaluate_scores_q_at_the_x_it_was_fit_to(capsys):
     torch.manual_seed(0)
     posterior.evaluate(quality_control_metric="prop", N=1000)
     assert capsys.readouterr().out == expected
+
+
+def test_scalar_prior_without_parameter_axis_raises():
+    prior = Normal(0.0, 1.0)
+    with pytest.raises(ValueError, match="length-one axis"):
+        VIPosterior(_CenteredPotential(prior), prior)
+
+
+def test_vi_constructor_does_not_normalize_restricted_prior():
+    prior = RestrictedPrior(Normal(zeros(1), ones(1)), lambda theta: theta[:, 0] > 0)
+    VIPosterior(
+        _CenteredPotential(prior),
+        prior,
+        q="gaussian",
+        theta_transform=torch_tf.identity_transform,
+    )
+
+    assert prior.acceptance_rate is None
+
+
+def test_gaussian_vi_accepts_singleton_batch_prior_from_trainer():
+    prior = Normal(zeros(1), ones(1))
+    theta = prior.sample((64,))
+    x = theta + torch.randn_like(theta)
+    trainer = NLE(prior, show_progress_bars=False)
+    trainer.append_simulations(theta, x).train(max_num_epochs=1)
+
+    posterior = trainer.build_posterior(
+        posterior_parameters=VIPosteriorParameters(q="gaussian"),
+    )
+    x_o = x[:1]
+    posterior.train(x=x_o, warm_up_rounds=0, **TRAIN_KWARGS)
+
+    assert posterior.log_prob(theta[:5], x=x_o).shape == (5,)
