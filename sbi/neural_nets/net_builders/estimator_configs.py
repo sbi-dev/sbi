@@ -274,9 +274,27 @@ class MarginalConfigBase(_PerModelConfigBase):
 
         Returns:
             A ``ZukoUnconditionalFlow`` over $x$.
+
+        Raises:
+            TypeError: If `batch_x` does not have torch's default dtype.
+            ValueError: If `batch_x` is not of shape `(num_samples, num_features)`.
         """
         from sbi.neural_nets.net_builders.flow import build_zuko_unconditional_flow
 
+        if batch_x.dtype != torch.get_default_dtype():
+            raise TypeError(
+                f"x has dtype {batch_x.dtype}, but the network gets torch's default "
+                f"dtype {torch.get_default_dtype()}. Convert it with "
+                "`x.to(torch.get_default_dtype())`."
+            )
+        if batch_x.ndim != 2:
+            raise ValueError(
+                "x must have shape (num_samples, num_features), but got shape "
+                f"{tuple(batch_x.shape)}. For scalar samples, use `x.unsqueeze(-1)`. "
+                "Marginal density estimators take no embedding net: flatten "
+                "multi-dimensional samples, or pass them through a trained, "
+                "frozen embedding net first."
+            )
         self._warn_unknown_extra_kwargs(build_zuko_unconditional_flow)
         return build_zuko_unconditional_flow(
             which_nf=self._WHICH_NF, batch_x=batch_x, **self._build_kwargs()
