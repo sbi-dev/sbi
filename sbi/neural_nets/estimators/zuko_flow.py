@@ -246,7 +246,11 @@ class ZukoUnconditionalFlow(UnconditionalDensityEstimator):
 
         Returns:
             Sample-wise log probabilities, shape `(input_sample_dim, input_batch_dim)`.
+
+        Raises:
+            ValueError: If the trailing dimensions of `input` are not `input_shape`.
         """
+        self._check_input_shape(input)
         dist = self.net()
         log_probs = dist.log_prob(input)
 
@@ -262,9 +266,6 @@ class ZukoUnconditionalFlow(UnconditionalDensityEstimator):
             Negative log-probability of shape `(batch_dim,)`.
         """
 
-        if self.input_shape == torch.Size([]):
-            # Scalar events need a trailing feature axis for the flow's (1,) event.
-            input = input.unsqueeze(-1)
         return -self.log_prob(input.unsqueeze(0))[0]
 
     def sample(self, sample_shape: Shape) -> Tensor:

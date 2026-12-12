@@ -17,9 +17,6 @@ from torch.utils.data.sampler import SubsetRandomSampler
 from torch.utils.tensorboard.writer import SummaryWriter
 
 from sbi.neural_nets.estimators import UnconditionalDensityEstimator
-from sbi.neural_nets.estimators.shape_handling import (
-    reshape_to_batch_event,
-)
 from sbi.neural_nets.factory import ZukoFlowType
 from sbi.neural_nets.net_builders.estimator_configs import (
     MARGINAL_MODELS,
@@ -223,6 +220,11 @@ class MarginalTrainer:
         return train_loader, val_loader
 
     def append_samples(self, x) -> "MarginalTrainer":
+        if not isinstance(x, Tensor) or x.dtype != torch.float32:
+            raise ValueError(
+                "x must be a torch.Tensor of dtype float32, got "
+                f"{type(x).__name__} of dtype {getattr(x, 'dtype', None)}."
+            )
         self._x = x
         return self
 
@@ -242,7 +244,8 @@ class MarginalTrainer:
                 "Neural network has not been initialized. Please call `train` first."
             )
         else:
-            x = reshape_to_batch_event(x, event_shape=self._neural_net.input_shape)
+            # Built-in flows take flat rows; `reshape` raises on a size mismatch.
+            x = x.reshape(x.shape[0], *self._neural_net.input_shape)
         loss = self._neural_net.loss(x)
         assert_all_finite(loss, "loss")
         return loss

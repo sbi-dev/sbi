@@ -156,19 +156,17 @@ def test_marginal_trainer_exhausted_epoch_budget_returns_the_best_weights():
     )
 
 
-def test_marginal_trainer_1d_data():
-    """Test that MarginalTrainer handles 1-D (scalar event) data without shape
-    errors.
-    """
-    x = torch.randn(100)
+@pytest.mark.parametrize("x_shape", [(100,), (100, 2, 3)])
+def test_marginal_trainer_flattens_each_row(x_shape):
+    """Test that marginal flows train on flat rows and score one value per row."""
+    x = torch.randn(x_shape)
+    num_features = x[0].numel()
     trainer = MarginalTrainer(show_progress_bars=False)
-    trainer.append_samples(x)
     with pytest.warns(UserWarning, match="max_num_epochs"):
-        est = trainer.train(max_num_epochs=1)
-    assert est.input_shape == torch.Size([])
-    losses = est.loss(x[:10])
-    assert losses.shape == (10,)
-    samples = est.sample((10,))
-    assert samples.shape == (10, 1)
-    log_probs = est.log_prob(samples)
-    assert log_probs.shape == (10,)
+        est = trainer.append_samples(x).train(max_num_epochs=1)
+    assert est.input_shape == torch.Size([num_features])
+    assert est.log_prob(x[:10].reshape(10, -1)).shape == (10,)
+    assert est.sample((10,)).shape == (10, num_features)
+    if num_features == 1:
+        with pytest.raises(ValueError, match="does not match"):
+            est.log_prob(x[:10])
