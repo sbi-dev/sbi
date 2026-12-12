@@ -259,11 +259,9 @@ def build_maf_rqs(
         embedding_net: Optional embedding network for y.
         num_blocks: number of blocks used for residual net for context embedding.
         num_bins: Number of bins of the RQS.
-        tails: Whether to use constrained or unconstrained RQS, can be one of:
-            - None: constrained RQS.
-            - 'linear': unconstrained RQS (RQS transformation is only
-            applied on domain [-B, B], with `linear` tails, outside [-B, B],
-            identity transformation is returned).
+        tails: Must be 'linear': the RQS transformation is only applied on domain
+            [-B, B], outside of it the identity is returned. None (a spline on
+            [0, 1] only) raises, as it does not fit the Gaussian base distribution.
         tail_bound: RQS transformation is applied on domain [-B, B],
             `tail_bound` is equal to B.
         dropout_probability: dropout probability for regularization in residual net.
@@ -279,6 +277,12 @@ def build_maf_rqs(
     Returns:
         Neural network.
     """
+    if tails is None:
+        raise ValueError(
+            "build_maf_rqs does not support tails=None: the spline then only covers "
+            "[0, 1], while z-scored data and the Gaussian base distribution extend "
+            "beyond it. Use tails='linear'."
+        )
     check_data_device(batch_x, batch_y)
     assert_transform_to_unconstrained_supported(
         z_score_x,
