@@ -618,13 +618,15 @@ def test_categorical_mass_estimator_log_prob_of_own_samples():
     assert torch.isfinite(estimator.log_prob(samples, condition=condition)).all()
 
 
-def test_categorical_made_samples_follow_their_own_condition():
+@pytest.mark.parametrize("use_batch_norm", [False, True])
+def test_categorical_made_samples_follow_their_own_condition(use_batch_norm: bool):
     """Samples for each observation follow that observation's probabilities."""
     torch.manual_seed(0)
     net = CategoricalMADE(
         num_categories=torch.tensor([2, 3]),
         num_hidden_features=16,
         num_context_features=4,
+        use_batch_norm=use_batch_norm,
     )
     net.eval()
 

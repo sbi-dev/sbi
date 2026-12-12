@@ -220,33 +220,48 @@ class CategoricalMADE(MADE):
 
         Returns:
             Samples of shape `(*sample_shape, batch_dim, num_variables)`.
+
+        Raises:
+            ValueError: If the net uses batch norm and is in training mode.
         """
         num_samples = torch.Size(sample_shape).numel()
         batch_dim = context.shape[0] if context is not None else 1
         device = context.device if context is not None else self.mask.device
-        total_batch = num_samples * batch_dim
+        # BatchNorm1d needs 2D `(N, features)` inputs; without it, each observation's
+        # context broadcasts over the draws instead of being copied for every draw.
+        flatten = any(isinstance(m, nn.BatchNorm1d) for m in self.blocks.modules())
+        if flatten and self.training:
+            raise ValueError(
+                "Sampling with batch norm needs evaluation mode, else every "
+                "autoregressive step updates the running statistics. Call `.eval()` "
+                "before `.sample()`."
+            )
+        batch_shape = (
+            (num_samples * batch_dim,) if flatten else (num_samples, batch_dim)
+        )
 
         # Autoregressively sample from the conditional categorical distribution.
         # for i = 1, ..., num_variables:
         #   x_i ~ Categorical(logits=f_i(x_1, ..., x_{i-1}, c))
-        # MADE (and its BatchNorm1d) needs 2D `(N, features)` inputs.
         with torch.no_grad():
             embedded_context = None
             if context is not None:
-                embedded_context = self.embedding_net(context).repeat(num_samples, 1)
+                embedded_context = self.embedding_net(context)
+                if flatten:
+                    embedded_context = embedded_context.repeat(num_samples, 1)
 
             # Zeros is fine here because values will be masked out anyway.
             samples = torch.zeros(
-                total_batch, self.num_variables, device=device, dtype=self.mask.dtype
+                *batch_shape, self.num_variables, device=device, dtype=self.mask.dtype
             )
             for i in range(self.num_variables):
                 # generate outputs given all previously sampled variables.
                 outputs = self._logits_from_embedded(samples, embedded_context)
                 outputs = outputs.reshape(
-                    total_batch, self.num_variables, self.max_num_categories
+                    *batch_shape, self.num_variables, self.max_num_categories
                 )
                 # Select logits and sample only for variable i
-                samples[:, i] = Categorical(logits=outputs[:, i, :]).sample()
+                samples[..., i] = Categorical(logits=outputs[..., i, :]).sample()
 
         # Map sampled indices back to original categorical values if needed
         if self._needs_mapping:
