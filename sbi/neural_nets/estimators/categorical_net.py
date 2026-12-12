@@ -178,7 +178,7 @@ class CategoricalMADE(MADE):
                 num_categories)`
         """
         embedded_condition = (
-            self.embedding_net.forward(condition) if condition is not None else None
+            self.embedding_net(condition) if condition is not None else None
         )
         return self._logits_from_embedded(input, embedded_condition)
 
@@ -221,39 +221,19 @@ class CategoricalMADE(MADE):
         Returns:
             Samples of shape `(*sample_shape, batch_dim, num_variables)`.
         """
-        num_samples = int(torch.Size(sample_shape).numel())
+        num_samples = torch.Size(sample_shape).numel()
         batch_dim = context.shape[0] if context is not None else 1
         device = context.device if context is not None else self.mask.device
-
-        if num_samples == 0 or batch_dim == 0:
-            out_dtype = (
-                self.values_lookup.dtype if self._needs_mapping else self.mask.dtype
-            )
-            return torch.empty(
-                (*sample_shape, batch_dim, self.num_variables),
-                device=device,
-                dtype=out_dtype,
-            )
-
         total_batch = num_samples * batch_dim
 
         # Autoregressively sample from the conditional categorical distribution.
         # for i = 1, ..., num_variables:
         #   x_i ~ Categorical(logits=f_i(x_1, ..., x_{i-1}, c))
-        # Embed `context` once at its native `(batch_dim, *condition_shape)` shape and
-        # flatten `(num_samples, batch_dim)` into a single batch axis so MADE and
-        # BatchNorm1d always receive 2D `(N, features)` tensors.
+        # MADE (and its BatchNorm1d) needs 2D `(N, features)` inputs.
         with torch.no_grad():
-            embedded_context: Optional[Tensor]
+            embedded_context = None
             if context is not None:
-                embedded: Tensor = self.embedding_net.forward(context)
-                embedded_context = (
-                    embedded.unsqueeze(0)
-                    .expand(num_samples, *embedded.shape)
-                    .reshape(total_batch, *embedded.shape[1:])
-                )
-            else:
-                embedded_context = None
+                embedded_context = self.embedding_net(context).repeat(num_samples, 1)
 
             # Zeros is fine here because values will be masked out anyway.
             samples = torch.zeros(
@@ -332,10 +312,7 @@ class CategoricalMassEstimator(ConditionalDensityEstimator):
                 `(batch_dim_condition, *event_shape_condition)`.
 
         Returns:
-            Samples of shape `(*sample_shape, batch_dim_condition)`. Note that the
-            `CategoricalMassEstimator` is defined to have `event_shape=()` and
-            therefore `.sample()` does not return a trailing dimension for
-            `event_shape`.
+            Samples of shape `(*sample_shape, batch_dim_condition, num_variables)`.
         """
         return self.net.sample(sample_shape, condition, **kwargs)
 

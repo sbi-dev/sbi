@@ -11,7 +11,6 @@ from sbi.neural_nets.estimators import (
     CategoricalMassEstimator,
 )
 from sbi.neural_nets.estimators.mixed_density_estimator import _is_discrete
-from sbi.utils.nn_utils import get_numel
 from sbi.utils.sbiutils import build_z_scored_embedding_net
 from sbi.utils.user_input_checks import check_data_device
 
@@ -39,6 +38,10 @@ def build_categoricalmassestimator(
         embedding_net: Embedding net for y.
         num_categories_per_variable: number of categories for each variable.
         dropout_probability: dropout probability for regularization. default is 0.0.
+
+    Raises:
+        ValueError: If the embedded `batch_y` has no feature axis, e.g. a
+            `(batch,)` condition with the default identity embedding.
     """
 
     if z_score_x != "none":
@@ -51,7 +54,15 @@ def build_categoricalmassestimator(
 
     check_data_device(batch_x, batch_y)
 
-    y_numel = get_numel(batch_y, embedding_net=embedding_net)
+    embedded_row = embedding_net.to(batch_y.device)(batch_y[:1])
+    if embedded_row.ndim < 2:
+        raise ValueError(
+            "The embedded condition must have shape (batch, features), got "
+            f"{tuple(embedded_row.shape)} for one row. Reshape one-dimensional "
+            "conditions to (batch, 1) or use an embedding net that returns "
+            "(batch, features)."
+        )
+    y_numel = embedded_row.numel()
 
     embedding_net = build_z_scored_embedding_net(batch_y, z_score_y, embedding_net)
 
