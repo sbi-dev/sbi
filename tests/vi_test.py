@@ -1596,6 +1596,7 @@ def test_vi_with_bounded_prior(mode, make_prior, impossible, trainer_cls):
     clone = VIPosterior(posterior.potential_fn, prior, q=posterior)
 
     samples = posterior.sample((50,), x=x_o, show_progress_bars=False)
+    assert samples.shape == (50, 2)
     assert within_support(prior, samples).all()
     assert torch.isfinite(posterior.log_prob(samples, x=x_o)).all()
     impossible = torch.tensor([impossible])
