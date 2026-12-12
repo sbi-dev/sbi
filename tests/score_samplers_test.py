@@ -760,3 +760,110 @@ def test_langevin_corrector_scores_at_current_time():
     corrector(torch.zeros(1, 2), t0=torch.tensor(0.3), t1=torch.tensor(0.5))
 
     assert [float(t) for t in queried_times] == [pytest.approx(0.3)]
+
+
+def test_custom_time_grid_initializes_at_its_first_time_point():
+    """A grid that starts below `t_max` starts from the marginal at `ts[0]`.
+
+    With the exact Gaussian score of N(1, 1), the sampler at `t_min` returns
+    N(1, 1). Initializing at `t_max` while the first step starts at 0.5 leaves
+    the mean at about 0.77 instead of 1.
+    """
+    score_fn = _build_gaussian_score_estimator("vp", (2,), torch.ones(2), torch.ones(2))
+    t_min = score_fn.vector_field_estimator.t_min
+    ts = torch.linspace(0.5, t_min, 200)
+
+    torch.manual_seed(0)
+    samples = Diffuser(score_fn, "euler_maruyama").run(
+        2000, ts, show_progress_bars=False
+    )
+
+    assert torch.allclose(samples.mean(0), torch.ones(2), atol=0.1)
+    assert torch.allclose(samples.std(0), torch.ones(2), atol=0.1)
+
+
+def test_diffuser_rejects_a_time_grid_it_cannot_integrate():
+    """A one-point grid would return the initial samples, an ascending grid NaN."""
+    score_fn = _build_gaussian_score_estimator("vp", (2,), torch.ones(2), torch.ones(2))
+    t_max = score_fn.vector_field_estimator.t_max
+    t_min = score_fn.vector_field_estimator.t_min
+    diffuser = Diffuser(score_fn, "euler_maruyama")
+
+    with pytest.raises(ValueError, match="at least two points"):
+        diffuser.run(10, torch.tensor([t_max]), show_progress_bars=False)
+
+    with pytest.raises(ValueError, match="strictly decreasing"):
+        diffuser.run(10, torch.linspace(t_min, t_max, 10), show_progress_bars=False)
+
+
+def _heun_predictor(gradient_fn):
+    """Heun predictor on a dummy potential with drift `-0.5 * theta`."""
+    from sbi.samplers.score.predictors import Heun
+
+    class _Estimator:
+        @staticmethod
+        def drift_fn(theta: Tensor, t: Tensor) -> Tensor:
+            return -0.5 * theta
+
+        @staticmethod
+        def diffusion_fn(theta: Tensor, t: Tensor) -> Tensor:
+            return torch.ones_like(theta)
+
+    class _Potential:
+        device = "cpu"
+        vector_field_estimator = _Estimator()
+        gradient = staticmethod(gradient_fn)
+
+    return Heun(_Potential())
+
+
+def test_heun_predictor_accepts_one_time_per_sample():
+    """A per-sample `t0` and `t1` give the same step as one call per sample."""
+    predictor = _heun_predictor(lambda theta, t: torch.zeros_like(theta))
+    theta = torch.randn(4, 2)
+    t1 = torch.full((4,), 0.9)
+    t0 = torch.linspace(0.1, 0.5, 4)
+
+    batched = predictor(theta, t1, t0)
+    one_by_one = torch.cat([
+        predictor(theta[i : i + 1], t1[i], t0[i]) for i in range(4)
+    ])
+
+    assert batched.shape == theta.shape
+    torch.testing.assert_close(batched, one_by_one, rtol=0, atol=1e-6)
+
+
+def test_heun_predictor_skips_the_second_stage_at_a_zero_per_sample_time():
+    """A sample at `t0 == 0` keeps its Euler step, where the score diverges."""
+    queried_times = []
+
+    def diverging_gradient(theta: Tensor, t: Tensor) -> Tensor:
+        queried_times.append(t)
+        time = torch.as_tensor(t)
+        if time.ndim == 0:
+            return (
+                torch.full_like(theta, float("inf"))
+                if float(time) == 0
+                else (torch.zeros_like(theta))
+            )
+        mask = (time == 0).reshape(-1, *([1] * (theta.ndim - 1)))
+        return torch.where(
+            mask, torch.full_like(theta, float("inf")), torch.zeros_like(theta)
+        )
+
+    predictor = _heun_predictor(diverging_gradient)
+    theta = torch.randn(4, 2)
+    t1 = torch.full((4,), 0.9)
+
+    all_zero = predictor(theta, t1, torch.zeros(4))
+    assert len(queried_times) == 1
+    assert torch.isfinite(all_zero).all()
+
+    t0 = torch.tensor([0.4, 0.0, 0.2, 0.0])
+    mixed = predictor(theta, t1, t0)
+    one_by_one = torch.cat([
+        predictor(theta[i : i + 1], t1[i], t0[i]) for i in range(4)
+    ])
+
+    assert torch.isfinite(mixed).all()
+    torch.testing.assert_close(mixed, one_by_one, rtol=0, atol=1e-6)
