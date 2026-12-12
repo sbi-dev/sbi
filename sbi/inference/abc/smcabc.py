@@ -131,7 +131,7 @@ class SMCABC(ABCBASE):
         return_summary: bool = False,
         kde: bool = False,
         kde_kwargs: Optional[Dict[str, Any]] = None,
-        kde_sample_weights: bool = False,
+        kde_sample_weights: bool = True,
         lra: bool = False,
         lra_with_weights: bool = False,
         sass: bool = False,
@@ -179,8 +179,10 @@ class SMCABC(ABCBASE):
                 'transform': transform applied to the parameters before doing KDE.
                 'sample_weights': weights associated with samples. See 'get_kde' for
                 more details
-            kde_sample_weights: Whether perform weighted KDE with SMC weights or on raw
-                particles.
+            kde_sample_weights: Whether to fit the KDE with the SMC weights of the
+                final population (default). Without them, the KDE is fitted on
+                the unweighted particles, which do not follow the ABC posterior.
+                Weights passed in `kde_kwargs['sample_weights']` take precedence.
             return_summary: Whether to return a dictionary with all accepted particles,
                 weights, etc. at the end.
             num_iid_samples: Number of simulations per parameter. Choose
@@ -189,13 +191,16 @@ class SMCABC(ABCBASE):
                 instead of a single data-point comparison.
 
         Returns:
-            theta (if kde False): accepted parameters of the last population.
+            theta (if kde False): parameters of the last population resampled with
+                their SMC weights (with replacement), so that they follow the ABC
+                posterior.
             kde (if kde True): KDE object fitted on accepted parameters, from which one
                 can .sample() and .log_prob().
             summary (if return_summary True): dictionary containing the accepted
                 parameters (if kde True), distances and simulated data x of all
                 populations, and under `final_particles` and `final_weights` the
-                returned parameters (after LRA, if used) and their log weights.
+                weighted final population (after LRA, if used) and its log weights,
+                before the resampling of the returned parameters.
 
         Examples:
             >>> from sbi.inference import SMCABC
@@ -350,8 +355,8 @@ class SMCABC(ABCBASE):
                 final_particles.shape[0],
                 kde_kwargs.get("bandwidth", "cv"),
             )
-            # Maybe get particles weights from last population for weighted KDE.
-            if kde_sample_weights:
+            # Weighted KDE with the SMC weights, unless the caller passed weights.
+            if kde_sample_weights and "sample_weights" not in kde_kwargs:
                 kde_kwargs = dict(kde_kwargs, sample_weights=final_log_weights.exp())
 
             kde_dist = get_kde(final_particles, **kde_kwargs)
@@ -372,9 +377,15 @@ class SMCABC(ABCBASE):
             else:
                 return kde_dist
 
+        # The final particles only follow the ABC posterior together with their
+        # importance weights, so resample them before returning.
+        posterior_samples = self.sample_from_population_with_weights(
+            final_particles, final_log_weights.exp(), final_particles.shape[0]
+        )
+
         if return_summary:
             return (
-                final_particles,
+                posterior_samples,
                 dict(
                     particles=all_particles,
                     weights=all_log_weights,
@@ -386,7 +397,7 @@ class SMCABC(ABCBASE):
                 ),
             )
         else:
-            return final_particles
+            return posterior_samples
 
     def _set_xo_and_sample_initial_population(
         self,
