@@ -1782,10 +1782,12 @@ def sbc_rank_plot(
         parameter_labels: list of labels for each parameter dimension.
         ranks_labels: list of labels for each set of ranks.
         colors: list of colors for each parameter dimension, or each set of ranks.
-        fig: figure object to plot in, defaults to the figure of `ax`.
+        fig: figure object to plot in, defaults to the figure of `ax`. Without
+            `ax`, the subplots are created on it.
         ax: Axes to plot in: a single Axes, or an array with at least as many
             subplots as parameters when they are plotted in separate subplots.
         figsize: dimensions of figure object, default (8, 5) or (len(ranks) * 4, 5).
+            Ignored when `fig` or `ax` is passed.
 
     Returns:
         fig, ax: figure and axis objects.
@@ -1826,7 +1828,7 @@ def _sbc_rank_plot(
     xlim_offset_factor: float = 0.1,
     num_cols: int = 4,
     params_in_subplots: bool = False,
-    show_ylabel: bool = False,
+    show_ylabel: Optional[bool] = None,
     sharey: bool = False,
     fig: Optional[FigureBase] = None,
     legend_kwargs: Optional[Dict] = None,
@@ -1859,12 +1861,16 @@ def _sbc_rank_plot(
             parameters.
         params_in_subplots: whether to show each parameter in a separate subplot, or
             all in one.
-        show_ylabel: whether to show ylabels and ticks.
+        show_ylabel: whether to show y labels and tick labels in every subplot.
+            Defaults to showing them once for cdf and cdf-diff plots, and not
+            for histograms.
         sharey: whether to share the y-labels, ticks, and limits across subplots.
-        fig: figure object to plot in, defaults to the figure of `ax`.
+        fig: figure object to plot in, defaults to the figure of `ax`. Without
+            `ax`, the subplots are created on it.
         ax: Axes to plot in: a single Axes, or an array with at least as many
             subplots as parameters when they are plotted in separate subplots.
         figsize: dimensions of figure object, default (8, 5) or (len(ranks) * 4, 5).
+            Ignored when `fig` or `ax` is passed.
 
     Returns:
         fig, ax: figure and axis objects.
@@ -1935,12 +1941,9 @@ def _sbc_rank_plot(
     # Plot one row subplot for each parameter, different "methods" on top of each other.
     if params_in_subplots:
         if ax is None:
-            fig, ax = plt.subplots(
-                num_rows,
-                min(num_parameters, num_cols),
-                figsize=figsize,
-                sharey=sharey,
-            )
+            if fig is None:
+                fig = plt.figure(figsize=figsize)
+            ax = fig.subplots(num_rows, min(num_parameters, num_cols), sharey=sharey)
             ax = np.atleast_1d(ax)  # type: ignore
             for unused_ax in ax.flat[num_parameters:]:
                 unused_ax.axis("off")
@@ -1955,8 +1958,6 @@ def _sbc_rank_plot(
 
         for ii, ranki in enumerate(ranks_list):
             for jj in range(num_parameters):
-                plt.sca(ax.flat[jj])
-
                 if plot_type in ("cdf", "cdf-diff"):
                     _plot_ranks_as_cdf(
                         ranki[:, jj],  # type: ignore
@@ -1966,11 +1967,11 @@ def _sbc_rank_plot(
                         ranks_label=ranks_labels[ii],
                         color=f"C{ii}" if colors is None else colors[ii],
                         xlabel=f"posterior ranks {parameter_labels[jj]}",
-                        # Show ylabel only in first subplot.
-                        show_ylabel=jj == 0,
+                        show_ylabel=jj == 0 if show_ylabel is None else show_ylabel,
                         alpha=line_alpha,
                         diff=diff,
                         ylim=cdf_ylim,
+                        ax=ax.flat[jj],
                     )
                     if ii == 0 and show_uniform_region:
                         _plot_cdf_region_expected_under_uniformity(
@@ -1980,6 +1981,7 @@ def _sbc_rank_plot(
                             num_repeats,
                             alpha=uniform_region_alpha,
                             diff=diff,
+                            ax=ax.flat[jj],
                         )
                 else:
                     _plot_ranks_as_hist(
@@ -1989,9 +1991,10 @@ def _sbc_rank_plot(
                         ranks_label=ranks_labels[ii],
                         color="firebrick" if colors is None else colors[ii],
                         xlabel=f"posterior rank {parameter_labels[jj]}",
-                        show_ylabel=show_ylabel,
+                        show_ylabel=bool(show_ylabel),
                         alpha=line_alpha,
                         xlim_offset_factor=xlim_offset_factor,
+                        ax=ax.flat[jj],
                     )
                     if ii == 0 and show_uniform_region:
                         _plot_hist_region_expected_under_uniformity(
@@ -1999,20 +2002,21 @@ def _sbc_rank_plot(
                             num_bins,
                             num_posterior_samples,
                             alpha=uniform_region_alpha,
+                            ax=ax.flat[jj],
                         )
         if plot_type == "hist" or num_ranks > 1:
-            plt.sca(ax.flat[0])
-            _sbc_legend(legend_kwargs)
+            _sbc_legend(legend_kwargs, ax=ax.flat[0])
 
     # When there is only one set of ranks show all params in a single subplot.
     # Only "cdf" and "cdf-diff" get here: "hist" always uses subplots.
     else:
         if ax is None:
-            fig, ax = plt.subplots(1, 1, figsize=figsize)
+            if fig is None:
+                fig = plt.figure(figsize=figsize)
+            ax = fig.subplots()
         elif fig is None:
             fig = ax.figure
 
-        plt.sca(ax)
         ranki = ranks_list[0]
         for jj in range(num_parameters):
             _plot_ranks_as_cdf(
@@ -2023,11 +2027,11 @@ def _sbc_rank_plot(
                 ranks_label=parameter_labels[jj],
                 color=f"C{jj}" if colors is None else colors[jj],
                 xlabel="posterior rank",
-                # Plot ylabel and legend at last.
-                show_ylabel=jj == (num_parameters - 1),
+                show_ylabel=show_ylabel is None or bool(show_ylabel),
                 alpha=line_alpha,
                 diff=diff,
                 ylim=cdf_ylim,
+                ax=ax,
             )
         if show_uniform_region:
             _plot_cdf_region_expected_under_uniformity(
@@ -2037,9 +2041,9 @@ def _sbc_rank_plot(
                 num_repeats,
                 alpha=uniform_region_alpha,
                 diff=diff,
+                ax=ax,
             )
-        # show legend on the last subplot.
-        _sbc_legend(legend_kwargs)
+        _sbc_legend(legend_kwargs, ax=ax)
 
     return fig, ax  # pyright: ignore[reportReturnType]
 
@@ -2055,8 +2059,10 @@ def _plot_ranks_as_hist(
     show_ylabel: bool = False,
     num_ticks: int = 3,
     xlim_offset_factor: float = 0.1,
+    *,
+    ax: Axes,
 ) -> None:
-    """Plot ranks as histograms on the current axis.
+    """Plot ranks as histograms on `ax`.
 
     Args:
         ranks: SBC ranks in shape (num_sbc_runs, ).
@@ -2071,9 +2077,10 @@ def _plot_ranks_as_hist(
         show_ylabel: whether to show y-label "counts".
         num_ticks: number of ticks on the x-axis.
         xlim_offset_factor: factor for empty space left and right of the histogram.
+        ax: Axes to plot in.
     """
     xlim_offset = int(num_posterior_samples * xlim_offset_factor)
-    plt.hist(
+    ax.hist(
         ranks,
         bins=num_bins,
         range=(0, num_posterior_samples),
@@ -2083,13 +2090,17 @@ def _plot_ranks_as_hist(
     )
 
     if show_ylabel:
-        plt.ylabel("counts")
+        ax.set_ylabel("counts")
     else:
-        plt.yticks([])
+        # tick_params keeps the ticks of axes sharing this y-axis.
+        ax.tick_params(
+            axis="y", left=False, right=False, labelleft=False, labelright=False
+        )
+        ax.grid(False, axis="y")
 
-    plt.xlim(-xlim_offset, num_posterior_samples + xlim_offset)
-    plt.xticks(np.linspace(0, num_posterior_samples, num_ticks))
-    plt.xlabel("posterior rank" if xlabel is None else xlabel)
+    ax.set_xlim(-xlim_offset, num_posterior_samples + xlim_offset)
+    ax.set_xticks(np.linspace(0, num_posterior_samples, num_ticks))
+    ax.set_xlabel("posterior rank" if xlabel is None else xlabel)
 
 
 def _plot_ranks_as_cdf(
@@ -2105,8 +2116,10 @@ def _plot_ranks_as_cdf(
     num_ticks: int = 3,
     diff: bool = False,
     ylim: Tuple[float, float] = (0.0, 1.0),
+    *,
+    ax: Axes,
 ) -> None:
-    """Plot ranks as empirical CDFs on the current axis.
+    """Plot ranks as empirical CDFs on `ax`.
 
     With `diff=True`, plot the difference between the empirical CDF and the
     uniform CDF instead. Positive values mean more ranks accumulated than
@@ -2128,6 +2141,7 @@ def _plot_ranks_as_cdf(
         num_ticks: number of ticks on the x-axis.
         diff: whether to plot the difference to the uniform CDF.
         ylim: y range.
+        ax: Axes to plot in.
 
     """
     if diff:
@@ -2139,7 +2153,7 @@ def _plot_ranks_as_cdf(
     yticks = np.linspace(*ylim, 3)
 
     # Plot cdf and repeat each stair step
-    plt.plot(
+    ax.plot(
         _cdf_x(num_bins, num_posterior_samples, num_repeats),
         np.repeat(_ecdf(ranks, num_bins, num_posterior_samples) - offset, num_repeats),
         label=ranks_label,
@@ -2148,19 +2162,19 @@ def _plot_ranks_as_cdf(
     )
 
     if show_ylabel:
-        plt.yticks(yticks)
-        plt.ylabel(ylabel)
+        ax.set_yticks(yticks)
+        ax.set_ylabel(ylabel)
     else:
         # Plot ticks only; tick_params keeps the labels of axes sharing this y-axis.
-        plt.yticks(yticks)
-        plt.tick_params(axis="y", labelleft=False)
+        ax.set_yticks(yticks)
+        ax.tick_params(axis="y", labelleft=False, labelright=False)
 
     if diff:
-        plt.axhline(y=0, color="gray", linestyle="--", alpha=0.5)
-    plt.ylim(*ylim)
-    plt.xlim(0, num_posterior_samples)
-    plt.xticks(np.linspace(0, num_posterior_samples, num_ticks))
-    plt.xlabel("posterior rank" if xlabel is None else xlabel)
+        ax.axhline(y=0, color="gray", linestyle="--", alpha=0.5)
+    ax.set_ylim(*ylim)
+    ax.set_xlim(0, num_posterior_samples)
+    ax.set_xticks(np.linspace(0, num_posterior_samples, num_ticks))
+    ax.set_xlabel("posterior rank" if xlabel is None else xlabel)
 
 
 _UNIFORM_REGION_LABEL = "expected under uniformity"
@@ -2242,8 +2256,10 @@ def _plot_cdf_region_expected_under_uniformity(
     alpha: float = 0.2,
     color: str = "gray",
     diff: bool = False,
+    *,
+    ax: Axes,
 ) -> None:
-    """Plot region of empirical cdfs expected under uniformity on the current axis.
+    """Plot region of empirical cdfs expected under uniformity on `ax`.
 
     With `diff=True`, plot the region of their differences to the uniform CDF.
     """
@@ -2254,7 +2270,7 @@ def _plot_cdf_region_expected_under_uniformity(
     offset = uniform_cdf if diff else 0.0
 
     # Plot grey area with expected ECDF.
-    plt.fill_between(
+    ax.fill_between(
         x=_cdf_x(num_bins, num_posterior_samples, num_repeats),
         y1=np.repeat(lower - offset, num_repeats),
         y2=np.repeat(upper - offset, num_repeats),
@@ -2271,6 +2287,8 @@ def _plot_hist_region_expected_under_uniformity(
     num_posterior_samples: int,
     alpha: float = 0.2,
     color: str = "gray",
+    *,
+    ax: Axes,
 ) -> None:
     """Plot one flat band that holds the 99% interval of every bin under uniformity."""
 
@@ -2280,7 +2298,7 @@ def _plot_hist_region_expected_under_uniformity(
     upper = binom(num_sbc_runs, p=p.max()).ppf(0.995)
 
     # Plot grey area with expected ECDF.
-    plt.fill_between(
+    ax.fill_between(
         x=np.linspace(0, num_posterior_samples, num_bins),
         y1=np.repeat(lower, num_bins),
         y2=np.repeat(upper, num_bins),  # pyright: ignore[reportArgumentType]
@@ -2291,16 +2309,16 @@ def _plot_hist_region_expected_under_uniformity(
     )
 
 
-def _sbc_legend(legend_kwargs: Dict) -> None:
-    """Add a legend that lists the uniformity band once, after the curves.
+def _sbc_legend(legend_kwargs: Dict, *, ax: Axes) -> None:
+    """Add a legend to `ax` that lists the uniformity band once, after the curves.
 
     `handles` and `labels` in `legend_kwargs` take precedence; custom `handles`
     keep their own labels.
     """
     if "handles" in legend_kwargs:
-        plt.legend(**legend_kwargs)
+        ax.legend(**legend_kwargs)
         return
-    entries = list(zip(*plt.gca().get_legend_handles_labels(), strict=True))
+    entries = list(zip(*ax.get_legend_handles_labels(), strict=True))
     is_band = [
         isinstance(handle, Artist) and handle.get_gid() == _UNIFORM_REGION_GID
         for handle, _ in entries
@@ -2309,7 +2327,7 @@ def _sbc_legend(legend_kwargs: Dict) -> None:
     bands = [entry for entry, band in zip(entries, is_band, strict=True) if band]
     handles = [handle for handle, _ in curves + bands[:1]]
     labels = [label for _, label in curves + bands[:1]]
-    plt.legend(**{"handles": handles, "labels": labels, **legend_kwargs})
+    ax.legend(**{"handles": handles, "labels": labels, **legend_kwargs})
 
 
 # Diagnostics for hypothesis tests

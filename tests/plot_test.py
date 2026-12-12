@@ -464,6 +464,28 @@ def test_sbc_rank_plot_into_passed_axes():
     close()
 
 
+@pytest.mark.parametrize("plot_type", ("hist", "cdf"))
+def test_sbc_rank_plot_into_passed_fig(plot_type):
+    """A passed fig without ax gets the subplots."""
+    fig = figure()
+    ranks = np.random.default_rng(0).integers(0, 101, size=(100, 2))
+
+    fig_out, ax = sbc_rank_plot(ranks, 100, plot_type=plot_type, fig=fig)
+
+    assert fig_out is fig
+    assert all(axis.figure is fig for axis in np.atleast_1d(ax))
+    close()
+
+
+def test_sbc_rank_plot_hist_keeps_y_ticks_of_shared_axes():
+    """Hiding the histogram's y ticks must not clear them on axes sharing its y."""
+    fig, ax = subplots(1, 2, sharey=True)
+    ranks = np.random.default_rng(0).integers(0, 101, size=(100, 1))
+    sbc_rank_plot(ranks, 100, plot_type="hist", fig=fig, ax=ax[:1])
+    assert len(ax[1].get_yticks()) > 0
+    close()
+
+
 @pytest.mark.parametrize("plot_type", ("hist", "cdf", "cdf-diff"))
 def test_sbc_rank_plot_bins_over_full_rank_range(plot_type):
     """Ranks, curves and bands use [0, N]; ranks are not stretched to fill it."""
@@ -533,6 +555,30 @@ def test_sbc_rank_plot_cdf_diff_axis_fits_large_deviations(params_in_subplots):
         largest = max(np.abs(line.get_ydata()).max() for line in axis.lines)
         assert largest == pytest.approx(1 - 10 / 101)
         assert axis.get_ylim() == (-1.0, 1.0)
+    close()
+
+
+@pytest.mark.parametrize("plot_type", ("cdf", "cdf-diff"))
+def test_sbc_rank_plot_single_axis_shows_y_tick_labels(plot_type):
+    """All parameters in one axis: hiding labels for earlier curves must not hide
+    the y tick labels of the axis."""
+    ranks = np.random.default_rng(0).integers(0, 101, size=(100, 2))
+    fig, ax = sbc_rank_plot(ranks, 100, plot_type=plot_type)
+    fig.canvas.draw()
+    assert any(label.get_visible() for label in ax.get_yticklabels())
+    close()
+
+
+@pytest.mark.parametrize("params_in_subplots", (False, True))
+def test_sbc_rank_plot_cdf_hides_y_labels_on_request(params_in_subplots):
+    ranks = np.random.default_rng(0).integers(0, 101, size=(100, 2))
+    fig, ax = sbc_rank_plot(
+        ranks, 100, params_in_subplots=params_in_subplots, show_ylabel=False
+    )
+    fig.canvas.draw()
+    for axis in np.atleast_1d(ax):
+        assert axis.get_ylabel() == ""
+        assert not any(label.get_visible() for label in axis.get_yticklabels())
     close()
 
 
