@@ -477,6 +477,15 @@ def test_sbc_rank_plot_into_passed_fig(plot_type):
     close()
 
 
+def test_sbc_rank_plot_hist_keeps_y_ticks_of_shared_axes():
+    """Hiding the histogram's y ticks must not clear them on axes sharing its y."""
+    fig, ax = subplots(1, 2, sharey=True)
+    ranks = np.random.default_rng(0).integers(0, 101, size=(100, 1))
+    sbc_rank_plot(ranks, 100, plot_type="hist", fig=fig, ax=ax[:1])
+    assert len(ax[1].get_yticks()) > 0
+    close()
+
+
 @pytest.mark.parametrize("plot_type", ("hist", "cdf", "cdf-diff"))
 def test_sbc_rank_plot_bins_over_full_rank_range(plot_type):
     """Ranks, curves and bands use [0, N]; ranks are not stretched to fill it."""

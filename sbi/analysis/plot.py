@@ -2092,7 +2092,9 @@ def _plot_ranks_as_hist(
     if show_ylabel:
         ax.set_ylabel("counts")
     else:
-        ax.set_yticks([])
+        # tick_params keeps the ticks of axes sharing this y-axis.
+        ax.tick_params(axis="y", left=False, labelleft=False)
+        ax.grid(False, axis="y")
 
     ax.set_xlim(-xlim_offset, num_posterior_samples + xlim_offset)
     ax.set_xticks(np.linspace(0, num_posterior_samples, num_ticks))
