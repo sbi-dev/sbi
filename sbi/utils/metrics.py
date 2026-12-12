@@ -100,6 +100,9 @@ def c2st(
     (<classifier> = 'mlp'). For a small study on the pros and cons for this
     choice see [4].
 
+    If <X> and <Y> differ in size, the larger set is randomly subsampled to the size
+    of the smaller one, so that the classifier does not favour the larger set.
+
     Note: Both set of samples are normalized (z scored) using the mean and std
     of the samples in <X>. If <z_score> is set to False, no normalization is
     done. If features in <X> are close to constant with std close to zero, the
@@ -143,6 +146,17 @@ def c2st(
         https://github.com/psteinb/c2st/
     """
     X, Y = _as_2d_samples(X, Y)
+    n = min(len(X), len(Y))
+    if max(len(X), len(Y)) > 2 * n:
+        warnings.warn(
+            f"c2st got {len(X)} and {len(Y)} samples; it uses {n} random samples of "
+            "the larger set.",
+            stacklevel=2,
+        )
+    rng = np.random.default_rng(seed)
+    X, Y = (s[rng.permutation(len(s))[:n]] if len(s) > n else s for s in (X, Y))
+    # Integer samples, e.g. Categorical draws, need floats for z-scoring and noise.
+    X, Y = (s if s.is_floating_point() else s.float() for s in (X, Y))
 
     # the default configuration
     if classifier == "rf":

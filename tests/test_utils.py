@@ -9,11 +9,13 @@ import pytest
 import torch
 import zuko
 from torch import Tensor, nn
-from torch.distributions import Distribution
+from torch.distributions import Distribution, Normal
 
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.inference.posteriors.direct_posterior import DirectPosterior
 from sbi.inference.potentials.base_potential import BasePotential
+from sbi.neural_nets.estimators import ConditionalDensityEstimator
+from sbi.neural_nets.ratio_estimators import RatioEstimator
 from sbi.sbi_types import Shape, TorchTransform
 from sbi.simulators.linear_gaussian import true_posterior_linear_gaussian_mvn_prior
 from sbi.utils import BoxUniform, within_support
@@ -314,3 +316,63 @@ def zuko_hidden_layer_widths(flow: nn.Module) -> list[list[int]]:
         for mlp in flow.modules()
         if isinstance(mlp, zuko.nn.MaskedMLP)
     ]
+
+
+class _LinearGaussian(nn.Module):
+    """Likelihood x ~ N(scale * theta + shift, sigma^2 I), and its log ratio net."""
+
+    def __init__(self, num_dim: int, scale: float, shift: float | Tensor, sigma: float):
+        super().__init__()
+        self.scale = scale
+        self.sigma = sigma
+        # Frozen parameter: potentials read the estimator's device from parameters().
+        shift = torch.as_tensor(shift, dtype=torch.float32).expand(num_dim).clone()
+        self.shift = nn.Parameter(shift, requires_grad=False)
+
+    def likelihood(self, theta: Tensor) -> Normal:
+        return Normal(self.scale * theta + self.shift, self.sigma)
+
+    def forward(self, theta_and_x: Tensor) -> Tensor:
+        # The term in x alone mimics a trained ratio estimator, which is only defined
+        # up to such a term; a posterior must not depend on it.
+        theta, x = theta_and_x.chunk(2, dim=-1)
+        log_ratio = self.likelihood(theta).log_prob(x).sum(-1) + x.square().sum(-1)
+        return log_ratio.unsqueeze(-1)
+
+
+class ExactLinearGaussianLikelihood(ConditionalDensityEstimator):
+    """The exact likelihood x ~ N(scale * theta + shift, sigma^2 I) as a density
+    estimator, for tests of what consumes an estimator rather than of training.
+
+    A scale other than 1 makes it asymmetric in theta and x, so swapped arguments
+    change the posterior.
+    """
+
+    def __init__(
+        self, num_dim: int, *, scale: float, shift: float | Tensor, sigma: float
+    ):
+        shape = torch.Size([num_dim])
+        net = _LinearGaussian(num_dim, scale, shift, sigma)
+        super().__init__(net, input_shape=shape, condition_shape=shape)
+
+    def log_prob(self, input: Tensor, condition: Tensor, **kwargs) -> Tensor:
+        # Same contract as trained estimators: no broadcasting of a missing axis.
+        assert input.dim() == 3 and condition.dim() == 2
+        assert input.shape[1] == condition.shape[0]
+        return self.net.likelihood(condition).log_prob(input).sum(-1)
+
+    def sample(self, sample_shape: Shape, condition: Tensor, **kwargs) -> Tensor:
+        assert condition.dim() == 2
+        return self.net.likelihood(condition).sample(torch.Size(sample_shape))
+
+    def loss(self, input: Tensor, condition: Tensor, **kwargs) -> Tensor:
+        raise NotImplementedError
+
+
+def exact_linear_gaussian_ratio_estimator(
+    num_dim: int, *, scale: float, shift: float | Tensor, sigma: float
+) -> RatioEstimator:
+    """A ratio estimator that returns the exact log likelihood of
+    x ~ N(scale * theta + shift, sigma^2 I) plus a term in x alone."""
+    shape = torch.Size([num_dim])
+    return RatioEstimator(_LinearGaussian(num_dim, scale, shift, sigma), shape, shape)

@@ -17,7 +17,10 @@ from sbi.inference.trainers.vfpe.npse import NPSE
 from sbi.neural_nets import FlowMatchingConfig, VEScoreConfig
 from sbi.neural_nets.embedding_nets import CNNEmbedding
 from sbi.neural_nets.estimators import UnconditionalDensityEstimator
-from sbi.neural_nets.estimators.shape_handling import reshape_to_sample_batch_event
+from sbi.neural_nets.estimators.shape_handling import (
+    reshape_to_batch_event,
+    reshape_to_sample_batch_event,
+)
 from sbi.neural_nets.estimators.zuko_flow import ZukoFlow
 from sbi.neural_nets.net_builders import (
     build_categoricalmassestimator,
@@ -120,6 +123,10 @@ def get_batch_context(nsamples: int, condition_shape: tuple[int, ...]) -> torch.
         pytest.param((1, 2, 3), (1, 2, 3), (1, 3), False, marks=pytest.mark.xfail),
         pytest.param((1, 2, 3), (2, 1, 3), (3), False, marks=pytest.mark.xfail),
         pytest.param((1, 2, 3), (2, 1, 3), (3), True, marks=pytest.mark.xfail),
+        ((), (1, 1), (), False),
+        ((3,), (1, 3), (), False),
+        ((3,), (3, 1), (), True),
+        ((2, 3), (2, 3), (), True),
     ),
 )
 def test_shape_handling_utility_for_density_estimator(
@@ -137,6 +144,12 @@ def test_shape_handling_utility_for_density_estimator(
         f"Shapes of Output ({output.shape}) and target shape ({target_shape}) do not "
         f"match."
     )
+
+
+def test_reshape_to_batch_event_scalar_event():
+    """Test that a scalar event shape keeps the batch and batches a 0-D input."""
+    assert reshape_to_batch_event(torch.ones(3), torch.Size([])).shape == (3,)
+    assert reshape_to_batch_event(torch.tensor(2.5), torch.Size([])).shape == (1,)
 
 
 @pytest.mark.parametrize(
@@ -881,3 +894,28 @@ def test_inverse_transform_maps_samples_to_the_base_distribution(build_fn):
 
     assert torch.allclose(noise.mean(0), torch.zeros(2), atol=0.15)
     assert torch.allclose(noise.std(0), torch.ones(2), atol=0.15)
+
+
+@pytest.mark.parametrize("build_fn", [build_maf, build_zuko_maf])
+def test_inverse_transform_with_embedding_net_broadcasts_condition_batch_shapes(
+    build_fn,
+):
+    """Unbatched and 2D-batched conditions give the noise of the paired batch."""
+    theta = torch.randn(6, 2)
+    images = torch.randn(6, 3, 16, 16)
+    embedding = CNNEmbedding(input_shape=(16, 16), in_channels=3, output_dim=4)
+    estimator = build_fn(theta, images, embedding_net=embedding, z_score_y="none")
+    estimator.eval()
+
+    with torch.no_grad():
+        noise_unbatched = estimator.inverse_transform(theta, images[0])
+        noise_batched = estimator.inverse_transform(theta, images[:1])
+        # Input batch (3,) broadcasts against a (2, 3) grid of distinct conditions.
+        noise_2d = estimator.inverse_transform(
+            theta[:3], images.reshape(2, 3, 3, 16, 16)
+        )
+        noise_paired = estimator.inverse_transform(theta[:3].repeat(2, 1), images)
+
+    assert torch.allclose(noise_unbatched, noise_batched, atol=1e-6)
+    assert noise_2d.shape == (2, 3, 2)
+    assert torch.allclose(noise_2d.reshape(6, 2), noise_paired, atol=1e-6)

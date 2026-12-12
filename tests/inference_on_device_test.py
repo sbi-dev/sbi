@@ -1131,6 +1131,22 @@ def test_restricted_prior_on_gpu():
 
 
 @pytest.mark.gpu
+def test_restricted_prior_with_density_thresholder_moves_with_to():
+    """`to()` also moves the distribution of a `get_density_thresholder`."""
+    device = process_device("gpu")
+    thresholder = utils.get_density_thresholder(
+        MultivariateNormal(zeros(2), eye(2)), num_samples_to_estimate_support=1_000
+    )
+    restricted_prior = utils.RestrictedPrior(
+        BoxUniform(-2 * ones(2), 2 * ones(2)), thresholder
+    )
+
+    restricted_prior.to(device)
+    samples = restricted_prior.sample((10,))
+    assert samples.device.type == torch.device(device).type
+
+
+@pytest.mark.gpu
 def test_torch_load_map_location_moves_restricted_prior_proposal():
     """A mapped load moves a `RestrictedPrior` proposal along with the posterior."""
     device = process_device("gpu")
