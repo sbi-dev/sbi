@@ -12,17 +12,17 @@ from sbi.inference.potentials.base_potential import BasePotential
 from sbi.samplers.importance.importance_sampling import importance_sample
 from sbi.samplers.importance.sir import sampling_importance_resampling
 from sbi.sbi_types import Proposal, Shape, TorchTransform
-from sbi.utils.torchutils import ensure_theta_batched, move_tensors
+from sbi.utils.torchutils import move_tensors
 
 
 class ImportanceSamplingPosterior(NeuralPosterior):
     r"""Provides importance sampling to sample from the posterior.
 
     SNLE or SNRE train neural networks to approximate the likelihood(-ratios).
-    `ImportanceSamplingPosterior` allows to estimate the posterior log-probability by
-    estimating the normlalization constant with importance sampling. It also allows to
-    perform importance sampling (with `.sample()`) and to draw approximate samples with
-    sampling-importance-resampling (SIR) (with `.sir_sample()`)
+    `ImportanceSamplingPosterior` estimates the posterior log-probability by
+    estimating the normalization constant with importance sampling. `.sample()` draws
+    approximate samples with sampling-importance-resampling (SIR) by default, or returns
+    samples and their log importance weights with `method="importance"`.
     """
 
     def __init__(
@@ -34,7 +34,6 @@ class ImportanceSamplingPosterior(NeuralPosterior):
         oversampling_factor: int = 32,
         max_sampling_batch_size: int = 10_000,
         device: Optional[Union[str, torch.device]] = None,
-        x_shape: Optional[torch.Size] = None,
     ):
         """
         Args:
@@ -47,20 +46,18 @@ class ImportanceSamplingPosterior(NeuralPosterior):
                 `.sample()` method. With `sir`, approximate posterior samples are
                 generated with sampling importance resampling (SIR). With
                 `importance`, the `.sample()` method returns a tuple of samples and
-                corresponding importance weights.
+                corresponding log importance weights.
             oversampling_factor: Number of proposed samples from which only one is
                 selected based on its importance weight.
             max_sampling_batch_size: The batch size of samples being drawn from the
                 proposal at every iteration.
             device: Device on which to sample, e.g., "cpu", "cuda" or "cuda:0". If
                 None, `potential_fn.device` is used.
-            x_shape: Deprecated, should not be passed.
         """
         super().__init__(
             potential_fn,
             theta_transform=theta_transform,
             device=device,
-            x_shape=x_shape,
         )
 
         self.proposal = proposal
@@ -77,7 +74,6 @@ class ImportanceSamplingPosterior(NeuralPosterior):
             "posterior and can evaluate the _unnormalized_ posterior density with "
             ".log_prob()."
         )
-        self.x_shape = x_shape
 
     def to(self, device: Union[str, torch.device]) -> Self:
         super().to(device)
@@ -99,6 +95,8 @@ class ImportanceSamplingPosterior(NeuralPosterior):
 
         Args:
             theta: Parameters $\theta$.
+            x: Observation. If not provided, uses the default `x`. Several
+                observations are combined as iid trials.
             track_gradients: Whether the returned tensor supports tracking gradients.
                 This can be helpful for e.g. sensitivity analysis, but increases memory
                 consumption.
@@ -109,9 +107,9 @@ class ImportanceSamplingPosterior(NeuralPosterior):
             `len($\theta$)`-shaped log-probability.
         """
         x = self._x_else_default_x(x)
-        self.potential_fn = self.potential_fn.bind(x)
+        self.potential_fn = self._bind_iid(x)
 
-        theta = ensure_theta_batched(torch.as_tensor(theta))
+        theta = self._theta_batched(theta)
 
         with torch.set_grad_enabled(track_gradients):
             potential_values = self.potential_fn(
@@ -142,6 +140,7 @@ class ImportanceSamplingPosterior(NeuralPosterior):
             The normalization constant as a scalar tensor.
         """
         x = self._x_else_default_x(x)
+        self.potential_fn = self._bind_iid(x)
         return torch.exp(
             self._estimate_log_normalization_constant(x, num_samples, force_update)
         )
@@ -153,7 +152,8 @@ class ImportanceSamplingPosterior(NeuralPosterior):
         """Returns the log normalization constant, cached per x and sample count.
 
         The estimate is computed in log space, because the importance weights of
-        e.g. many iid observations underflow when exponentiated.
+        e.g. many iid observations underflow when exponentiated. The caller binds
+        `self.potential_fn` to `x`.
         """
         log_normalization_constant = None
         if not force_update:
@@ -162,7 +162,7 @@ class ImportanceSamplingPosterior(NeuralPosterior):
             )
         if log_normalization_constant is None:
             _, log_importance_weights = importance_sample(
-                self.potential_fn.bind(x),
+                self.potential_fn,
                 proposal=self.proposal,
                 num_samples=num_samples,
             )
@@ -202,12 +202,13 @@ class ImportanceSamplingPosterior(NeuralPosterior):
         Args:
             sample_shape: Shape of samples that are drawn from posterior.
             x: Conditioning observation $x_o$. If not provided, uses the default `x`
-                set via `.set_default_x()`.
+                set via `.set_default_x()`. Several observations are combined as iid
+                trials.
             method: Either of [`sir`|`importance`]. This sets the behavior of the
                 `.sample()` method. With `sir`, approximate posterior samples are
                 generated with sampling importance resampling (SIR). With
                 `importance`, the `.sample()` method returns a tuple of samples and
-                corresponding importance weights.
+                corresponding log importance weights.
             oversampling_factor: Number of proposed samples from which only one is
                 selected based on its importance weight. If not provided, uses the
                 value specified at initialization.
@@ -219,7 +220,7 @@ class ImportanceSamplingPosterior(NeuralPosterior):
 
         method = self.method if method is None else method
 
-        self.potential_fn = self.potential_fn.bind(self._x_else_default_x(x))
+        self.potential_fn = self._bind_iid(self._x_else_default_x(x))
 
         if method == "sir":
             return self._sir_sample(
@@ -243,7 +244,7 @@ class ImportanceSamplingPosterior(NeuralPosterior):
         raise NotImplementedError(
             "Batched sampling is not implemented for ImportanceSamplingPosterior. \
            Alternatively you can use `sample` in a loop \
-           [posterior.sample(theta, x_o) for x_o in x]."
+           [posterior.sample(sample_shape, x=x_o) for x_o in x]."
         )
 
     def _importance_sample(
@@ -324,11 +325,14 @@ class ImportanceSamplingPosterior(NeuralPosterior):
         init_method: Union[str, Tensor],
         num_init_samples: int,
         x: Optional[Tensor] = None,
+        show_progress_bars: bool = False,
     ) -> Tensor:
         # With method="importance", `.sample()` returns weighted proposal samples.
         if init_method == "posterior":
-            return self._sir_sample((num_init_samples,))
-        return super()._map_inits(init_method, num_init_samples, x)
+            return self._sir_sample(
+                (num_init_samples,), show_progress_bars=show_progress_bars
+            )
+        return super()._map_inits(init_method, num_init_samples, x, show_progress_bars)
 
     def map(
         self,
@@ -358,7 +362,7 @@ class ImportanceSamplingPosterior(NeuralPosterior):
         in unbounded space and transform the result back into bounded space.
 
         Args:
-            x: Deprecated - use `.set_default_x()` prior to `.map()`.
+            x: No longer supported; use `.set_default_x()` before `.map()`.
             num_iter: Number of optimization steps that the algorithm takes
                 to find the MAP.
             learning_rate: Learning rate of the optimizer.

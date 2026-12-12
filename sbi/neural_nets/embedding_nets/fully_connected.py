@@ -5,7 +5,27 @@ from torch import Tensor, nn
 
 
 class FCEmbedding(nn.Module):
-    """Fully-connected multi-layer neural network to be used as embedding network."""
+    """Fully-connected multi-layer neural network to be used as embedding network.
+
+    Examples
+    --------
+
+    ::
+
+        import torch
+        from sbi.neural_nets.embedding_nets import FCEmbedding
+
+        embedding_net = FCEmbedding(
+            input_dim=8,
+            output_dim=20,
+        )
+
+        x = torch.randn(32, 8)
+        embeddings = embedding_net(x)
+
+        print(embeddings.shape)
+        # torch.Size([32, 20])
+    """
 
     def __init__(
         self,
@@ -35,7 +55,7 @@ class FCEmbedding(nn.Module):
             activation(),
         ]
         # first and last layer is defined by the input and output dimension.
-        # therefor the "number of hidden layeres" is num_layers-2
+        # therefore the "number of hidden layers" is num_layers-2
         for _ in range(num_layers - 2):
             layers.append(nn.Linear(num_hiddens, num_hiddens))
             layers.append(layer_norm(num_hiddens))

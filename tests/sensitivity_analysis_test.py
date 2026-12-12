@@ -1,13 +1,14 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
-# NOTE: the entire file was drafted by GPT-5 in GH Copilot, then editied by janfb.
+# NOTE: the entire file was drafted by GPT-5 in GH Copilot, then edited by janfb.
 
 from typing import Tuple
 
 import pytest
 import torch
 from torch import Tensor, nn
+from torch.optim.adam import Adam
 
 from sbi.analysis.sensitivity_analysis import (
     ActiveSubspace,
@@ -95,7 +96,7 @@ def test_destandardize_and_destandardizing_net_forward() -> None:
     # Create a batch with near-zero variance in one dim to exercise min-std flooring
     n, d = 50, 2
     col0 = torch.randn(n, 1)
-    col1 = torch.zeros(n, 1)
+    col1 = 1e-3 * torch.randn(n, 1)
     batch = torch.cat([col0, col1], dim=1)
 
     min_std = 0.5
@@ -118,7 +119,7 @@ def test_destandardize_and_destandardizing_net_forward() -> None:
 
 def test_destandardizing_net_single_sample_branch() -> None:
     """Tests destandardizing_net when batch has a single row."""
-    # When batch has a single row, we enter the else-branch and use t_std = 1
+    # A single row gives that row as the mean and a std of one.
     batch = torch.tensor([[2.0, -3.0]], dtype=torch.float32)
     net = destandardizing_net(batch, min_std=0.5)
     # For standardized input 0, output should equal mean (the single row)
@@ -308,3 +309,14 @@ def test_project_after_find_directions(
     assert proj2.shape == (theta.shape[0], 2)
     # Different dimensionality gives different projections
     assert not torch.allclose(proj1, proj2[:, :1])
+
+
+@pytest.mark.parametrize("posterior_stub", [True], indirect=True)
+def test_train_steps_with_fewer_rows_than_batch_size(posterior_stub, monkeypatch):
+    """Fewer training rows than `training_batch_size` still train the network."""
+    steps = []
+    monkeypatch.setattr(Adam, "step", lambda *a, **kw: steps.append(1))
+    a = ActiveSubspace(posterior_stub)
+    a.add_property(theta=torch.randn(20, 3), emergent_property=torch.randn(20, 1))
+    a.train(training_batch_size=200, max_num_epochs=1)
+    assert steps

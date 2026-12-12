@@ -4,7 +4,6 @@
 
 import inspect
 import logging
-import warnings
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -24,7 +23,7 @@ from sbi.utils.io import get_log_root
 
 
 def plot_summary(
-    trainer: Union[NeuralInference, Path, None] = None,
+    trainer: Union[NeuralInference, Path],
     tags: Optional[List[str]] = None,
     *,
     overlay: bool = False,
@@ -39,8 +38,6 @@ def plot_summary(
     plot_kwargs: Optional[Dict[str, Any]] = None,
     verbose: bool = True,
     tensorboard_scalar_limit: int = 10_000,
-    inference: Union[NeuralInference, Path, None] = None,
-    disable_tensorboard_prompt: Optional[bool] = None,
 ) -> Tuple[Figure, Axes]:
     """Plot scalar data logged by the TensorBoard tracker of a trainer.
 
@@ -55,22 +52,22 @@ def plot_summary(
             have the same length as ``tags`` if provided.
         labels: per-tag legend labels. ``None`` uses tag names. Must have the
             same length as ``tags`` if provided.
-        figsize: figure size in inches.
+        figsize: figure size in inches. Ignored when ``fig`` or ``axes`` is
+            passed.
         fontsize: fontsize for axis ticks and labels.
         xlabel: x-axis label.
         ylabel: per-tag y-axis labels. ``None`` uses tag names. Must have the
             same length as ``tags`` if provided.
-        fig: existing figure instance to plot into. If ``None``, creates one.
-        axes: existing axes to plot into. If ``None``, creates them.
+        fig: existing figure to plot into. If only ``fig`` is passed, the
+            subplots are created on it. If ``None``, it is taken from ``axes``,
+            or a new figure is created.
+        axes: existing axes to plot into: one axes with ``overlay=True``, else
+            one per tag. If ``None``, creates them.
         plot_kwargs: forwarded to ``ax.plot()``. ``colors`` and ``labels``
             (when set) take precedence over ``"color"`` / ``"label"`` here.
         verbose: if True (default), log the tensorboard launch hint and the
             list of valid tags.
         tensorboard_scalar_limit: max number of scalars loaded per tag.
-        inference: deprecated alias for ``trainer``. Will be removed in a
-            future release.
-        disable_tensorboard_prompt: deprecated, use ``verbose`` instead
-            (note the polarity flip). Will be removed in a future release.
 
     Returns:
         ``(fig, axes)`` for further composition (e.g. ``axes[0].set_title(...)``,
@@ -103,29 +100,6 @@ def plot_summary(
     """
     logger = logging.getLogger(__name__)
 
-    if inference is not None:
-        if trainer is not None:
-            raise TypeError(
-                "Pass either `trainer` or `inference` (deprecated), not both."
-            )
-        warnings.warn(
-            "`inference` is deprecated and will be removed in a future release; "
-            "use `trainer` instead.",
-            FutureWarning,
-            stacklevel=2,
-        )
-        trainer = inference
-    if trainer is None:
-        raise TypeError("plot_summary() missing required argument: 'trainer'")
-    if disable_tensorboard_prompt is not None:
-        warnings.warn(
-            "`disable_tensorboard_prompt` is deprecated and will be removed in a "
-            "future release; use `verbose` instead (note the polarity flip).",
-            FutureWarning,
-            stacklevel=2,
-        )
-        verbose = not disable_tensorboard_prompt
-
     if tags is None:
         tags = ["validation_loss"]
 
@@ -135,7 +109,8 @@ def plot_summary(
         if vals is not None and len(vals) != len(tags)
     ]
     if axes is not None:
-        n_axes = len(np.atleast_1d(axes))
+        axes = np.ravel(axes)  # type: ignore
+        n_axes = len(axes)
         expected_n_axes = 1 if overlay else len(tags)
         if n_axes != expected_n_axes:
             length_errors.append(
@@ -180,10 +155,10 @@ def plot_summary(
 
     _check_tags(scalars, tags)
 
-    if len(scalars[tags[0]]["step"]) == tensorboard_scalar_limit:
+    if any(len(scalars[tag]["step"]) == tensorboard_scalar_limit for tag in tags):
         logger.warning(
             (
-                "Event data as large as the chosen limit for tensorboard scalars."
+                "Event data as large as the chosen limit for tensorboard scalars. "
                 "Tensorboard might be subsampling your data, as "
                 "https://stackoverflow.com/a/65564389/7770835 explains."
                 " Consider increasing tensorboard_scalar_limit to see all data.\n"
@@ -193,14 +168,16 @@ def plot_summary(
     plot_options = _get_default_opts()
     plot_options.update(figsize=figsize, fontsize=fontsize)
 
-    if fig is None or axes is None:
-        num_subplots = 1 if overlay else len(tags)
-        fig, axes = plt.subplots(  # pyright: ignore[reportAssignmentType]
-            1,
-            num_subplots,
-            figsize=plot_options["figsize"],
-            **plot_options["subplots"],
+    num_subplots = 1 if overlay else len(tags)
+    if axes is None:
+        if fig is None:
+            fig = plt.figure(figsize=plot_options["figsize"])
+        axes = fig.subplots(  # pyright: ignore[reportAssignmentType]
+            1, num_subplots, **plot_options["subplots"]
         )
+        fig.subplots_adjust(wspace=0.3)
+    elif fig is None:
+        fig = axes[0].figure
     axes = np.atleast_1d(axes)  # type: ignore
     assert fig is not None and axes is not None
 
@@ -218,7 +195,9 @@ def plot_summary(
     for ax, tag_items in subplot_specs:
         for i, tag in tag_items:
             # Precedence: explicit `colors`/`labels` > plot_kwargs > matplotlib default.
-            kw = {**user_kwargs, "label": _labels[i]}
+            kw = dict(user_kwargs)
+            if labels is not None or "label" not in kw:
+                kw["label"] = _labels[i]
             if colors is not None:
                 kw["color"] = colors[i]
             ax.plot(scalars[tag]["step"], scalars[tag]["value"], **kw)
@@ -230,8 +209,6 @@ def plot_summary(
 
         if labels is not None or (overlay and len(tags) > 1):
             ax.legend(fontsize=fontsize)
-
-    plt.subplots_adjust(wspace=0.3)
 
     return fig, axes  # type: ignore
 

@@ -1,7 +1,6 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
-from copy import deepcopy
 from typing import Callable, List, Optional, Tuple, Union
 
 import torch
@@ -9,7 +8,10 @@ import torch.distributions.transforms as torch_tf
 from torch import Tensor, nn
 from torch.distributions import Distribution
 
-from sbi.inference.potentials.base_potential import BasePotential
+from sbi.inference.potentials.base_potential import (
+    BasePotential,
+    resolve_track_gradients,
+)
 from sbi.neural_nets.estimators.mixture_density_estimator import (
     MixtureDensityEstimator,
     ProposalCorrectedMDN,
@@ -226,32 +228,29 @@ class ConditionedPotential(BasePotential):
         self.dims_to_sample = dims_to_sample
         self.device = self.potential_fn.device
 
-    def __call__(self, theta: Tensor, track_gradients: bool = True) -> Tensor:
+    def __call__(self, theta: Tensor, track_gradients: Optional[bool] = None) -> Tensor:
         r"""
         Returns the conditional potential $\log(p(\theta_i|\theta_j, x))$.
 
         Args:
             theta: Free parameters $\theta_i$, batch dimension 1.
-            x_o: Unused keyword argument. Only present to match the signature of the
-                `Potential` class.
-            track_gradients: Whether to track gradients.
+            track_gradients: Whether to track gradients. `None` keeps the caller's
+                grad mode.
 
         Returns:
             Conditional posterior log-probability $\log(p(\theta_i|\theta_j, x))$,
             masked outside of prior.
         """
-        theta_ = ensure_theta_batched(torch.as_tensor(theta, dtype=torch.float32))
+        track_gradients = resolve_track_gradients(track_gradients)
+        with torch.set_grad_enabled(track_gradients):
+            theta_ = ensure_theta_batched(torch.as_tensor(theta, dtype=torch.float32))
 
-        # `theta_condition`` will first have all entries of the `condition` and then
-        # override the entries that should be sampled with `theta` (see below).
-        theta_condition = deepcopy(self.condition)
+            # One copy of the `condition` per `theta` (e.g. multi-chain MCMC), with the
+            # entries that are sampled replaced by `theta`.
+            theta_condition = self.condition.detach().repeat(theta_.shape[0], 1)
+            theta_condition[:, self.dims_to_sample] = theta_
 
-        # In case `theta` is a batch of theta (e.g. multi-chain MCMC), we have to
-        # repeat `theta_condition`` to the same batchsize.
-        theta_condition = theta_condition.repeat(theta_.shape[0], 1)
-        theta_condition[:, self.dims_to_sample] = theta_
-
-        return self.potential_fn(theta_condition, track_gradients=track_gradients)
+            return self.potential_fn(theta_condition, track_gradients=track_gradients)
 
     @property
     def x_embedding_net(self) -> Optional[nn.Module]:
@@ -259,9 +258,24 @@ class ConditionedPotential(BasePotential):
         return self.potential_fn.x_embedding_net
 
     @property
+    def x_event_shape(self) -> Optional[torch.Size]:
+        """Delegate to the wrapped potential."""
+        return self.potential_fn.x_event_shape
+
+    @property
+    def warns_on_implicit_iid(self) -> bool:
+        """Delegate to the wrapped potential."""
+        return self.potential_fn.warns_on_implicit_iid
+
+    @property
+    def iid_breaks_normalization(self) -> bool:
+        """Delegate to the wrapped potential."""
+        return self.potential_fn.iid_breaks_normalization
+
+    @property
     def x_is_iid(self) -> bool:
-        """If x has batch dimension greater than 1, whether to intepret the batch as iid
-        samples or batch of data points."""
+        """If x has batch dimension greater than 1, whether to interpret the batch as
+        iid samples or batch of data points."""
         if hasattr(self, "_x_is_iid") and self._x_is_iid is not None:
             return self._x_is_iid
         elif hasattr(self, "potential_fn") and self.potential_fn is not None:
@@ -279,7 +293,7 @@ class ConditionedPotential(BasePotential):
         import warnings
 
         warnings.warn(
-            "set_x() is deprecated, use bind() instead",
+            "`set_x()` is deprecated and will be removed in sbi 0.29. Use `bind()`.",
             FutureWarning,
             stacklevel=2,
         )
@@ -300,10 +314,7 @@ class ConditionedPotential(BasePotential):
     @property
     def x_o(self) -> Tensor:
         """Return the observed data at which the potential is evaluated."""
-        if self.potential_fn._x_o is not None:
-            return self.potential_fn._x_o
-        else:
-            raise ValueError("No observed data is available.")
+        return self.potential_fn.x_o
 
     def return_x_o(self) -> Optional[Tensor]:
         """Return the observed data at which the potential is evaluated.
@@ -311,7 +322,7 @@ class ConditionedPotential(BasePotential):
         Difference to the `x_o` property is that it will not raise an error if
         `self._x_o` is `None`.
         """
-        return self.potential_fn._x_o
+        return self.potential_fn.return_x_o()
 
 
 class RestrictedPriorForConditional:
@@ -320,7 +331,7 @@ class RestrictedPriorForConditional:
 
     The resulting prior samples only from the free dimensions of the conditional.
 
-    This is needed for the the MCMC initialization functions when conditioning. For the
+    This is needed for the MCMC initialization functions when conditioning. For the
     prior init, we could post-hoc select the relevant dimensions. But for SIR, we want
     to evaluate the `potential_fn` of the conditional posterior, which takes only a
     subset of the full parameter vector theta (only the `dims_to_sample`). This subset
@@ -360,7 +371,7 @@ class RestrictedTransformForConditional(torch_tf.Transform):
     case `theta` is a batch of `theta` (e.g. multi-chain MCMC), we have to repeat
     `theta_condition`` to the match the batchsize.
 
-    This is needed for the the MCMC initialization functions when conditioning and when
+    This is needed for the MCMC initialization functions when conditioning and when
     transforming the samples back into the original theta space after sampling.
     """
 

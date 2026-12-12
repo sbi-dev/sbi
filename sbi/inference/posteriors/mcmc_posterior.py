@@ -16,7 +16,6 @@ from torch import multiprocessing as mp
 
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.inference.potentials.base_potential import BasePotential
-from sbi.neural_nets.estimators.shape_handling import reshape_to_batch_event
 from sbi.samplers.mcmc import (
     IterateParameters,
     SliceSamplerSerial,
@@ -30,7 +29,6 @@ from sbi.utils import mcmc_transform
 from sbi.utils.pbar import progress_disabled, sampling_desc, tqdm
 from sbi.utils.potentialutils import pyro_potential_wrapper, transformed_potential
 from sbi.utils.torchutils import (
-    ensure_theta_batched,
     tensor2numpy,
 )
 from sbi.utils.typechecks import validate_target_accept
@@ -65,7 +63,7 @@ class MCMCPosterior(NeuralPosterior):
         num_workers: int = 1,
         mp_context: Literal["fork", "spawn"] = "spawn",
         device: Optional[Union[str, torch.device]] = None,
-        x_shape: Optional[torch.Size] = None,
+        *,
         target_accept: Optional[float] = None,
     ):
         """
@@ -98,7 +96,7 @@ class MCMCPosterior(NeuralPosterior):
             init_strategy_parameters: Dictionary of keyword arguments passed to the
                 init strategy, e.g., for `init_strategy=sir` this could be
                 `num_candidate_samples`, i.e., the number of candidates to find init
-                locations (internal default is `1000`), or `device`.
+                locations (internal default is `10000`), or `device`.
             num_workers: number of cpu cores used to parallelize mcmc
             mp_context: Multiprocessing start method, either `"fork"` or `"spawn"`
                 (default), used by Pyro and PyMC samplers. `"fork"` can be significantly
@@ -106,7 +104,6 @@ class MCMCPosterior(NeuralPosterior):
                 (e.g. Linux and macOS, not Windows).
             device: Training device, e.g., "cpu", "cuda" or "cuda:0". If None,
                 `potential_fn.device` is used.
-            x_shape: Deprecated, should not be passed.
             target_accept: Target acceptance probability used only by the PyMC
                 samplers `hmc_pymc` and `nuts_pymc`; it is ignored by `slice_pymc`,
                 the Pyro samplers (`hmc_pyro`, `nuts_pyro`) and the numpy slice
@@ -119,7 +116,6 @@ class MCMCPosterior(NeuralPosterior):
             potential_fn,
             theta_transform=theta_transform,
             device=device,
-            x_shape=x_shape,
         )
 
         self.proposal = proposal
@@ -138,13 +134,12 @@ class MCMCPosterior(NeuralPosterior):
 
         # Hardcode parameter name to reduce clutter kwargs.
         self.param_name = "theta"
-        self.x_shape = x_shape
 
         self.potential_ = self._prepare_potential(method)
 
         self._purpose = (
             "It provides MCMC to .sample() from the posterior and "
-            "can evaluate the _unnormalized_ posterior density with .log_prob()."
+            "can evaluate the _unnormalized_ posterior density with .potential()."
         )
 
     def to(self, device: Union[str, torch.device]) -> Self:
@@ -169,7 +164,7 @@ class MCMCPosterior(NeuralPosterior):
     @property
     def mcmc_method(self) -> str:
         """Returns MCMC method."""
-        return self._mcmc_method
+        return self.method
 
     @mcmc_method.setter
     def mcmc_method(self, method: str) -> None:
@@ -181,16 +176,20 @@ class MCMCPosterior(NeuralPosterior):
         """Returns sampler created by `sample`."""
         return self._posterior_sampler
 
-    def set_mcmc_method(self, method: str) -> "NeuralPosterior":
-        """Sets sampling method to for MCMC and returns `NeuralPosterior`.
+    def set_mcmc_method(self, method: str) -> "MCMCPosterior":
+        """Sets sampling method for MCMC and returns `MCMCPosterior`.
 
         Args:
             method: Method to use.
 
         Returns:
-            `NeuralPosterior` for chainable calls.
+            `MCMCPosterior` for chainable calls.
+
+        Raises:
+            NotImplementedError: If `method` is not an MCMC method of sbi.
         """
-        self._mcmc_method = method
+        self.potential_ = self._prepare_potential(method)
+        self.method = method
         return self
 
     def log_prob(
@@ -200,6 +199,8 @@ class MCMCPosterior(NeuralPosterior):
 
         Args:
             theta: Parameters $\theta$.
+            x: Observation. If not provided, uses the default `x`. Several
+                observations are combined as iid trials.
             track_gradients: Whether the returned tensor supports tracking gradients.
                 This can be helpful for e.g. sensitivity analysis, but increases memory
                 consumption.
@@ -208,19 +209,15 @@ class MCMCPosterior(NeuralPosterior):
             `len($\theta$)`-shaped log-probability.
         """
         warn(
-            "`.log_prob()` is deprecated for methods that can only evaluate the "
-            "log-probability up to a normalizing constant. Use `.potential()` instead.",
+            f"`{type(self).__name__}.log_prob()` is deprecated and will be removed in "
+            "sbi v0.29.0, because this posterior can only evaluate the log-probability "
+            "up to a normalizing constant. Use `.potential(theta, x)`, which returns "
+            "the same values.",
+            FutureWarning,
             stacklevel=2,
         )
-        warn("The log-probability is unnormalized!", stacklevel=2)
 
-        x = self._x_else_default_x(x)
-        self.potential_fn = self.potential_fn.bind(x, x_is_iid=True)
-
-        theta = ensure_theta_batched(torch.as_tensor(theta))
-        return self.potential_fn(
-            theta.to(self._device), track_gradients=track_gradients
-        )
+        return self.potential(theta, x=x, track_gradients=track_gradients)
 
     def sample(
         self,
@@ -244,7 +241,8 @@ class MCMCPosterior(NeuralPosterior):
                 sample_shape is multidimensional we simply draw `sample_shape.numel()`
                 samples and then reshape into the desired shape.
             x: Conditioning observation $x_o$. If not provided, uses the default `x`
-                set via `.set_default_x()`.
+                set via `.set_default_x()`. Several observations are combined as iid
+                trials.
             method: MCMC method to use. One of `slice_np`, `slice_np_vectorized`,
                 `hmc_pyro`, `nuts_pyro`, `slice_pymc`, `hmc_pymc`, `nuts_pymc`.
                 If not provided, uses the method specified at initialization.
@@ -274,7 +272,7 @@ class MCMCPosterior(NeuralPosterior):
         """
 
         x = self._x_else_default_x(x)
-        self.potential_fn = self.potential_fn.bind(x, x_is_iid=True)
+        self.potential_fn = self._bind_iid(x)
 
         # Replace arguments that were not passed with their default.
         method = self.method if method is None else method
@@ -397,7 +395,7 @@ class MCMCPosterior(NeuralPosterior):
         Returns:
             Samples from the posteriors of shape (*sample_shape, B, *input_shape)
         """
-        self._assert_finite_x(x)
+        x = self._process_x(x)
 
         # Replace arguments that were not passed with their default.
         method = self.method if method is None else method
@@ -427,13 +425,7 @@ class MCMCPosterior(NeuralPosterior):
             )
             num_chains = torch.Size(sample_shape).numel()
 
-        # custom shape handling to make sure to match the batch size of x and theta
-        # without unnecessary combinations.
-        if len(x.shape) == 1:
-            x = x.unsqueeze(0)
         batch_size = x.shape[0]
-
-        x = reshape_to_batch_event(x, event_shape=x.shape[1:])
 
         # For batched sampling, we want `num_chains` for each observation in the batch.
         # Here we repeat the observations ABC -> AAABBBCCC, so that the chains are
@@ -522,7 +514,7 @@ class MCMCPosterior(NeuralPosterior):
                 [`proposal`|`sir`|`resample`|`latest_sample`].
             kwargs: Passed on to init function. This way, init specific keywords can
                 be set through `mcmc_parameters`. Unused arguments will be absorbed by
-                the intitialization method.
+                the initialization method.
 
         Returns: Initialization function.
         """
@@ -555,20 +547,32 @@ class MCMCPosterior(NeuralPosterior):
                 f"Init strategy {init_strategy} is not implemented."
             )
 
-    def _check_latest_sample_supply(self, init_strategy: str, num_needed: int) -> None:
+    def _check_latest_sample_supply(
+        self, init_strategy: str, num_needed: int, num_xos: int = 1
+    ) -> None:
         """Fail before sampling if `latest_sample` cannot supply enough chain states.
 
         Args:
             init_strategy: The requested init strategy.
             num_needed: Number of initial parameters this call draws.
+            num_xos: Number of observations this call samples for.
 
         Raises:
-            ValueError: If the last run stored fewer states than this call needs.
+            ValueError: If the last run sampled another number of observations, or
+                stored fewer states than this call needs.
         """
         stored_params = getattr(self, "_mcmc_init_params", None)
         if init_strategy != "latest_sample" or stored_params is None:
             return
 
+        stored_num_xos = getattr(self, "_mcmc_init_num_xos", 1)
+        if stored_num_xos != num_xos:
+            raise ValueError(
+                "`init_strategy='latest_sample'` continues the chains of each x "
+                f"from the last run, which sampled {stored_num_xos} x, but this "
+                f"call samples {num_xos}. Pass the same batch of x, or use another "
+                "init strategy."
+            )
         stored = len(stored_params)
         if num_needed > stored:
             raise ValueError(
@@ -593,7 +597,7 @@ class MCMCPosterior(NeuralPosterior):
             init_strategy: Specifies the initialization method. Either of
                 [`proposal`|`sir`|`resample`|`latest_sample`].
             num_chains: number of MCMC chains, generates initial params for each
-            num_workers: number of CPU cores for parallization
+            num_workers: number of CPU cores for parallelization
             show_progress_bars: whether to show progress bars for SIR init
             kwargs: Passed on to `_build_mcmc_init_fn`.
 
@@ -668,7 +672,7 @@ class MCMCPosterior(NeuralPosterior):
                 [`proposal`|`sir`|`resample`|`latest_sample`].
             num_chains_per_x: number of MCMC chains for each x, generates initial params
                 for each x
-            num_workers: number of CPU cores for parallization
+            num_workers: number of CPU cores for parallelization
             show_progress_bars: whether to show progress bars for SIR init
             kwargs: Passed on to `_build_mcmc_init_fn`.
 
@@ -676,8 +680,16 @@ class MCMCPosterior(NeuralPosterior):
             Tensor: initial parameters, one for each chain
         """
 
-        # One init per chain per observation, all drawn from the same iterator.
-        self._check_latest_sample_supply(init_strategy, len(x) * num_chains_per_x)
+        self._check_latest_sample_supply(
+            init_strategy, len(x) * num_chains_per_x, num_xos=len(x)
+        )
+
+        stored = getattr(self, "_mcmc_init_params", None)
+        if init_strategy == "latest_sample" and stored is not None:
+            # The last run stored its chains grouped by x; each x continues its own.
+            stored = stored.reshape(len(x), -1, stored.shape[-1])
+            return stored[:, :num_chains_per_x].reshape(-1, stored.shape[-1])
+        # Without stored states, `_build_mcmc_init_fn` raises for `latest_sample`.
 
         potential_ = self.potential_fn
         initial_params = []
@@ -751,7 +763,7 @@ class MCMCPosterior(NeuralPosterior):
             interchangeable_chains: Whether chains are interchangeable, i.e., whether
                 we can mix samples between chains.
             num_workers: Number of CPU cores to use.
-            init_width: Inital width of brackets.
+            init_width: Initial width of brackets.
             show_progress_bars: Whether to show a progressbar during sampling;
                 can only be turned off for vectorized sampler.
             num_xos: Number of observations. Chains and samples are split evenly
@@ -800,7 +812,9 @@ class MCMCPosterior(NeuralPosterior):
         self._posterior_sampler = posterior_sampler
 
         # Save sample as potential next init (if init_strategy == 'latest_sample').
-        self._mcmc_init_params = samples[:, -1, :].reshape(num_chains, dim_samples)
+        # A float32 copy: a view would keep the whole trace alive and in pickles.
+        self._mcmc_init_params = samples[:, -1, :].to(torch.float32, copy=True)
+        self._mcmc_init_num_xos = num_xos
 
         # Update: If chains are interchangeable, return concatenated samples. Otherwise
         # return samples per chain.
@@ -1013,7 +1027,7 @@ class MCMCPosterior(NeuralPosterior):
         in unbounded space and transform the result back into bounded space.
 
         Args:
-            x: Deprecated - use `.set_default_x()` prior to `.map()`.
+            x: No longer supported; use `.set_default_x()` before `.map()`.
             num_iter: Number of optimization steps that the algorithm takes
                 to find the MAP.
             learning_rate: Learning rate of the optimizer.

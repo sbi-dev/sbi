@@ -1,5 +1,284 @@
 # Changelog
 
+## Unreleased
+
+### ⚠️ Breaking Changes
+
+* **VI trains an NSF by default, and `train_amortized()` trains longer and builds the flow named in `q`** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): for the old behavior of `train()`, pass `q="maf"`; for that of `train_amortized()`, keep `q="nsf"` and pass `max_num_iters=500, stop_after_iters=20`. With `q="gf"`, a Gaussian or a custom `q`, `train_amortized()` raises: pass `flow_type="nsf"`.
+* **`train_amortized()` raises when no validation loss is finite, and `evaluate()` raises for an amortized posterior** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): the first used to return an untrained flow, the second failed inside a metric.
+* **A VI copy (`q=<VIPosterior>`) keeps the prior it is given and raises when that prior has another support than its source's** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): start with a new `q`, e.g. `q="nsf"`.
+
+### 🐛 Bug Fixes
+
+* **`VIPosterior` copies, `map()` on bounded priors and amortized VI training** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb)
+* **Priors and posteriors that hold a Python module work with VI and device moves** ([#2326](https://github.com/sbi-dev/sbi/pull/2326) by @janfb): the tensor walks behind device detection and device moves no longer enter Python modules, so a prior with, e.g., an array namespace `xp = numpy` no longer fails.
+* **Alpha VI with `dreg=True` uses the right gradient weights** ([#2273](https://github.com/sbi-dev/sbi/pull/2273) by @Rohan-Dedhia): the gradients were `n_particles` times too large at alpha=0, and biased for alpha other than 0 and 1. `unbiased=True` with `dreg=True` now raises a ValueError. The VI warm-up now ends with a fresh optimizer state, so its Adam moments no longer slow down losses with small gradients, such as IW or alpha=0 VI with `dreg=True`.
+* **`plot_summary` draws into a passed `fig` or `axes` alone, keeps a `label` in `plot_kwargs` and warns about subsampling for every tag** ([#2290](https://github.com/sbi-dev/sbi/pull/2290) by @janfb)
+
+## v0.28.0
+
+sbi 0.28 brings the Simformer, typed per-model configs for every network, `save()` and `load()` for trainers and posteriors, parallel simulation with `simulate_from_theta`, and the `bind()` API for potentials. Most of the release is a large correctness sweep: about 100 bug-fix PRs across training, sampling, diagnostics and plotting, many of them found and fixed by 25 new contributors. It also removes the aliases deprecated in v0.27.0 (`SNPE`, `SNLE`, `SNRE` and friends) and the deprecations due in this release, and requires Python 3.11, torch 2.5 and zuko 1.3. Please read the breaking changes before you upgrade: several fixes change numbers you may have saved, e.g. z-scoring, the default zuko networks, the TARP p-value and multi-round NPE-A.
+
+Thanks to everyone who contributed to this release: @AndreIsraelAO, @Abhinav3499, @aniketpandey05, @AryanRG, @Ashwini8686, @BHARATH0153, @bmalezieux, @CaptainAni187, @clarkf19, @dgedon, @dhruvb2028, @G26karthik, @janfb, @Jocho-Smith, @JoeyTan21, @mayuriphad, @mmporong, @Mohit-Ak, @nMaax, @patelshivani2283-lab, @pawank925, @Rohan-Dedhia, @SahilKumar75, @satwiksps, @shivansh023023, @ShreyanshGoyal, @soujasK, @studentarijitpaul, @tanmayBeginsJourney, @ThomasGesseyJonesPX, @varunikarai, @vitorbborges and @YashDoesCode.
+
+### ✨ Highlights
+
+* **Simformer: sample any conditional of a joint model** ([#1621](https://github.com/sbi-dev/sbi/pull/1621) by @nMaax)
+* **Typed per-model configs for every network** ([#1986](https://github.com/sbi-dev/sbi/pull/1986), [#1975](https://github.com/sbi-dev/sbi/pull/1975), [#1996](https://github.com/sbi-dev/sbi/pull/1996), [#1997](https://github.com/sbi-dev/sbi/pull/1997), [#1957](https://github.com/sbi-dev/sbi/pull/1957), [#1921](https://github.com/sbi-dev/sbi/pull/1921) by @satwiksps, docs in [#1987](https://github.com/sbi-dev/sbi/pull/1987))
+* **Save and load trainers and posteriors** ([#2007](https://github.com/sbi-dev/sbi/pull/2007) by @BHARATH0153)
+* **`simulate_from_theta` runs any simulator on given parameters, in parallel** ([#1738](https://github.com/sbi-dev/sbi/pull/1738) by @bmalezieux)
+* **Potentials get `bind(x_o)`** ([#1989](https://github.com/sbi-dev/sbi/pull/1989), ported from the GSoC 2026 work of @Jocho-Smith)
+* **NaN-padded observations with every posterior** ([#1988](https://github.com/sbi-dev/sbi/pull/1988) by @janfb, [#1828](https://github.com/sbi-dev/sbi/pull/1828) by @patelshivani2283-lab)
+* **`kl_divergence_mc` estimates the KL divergence between two posteriors** ([#1993](https://github.com/sbi-dev/sbi/pull/1993) by @vitorbborges): for posteriors with a normalized `log_prob()`.
+
+### ⚠️ Breaking Changes
+
+#### Requirements
+
+* **sbi requires Python 3.11 or newer** ([#2068](https://github.com/sbi-dev/sbi/pull/2068) by @janfb)
+* **sbi requires torch 2.5 or newer** ([#2245](https://github.com/sbi-dev/sbi/pull/2245) by @janfb): `LRUEmbedding(mode="scan")` needs torch 2.8; use `mode="loop"` below.
+* **sbi requires zuko 1.3 or newer** ([#2289](https://github.com/sbi-dev/sbi/pull/2289) by @janfb)
+* **sbi requires joblib 1.3 or newer** ([#1738](https://github.com/sbi-dev/sbi/pull/1738) by @bmalezieux)
+
+#### Removed names and arguments
+
+* **The aliases deprecated in v0.27.0 are removed** ([#2164](https://github.com/sbi-dev/sbi/pull/2164) by @dgedon): use `NPE`, `NLE`, `NRE`, `MCABC`, `SMCABC` and their variants.
+* **`VectorFieldPosterior.sample()` no longer takes `sample_with`** ([#2164](https://github.com/sbi-dev/sbi/pull/2164) by @dgedon): pass it to `build_posterior()`.
+* **`mixed_likelihood_estimator_based_potential` and `MixedLikelihoodBasedPotential` are removed** ([#2249](https://github.com/sbi-dev/sbi/pull/2249) by @janfb): use `likelihood_estimator_based_potential`.
+* **Trainers no longer take `summary_writer`** ([#2249](https://github.com/sbi-dev/sbi/pull/2249) by @janfb): pass `tracker=TensorBoardTracker(summary_writer)`.
+* **`FMPE` and `NPSE` no longer take `density_estimator`, and `NPSE` no longer takes `score_estimator`** ([#2249](https://github.com/sbi-dev/sbi/pull/2249) by @janfb): pass the estimator as `vf_estimator`.
+* **The flat vector field builders and their config classes are removed** ([#1996](https://github.com/sbi-dev/sbi/pull/1996) by @satwiksps): use `FlowMatchingConfig` or the score configs from `sbi.neural_nets`.
+* **`ConditionalFlowConfig`, `ClassifierConfig` and the `model_builders` dictionaries are removed** ([#1997](https://github.com/sbi-dev/sbi/pull/1997) by @satwiksps): use the per-model configs from `sbi.neural_nets`.
+* **`build_zuko_cnf` and the `"CNF"` option of `build_zuko_flow` are removed** ([#2162](https://github.com/sbi-dev/sbi/pull/2162) by @dgedon): use flow matching (`FMPE`) for a continuous flow.
+* **`FlowMatchingEstimator` no longer takes `num_freqs` or other unknown keyword arguments** ([#2249](https://github.com/sbi-dev/sbi/pull/2249) by @janfb): unknown arguments raise a `TypeError`.
+* **`plot_summary` no longer takes `inference` or `disable_tensorboard_prompt`** ([#2249](https://github.com/sbi-dev/sbi/pull/2249) by @janfb): use `trainer`, and `verbose=False`.
+* **`LC2ST` and `LC2ST_NF` no longer take `thetas`, and their `get_scores()` and `get_statistics_under_null_hypothesis()` no longer take `return_probs`** ([#2249](https://github.com/sbi-dev/sbi/pull/2249) by @janfb): use `prior_samples` and the returned `LC2STScores`.
+* **Posteriors no longer take `x_shape`** ([#2249](https://github.com/sbi-dev/sbi/pull/2249) by @janfb)
+* **`potential.x_o = ...` no longer works** ([#1989](https://github.com/sbi-dev/sbi/pull/1989)): use `potential = potential.bind(x_o)`.
+* **NPE-A no longer accepts an arbitrary object with `get_mog_params()` as a proposal** ([#2103](https://github.com/sbi-dev/sbi/pull/2103) by @janfb): use an `NPE_A_Posterior`, a one-component `MoG` or a `MultivariateNormal`.
+
+#### Changed results and behaviour
+
+* **`DirectPosterior.sample()` returns the requested `sample_shape`** ([#2019](https://github.com/sbi-dev/sbi/pull/2019) by @janfb): `sample()` now returns `(D,)` instead of `(1, D)`.
+* **Posteriors check the shape of `x`, and those that support iid data combine several observations as trials** ([#2140](https://github.com/sbi-dev/sbi/pull/2140) by @janfb)
+* **Posteriors check the width of theta** ([#2194](https://github.com/sbi-dev/sbi/pull/2194) by @Ashwini8686)
+* **Amortized VI `sample()` and `log_prob()` take one observation** ([#2193](https://github.com/sbi-dev/sbi/pull/2193) by @BHARATH0153): use `sample_batched()` and `log_prob_batched()`.
+* **Amortized VI raises for objectives other than `"rKL"`** ([#2074](https://github.com/sbi-dev/sbi/pull/2074) by @BHARATH0153)
+* **Multi-round NPE-A trains one Gaussian per round and needs `train(final_round=...)`** ([#2110](https://github.com/sbi-dev/sbi/pull/2110) by @janfb)
+* **The conditioned MNLE potential includes the prior** ([#2084](https://github.com/sbi-dev/sbi/pull/2084) by @janfb)
+* **Guided and iid sampling of vector field posteriors gives different samples** ([#2111](https://github.com/sbi-dev/sbi/pull/2111) by @janfb)
+* **`sample()` raises for ODE sampling with iid data or guidance** ([#2111](https://github.com/sbi-dev/sbi/pull/2111) by @janfb): build the posterior with `sample_with="sde"`.
+* **`simulate_for_sbi` runs on `simulate_from_theta`** ([#1738](https://github.com/sbi-dev/sbi/pull/1738) by @bmalezieux): with `num_workers > 1`, simulators receive CPU tensors.
+* **A prior that returns numpy arrays passes numpy arrays to the simulator** ([#2224](https://github.com/sbi-dev/sbi/pull/2224) by @BHARATH0153)
+* **`sample_batched()` and `log_prob_batched()` raise for NaN or Inf in `x`** ([#1988](https://github.com/sbi-dev/sbi/pull/1988) by @janfb): NaN padding passes when the embedding net accepts it.
+* **The `log_prob()` normalizer of NPE always stops, and FMPE and NPSE get one** ([#2239](https://github.com/sbi-dev/sbi/pull/2239) by @janfb, [#2015](https://github.com/sbi-dev/sbi/pull/2015) by @janfb, [#2216](https://github.com/sbi-dev/sbi/pull/2216) by @BHARATH0153)
+* **`RestrictedPrior` uses the device of its prior, and its `device` argument is deprecated** ([#2234](https://github.com/sbi-dev/sbi/pull/2234) by @janfb): use `.to(device)`; `device` goes in v0.29.0.
+* **`RestrictedPrior.log_prob()` follows the caller's grad mode** ([#2298](https://github.com/sbi-dev/sbi/pull/2298) by @dgedon)
+* **`NPE_PFN.build_posterior` picks the posterior from a typed `posterior_parameters`** ([#2249](https://github.com/sbi-dev/sbi/pull/2249) by @janfb): `DirectPosteriorParameters()` now builds a `DirectPosterior`; use `FilteredDirectPosteriorParameters()` to keep filtering.
+* **Potentials follow the caller's grad mode** ([#2127](https://github.com/sbi-dev/sbi/pull/2127) by @janfb): pass `track_gradients=True` where you need gradients inside `torch.no_grad()`.
+
+#### Changed networks
+
+These changes alter networks built with this version. Networks saved with `save()` or pickled whole keep their old layers unless noted.
+
+* **Zuko flows get two hidden layers for an int `hidden_features`** ([#2115](https://github.com/sbi-dev/sbi/pull/2115) by @janfb)
+* **Unconditional zuko flows z-score their input before the flow transforms** ([#2105](https://github.com/sbi-dev/sbi/pull/2105) by @aniketpandey05)
+* **Marginal NSF and NCSF flows use the `num_bins` you set** ([#1975](https://github.com/sbi-dev/sbi/pull/1975) by @satwiksps): the default is now 10 bins instead of 8.
+* **Embedding nets end in a linear layer** ([#2118](https://github.com/sbi-dev/sbi/pull/2118) by @janfb)
+* **`PermutationInvariantEmbedding` passes log(1 + N) instead of the trial count N** ([#2113](https://github.com/sbi-dev/sbi/pull/2113) by @janfb): this also changes networks saved with older sbi; retrain them.
+* **Structured z-scoring uses the std over all values** ([#2240](https://github.com/sbi-dev/sbi/pull/2240) by @janfb, [#2171](https://github.com/sbi-dev/sbi/pull/2171) by @G26karthik)
+* **z-scoring leaves constant features unscaled** ([#2240](https://github.com/sbi-dev/sbi/pull/2240) by @janfb)
+* **z-scoring keeps float32 precision for data with a large mean and a small spread** ([#2246](https://github.com/sbi-dev/sbi/pull/2246) by @janfb)
+* **The NPSE loss averages over parameter dimensions** ([#2083](https://github.com/sbi-dev/sbi/pull/2083) by @BHARATH0153)
+
+#### Changed diagnostics and metrics
+
+* **`check_tarp` returns a p-value that tests calibration, and needs `num_tarp_samples` for it** ([#2156](https://github.com/sbi-dev/sbi/pull/2156) by @janfb): pass `num_tarp_samples`.
+* **`wasserstein_2_squared` and ABC's `Distance("wasserstein")` scale the regularization with the mean cost and warn when they do not converge, and `epsilon` becomes `relative_epsilon`** ([#2078](https://github.com/sbi-dev/sbi/pull/2078) by @G26karthik): `relative_epsilon` is relative to the mean cost (default `1e-2`), so choose a new value.
+* **`sbi.utils.metrics.l1` is the sum of absolute differences** ([#1998](https://github.com/sbi-dev/sbi/pull/1998) by @SahilKumar75): scale ABC's `eps` by the number of features for the old behaviour.
+* **`c2st` subsamples unequal sample counts and accepts integer samples** ([#2263](https://github.com/sbi-dev/sbi/pull/2263) by @janfb)
+
+### ⚠️ Deprecations
+
+* **`set_x()` and passing `x_o` to a potential warn, and go in v0.29.0** ([#1989](https://github.com/sbi-dev/sbi/pull/1989), [#2248](https://github.com/sbi-dev/sbi/pull/2248) by @janfb): use `potential = potential.bind(x_o)`.
+* **The old `build_posterior` arguments warn whenever they are passed, and go in v0.29.0** ([#2249](https://github.com/sbi-dev/sbi/pull/2249) by @janfb): pass `posterior_parameters` instead.
+* **`MCMCPosterior.log_prob()` and `RejectionPosterior.log_prob()` warn with a FutureWarning and go in v0.29.0** ([#2249](https://github.com/sbi-dev/sbi/pull/2249) by @janfb): use `.potential(theta, x)`.
+* **The trainers' `logging_level` warns and goes in v0.29.0** ([#2249](https://github.com/sbi-dev/sbi/pull/2249) by @janfb): set the level of the `sbi` logger instead.
+* **`ConditionalEstimatorBuilder` is renamed `ConditionalEstimatorBuildFn`** ([#1957](https://github.com/sbi-dev/sbi/pull/1957), [#2249](https://github.com/sbi-dev/sbi/pull/2249) by @janfb): the old name goes in v0.29.0.
+* **A `ZukoFlowType` as `density_estimator` of `MarginalTrainer` goes in v0.29.0, a string in v0.30.0** ([#1975](https://github.com/sbi-dev/sbi/pull/1975), [#2249](https://github.com/sbi-dev/sbi/pull/2249)): use a marginal config, e.g. `MarginalNSFConfig()`.
+* **Passing a string as `density_estimator`, `classifier` or `vf_estimator` goes in v0.30.0** ([#1957](https://github.com/sbi-dev/sbi/pull/1957), [#1921](https://github.com/sbi-dev/sbi/pull/1921), [#2249](https://github.com/sbi-dev/sbi/pull/2249)): use a per-model config, e.g. `MAFConfig()`.
+* **Old-style `pairplot` and `marginal_plot` keyword arguments warn visibly and go in v0.29.0** ([#2160](https://github.com/sbi-dev/sbi/pull/2160) by @dgedon): pass them in `fig_kwargs` or in the `*_kwargs` that the warning names, and `offdiag` as `upper`.
+* **The per-call `effective_t_max` argument of the flow matching SDE functions goes in v0.29.0** ([#2111](https://github.com/sbi-dev/sbi/pull/2111) by @janfb): set `effective_t_max` on the estimator instead.
+* **`unbiased=True` of alpha VI warns and goes in v0.30.0** ([#2207](https://github.com/sbi-dev/sbi/pull/2207) by @janfb): use `unbiased=False`.
+
+### ⭐ New Features
+
+* **Heun predictor for diffusion sampling** ([#2082](https://github.com/sbi-dev/sbi/pull/2082) by @BHARATH0153)
+* **`LabeledSamples` carries plot labels and limits with the samples** ([#2016](https://github.com/sbi-dev/sbi/pull/2016) by @BHARATH0153)
+* **`sbc_rank_plot(plot_type="cdf-diff")`** ([#1951](https://github.com/sbi-dev/sbi/pull/1951) by @BHARATH0153, [#2173](https://github.com/sbi-dev/sbi/pull/2173) by @janfb)
+* **`summary["converged"]` records whether training converged** ([#2018](https://github.com/sbi-dev/sbi/pull/2018) by @CaptainAni187)
+* **`TQDM_DISABLE=1` turns off sbi's progress bars and epoch counter** ([#2164](https://github.com/sbi-dev/sbi/pull/2164) by @dgedon)
+* **Sampling progress bars share one description** ([#2023](https://github.com/sbi-dev/sbi/pull/2023) by @janfb)
+* **`EnsemblePosterior.map()` takes `force_update`** ([#2123](https://github.com/sbi-dev/sbi/pull/2123) by @BHARATH0153)
+
+### 🐛 Bug Fixes
+
+#### Inference and posteriors
+
+* **Posteriors of NPE, FMPE and NPSE trained without a prior** ([#2308](https://github.com/sbi-dev/sbi/pull/2308) by @janfb)
+* **NPE-A posteriors apply the proposal correction in all methods** ([#2035](https://github.com/sbi-dev/sbi/pull/2035), [#2045](https://github.com/sbi-dev/sbi/pull/2045) by @janfb)
+* **Multi-round NPE-A and NPE-C with an MDN map the prior and proposal into the network's z-scored space** ([#2103](https://github.com/sbi-dev/sbi/pull/2103) by @janfb)
+* **Multi-round NPE-C with an MDN uses the full Gaussian prior** ([#2081](https://github.com/sbi-dev/sbi/pull/2081) by @aniketpandey05)
+* **`NPE_B` with chunked appends, `proposal=None` and high-dimensional parameters** ([#2200](https://github.com/sbi-dev/sbi/pull/2200) by @aniketpandey05)
+* **`posterior.to(device)` keeps the posterior's state and returns it** ([#2104](https://github.com/sbi-dev/sbi/pull/2104) by @janfb)
+* **Posteriors loaded with `torch.load(..., map_location=...)` work on the new device** ([#1972](https://github.com/sbi-dev/sbi/pull/1972) by @BHARATH0153)
+* **Direct posteriors accept an explicit `x` and `theta` on another device** ([#2033](https://github.com/sbi-dev/sbi/pull/2033) by @janfb, [#2057](https://github.com/sbi-dev/sbi/pull/2057) by @YashDoesCode)
+* **Posteriors use the `max_sampling_batch_size` given to their constructor** ([#2077](https://github.com/sbi-dev/sbi/pull/2077) by @mayuriphad)
+* **`set_default_x()` resets the saved leakage correction** ([#2015](https://github.com/sbi-dev/sbi/pull/2015) by @janfb)
+* **`ImportanceSamplingPosterior.log_prob()` uses the right normalization for each x** ([#2107](https://github.com/sbi-dev/sbi/pull/2107) by @aniketpandey05)
+* **`map()` returns the right estimate when no optimization step improves on the best initialization** ([#2072](https://github.com/sbi-dev/sbi/pull/2072) by @BHARATH0153)
+* **`map()` lists the `init_method` options each posterior supports** ([#2106](https://github.com/sbi-dev/sbi/pull/2106) by @SahilKumar75)
+* **1-D priors with batch shape (1,) give one log prob per sample** ([#2116](https://github.com/sbi-dev/sbi/pull/2116) by @janfb)
+* **Rejection sampling with a `DirectPosterior` or `VIPosterior` proposal finds the right envelope** ([#2249](https://github.com/sbi-dev/sbi/pull/2249) by @janfb)
+* **Clear errors in importance sampling and SIR** ([#2223](https://github.com/sbi-dev/sbi/pull/2223) by @patelshivani2283-lab)
+* **`sample((0,))` returns an empty tensor** ([#2216](https://github.com/sbi-dev/sbi/pull/2216) by @BHARATH0153)
+* **`EnsemblePosterior` uses new weights, works on the GPU and returns samples in random order** ([#2094](https://github.com/sbi-dev/sbi/pull/2094) by @AryanRG, [#2129](https://github.com/sbi-dev/sbi/pull/2129) by @aniketpandey05)
+* **`MCMCPosterior.set_mcmc_method()` changes the sampler, and serial `slice_np` thins once** ([#2158](https://github.com/sbi-dev/sbi/pull/2158) by @dgedon)
+* **MCMC `sample_batched()` with `init_strategy="latest_sample"` continues each observation's own chains** ([#2233](https://github.com/sbi-dev/sbi/pull/2233) by @aniketpandey05)
+* **`RestrictedPrior` with `sample_with="sir"` respects the restriction and the prior** ([#2101](https://github.com/sbi-dev/sbi/pull/2101) by @shivansh023023)
+* **NPE-PFN sampling works with tabpfn 9.1** ([#2051](https://github.com/sbi-dev/sbi/pull/2051) by @janfb)
+
+#### Variational inference
+
+* **VI with `vi_method="IW"` trains the importance-weighted ELBO** ([#2067](https://github.com/sbi-dev/sbi/pull/2067) by @SahilKumar75)
+* **VI quality control retrains once, at your observation and settings** ([#2149](https://github.com/sbi-dev/sbi/pull/2149) by @janfb)
+* **The PSIS check of VI fits the right tail** ([#2223](https://github.com/sbi-dev/sbi/pull/2223) by @patelshivani2283-lab)
+* **Amortized VI works with bounded priors** ([#2139](https://github.com/sbi-dev/sbi/pull/2139) by @AndreIsraelAO)
+* **Importance-weighted and alpha VI train with a `RestrictedPrior` or a hard constraint** ([#2207](https://github.com/sbi-dev/sbi/pull/2207) by @janfb)
+* **Forward-KL VI and the VI convergence check with particles outside the support** ([#2172](https://github.com/sbi-dev/sbi/pull/2172) by @janfb)
+
+#### Vector field methods
+
+* **Guided and iid sampling of vector field posteriors** ([#2111](https://github.com/sbi-dev/sbi/pull/2111) by @janfb, [#2210](https://github.com/sbi-dev/sbi/pull/2210) by @Abhinav3499)
+* **iid sampling with `iid_method="auto_gauss"` and mixture priors** ([#2044](https://github.com/sbi-dev/sbi/pull/2044) by @BHARATH0153)
+* **iid sampling and guidance with a uniform prior use the right noised prior** ([#2063](https://github.com/sbi-dev/sbi/pull/2063) by @YashDoesCode, [#2204](https://github.com/sbi-dev/sbi/pull/2204) by @mayuriphad, [#2201](https://github.com/sbi-dev/sbi/pull/2201) by @studentarijitpaul)
+* **Gauss-corrected iid sampling no longer fails on a singular precision** ([#2098](https://github.com/sbi-dev/sbi/pull/2098) by @janfb)
+* **Diffusion sampling with `iid_method="fnpe"`** ([#2088](https://github.com/sbi-dev/sbi/pull/2088) by @janfb)
+* **The Langevin corrector scores at the samples' current time** ([#2170](https://github.com/sbi-dev/sbi/pull/2170) by @SahilKumar75)
+* **Vector field network settings reach the network** ([#1985](https://github.com/sbi-dev/sbi/pull/1985) by @janfb)
+* **Vector field configs build with a BatchNorm embedding net** ([#2249](https://github.com/sbi-dev/sbi/pull/2249) by @janfb)
+* **No more nested progress bars when a sampler draws from a posterior proposal** ([#1922](https://github.com/sbi-dev/sbi/pull/1922) by @BHARATH0153)
+
+#### Networks, priors and simulators
+
+* **`ConditionedMDN` and `MoG.condition`** ([#2026](https://github.com/sbi-dev/sbi/pull/2026) by @BHARATH0153, [#2039](https://github.com/sbi-dev/sbi/pull/2039) by @janfb)
+* **MDN `log_prob` is normalized with structured z-scoring** ([#2079](https://github.com/sbi-dev/sbi/pull/2079) by @G26karthik)
+* **z-scoring layers move with `.to()`, and networks rebuilt from one row load trained weights** ([#2155](https://github.com/sbi-dev/sbi/pull/2155) by @janfb)
+* **`CNNEmbedding` and `CausalCNNEmbedding` check the input layout** ([#1983](https://github.com/sbi-dev/sbi/pull/1983) by @ShreyanshGoyal)
+* **Network factories accept an embedding net without parameters** ([#2118](https://github.com/sbi-dev/sbi/pull/2118) by @janfb)
+* **`CategoricalMADE` rejects values it did not see in training** ([#2153](https://github.com/sbi-dev/sbi/pull/2153) by @BHARATH0153)
+* **A list of priors supports any sample shape** ([#2070](https://github.com/sbi-dev/sbi/pull/2070) by @janfb)
+* **Mixture priors work on torch 2.8 and newer** ([#2071](https://github.com/sbi-dev/sbi/pull/2071) by @janfb)
+* **float64 priors** ([#2064](https://github.com/sbi-dev/sbi/pull/2064) and [#2146](https://github.com/sbi-dev/sbi/pull/2146) by @ThomasGesseyJonesPX)
+* **Reversed numpy views in and out of simulators** ([#2224](https://github.com/sbi-dev/sbi/pull/2224) by @BHARATH0153)
+* **Complex simulator outputs raise** ([#2224](https://github.com/sbi-dev/sbi/pull/2224) by @BHARATH0153)
+
+#### ABC
+
+* **SMCABC keeps particles and simulations paired, and the linear regression adjustment stays within the prior** ([#2087](https://github.com/sbi-dev/sbi/pull/2087) by @janfb)
+* **`SMCABC` with `distance_based_decay=True` picks the epsilon quantile** ([#2123](https://github.com/sbi-dev/sbi/pull/2123) by @BHARATH0153)
+* **`SMCABC` starts fresh on every call** ([#2128](https://github.com/sbi-dev/sbi/pull/2128) by @aniketpandey05)
+* **ABC with `distance_batch_size` no longer accepts uninitialized distances** ([#2020](https://github.com/sbi-dev/sbi/pull/2020) by @janfb)
+* **`get_kde(bandwidth="cv")` finds the cross-validated bandwidth** ([#2061](https://github.com/sbi-dev/sbi/pull/2061) by @JoeyTan21)
+
+#### Diagnostics and metrics
+
+* **SBC uniformity checks account for the discrete ranks** ([#2102](https://github.com/sbi-dev/sbi/pull/2102) by @BHARATH0153)
+* **1D ranks in `check_sbc` and `sbc_rank_plot`** ([#2209](https://github.com/sbi-dev/sbi/pull/2209) by @patelshivani2283-lab)
+* **SBC and TARP helpers handle a multidimensional `sample_shape`** ([#2012](https://github.com/sbi-dev/sbi/pull/2012) by @SahilKumar75)
+* **TARP bins coverage values over [0, 1]** ([#2085](https://github.com/sbi-dev/sbi/pull/2085) by @varunikarai)
+* **`run_tarp` with your own `references` and invalid simulations** ([#2163](https://github.com/sbi-dev/sbi/pull/2163) by @soujasK)
+* **L-C2ST keeps its false-positive rate** ([#2098](https://github.com/sbi-dev/sbi/pull/2098) by @janfb)
+* **L-C2ST runs on the GPU and with `LC2ST_NF` on nflows posteriors** ([#2206](https://github.com/sbi-dev/sbi/pull/2206) by @janfb, [#2143](https://github.com/sbi-dev/sbi/pull/2143) by @BHARATH0153)
+* **The MMD misspecification test is valid for many observations, ordered data and GPUs** ([#2157](https://github.com/sbi-dev/sbi/pull/2157) by @G26karthik)
+* **The unbiased MMD of the misspecification test leaves out the kernel diagonal** ([#2225](https://github.com/sbi-dev/sbi/pull/2225) by @soujasK)
+* **`biased_mmd` stays finite for repeated values** ([#2190](https://github.com/sbi-dev/sbi/pull/2190) by @clarkf19)
+* **`c2st` takes custom classifiers, leaves its inputs unchanged and works on the GPU** ([#2124](https://github.com/sbi-dev/sbi/pull/2124) by @shivansh023023)
+* **The sample metrics read 1D samples as one feature** ([#2212](https://github.com/sbi-dev/sbi/pull/2212) by @patelshivani2283-lab)
+* **`wasserstein_2_squared` and `wasserstein_distance` for points far from the origin** ([#2205](https://github.com/sbi-dev/sbi/pull/2205) by @mayuriphad)
+* **`conditional_corrcoeff` with an unsorted `subset`** ([#2196](https://github.com/sbi-dev/sbi/pull/2196) by @aniketpandey05)
+* **`samples_true_posterior_gaussian_mixture_uniform_prior` returns the right posterior** ([#2100](https://github.com/sbi-dev/sbi/pull/2100) by @janfb, [#2284](https://github.com/sbi-dev/sbi/pull/2284) by @clarkf19)
+
+#### Plotting
+
+* **`marginal_plot` draws each panel from its own dimension** ([#2219](https://github.com/sbi-dev/sbi/pull/2219) by @dgedon)
+* **`pairplot` draws the lower triangle with the column dimension on x, and `sbc_rank_plot` bins ranks over [0, N]** ([#2119](https://github.com/sbi-dev/sbi/pull/2119) by @dgedon)
+* **Legends and the uniformity band of `sbc_rank_plot` with several rank sets** ([#2173](https://github.com/sbi-dev/sbi/pull/2173) by @janfb)
+* **Plotting functions accept GPU tensors, tensors that require gradients and numpy limits** ([#2055](https://github.com/sbi-dev/sbi/pull/2055) by @YashDoesCode, [#2000](https://github.com/sbi-dev/sbi/pull/2000) by @dhruvb2028)
+* **`pairplot` warns about unknown keys in `diag_kwargs`, `upper_kwargs` and `lower_kwargs`** ([#2006](https://github.com/sbi-dev/sbi/pull/2006) by @BHARATH0153)
+* **`pp_plot` and `pp_plot_lc2st` take arrays** ([#2215](https://github.com/sbi-dev/sbi/pull/2215) by @Rohan-Dedhia)
+* **`pairplot` with `fig_kwargs=dict(legend=True)` and an empty lower triangle** no longer draws a stray x-label under the legend ([#2160](https://github.com/sbi-dev/sbi/pull/2160) by @dgedon).
+* **`sbi.analysis` imports with python-dateutil 4** ([#2154](https://github.com/sbi-dev/sbi/pull/2154) by @Mohit-Ak)
+
+#### Messages
+
+* **NPE leakage is explained where it shows up** ([#2217](https://github.com/sbi-dev/sbi/pull/2217) by @janfb)
+* **The low-acceptance warning of rejection sampling no longer fires after sampling has finished** ([#2164](https://github.com/sbi-dev/sbi/pull/2164) by @dgedon)
+
+### 🚀 Performance
+
+* **The batched NPE normalizer draws at most `rejection_sampling_batch_size` samples at once over all observations** ([#2239](https://github.com/sbi-dev/sbi/pull/2239) by @janfb)
+* **MDN precision indices are device buffers** ([#2048](https://github.com/sbi-dev/sbi/pull/2048) by @YashDoesCode)
+
+### 📖 Documentation
+
+* New how-to guides on estimator configs ([#1987](https://github.com/sbi-dev/sbi/pull/1987) by @satwiksps) and on running simulations in parallel ([#1738](https://github.com/sbi-dev/sbi/pull/1738) by @bmalezieux), a Simformer tutorial ([#1621](https://github.com/sbi-dev/sbi/pull/1621) by @nMaax), and a section on truncated proposals in the multi-round guide ([#2217](https://github.com/sbi-dev/sbi/pull/2217) by @janfb).
+* The L-C2ST how-to guide is a short task guide, and the tutorial explains the method without true posterior samples ([#2206](https://github.com/sbi-dev/sbi/pull/2206) by @janfb).
+* The leakage FAQ quotes the current warning and the current MCMC API, and no longer recommends an MDN to avoid leakage ([#2192](https://github.com/sbi-dev/sbi/pull/2192) by @aniketpandey05, [#2217](https://github.com/sbi-dev/sbi/pull/2217) by @janfb).
+* The API reference has an Estimators page, working links, and class pages that list only sbi's own members ([#1990](https://github.com/sbi-dev/sbi/pull/1990) by @pawank925, [#1991](https://github.com/sbi-dev/sbi/pull/1991) by @janfb).
+* Docstring and tutorial fixes: [#1973](https://github.com/sbi-dev/sbi/pull/1973) by @vitorbborges, [#2009](https://github.com/sbi-dev/sbi/pull/2009) by @tanmayBeginsJourney, [#2112](https://github.com/sbi-dev/sbi/pull/2112) by @mmporong, [#2120](https://github.com/sbi-dev/sbi/pull/2120) by @Ashwini8686, [#2144](https://github.com/sbi-dev/sbi/pull/2144), [#2145](https://github.com/sbi-dev/sbi/pull/2145), [#2147](https://github.com/sbi-dev/sbi/pull/2147) and [#2174](https://github.com/sbi-dev/sbi/pull/2174) by @aniketpandey05.
+* The ArviZ how-to guide works with ArviZ 1, which PyMC 6 installs, and shows the samples of every MCMC sampler in parameter space; the PyMC and Pyro examples showed them in the unconstrained space of the prior. The estimator configs guide runs again.
+* Enhancement proposals EP-02 (a standalone training loop) and EP-03 (training on datasets larger than memory), and EP-01 marked as completed ([#2286](https://github.com/sbi-dev/sbi/pull/2286), [#2287](https://github.com/sbi-dev/sbi/pull/2287) by @janfb).
+
+### 🛠️ Maintenance
+
+* Removed the GitHub Codespaces setup, which could not start outside the sbi-dev organization ([#2022](https://github.com/sbi-dev/sbi/pull/2022) by @janfb).
+* Issue templates are forms with required version and device fields, and the contributing guide states the PR and review policy ([#1974](https://github.com/sbi-dev/sbi/pull/1974), [#1977](https://github.com/sbi-dev/sbi/pull/1977) by @janfb). A workflow tells outside contributors the expected review time ([#2288](https://github.com/sbi-dev/sbi/pull/2288), [#2294](https://github.com/sbi-dev/sbi/pull/2294) by @janfb).
+* mini-sbibm selects estimators, has a mixed-data task and an MNLE mode, and compares runs over seeds ([#2024](https://github.com/sbi-dev/sbi/pull/2024), [#2034](https://github.com/sbi-dev/sbi/pull/2034) by @SahilKumar75, [#2036](https://github.com/sbi-dev/sbi/pull/2036) by @janfb).
+* Internal refactors and type fixes: the `Proposal` protocol ([#2013](https://github.com/sbi-dev/sbi/pull/2013) by @vitorbborges), method overrides that match their base classes ([#1984](https://github.com/sbi-dev/sbi/pull/1984) by @pawank925), the VI link as a module ([#2188](https://github.com/sbi-dev/sbi/pull/2188) by @janfb), one helper for the SBC CDF plots ([#2161](https://github.com/sbi-dev/sbi/pull/2161) by @dgedon).
+* Tests: parallel test workers use one thread each ([#2191](https://github.com/sbi-dev/sbi/pull/2191) by @janfb), and test fixes ([#1992](https://github.com/sbi-dev/sbi/pull/1992), [#2050](https://github.com/sbi-dev/sbi/pull/2050) by @janfb).
+* Dependency and lockfile updates by @dependabot and @github-actions ([#2001](https://github.com/sbi-dev/sbi/pull/2001), [#2002](https://github.com/sbi-dev/sbi/pull/2002), [#2003](https://github.com/sbi-dev/sbi/pull/2003), [#2027](https://github.com/sbi-dev/sbi/pull/2027), [#2028](https://github.com/sbi-dev/sbi/pull/2028), [#2029](https://github.com/sbi-dev/sbi/pull/2029), [#2030](https://github.com/sbi-dev/sbi/pull/2030), [#2031](https://github.com/sbi-dev/sbi/pull/2031), [#2032](https://github.com/sbi-dev/sbi/pull/2032), [#2089](https://github.com/sbi-dev/sbi/pull/2089), [#2090](https://github.com/sbi-dev/sbi/pull/2090), [#2096](https://github.com/sbi-dev/sbi/pull/2096), [#2097](https://github.com/sbi-dev/sbi/pull/2097), [#2099](https://github.com/sbi-dev/sbi/pull/2099), [#2131](https://github.com/sbi-dev/sbi/pull/2131), [#2133](https://github.com/sbi-dev/sbi/pull/2133), [#2134](https://github.com/sbi-dev/sbi/pull/2134), [#2175](https://github.com/sbi-dev/sbi/pull/2175), [#2181](https://github.com/sbi-dev/sbi/pull/2181), [#2268](https://github.com/sbi-dev/sbi/pull/2268), [#2279](https://github.com/sbi-dev/sbi/pull/2279), [#2280](https://github.com/sbi-dev/sbi/pull/2280)).
+
+### 🎉 New Contributors
+
+* @vitorbborges made their first contribution in [#1973](https://github.com/sbi-dev/sbi/pull/1973)
+* @ShreyanshGoyal made their first contribution in [#1983](https://github.com/sbi-dev/sbi/pull/1983)
+* @pawank925 made their first contribution in [#1990](https://github.com/sbi-dev/sbi/pull/1990)
+* @dhruvb2028 made their first contribution in [#2000](https://github.com/sbi-dev/sbi/pull/2000)
+* @SahilKumar75 made their first contribution in [#2012](https://github.com/sbi-dev/sbi/pull/2012)
+* @tanmayBeginsJourney made their first contribution in [#2009](https://github.com/sbi-dev/sbi/pull/2009)
+* @CaptainAni187 made their first contribution in [#2018](https://github.com/sbi-dev/sbi/pull/2018)
+* @YashDoesCode made their first contribution in [#2048](https://github.com/sbi-dev/sbi/pull/2048)
+* @G26karthik made their first contribution in [#2079](https://github.com/sbi-dev/sbi/pull/2079)
+* @JoeyTan21 made their first contribution in [#2061](https://github.com/sbi-dev/sbi/pull/2061)
+* @mayuriphad made their first contribution in [#2077](https://github.com/sbi-dev/sbi/pull/2077)
+* @varunikarai made their first contribution in [#2085](https://github.com/sbi-dev/sbi/pull/2085)
+* @AryanRG made their first contribution in [#2094](https://github.com/sbi-dev/sbi/pull/2094)
+* @aniketpandey05 made their first contribution in [#2081](https://github.com/sbi-dev/sbi/pull/2081)
+* @shivansh023023 made their first contribution in [#2101](https://github.com/sbi-dev/sbi/pull/2101)
+* @mmporong made their first contribution in [#2112](https://github.com/sbi-dev/sbi/pull/2112)
+* @Ashwini8686 made their first contribution in [#2120](https://github.com/sbi-dev/sbi/pull/2120)
+* @AndreIsraelAO made their first contribution in [#2139](https://github.com/sbi-dev/sbi/pull/2139)
+* @Mohit-Ak made their first contribution in [#2154](https://github.com/sbi-dev/sbi/pull/2154)
+* @soujasK made their first contribution in [#2163](https://github.com/sbi-dev/sbi/pull/2163)
+* @clarkf19 made their first contribution in [#2190](https://github.com/sbi-dev/sbi/pull/2190)
+* @studentarijitpaul made their first contribution in [#2201](https://github.com/sbi-dev/sbi/pull/2201)
+* @bmalezieux made their first contribution in [#1738](https://github.com/sbi-dev/sbi/pull/1738)
+* @Rohan-Dedhia made their first contribution in [#2215](https://github.com/sbi-dev/sbi/pull/2215)
+* @Abhinav3499 made their first contribution in [#2210](https://github.com/sbi-dev/sbi/pull/2210)
+
+**Full Changelog**: https://github.com/sbi-dev/sbi/compare/v0.27.0...v0.28.0
+
 ## v0.27.0
 
 ### ✨ Highlights

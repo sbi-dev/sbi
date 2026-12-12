@@ -10,7 +10,7 @@ import torch
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
-from matplotlib.pyplot import close, subplots
+from matplotlib.pyplot import close, figure, subplots
 from scipy.stats import binom
 from torch.utils.tensorboard.writer import SummaryWriter
 
@@ -23,12 +23,14 @@ from sbi.analysis import (
     pairplot,
     plot_summary,
     plot_tarp,
+    pp_plot_lc2st,
     sbc_rank_plot,
 )
 from sbi.analysis.plotting_classes import (
     FigOptions,
     HistDiagOptions,
     HistOffDiagOptions,
+    PlotOffDiagOptions,
 )
 from sbi.inference import NLE, NPE, NRE
 from sbi.utils import BoxUniform
@@ -143,11 +145,99 @@ def test_pairplot_dep(
     samples, labels, legend, offdiag, samples_labels, points_labels, points
 ):
     # uses old style keywords, checks backward compatibility
-    fig, axs = pairplot(**{k: v for k, v in locals().items() if v is not None})
+    with pytest.warns(FutureWarning, match="v0.29.0"):
+        fig, axs = pairplot(**{k: v for k, v in locals().items() if v is not None})
 
     assert isinstance(fig, Figure)
     assert isinstance(axs, np.ndarray)
     assert isinstance(axs[0, 0], Axes)
+    close()
+
+
+@pytest.mark.parametrize(
+    "plot_call, expected",
+    [
+        (lambda s: pairplot(s, legend=True), "['legend']"),
+        (lambda s: marginal_plot(s, legend=True), "['legend']"),
+        (
+            lambda s: pairplot(s, legend=True, upper_kwargs={}),
+            "ignores ['upper_kwargs']",
+        ),
+        (
+            lambda s: marginal_plot(s, legend=True, diag_kwargs={}),
+            "ignores ['diag_kwargs']",
+        ),
+        (
+            lambda s: pairplot(LabeledSamples(s, name="a"), legend=True),
+            "ignores ['LabeledSamples names']",
+        ),
+        (lambda s: pairplot(s, legend=True, diag="bar"), "ignores ['diag']"),
+        (
+            lambda s: marginal_plot(s, legend=True, diag="scatter"),
+            "ignores ['diag']",
+        ),
+        (
+            lambda s: pairplot(
+                s, legend=True, diag="scatter", upper="scatter", upper_kwargs={}
+            ),
+            "ignores ['upper_kwargs']",
+        ),
+        (
+            lambda s: pairplot(
+                [s, s],
+                legend=True,
+                diag=["scatter", "hist"],
+                upper=["scatter", "hist"],
+                upper_kwargs={},
+            ),
+            "ignores ['upper_kwargs']",
+        ),
+        (
+            lambda s: pairplot(s, legend=True, diag=None, upper="scatter"),
+            "ignores ['diag']",
+        ),
+        (
+            lambda s: pairplot(
+                s,
+                legend=True,
+                diag="scatter",
+                upper=["scatter", "hist"],
+                upper_kwargs={},
+            ),
+            "ignores ['upper_kwargs']",
+        ),
+        (lambda s: pairplot(s, offdiag="hist"), "`offdiag`"),
+        (lambda s: plt.pairplot_dep(s), "`pairplot_dep`"),
+        (lambda s: plt.marginal_plot_dep(s), "`marginal_plot_dep`"),
+        (lambda s: PlotOffDiagOptions(), "`PlotOffDiagOptions`"),
+    ],
+    ids=[
+        "pairplot",
+        "marginal_plot",
+        "pairplot_ignored",
+        "marginal_plot_ignored",
+        "labeled_samples_ignored",
+        "pairplot_diag_ignored",
+        "marginal_plot_diag_ignored",
+        "pairplot_scatter_diag_drawn",
+        "per_sample_styles_drawn",
+        "no_diag_under_scatter_ignored",
+        "extra_upper_entries_unused",
+        "offdiag",
+        "pairplot_dep",
+        "marginal_plot_dep",
+        "PlotOffDiagOptions",
+    ],
+)
+def test_deprecated_plotting_warns_once_at_the_caller(plot_call, expected):
+    """Each deprecated entry point warns once, names v0.29.0 and points at the
+    caller, so that Python's default warning filters show it."""
+    with pytest.warns(FutureWarning) as record:
+        plot_call(torch.randn(50, 2))
+    ours = [w for w in record if "v0.29.0" in str(w.message)]
+    assert len(ours) == 1
+    assert ours[0].filename == __file__
+    assert expected in str(ours[0].message)
     close()
 
 
@@ -201,6 +291,7 @@ def mock_inference(mocker, tmp_path):
         (True, None, None, 1),
         (True, {"color": "red"}, None, 1),
         (True, {"color": "red"}, ["blue", "green"], 1),
+        (False, {"label": "loss"}, None, 2),
     ),
 )
 def test_plot_summary_overlay_kwargs_precedence(
@@ -222,26 +313,54 @@ def test_plot_summary_overlay_kwargs_precedence(
         # colors wins over plot_kwargs["color"]
         lines = axes[0].get_lines()
         assert [line.get_color() for line in lines] == colors
+    if plot_kwargs is not None and "label" in plot_kwargs:
+        assert all(ax.get_lines()[0].get_label() == "loss" for ax in axes)
     close()
 
 
-def test_plot_summary_deprecated_kwargs(mock_inference):
-    """Old kwargs `inference` and `disable_tensorboard_prompt` still work but
-    emit a FutureWarning."""
-    with pytest.warns(FutureWarning, match="`inference` is deprecated"):
-        fig, _ = plot_summary(
-            inference=mock_inference,
-            tags=["training_loss"],
-            verbose=False,
-        )
+def test_plot_summary_warns_when_any_tag_hits_scalar_limit(mocker, tmp_path, caplog):
+    """The subsampling warning fires when a later tag reaches the scalar limit."""
+    scalars = {
+        "training_loss": {"step": [0], "value": [1.0]},
+        "validation_loss": {"step": [0, 1], "value": [1.0, 0.5]},
+    }
+    mocker.patch(
+        "sbi.analysis.tensorboard_output._get_event_data_from_log_dir",
+        return_value={"scalars": scalars},
+    )
+    plot_summary(
+        tmp_path,
+        tags=["training_loss", "validation_loss"],
+        tensorboard_scalar_limit=2,
+        verbose=False,
+    )
+    assert "subsampling" in caplog.text
     close()
-    with pytest.warns(FutureWarning, match="`disable_tensorboard_prompt`"):
-        fig, _ = plot_summary(
-            mock_inference,
-            tags=["training_loss"],
-            disable_tensorboard_prompt=True,
-        )
-    close()
+
+
+@pytest.mark.parametrize("passed", ("fig", "axes", "both"))
+def test_plot_summary_into_passed_fig_or_axes(mock_inference, passed):
+    """Curves land in the passed figure/axes when only one of them is given, and
+    passed axes keep their layout."""
+    if passed == "fig":
+        fig = figure()
+        kwargs = {"fig": fig}
+    else:
+        fig, axes = subplots(1, 2)
+        fig.subplots_adjust(wspace=0.05)
+        kwargs = {"axes": axes} if passed == "axes" else {"fig": fig, "axes": axes}
+    out_fig, _ = plot_summary(
+        mock_inference,
+        tags=["training_loss", "validation_loss"],
+        verbose=False,
+        **kwargs,
+    )
+    assert out_fig is fig
+    assert len(fig.axes) == 2
+    assert all(len(ax.get_lines()) == 1 for ax in fig.axes)
+    if passed != "fig":
+        assert fig.subplotpars.wspace == 0.05
+    close("all")
 
 
 @pytest.mark.parametrize("kwarg", ("colors", "labels", "ylabel"))
@@ -330,6 +449,18 @@ def test_sbc_rank_plot(num_parameters, num_cols, custom_figure, plot_type):
             )
         else:
             assert ax.shape == (num_parameters,)
+    close()
+
+
+def test_sbc_rank_plot_into_passed_axes():
+    """1D ranks in a list plot into a passed Axes and leave the list unchanged."""
+    ranks = [torch.randint(0, 101, (100,))]
+    _, ax = subplots()
+
+    sbc_rank_plot(ranks, 100, plot_type="hist", ax=ax)
+
+    assert len(ax.patches) > 0
+    assert isinstance(ranks[0], torch.Tensor)
     close()
 
 
@@ -618,6 +749,19 @@ def test_pairplot_legend_labels_from_labeled_samples(samples_labels, expected):
 
 
 @pytest.mark.parametrize(
+    "triangles, legend_cell",
+    ((dict(upper="hist"), (-1, 0)), (dict(upper=None, lower="hist"), (0, -1))),
+)
+def test_pairplot_legend_cell_has_no_axis_labels(triangles, legend_cell):
+    """The legend goes into an empty cell without that cell's axis labels."""
+    _, axes = pairplot(torch.randn(100, 3), fig_kwargs=dict(legend=True), **triangles)
+    legend_ax = axes[legend_cell]
+    assert legend_ax.get_legend() is not None
+    assert (legend_ax.get_xlabel(), legend_ax.get_ylabel()) == ("", "")
+    close()
+
+
+@pytest.mark.parametrize(
     "kwargs", (dict(dim_labels=["a"]), dict(limits=[(-1.0, 1.0)] * 3))
 )
 def test_labeled_samples_validation(kwargs):
@@ -748,6 +892,126 @@ def test_plotting_style_arguments_validation(kwargs):
     close()
 
 
+def test_marginal_plot_validates_diag_style():
+    """`marginal_plot` rejects an unknown `diag` style instead of drawing nothing."""
+    with pytest.raises(ValueError, match="Expected diag"):
+        marginal_plot(torch.randn(100, 3), diag="cond")
+
+
+@pytest.mark.filterwarnings("error:__array:DeprecationWarning")
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"diag": "kde", "upper": "kde"},
+        {"upper": "contour"},
+        {"diag_kwargs": {"mpl_kwargs": {"bins": 20}}},
+    ],
+    ids=["default", "kde", "contour", "int_bins"],
+)
+def test_pairplot_without_numpy_deprecation_warnings(kwargs):
+    """The plot functions get numpy limits, so numpy never converts torch tensors."""
+    pairplot(torch.randn(100, 2), **kwargs)
+    close()
+
+
+@pytest.mark.parametrize("spread", (0.0, 1e-4), ids=["spike", "near_spike"])
+@pytest.mark.parametrize("plot", (pairplot, marginal_plot))
+def test_hist_of_a_spike_uses_fallback_bins(plot, spread):
+    """More than half the samples at (nearly) one value give a zero or tiny
+    Freedman-Diaconis bin width, so the histogram uses the fallback bins."""
+    samples = torch.cat([spread * torch.randn(80, 1), torch.randn(20, 1)])
+    _, axes = plot(samples)
+    edges = np.unique(np.ravel(axes)[0].patches[0].get_path().vertices[:, 0])
+    assert len(edges) == plt._FALLBACK_NUM_BINS
+    close()
+
+
+def test_hist_2d_of_a_spike_uses_fallback_bins():
+    """The opt-in Freedman-Diaconis 2D histogram also falls back for a spike."""
+    samples = torch.cat([torch.zeros(80, 2), torch.randn(20, 2)])
+    upper_kwargs = {
+        "bin_heuristic": "Freedman-Diaconis",
+        "np_hist_kwargs": {"bins": None},
+    }
+    _, axes = pairplot(samples, upper_kwargs=upper_kwargs)
+    shape = axes[0, 1].images[0].get_array().shape
+    assert shape == (plt._FALLBACK_NUM_BINS, plt._FALLBACK_NUM_BINS)
+    close()
+
+
+def test_hist_2d_bins_over_float_limits():
+    """The 2D histogram bins over the limits as Python floats, as before the numpy
+    limits: float32 bin edges move samples that lie on an edge to another bin."""
+    samples = torch.stack([torch.arange(50) / 50, torch.zeros(50)], dim=1)
+    limits = torch.tensor([[0.0, 1.0], [-1.0, 1.0]])
+    _, axes = pairplot(samples, limits=limits, diag=None)
+    # The upper panel plots dimension 1 on x and dimension 0 on y.
+    expected, _, _ = np.histogram2d(
+        samples[:, 1].numpy(),
+        samples[:, 0].numpy(),
+        bins=50,
+        range=[limits[1].tolist(), limits[0].tolist()],
+    )
+    assert np.array_equal(axes[0, 1].images[0].get_array(), expected.T)
+    close()
+
+
+@pytest.mark.parametrize(
+    "plot, dims, subset, centers, axes_shape",
+    [
+        (marginal_plot, 2, None, [0, 50], None),
+        (marginal_plot, 1, None, [0], None),
+        (marginal_plot, 2, [0], [0], None),
+        (pairplot, 2, [0], [0], None),
+        (marginal_plot, 2, None, [0, 50], (1, 2)),
+        (pairplot, 2, [0], [0], (1, 1)),
+    ],
+    ids=[
+        "marginal_plot",
+        "marginal_plot_1d",
+        "marginal_plot_subset",
+        "pairplot_subset",
+        "marginal_plot_caller_axes",
+        "pairplot_subset_caller_axes",
+    ],
+)
+def test_plot_panels_show_their_own_dimension(plot, dims, subset, centers, axes_shape):
+    """Each panel of a one-row or single-panel plot shows its own dimension, also
+    on axes passed by the caller."""
+    samples = torch.stack([torch.randn(500), torch.randn(500) + 50], dim=1)[:, :dims]
+    fig, axes = subplots(*axes_shape, squeeze=False) if axes_shape else (None, None)
+    _, axes = plot(samples, subset=subset, fig=fig, axes=axes)
+    for ax, center in zip(np.ravel(axes), centers, strict=True):
+        extent = ax.patches[0].get_path().get_extents()
+        assert center - 10 < extent.x0 < extent.x1 < center + 10
+    close()
+
+
+@pytest.mark.parametrize(
+    "plot, dims, subset",
+    [(marginal_plot, 3, None), (marginal_plot, 1, None), (pairplot, 2, [0])],
+    ids=["marginal_plot", "marginal_plot_1d", "pairplot_subset"],
+)
+def test_plot_overlays_on_returned_axes(plot, dims, subset):
+    """Passing the returned axes back draws a second sample set on the same panels."""
+    samples = torch.randn(100, dims)
+    fig, axes = plot(samples, subset=subset)
+    _, axes_overlay = plot(samples + 1, subset=subset, fig=fig, axes=axes)
+    assert axes_overlay is axes
+    for ax in np.ravel(axes):
+        assert len(ax.patches) == 2
+    close()
+
+
+def test_plot_rejects_wrong_number_of_axes():
+    """Axes with too few panels raise a ValueError."""
+    fig, axes = subplots(1, 2)
+    with pytest.raises(ValueError, match="must hold 3 panels"):
+        marginal_plot(torch.randn(100, 3), fig=fig, axes=axes)
+    close()
+
+
 # --- Tests for discrete_indices support ---
 
 
@@ -766,6 +1030,18 @@ def test_pairplot_discrete_indices(diag, upper):
     samples = _make_mixed_samples()
     fig, _ = pairplot(samples, discrete_indices=[2, 3], diag=diag, upper=upper)
     assert isinstance(fig, Figure)
+    close()
+
+
+@pytest.mark.parametrize("upper", (None, "hist"), ids=["one_row", "grid"])
+def test_discrete_diagonal_keeps_disabled_samples_hidden(upper):
+    """A sample set with `diag=None` stays hidden on a discrete dimension."""
+    samples = torch.randint(0, 4, (200, 2)).float()
+    _, axes = pairplot(
+        [samples, samples], diag=[None, "hist"], upper=upper, discrete_indices=[0]
+    )
+    # One sample set draws one bar per distinct value.
+    assert len(np.ravel(axes)[0].patches) == len(torch.unique(samples[:, 0]))
     close()
 
 
@@ -857,3 +1133,38 @@ def test_plots_accept_device_and_grad_tensors(device):
     )
     conditional_pairplot(cpu_density, condition, [[-3.0, 3.0]], resolution=10)
     close("all")
+
+
+def test_pp_plot_lc2st_draws_one_curve_per_estimator():
+    """An array is one estimator with pooled folds; a list holds one per entry."""
+    rng = np.random.default_rng(0)
+    # Shapes as LC2ST returns them: (n_folds, n_eval) and (n_trials, n_folds, n_eval).
+    # One fold of zeros and one of ones: the pooled CDF is 0.5 below alpha = 1.
+    probs = [np.stack([np.zeros(50), np.ones(50)]), rng.uniform(size=(2, 50))]
+    probs_null = rng.uniform(size=(5, 2, 50))
+
+    curves = {}
+    for name, scores in (("array", probs[0]), ("list", probs)):
+        _, ax = subplots()
+        pp_plot_lc2st(scores, probs_null, conf_alpha=0.05, ax=ax)
+        # The first line is the true null curve.
+        curves[name] = [line.get_ydata() for line in ax.lines[1:]]
+    close("all")
+
+    assert len(curves["array"]) == 1
+    assert len(curves["list"]) == 2
+    for curve in (curves["array"][0], curves["list"][0]):
+        np.testing.assert_array_equal(curve, [0.5] * 99 + [1.0])
+    assert not np.array_equal(curves["list"][0], curves["list"][1])
+
+
+@pytest.mark.parametrize("argument", ["labels", "colors"])
+def test_pp_plot_rejects_labels_or_colors_of_wrong_length(argument: str):
+    rng = np.random.default_rng(0)
+    with pytest.raises(ValueError, match=f"1 {argument} for 2 estimators"):
+        pp_plot_lc2st(
+            [rng.uniform(size=50), rng.uniform(size=50)],
+            rng.uniform(size=(5, 50)),
+            conf_alpha=0.05,
+            **{argument: ["red"]},
+        )
