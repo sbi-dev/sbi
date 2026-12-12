@@ -2159,6 +2159,8 @@ def _plot_ranks_as_cdf(
 
     if show_ylabel:
         ax.set_yticks(yticks)
+        # Earlier curves on the same axes may have hidden the labels.
+        ax.tick_params(axis="y", labelleft=True)
         ax.set_ylabel(ylabel)
     else:
         # Plot ticks only; tick_params keeps the labels of axes sharing this y-axis.

@@ -549,6 +549,17 @@ def test_sbc_rank_plot_cdf_diff_axis_fits_large_deviations(params_in_subplots):
     close()
 
 
+@pytest.mark.parametrize("plot_type", ("cdf", "cdf-diff"))
+def test_sbc_rank_plot_single_axis_shows_y_tick_labels(plot_type):
+    """All parameters in one axis: hiding labels for earlier curves must not hide
+    the y tick labels of the axis."""
+    ranks = np.random.default_rng(0).integers(0, 101, size=(100, 2))
+    fig, ax = sbc_rank_plot(ranks, 100, plot_type=plot_type)
+    fig.canvas.draw()
+    assert any(label.get_visible() for label in ax.get_yticklabels())
+    close()
+
+
 def test_sbc_rank_plot_cdf_diff_axis_keeps_default_for_small_deviations():
     ranks = np.random.default_rng(0).integers(0, 101, size=(1000, 2))
     _, ax = sbc_rank_plot(ranks, 100, plot_type="cdf-diff")
