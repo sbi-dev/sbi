@@ -17,7 +17,10 @@ from sbi.inference.trainers.vfpe.npse import NPSE
 from sbi.neural_nets import FlowMatchingConfig, VEScoreConfig
 from sbi.neural_nets.embedding_nets import CNNEmbedding
 from sbi.neural_nets.estimators import CategoricalMADE, UnconditionalDensityEstimator
-from sbi.neural_nets.estimators.shape_handling import reshape_to_sample_batch_event
+from sbi.neural_nets.estimators.shape_handling import (
+    reshape_to_batch_event,
+    reshape_to_sample_batch_event,
+)
 from sbi.neural_nets.estimators.zuko_flow import ZukoFlow
 from sbi.neural_nets.net_builders import (
     build_categoricalmassestimator,
@@ -120,6 +123,10 @@ def get_batch_context(nsamples: int, condition_shape: tuple[int, ...]) -> torch.
         pytest.param((1, 2, 3), (1, 2, 3), (1, 3), False, marks=pytest.mark.xfail),
         pytest.param((1, 2, 3), (2, 1, 3), (3), False, marks=pytest.mark.xfail),
         pytest.param((1, 2, 3), (2, 1, 3), (3), True, marks=pytest.mark.xfail),
+        ((), (1, 1), (), False),
+        ((3,), (1, 3), (), False),
+        ((3,), (3, 1), (), True),
+        ((2, 3), (2, 3), (), True),
     ),
 )
 def test_shape_handling_utility_for_density_estimator(
@@ -137,6 +144,12 @@ def test_shape_handling_utility_for_density_estimator(
         f"Shapes of Output ({output.shape}) and target shape ({target_shape}) do not "
         f"match."
     )
+
+
+def test_reshape_to_batch_event_scalar_event():
+    """Test that a scalar event shape keeps the batch and batches a 0-D input."""
+    assert reshape_to_batch_event(torch.ones(3), torch.Size([])).shape == (3,)
+    assert reshape_to_batch_event(torch.tensor(2.5), torch.Size([])).shape == (1,)
 
 
 @pytest.mark.parametrize(

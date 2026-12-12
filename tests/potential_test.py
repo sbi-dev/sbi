@@ -426,6 +426,24 @@ def test_potential_with_1d_prior_gives_one_value_per_theta():
     assert torch.allclose(values, reference(test_theta))
 
 
+@pytest.mark.parametrize(
+    "build_net, build_potential",
+    [
+        (lambda: likelihood_nn("mdn"), likelihood_estimator_based_potential),
+        (lambda: classifier_nn("mlp"), ratio_estimator_based_potential),
+    ],
+)
+def test_potential_rejects_scalar_prior(build_net, build_potential):
+    """Test that likelihood and ratio potentials reject a scalar prior.
+
+    Its log prob would broadcast with the (N,) estimator term to (N, N).
+    """
+    theta, x = torch.randn(20, 1), torch.randn(20, 1)
+    estimator = build_net()(theta, x)
+    with pytest.raises(ValueError, match="scalar distribution"):
+        build_potential(estimator, Normal(0.0, 1.0), zeros(1, 1))
+
+
 def test_potential_with_1d_restricted_prior_gives_one_value_per_theta():
     """Test that a theta outside a 1-D restriction does not affect the others."""
     theta, x = torch.randn(20, 1), torch.randn(20, 2)
@@ -437,6 +455,20 @@ def test_potential_with_1d_restricted_prior_gives_one_value_per_theta():
 
     values = potential(torch.tensor([[-1.0], [0.5], [1.0]]))
     assert values[0] == float("-inf") and values[1:].isfinite().all()
+
+
+@pytest.mark.parametrize("theta", [zeros(2), zeros(()), zeros(2, 2, 2)])
+@pytest.mark.parametrize("x_is_iid", [True, False])
+def test_likelihood_based_potential_raises_without_one_batch_dim(x_is_iid, theta):
+    """Test that the likelihood potential rejects theta without one batch dim."""
+    theta_train, x_train = torch.randn(20, 2), torch.randn(20, 2)
+    prior = MultivariateNormal(zeros(2), eye(2))
+    estimator = likelihood_nn("mdn")(theta_train, x_train)
+    potential = LikelihoodBasedPotential(estimator, prior).bind(
+        zeros(1, 2), x_is_iid=x_is_iid
+    )
+    with pytest.raises(ValueError, match="`theta` must have one batch dimension"):
+        potential(theta)
 
 
 def test_vector_field_potential_keeps_exact_formulas_for_1d_prior():
