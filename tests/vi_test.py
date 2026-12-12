@@ -654,6 +654,45 @@ def test_retrain_from_scratch_with_bounded_prior():
     assert torch.isfinite(posterior.log_prob(samples)).all()
 
 
+def test_samples_and_log_prob_respect_a_restricted_prior():
+    torch.manual_seed(7)
+    normal = MultivariateNormal(zeros(1), eye(1))
+    prior = RestrictedPrior(normal, lambda theta: theta[..., 0] > 0)
+    link = torch_tf.IndependentTransform(torch_tf.identity_transform, 1)
+    posterior = VIPosterior(
+        FakePotential(prior=prior),
+        prior,
+        q="gaussian",
+        theta_transform=link,
+        vi_method="IW",
+    )
+    posterior.set_default_x(zeros(1, 1))
+    posterior.train(
+        n_particles=4,
+        max_num_iters=1,
+        warm_up_rounds=0,
+        quality_control=False,
+        show_progress_bar=False,
+    )
+
+    samples = posterior.sample((2, 8), show_progress_bars=False)
+    assert samples.shape == (2, 8, 1)
+    assert (samples > 0).all()
+    theta = torch.tensor([[-1.0], [1.0]])
+    log_prob = posterior.log_prob(theta)
+    assert torch.isneginf(log_prob[0])
+    assert torch.allclose(
+        log_prob[1:], normal.log_prob(theta[1:]) + np.log(2), atol=0.03
+    )
+
+    # A failed rKL run on another x leaves q fit to neither x.
+    posterior.set_vi_method("rKL")
+    with pytest.raises(ValueError, match="potential is -inf"):
+        posterior.train(2 * ones(1, 1), warm_up_rounds=0, show_progress_bar=False)
+    with pytest.raises(ValueError, match="not fit on"):
+        posterior.sample((1,), x=zeros(1, 1))
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_parameters_outside_q_and_its_base_must_be_passed(nested: bool):
     """sbi only looks on `q` and its base, so anything else must fail loudly.
@@ -1163,6 +1202,17 @@ def test_iw_and_alpha_losses_leave_out_particles_outside_the_support(
     for grad, grad_underflow in zip(grads, grads_underflow, strict=True):
         assert torch.isfinite(grad).all()
         assert torch.allclose(grad, grad_underflow)
+
+
+def test_alpha_one_raises_for_particles_outside_the_support(monkeypatch):
+    with pytest.raises(ValueError, match="potential is -inf"):
+        _loss_and_grads(
+            monkeypatch,
+            RenyiDivergenceOptimizer,
+            {"alpha": 1.0},
+            [-2.0, 0.0, 1.0],
+            -torch.inf,
+        )
 
 
 def test_iw_loss_leaves_out_groups_entirely_outside_the_support(monkeypatch):
@@ -1688,10 +1738,18 @@ def _fast_amortized_posterior():
     return posterior, prior
 
 
-@pytest.mark.parametrize("invalid", [-torch.inf, torch.inf])
-def test_failed_amortized_fit_raises_and_keeps_the_trained_q(monkeypatch, invalid):
-    """A fit whose validation loss is never finite has no weights to keep: it must
-    raise, and leave the trained q and its weights as they were."""
+@pytest.mark.parametrize(
+    "invalid, error, match",
+    [
+        (-torch.inf, ValueError, "potential is -inf"),
+        (torch.inf, RuntimeError, "validation loss was not finite"),
+    ],
+)
+def test_failed_amortized_fit_raises_and_keeps_the_trained_q(
+    monkeypatch, invalid, error, match
+):
+    """A fit that fails during validation must raise, and leave the trained q and
+    its weights as they were."""
     posterior, prior = _fast_amortized_posterior()
     trained_q = posterior._amortized_q
     trained_weights = deepcopy(trained_q.state_dict())
@@ -1704,7 +1762,7 @@ def test_failed_amortized_fit_raises_and_keeps_the_trained_q(monkeypatch, invali
 
     monkeypatch.setattr(FakePotential, "__call__", finite_only_with_grad)
     theta = prior.sample((100,))
-    with pytest.raises(RuntimeError, match="validation loss was not finite"):
+    with pytest.raises(error, match=match):
         posterior.train_amortized(theta, theta, max_num_iters=3)
     assert posterior._amortized_q is trained_q
     for name, weights in trained_q.state_dict().items():

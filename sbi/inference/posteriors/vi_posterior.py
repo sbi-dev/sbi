@@ -24,7 +24,11 @@ from torch.distributions import Distribution, biject_to
 from torch.optim import Adam
 from torch.optim.lr_scheduler import ExponentialLR
 
-from sbi.inference.posteriors.base_posterior import _ONE_AT_A_TIME, NeuralPosterior
+from sbi.inference.posteriors.base_posterior import (
+    _ONE_AT_A_TIME,
+    NeuralPosterior,
+    _normalize_by_support_mass,
+)
 from sbi.utils.pbar import tqdm
 
 if TYPE_CHECKING:
@@ -36,7 +40,11 @@ from sbi.neural_nets.net_builders.flow import (
     build_zuko_flow,
     build_zuko_unconditional_flow,
 )
-from sbi.samplers.vi.vi_divergence_optimizers import get_VI_method
+from sbi.samplers.rejection.rejection import accept_reject_sample, count_accepted
+from sbi.samplers.vi.vi_divergence_optimizers import (
+    get_VI_method,
+    raise_if_outside_support,
+)
 from sbi.samplers.vi.vi_quality_control import (
     QualityControlError,
     get_quality_metric,
@@ -58,6 +66,8 @@ from sbi.sbi_types import (
 from sbi.utils.restriction_estimator import RestrictedPrior
 from sbi.utils.sbiutils import (
     _apply_to_transform,
+    _within_base_support,
+    has_prior_restriction,
     mcmc_transform,
     prior_support_is_bounded,
     within_support,
@@ -679,6 +689,7 @@ class VIPosterior(NeuralPosterior):
                 "Please create an issue on github https://github.com/mackelab/sbi/issues"
             )
         self._q = q
+        self._leakage_cache = None
 
     @property
     def vi_method(self) -> str:
@@ -742,8 +753,8 @@ class VIPosterior(NeuralPosterior):
                 (or be None to use the default x, else the trained x_o). In amortized
                 mode, one observation, or None to use the default set with
                 `set_default_x()`. Use `sample_batched()` for several observations.
-            show_progress_bars: Unused for `VIPosterior` since sampling from the
-                variational distribution is fast. Included for API consistency.
+            show_progress_bars: Whether to show progress during rejection sampling
+                with a `RestrictedPrior`.
 
         Returns:
             Samples from posterior with shape `(*sample_shape, θ_dim)`.
@@ -758,8 +769,24 @@ class VIPosterior(NeuralPosterior):
             assert self._amortized_q is not None
             samples = self._amortized_q.sample(torch.Size(sample_shape), condition=x)
             return samples.squeeze(-2)
-        samples = self.q.sample(torch.Size(sample_shape))
+        samples = self._sample_within_prior(sample_shape, show_progress_bars)
         return samples.reshape((*sample_shape, samples.shape[-1]))
+
+    def _sample_within_prior(
+        self, sample_shape: Shape, show_progress_bars: bool
+    ) -> Tensor:
+        """Draw from q, applying any restriction left out by the link transform."""
+        sample_shape = torch.Size(sample_shape)
+        if not has_prior_restriction(self._prior):
+            return self.q.sample(sample_shape)
+        samples, _ = accept_reject_sample(
+            proposal=self.q.sample,
+            accept_reject_fn=lambda theta: within_support(self._prior, theta),
+            num_samples=sample_shape.numel(),
+            suggest_sampling_options=False,
+            show_progress_bars=show_progress_bars,
+        )
+        return samples
 
     def sample_batched(
         self,
@@ -803,6 +830,7 @@ class VIPosterior(NeuralPosterior):
         theta: Tensor,
         x: Optional[Tensor] = None,
         track_gradients: bool = False,
+        leakage_correction_params: Optional[Dict[str, int]] = None,
     ) -> Tensor:
         r"""Return the log-probability of θ under the variational posterior.
 
@@ -810,6 +838,8 @@ class VIPosterior(NeuralPosterior):
         several iid observations. For amortized mode: returns log q(θ|x) for one
         observation, using `x` or the default set with `set_default_x()`. Use
         `log_prob_batched()` to evaluate several observations.
+        In single-x mode with a `RestrictedPrior`, the mass of q inside the
+        restriction is estimated from draws and cached for the current observation.
 
         Args:
             theta: Parameters to evaluate, shape `(*sample_shape, θ_dim)`.
@@ -819,6 +849,9 @@ class VIPosterior(NeuralPosterior):
             track_gradients: Whether the returned tensor supports tracking gradients.
                 This can be helpful for e.g. sensitivity analysis but increases memory
                 consumption.
+            leakage_correction_params: In single-x mode, settings for estimating q's
+                mass inside a `RestrictedPrior`: `num_rejection_samples` and
+                `max_num_draws`.
 
         Returns:
             Log-probability of shape `sample_shape`. In amortized mode, every θ is
@@ -842,10 +875,11 @@ class VIPosterior(NeuralPosterior):
             log_probs = self.q.log_prob(theta)
             # The inverse link clamps θ outside the support onto its boundary, which
             # would give such θ a finite density.
-            return torch.where(
-                within_support(self._prior, theta),
-                log_probs,
-                torch.tensor(float("-inf"), device=log_probs.device),
+            log_probs = log_probs.masked_fill(
+                ~within_support(self._prior, theta), float("-inf")
+            )
+            return self._normalize_restricted_log_prob(
+                log_probs, x, **(leakage_correction_params or {})
             )
 
     def log_prob_batched(
@@ -899,8 +933,10 @@ class VIPosterior(NeuralPosterior):
                 return theta.to(dtype).sum(-1)
             # The inverse link clamps θ outside the support onto its boundary, which
             # would give such θ a finite density. Check before casting to the flow's
-            # dtype, which could round θ onto the boundary.
-            in_support = within_support(self._prior, theta.reshape(-1, theta_dim))
+            # dtype, which could round θ onto the boundary. Amortized sample() does
+            # not reject outside a `RestrictedPrior`'s restriction, so neither does
+            # the density.
+            in_support = _within_base_support(self._prior, theta.reshape(-1, theta_dim))
             num_samples = torch.Size(sample_shape).numel()
             log_probs = self._amortized_q.log_prob(
                 theta.to(dtype).reshape(num_samples, x.shape[0], theta_dim), condition=x
@@ -910,6 +946,33 @@ class VIPosterior(NeuralPosterior):
                 log_probs,
                 torch.tensor(float("-inf"), device=log_probs.device),
             )
+
+    def _normalize_restricted_log_prob(
+        self,
+        log_prob: Tensor,
+        x: Tensor,
+        num_rejection_samples: int = 10_000,
+        max_num_draws: Optional[int] = None,
+    ) -> Tensor:
+        if not has_prior_restriction(self._prior):
+            return log_prob
+        if max_num_draws is None:
+            max_num_draws = max(num_rejection_samples, 1_000_000)
+
+        mass = self._cached_leakage_factor(
+            x,
+            (num_rejection_samples, max_num_draws),
+            self._prior,
+            lambda: count_accepted(
+                proposal=lambda num_draws, _: self.q.sample(torch.Size((num_draws,))),
+                accept_reject_fn=lambda theta: within_support(self._prior, theta),
+                num_xos=1,
+                target_accepted=num_rejection_samples,
+                max_num_draws=max_num_draws,
+            ),
+            "Check whether the variational distribution covers the restriction.",
+        )
+        return _normalize_by_support_mass(log_prob, mass)
 
     @property
     def _one_observation_hint(self) -> Optional[str]:
@@ -999,9 +1062,7 @@ class VIPosterior(NeuralPosterior):
                 scheduler: A PyTorch learning rate scheduler. See
                     `DivergenceOptimizer` for details.
                 alpha: Only used if vi_method=`alpha`. Determines the alpha divergence.
-                    With a `RestrictedPrior` or a potential that is -inf inside the
-                    prior's support, use alpha < 1: for alpha >= 1 every step with
-                    a particle there rolls back.
+                    Use alpha < 1 if q can draw where the potential is -inf.
                 K: Only used if vi_method=`IW`. Determines the number of importance
                     weighted particles.
                 stick_the_landing: If one should use the STL estimator (only for rKL,
@@ -1013,7 +1074,8 @@ class VIPosterior(NeuralPosterior):
             VIPosterior: `VIPosterior` (can be used to chain calls).
 
         Raises:
-            ValueError: If hyperparameters are invalid.
+            ValueError: If hyperparameters are invalid, or if, for `rKL` or `alpha`
+                with alpha >= 1, q draws a parameter where the potential is -inf.
         """
         # Validate hyperparameters
         if n_particles <= 0:
@@ -1053,7 +1115,7 @@ class VIPosterior(NeuralPosterior):
         if (
             reset_optimizer
             or self._optimizer is None
-            or not isinstance(self._optimizer, self._optimizer_builder)
+            or type(self._optimizer) is not self._optimizer_builder
         ):
             self._optimizer = self._optimizer_builder(
                 self.potential_fn,
@@ -1076,11 +1138,15 @@ class VIPosterior(NeuralPosterior):
         bound_potential = self._bind_iid(x, check_num_observations=False)
 
         already_trained = self._is_trained_on(x)
+        if not already_trained:
+            # Until training ends, q is fit to neither the old nor the new x.
+            self._trained_on = None
 
         # Optimize
         optimizer = self._optimizer
         optimizer.to(self._device)
         optimizer.reset_loss_stats()
+        self._leakage_cache = None
 
         if show_progress_bar:
             iters = tqdm(range(max_num_iters))
@@ -1296,6 +1362,7 @@ class VIPosterior(NeuralPosterior):
             NotImplementedError: If the VI method is not `"rKL"`: `params.vi_method`
                 when given, else the posterior's `vi_method`. `params.vi_method`
                 applies to this call only.
+            ValueError: If q draws a parameter where the potential is -inf.
         """
         vi_method = self.vi_method
         if params is not None and params.vi_method is not None:
@@ -1575,6 +1642,7 @@ class VIPosterior(NeuralPosterior):
 
         # Reshape: (n_particles * batch_size,) -> (n_particles, batch_size)
         log_potential = log_potential_flat.reshape(n_particles, batch_size)
+        raise_if_outside_support(log_potential, "amortized reverse KL (rKL)")
 
         # ELBO = E_q[log p(θ|x) - log q(θ|x)]
         elbo = (log_potential - log_q).mean()

@@ -31,7 +31,7 @@ from sbi.neural_nets.net_builders.vector_field_nets import (
     _compute_theta_standardization,
     _finite_z_score_stats,
 )
-from sbi.utils import BoxUniform, get_kde
+from sbi.utils import BoxUniform, MultipleIndependent, RestrictedPrior, get_kde
 from sbi.utils.sbiutils import (
     ImproperEmpirical,
     Standardize,
@@ -42,9 +42,11 @@ from sbi.utils.sbiutils import (
     standardizing_transform,
     standardizing_transform_zuko,
     warn_if_invalid_for_zscoring,
+    within_support,
     z_score_parser,
     z_standardization,
 )
+from sbi.utils.user_input_checks import process_prior
 
 
 def test_conditional_density_1d():
@@ -1136,3 +1138,18 @@ def test_mcmc_transform_keeps_the_scale_of_a_constant_parameter():
     probe = torch.tensor([[0.5, 0.3]])
 
     assert torch.allclose(transform(probe)[:, 1], probe[:, 1] - 0.1)
+
+
+@pytest.mark.parametrize("wrap", ["process_prior_float64", "multiple_independent"])
+def test_within_support_finds_a_wrapped_restriction(wrap: str):
+    """The restriction also applies inside sbi's prior wrappers."""
+    if wrap == "process_prior_float64":
+        normal = MultivariateNormal(zeros(2).double(), torch.eye(2).double())
+        prior, *_ = process_prior(RestrictedPrior(normal, lambda t: t[..., 0] > 0))
+    else:
+        normal = MultivariateNormal(zeros(1), torch.eye(1))
+        restricted = RestrictedPrior(normal, lambda t: t[..., 0] > 0)
+        prior = MultipleIndependent([restricted, BoxUniform(-ones(1), ones(1))])
+    theta = torch.tensor([[-1.0, 0.5], [1.0, 0.5]])
+
+    assert within_support(prior, theta).tolist() == [False, True]
