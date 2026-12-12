@@ -2,7 +2,7 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 from math import prod
-from typing import List, Optional, Tuple, Union
+from typing import List, Literal, Optional, Tuple, Union
 
 import torch
 from torch import Tensor, nn
@@ -88,6 +88,18 @@ def get_new_cnn_output_size(
     return tuple(out_after_pool)  # pyright: ignore[reportReturnType]
 
 
+def _make_norm(
+    normalization: str, num_groups: int, channels: int, use_2d_cnn: bool
+) -> nn.Module:
+    """Returns the normalization layer for a layer with `channels` channels."""
+    if normalization == "layer":
+        # One group normalizes over channels and spatial dimensions jointly.
+        return nn.GroupNorm(1, channels)
+    if normalization == "group":
+        return nn.GroupNorm(num_groups, channels)
+    return nn.BatchNorm2d(channels) if use_2d_cnn else nn.BatchNorm1d(channels)
+
+
 class CNNEmbedding(nn.Module):
     """Convolutional embedding network with channel-first 1D or 2D inputs.
 
@@ -123,6 +135,8 @@ class CNNEmbedding(nn.Module):
         output_dim: int = 20,
         kernel_size: int = 5,
         pool_kernel_size: int = 2,
+        normalization: Optional[Literal["layer", "group", "batch"]] = None,
+        num_groups: int = 1,
     ):
         """Convolutional embedding network.
 
@@ -149,6 +163,15 @@ class CNNEmbedding(nn.Module):
             kernel_size: Kernel size of every convolutional layer.
             pool_kernel_size: Kernel size of the max pooling after every
                 convolutional layer.
+            normalization: Normalization between each convolution and its ReLU:
+                `"layer"` (over channels and spatial dimensions), `"group"`
+                (`num_groups` groups of channels), `"batch"`, or None for none.
+            num_groups: Number of channel groups for `normalization="group"`. Must
+                divide every entry of `out_channels_per_layer`.
+
+        For wide or deep convolution stacks, `normalization="layer"` (or
+        `"group"`) usually trains more reliably. The default builds the plain
+        network of earlier versions, so saved weights still load.
         """
         super(CNNEmbedding, self).__init__()
 
@@ -183,6 +206,20 @@ class CNNEmbedding(nn.Module):
                 f"but num_conv_layers is {num_conv_layers}. Pass one entry per "
                 "convolutional layer."
             )
+        if normalization not in (None, "layer", "group", "batch"):
+            raise ValueError(
+                "normalization must be None, 'layer', 'group' or 'batch', but got "
+                f"{normalization!r}."
+            )
+        if normalization == "group" and num_groups < 1:
+            raise ValueError(f"num_groups must be at least 1, but got {num_groups}.")
+        if normalization == "group" and any(
+            channels % num_groups != 0 for channels in out_channels_per_layer
+        ):
+            raise ValueError(
+                f"num_groups={num_groups} must divide every entry of "
+                f"out_channels_per_layer={out_channels_per_layer}."
+            )
 
         # define input shape with channel
         self.input_shape = (in_channels, *input_shape)
@@ -202,7 +239,19 @@ class CNNEmbedding(nn.Module):
                 padding=padding,
             )
             pool = pool_module(kernel_size=pool_kernel_size)
-            cnn_layers += [conv_layer, nn.ReLU(inplace=True), pool]
+            cnn_layers.append(conv_layer)
+            # Without a norm, the layer indices and so the state_dict keys stay as
+            # in earlier versions.
+            if normalization is not None:
+                cnn_layers.append(
+                    _make_norm(
+                        normalization,
+                        num_groups,
+                        out_channels_per_layer[ii],
+                        use_2d_cnn,
+                    )
+                )
+            cnn_layers += [nn.ReLU(inplace=True), pool]
             # Calculate change of output size of each CNN layer
             cnn_output_size = get_new_cnn_output_size(cnn_output_size, conv_layer, pool)
 

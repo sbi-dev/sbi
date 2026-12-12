@@ -226,6 +226,43 @@ def test_cnn_embedding_rejects_kernel_larger_than_input():
         CNNEmbedding((4, 4), kernel_size=9)
 
 
+@pytest.mark.parametrize("input_shape", [(32,), (16, 16)])
+@pytest.mark.parametrize("normalization", [None, "layer", "group", "batch"])
+def test_cnn_embedding_normalization(input_shape, normalization):
+    """Every normalization embeds a batch to output_dim."""
+    embedding_net = CNNEmbedding(
+        input_shape,
+        in_channels=2,
+        out_channels_per_layer=[8, 8, 16],
+        num_conv_layers=3,
+        kernel_size=3,
+        normalization=normalization,
+        num_groups=4,
+    )
+    embedding = embedding_net(torch.randn(5, 2, *input_shape))
+    assert embedding.shape == (5, 20)
+
+
+def test_cnn_embedding_default_keeps_plain_layers():
+    """Default arguments keep the layer list, so old state_dicts still load."""
+    keys = set(CNNEmbedding((32, 32)).cnn_subnet.state_dict())
+    assert keys == {"0.weight", "0.bias", "3.weight", "3.bias"}
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"normalization": "instance"}, "normalization must be"),
+        ({"normalization": "group", "num_groups": 4}, "num_groups=4 must divide"),
+        ({"normalization": "group", "num_groups": 0}, "at least 1"),
+    ],
+)
+def test_cnn_embedding_rejects_invalid_block_options(kwargs, match):
+    """Invalid normalization or group count raise."""
+    with pytest.raises(ValueError, match=match):
+        CNNEmbedding((32,), **kwargs)
+
+
 def test_causal_cnn_embedding_rejects_dilation_list_longer_than_layers():
     """Extra dilations must raise instead of being silently dropped."""
     with pytest.raises(ValueError, match="dilation has 3 entries"):

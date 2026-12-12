@@ -8,6 +8,10 @@
 * **`train_amortized()` raises when no validation loss is finite, and `evaluate()` raises for an amortized posterior** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): the first used to return an untrained flow, the second failed inside a metric.
 * **A VI copy (`q=<VIPosterior>`) keeps the prior it is given and raises when that prior has another support than its source's** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): start with a new `q`, e.g. `q="nsf"`.
 
+### ⭐ New Features
+
+* **`CNNEmbedding` gets `normalization` and `num_groups` options** ([#2354](https://github.com/sbi-dev/sbi/pull/2354) by @manuelgloeckler): `normalization="layer"`, `"group"` or `"batch"` adds a norm between each convolution and its ReLU. The default builds the previous network, so saved weights still load.
+
 ### 🐛 Bug Fixes
 
 * **`VIPosterior` copies, `map()` on bounded priors and amortized VI training** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb)
