@@ -21,6 +21,7 @@ from sbi.neural_nets.estimators.shape_handling import (
 from sbi.sbi_types import TorchTransform
 from sbi.utils.sbiutils import mcmc_transform
 from sbi.utils.torchutils import BoxUniform
+from sbi.utils.user_input_checks import reject_scalar_prior
 from sbi.utils.user_input_checks_utils import (
     MultipleIndependent,
     move_distribution_to_device,
@@ -85,6 +86,7 @@ class LikelihoodBasedPotential(BasePotential):
 
         self.likelihood_estimator = likelihood_estimator
         self.likelihood_estimator.eval()
+        reject_scalar_prior(prior)
         super().__init__(prior, x_o, device)
 
     @property

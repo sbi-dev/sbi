@@ -425,6 +425,24 @@ def test_potential_with_1d_prior_gives_one_value_per_theta():
     assert torch.allclose(values, reference(test_theta))
 
 
+@pytest.mark.parametrize(
+    "build_net, build_potential",
+    [
+        (lambda: likelihood_nn("mdn"), likelihood_estimator_based_potential),
+        (lambda: classifier_nn("mlp"), ratio_estimator_based_potential),
+    ],
+)
+def test_potential_rejects_scalar_prior(build_net, build_potential):
+    """Test that likelihood and ratio potentials reject a scalar prior.
+
+    Its log prob would broadcast with the (N,) estimator term to (N, N).
+    """
+    theta, x = torch.randn(20, 1), torch.randn(20, 1)
+    estimator = build_net()(theta, x)
+    with pytest.raises(ValueError, match="scalar distribution"):
+        build_potential(estimator, Normal(0.0, 1.0), zeros(1, 1))
+
+
 def test_potential_with_1d_restricted_prior_gives_one_value_per_theta():
     """Test that a theta outside a 1-D restriction does not affect the others."""
     theta, x = torch.randn(20, 1), torch.randn(20, 2)
