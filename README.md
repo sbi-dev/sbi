@@ -10,7 +10,7 @@
 ## `sbi`: Simulation-Based Inference
 
 [Getting Started](https://sbi.readthedocs.io/en/stable/tutorials/00_getting_started.html) |
-[Documentation](https://sbi.readthedocs.io/en/stable/) | [Discord Server](https://discord.gg/VPkV7XPj7k)
+[Documentation](https://sbi.readthedocs.io/en/stable/) | [Discord Server](https://discord.gg/jDPa92bVre)
 
 `sbi` is a Python package for simulation-based inference, designed to meet the needs of
 both researchers and practitioners. Whether you need fine-grained control or an

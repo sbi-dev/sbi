@@ -6,6 +6,9 @@
 
 * **`EnsemblePosterior` has no potential and raises for unnormalized posteriors** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb): `ensemble.potential_fn` and `EnsemblePotential` are removed; `ensemble.potential()` returns `ensemble.log_prob()`, the mixture of the posteriors' `log_prob()`. Both and the joint `map()` raise for MCMC and rejection posteriors, whose mixture had wrong weights, also where the ensemble is a proposal; build NLE or NRE posteriors with `sample_with="importance"` for a mixture density. Ensembles saved with sbi 0.28 do not load: load them with 0.28 and save their posteriors.
 * **`EnsemblePosterior` has no default `x` of its own** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb): it uses the one its posteriors share and raises when they differ; set it with `ensemble.set_default_x(x)`.
+* **VI trains an NSF by default, and `train_amortized()` trains longer and builds the flow named in `q`** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): for the old behavior of `train()`, pass `q="maf"`; for that of `train_amortized()`, keep `q="nsf"` and pass `max_num_iters=500, stop_after_iters=20`. With `q="gf"`, a Gaussian or a custom `q`, `train_amortized()` raises: pass `flow_type="nsf"`.
+* **`train_amortized()` raises when no validation loss is finite, and `evaluate()` raises for an amortized posterior** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): the first used to return an untrained flow, the second failed inside a metric.
+* **A VI copy (`q=<VIPosterior>`) keeps the prior it is given and raises when that prior has another support than its source's** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): start with a new `q`, e.g. `q="nsf"`.
 
 ### 🐛 Bug Fixes
 
@@ -13,7 +16,10 @@
 * **`EnsemblePosterior.sample_batched()` draws the posterior of each sample per observation** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb): before, all observations shared one posterior at each sample index.
 * **`ImportanceSamplingPosterior.sample((0,))` returns an empty tensor** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb)
 * **`ImportanceSamplingPosterior.log_prob()` returns shape `(N,)` for a potential that returns `(N, 1)`** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb)
+* **`VIPosterior` copies, `map()` on bounded priors and amortized VI training** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb)
 * **Priors and posteriors that hold a Python module work with VI and device moves** ([#2326](https://github.com/sbi-dev/sbi/pull/2326) by @janfb): the tensor walks behind device detection and device moves no longer enter Python modules, so a prior with, e.g., an array namespace `xp = numpy` no longer fails.
+* **Alpha VI with `dreg=True` uses the right gradient weights** ([#2273](https://github.com/sbi-dev/sbi/pull/2273) by @Rohan-Dedhia): the gradients were `n_particles` times too large at alpha=0, and biased for alpha other than 0 and 1. `unbiased=True` with `dreg=True` now raises a ValueError. The VI warm-up now ends with a fresh optimizer state, so its Adam moments no longer slow down losses with small gradients, such as IW or alpha=0 VI with `dreg=True`.
+* **`plot_summary` draws into a passed `fig` or `axes` alone, keeps a `label` in `plot_kwargs` and warns about subsampling for every tag** ([#2290](https://github.com/sbi-dev/sbi/pull/2290) by @janfb)
 
 ## v0.28.0
 

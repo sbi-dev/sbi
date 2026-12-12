@@ -881,3 +881,28 @@ def test_inverse_transform_maps_samples_to_the_base_distribution(build_fn):
 
     assert torch.allclose(noise.mean(0), torch.zeros(2), atol=0.15)
     assert torch.allclose(noise.std(0), torch.ones(2), atol=0.15)
+
+
+@pytest.mark.parametrize("build_fn", [build_maf, build_zuko_maf])
+def test_inverse_transform_with_embedding_net_broadcasts_condition_batch_shapes(
+    build_fn,
+):
+    """Unbatched and 2D-batched conditions give the noise of the paired batch."""
+    theta = torch.randn(6, 2)
+    images = torch.randn(6, 3, 16, 16)
+    embedding = CNNEmbedding(input_shape=(16, 16), in_channels=3, output_dim=4)
+    estimator = build_fn(theta, images, embedding_net=embedding, z_score_y="none")
+    estimator.eval()
+
+    with torch.no_grad():
+        noise_unbatched = estimator.inverse_transform(theta, images[0])
+        noise_batched = estimator.inverse_transform(theta, images[:1])
+        # Input batch (3,) broadcasts against a (2, 3) grid of distinct conditions.
+        noise_2d = estimator.inverse_transform(
+            theta[:3], images.reshape(2, 3, 3, 16, 16)
+        )
+        noise_paired = estimator.inverse_transform(theta[:3].repeat(2, 1), images)
+
+    assert torch.allclose(noise_unbatched, noise_batched, atol=1e-6)
+    assert noise_2d.shape == (2, 3, 2)
+    assert torch.allclose(noise_2d.reshape(6, 2), noise_paired, atol=1e-6)

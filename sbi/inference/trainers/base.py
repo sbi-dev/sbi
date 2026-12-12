@@ -5,7 +5,7 @@ import time
 import warnings
 from abc import ABC, abstractmethod
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
 from typing import (
@@ -637,6 +637,15 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
                 posterior_parameters, **kwargs
             )
         self._raise_deprecation_warning(deprecated_params, **kwargs)
+        # An unset `vi_method` in the parameters takes the one passed directly.
+        if (
+            isinstance(posterior_parameters, VIPosteriorParameters)
+            and posterior_parameters.vi_method is None
+            and kwargs.get("vi_method") is not None
+        ):
+            posterior_parameters = replace(
+                posterior_parameters, vi_method=kwargs["vi_method"]
+            )
         if posterior_parameters is None:
             posterior_parameters = self._build_posterior_parameters(
                 sample_with, **kwargs
@@ -813,7 +822,8 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
                 )
         elif isinstance(posterior_parameters, VIPosteriorParameters):
             vi_method = kwargs.get("vi_method")
-            if vi_method is not None and posterior_parameters.vi_method != vi_method:
+            set_method = posterior_parameters.vi_method
+            if vi_method is not None and set_method not in (None, vi_method):
                 warnings.warn(
                     f"Conflicting vi_method='{vi_method}' ignored in favor of "
                     f"posterior_parameters.vi_method='{posterior_parameters.vi_method}'",

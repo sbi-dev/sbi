@@ -10,7 +10,7 @@ import torch
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
-from matplotlib.pyplot import close, subplots
+from matplotlib.pyplot import close, figure, subplots
 from scipy.stats import binom
 from torch.utils.tensorboard.writer import SummaryWriter
 
@@ -291,6 +291,7 @@ def mock_inference(mocker, tmp_path):
         (True, None, None, 1),
         (True, {"color": "red"}, None, 1),
         (True, {"color": "red"}, ["blue", "green"], 1),
+        (False, {"label": "loss"}, None, 2),
     ),
 )
 def test_plot_summary_overlay_kwargs_precedence(
@@ -312,7 +313,54 @@ def test_plot_summary_overlay_kwargs_precedence(
         # colors wins over plot_kwargs["color"]
         lines = axes[0].get_lines()
         assert [line.get_color() for line in lines] == colors
+    if plot_kwargs is not None and "label" in plot_kwargs:
+        assert all(ax.get_lines()[0].get_label() == "loss" for ax in axes)
     close()
+
+
+def test_plot_summary_warns_when_any_tag_hits_scalar_limit(mocker, tmp_path, caplog):
+    """The subsampling warning fires when a later tag reaches the scalar limit."""
+    scalars = {
+        "training_loss": {"step": [0], "value": [1.0]},
+        "validation_loss": {"step": [0, 1], "value": [1.0, 0.5]},
+    }
+    mocker.patch(
+        "sbi.analysis.tensorboard_output._get_event_data_from_log_dir",
+        return_value={"scalars": scalars},
+    )
+    plot_summary(
+        tmp_path,
+        tags=["training_loss", "validation_loss"],
+        tensorboard_scalar_limit=2,
+        verbose=False,
+    )
+    assert "subsampling" in caplog.text
+    close()
+
+
+@pytest.mark.parametrize("passed", ("fig", "axes", "both"))
+def test_plot_summary_into_passed_fig_or_axes(mock_inference, passed):
+    """Curves land in the passed figure/axes when only one of them is given, and
+    passed axes keep their layout."""
+    if passed == "fig":
+        fig = figure()
+        kwargs = {"fig": fig}
+    else:
+        fig, axes = subplots(1, 2)
+        fig.subplots_adjust(wspace=0.05)
+        kwargs = {"axes": axes} if passed == "axes" else {"fig": fig, "axes": axes}
+    out_fig, _ = plot_summary(
+        mock_inference,
+        tags=["training_loss", "validation_loss"],
+        verbose=False,
+        **kwargs,
+    )
+    assert out_fig is fig
+    assert len(fig.axes) == 2
+    assert all(len(ax.get_lines()) == 1 for ax in fig.axes)
+    if passed != "fig":
+        assert fig.subplotpars.wspace == 0.05
+    close("all")
 
 
 @pytest.mark.parametrize("kwarg", ("colors", "labels", "ylabel"))
