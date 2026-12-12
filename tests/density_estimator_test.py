@@ -895,4 +895,5 @@ def test_every_input_dimension_depends_on_the_condition(build_fn):
     torch.manual_seed(1)
     samples_2 = estimator.sample((10,), condition[1:])
 
-    assert (samples_1 != samples_2).all()
+    # Spline tails are the identity, so only some draws need to move.
+    assert (samples_1 != samples_2).any(dim=0).all()
