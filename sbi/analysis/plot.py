@@ -1781,7 +1781,10 @@ def sbc_rank_plot(
             or "cdf-diff" for empirical CDF differences from uniformity.
         parameter_labels: list of labels for each parameter dimension.
         ranks_labels: list of labels for each set of ranks.
-        colors: list of colors for each parameter dimension, or each set of ranks.
+        colors: list of colors, one for each set of ranks, or one for each parameter
+            dimension when there is a single set of ranks. Defaults to the
+            matplotlib color cycle; histograms of a single set of ranks are
+            firebrick, as in Talts et al.
         fig: figure object to plot in, defaults to the figure of `ax`.
         ax: Axes to plot in: a single Axes, or an array with at least as many
             subplots as parameters when they are plotted in separate subplots.
@@ -1849,7 +1852,10 @@ def _sbc_rank_plot(
             or "cdf-diff" for empirical CDF differences from uniformity.
         parameter_labels: list of labels for each parameter dimension.
         ranks_labels: list of labels for each set of ranks.
-        colors: list of colors for each parameter dimension, or each set of ranks.
+        colors: list of colors, one for each set of ranks, or one for each parameter
+            dimension when there is a single set of ranks. Defaults to the
+            matplotlib color cycle; histograms of a single set of ranks are
+            firebrick, as in Talts et al.
         num_repeats: number of repeats for each empirical CDF step (resolution).
         line_alpha: alpha for cdf lines or histograms.
         show_uniform_region: whether to plot the region expected under uniformity.
@@ -1956,6 +1962,12 @@ def _sbc_rank_plot(
         for ii, ranki in enumerate(ranks_list):
             for jj in range(num_parameters):
                 plt.sca(ax.flat[jj])
+                if colors is not None:
+                    color = colors[jj] if num_ranks == 1 else colors[ii]
+                elif plot_type == "hist" and num_ranks == 1:
+                    color = "firebrick"
+                else:
+                    color = f"C{ii}"
 
                 if plot_type in ("cdf", "cdf-diff"):
                     _plot_ranks_as_cdf(
@@ -1964,7 +1976,7 @@ def _sbc_rank_plot(
                         num_posterior_samples,
                         num_repeats,
                         ranks_label=ranks_labels[ii],
-                        color=f"C{ii}" if colors is None else colors[ii],
+                        color=color,
                         xlabel=f"posterior ranks {parameter_labels[jj]}",
                         # Show ylabel only in first subplot.
                         show_ylabel=jj == 0,
@@ -1987,7 +1999,7 @@ def _sbc_rank_plot(
                         num_bins,
                         num_posterior_samples,
                         ranks_label=ranks_labels[ii],
-                        color="firebrick" if colors is None else colors[ii],
+                        color=color,
                         xlabel=f"posterior rank {parameter_labels[jj]}",
                         show_ylabel=show_ylabel,
                         alpha=line_alpha,
