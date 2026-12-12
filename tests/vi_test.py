@@ -66,7 +66,7 @@ from sbi.simulators.linear_gaussian import (
     true_posterior_linear_gaussian_mvn_prior,
 )
 from sbi.utils import BoxUniform, MultipleIndependent, RestrictedPrior, mcmc_transform
-from sbi.utils.metrics import c2st, check_c2st
+from sbi.utils.metrics import check_c2st
 from sbi.utils.sbiutils import (
     CallableTransform,
     _apply_to_transform,
@@ -1514,10 +1514,10 @@ def test_amortized_vi_accuracy(linear_gaussian_setup_estimators):
         true_samples = true_posterior.sample((1000,))
         vi_samples = posterior.sample((1000,), x=x_o)
 
-        c2st_score = c2st(true_samples, vi_samples).item()
-        assert c2st_score < 0.65, (
-            f"C2ST too high for {setup['estimator_type']}, "
-            f"x_o={x_o.squeeze().tolist()}: {c2st_score:.3f}"
+        check_c2st(
+            true_samples,
+            vi_samples,
+            alg=f"amortized VI ({setup['estimator_type']}, x_o={x_o.tolist()})",
         )
 
 
