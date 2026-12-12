@@ -1066,7 +1066,7 @@ def test_npe_c_mog_loss_with_retrain_from_scratch():
     post_mean = post_cov @ torch.linalg.solve(prior_cov, prior.mean)
     post_std = post_cov.diag().sqrt()
 
-    inference = NPE_C(prior, density_estimator="mdn", show_progress_bars=False)
+    inference = NPE_C(prior, density_estimator=MDNConfig(), show_progress_bars=False)
     proposal = prior
     for round_ in range(2):
         theta = proposal.sample((1000,))
@@ -1191,3 +1191,116 @@ def test_npe_a_gaussian_proposal_equal_to_prior_keeps_the_density():
         assert torch.allclose(
             estimator.log_prob(theta, x), estimator.net.log_prob(theta, x), atol=1e-3
         )
+
+
+@pytest.mark.parametrize(
+    "inference_cls, init_kwargs",
+    [
+        pytest.param(NPE_A, {"num_components": 1}, id="NPE_A"),
+        pytest.param(NPE_C, {"density_estimator": MDNConfig()}, id="NPE_C_MDN"),
+    ],
+)
+def test_chunked_append_same_proposal_keeps_round_index(inference_cls, init_kwargs):
+    """Consecutive append_simulations calls with the same proposal keep one round."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    inference = inference_cls(prior, show_progress_bars=False, **init_kwargs)
+
+    theta0 = prior.sample((100,))
+    inference.append_simulations(theta0, theta0).train(max_num_epochs=1)
+    proposal = inference.build_posterior().set_default_x(zeros(1, 2))
+
+    chunk_a = proposal.sample((40,), show_progress_bars=False)
+    chunk_b = proposal.sample((60,), show_progress_bars=False)
+    inference.append_simulations(chunk_a, chunk_a, proposal=proposal)
+    inference.append_simulations(chunk_b, chunk_b, proposal=proposal)
+    assert inference._data_round_index == [0, 1, 1]
+
+    inference.train(max_num_epochs=1)
+    assert len(inference.train_indices) + len(inference.val_indices) == 100
+
+    # A new proposal starts the next round, even if an earlier proposal is reused later.
+    proposal2 = inference.build_posterior().set_default_x(zeros(1, 2))
+    theta2 = proposal2.sample((50,), show_progress_bars=False)
+    theta3 = proposal.sample((30,), show_progress_bars=False)
+    inference.append_simulations(theta2, theta2, proposal=proposal2)
+    inference.append_simulations(theta3, theta3, proposal=proposal)
+    assert inference._data_round_index == [0, 1, 1, 2, 3]
+
+
+def test_chunked_non_prior_first_round_keeps_round_index():
+    """Chunked appends with a non-prior proposal in the first round both get round 1."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    proposal = MultivariateNormal(ones(2), eye(2))
+    inference = NPE_C(prior, density_estimator=MDNConfig(), show_progress_bars=False)
+
+    chunk_a = proposal.sample((40,))
+    chunk_b = proposal.sample((60,))
+    inference.append_simulations(chunk_a, chunk_a, proposal=proposal)
+    inference.append_simulations(chunk_b, chunk_b, proposal=proposal)
+    assert inference._data_round_index == [1, 1]
+
+    inference.train(max_num_epochs=1)
+    assert len(inference.train_indices) + len(inference.val_indices) == 100
+
+
+def test_chunked_append_mutated_default_x_starts_new_round():
+    """Mutating proposal default_x between appends starts a new proposal round."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    inference = NPE_C(prior, density_estimator=MDNConfig(), show_progress_bars=False)
+
+    theta0 = prior.sample((100,))
+    inference.append_simulations(theta0, theta0).train(max_num_epochs=1)
+
+    x1 = zeros(1, 2)
+    x2 = ones(1, 2)
+    proposal = inference.build_posterior().set_default_x(x1)
+    chunk_a = proposal.sample((40,), show_progress_bars=False)
+    inference.append_simulations(chunk_a, chunk_a, proposal=proposal)
+
+    proposal.set_default_x(x2)
+    chunk_b = proposal.sample((60,), show_progress_bars=False)
+    inference.append_simulations(chunk_b, chunk_b, proposal=proposal)
+    assert inference._data_round_index == [0, 1, 2]
+
+    # Re-appending with unchanged default_x keeps the current round index.
+    chunk_c = proposal.sample((20,), show_progress_bars=False)
+    inference.append_simulations(chunk_c, chunk_c, proposal=proposal)
+    assert inference._data_round_index == [0, 1, 2, 2]
+
+
+def test_chunked_append_nan_padded_default_x_preserves_round():
+    """NaN-padded default_x with identical values keeps the current proposal round."""
+    from sbi.inference.trainers.npe import PosteriorEstimatorTrainer
+
+    x_nan = ones(1, 3, 2)
+    x_nan[0, 1:] = float("nan")
+    x_same = x_nan.clone()
+    x_diff_finite = x_nan.clone()
+    x_diff_finite[0, 0, 0] = 2.0
+    x_diff_mask = ones(1, 3, 2)
+    x_diff_mask[0, 2:] = float("nan")
+
+    assert PosteriorEstimatorTrainer._tensors_equal_with_nan(x_nan, x_same)
+    assert not PosteriorEstimatorTrainer._tensors_equal_with_nan(x_nan, x_diff_finite)
+    assert not PosteriorEstimatorTrainer._tensors_equal_with_nan(x_nan, x_diff_mask)
+
+    class _DummyProposal:
+        def __init__(self, x):
+            self._x = x
+
+    prior = MultivariateNormal(zeros(2), eye(2))
+    inference = NPE_C(prior, density_estimator=MDNConfig(), show_progress_bars=False)
+    theta0 = prior.sample((40,))
+    inference.append_simulations(theta0, theta0).train(max_num_epochs=1)
+
+    proposal = _DummyProposal(x_nan.clone())
+    chunk_a = prior.sample((20,))
+    inference.append_simulations(chunk_a, chunk_a, proposal=proposal)  # type: ignore[arg-type]
+    chunk_b = prior.sample((30,))
+    inference.append_simulations(chunk_b, chunk_b, proposal=proposal)  # type: ignore[arg-type]
+    assert inference._data_round_index == [0, 1, 1]
+
+    proposal._x = x_diff_mask
+    chunk_c = prior.sample((15,))
+    inference.append_simulations(chunk_c, chunk_c, proposal=proposal)  # type: ignore[arg-type]
+    assert inference._data_round_index == [0, 1, 1, 2]
