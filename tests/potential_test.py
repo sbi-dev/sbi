@@ -789,3 +789,36 @@ def test_npe_pfn_without_prior_builds_its_default_posterior():
         posterior = inference.build_posterior()
 
     assert isinstance(posterior, FilteredDirectPosterior)
+
+
+def test_ratio_based_potential_1d_theta_non_iid():
+    from sbi.inference.potentials.ratio_based_potential import RatioBasedPotential
+    from sbi.neural_nets.net_builders import build_resnet_classifier
+
+    prior = BoxUniform(torch.zeros(2), torch.ones(2))
+    theta_train = prior.sample((10,))
+    x_train = torch.randn(10, 3)
+    net = build_resnet_classifier(theta_train, x_train)
+
+    potential = RatioBasedPotential(net, prior).bind(torch.randn(1, 3), x_is_iid=False)
+    theta_1d = torch.full((2,), 0.5)
+    out_1d = potential(theta_1d)
+    out_2d = potential(theta_1d.unsqueeze(0))
+    assert out_1d.shape == (1,)
+    assert torch.allclose(out_1d, out_2d)
+
+
+def test_ratio_estimator_based_potential_parameterless_module():
+    from torch import nn
+
+    from sbi.inference.potentials.ratio_based_potential import (
+        ratio_estimator_based_potential,
+    )
+
+    class DummyRatioNet(nn.Module):
+        def forward(self, theta: Tensor, x: Tensor) -> Tensor:
+            return torch.zeros(theta.shape[0], 1, device=theta.device)
+
+    prior = BoxUniform(torch.zeros(2), torch.ones(2))
+    potential, _ = ratio_estimator_based_potential(DummyRatioNet(), prior)
+    assert str(potential.device) == "cpu"
