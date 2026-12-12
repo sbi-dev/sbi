@@ -434,15 +434,19 @@ class EnsemblePosterior(NeuralPosterior):
                     "`individually=True` for the unnormalized values."
                 )
 
-        log_probs = torch.stack([
+        log_probs = [
             posterior.log_prob(theta, x=x, **kwargs) for posterior in self.posteriors
-        ])
-        log_weights = torch.log(self.weights).reshape(-1, *[1] * (log_probs.ndim - 1))
+        ]
+        log_weights = torch.log(self.weights).reshape(-1, *[1] * log_probs[0].ndim)
 
         if individually:
-            return log_weights, log_probs
-        # A posterior with weight zero adds nothing, also where its density is +inf.
-        return torch.logsumexp((log_weights + log_probs)[self.weights > 0], dim=0)
+            return log_weights, torch.stack(log_probs)
+        # A posterior with weight zero stays out of the sum and of its gradient: its
+        # density can be +inf, and the gradient of its density NaN.
+        active = self._weights.nonzero().flatten().tolist()
+        return torch.logsumexp(
+            torch.stack([log_weights[k] + log_probs[k] for k in active]), dim=0
+        )
 
     def potential(
         self, theta: Tensor, x: Optional[Tensor] = None, track_gradients: bool = False
