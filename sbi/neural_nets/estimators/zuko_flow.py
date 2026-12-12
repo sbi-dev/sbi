@@ -210,24 +210,6 @@ class ZukoUnconditionalFlow(UnconditionalDensityEstimator):
 
         super().__init__(net=net, input_shape=input_shape)
 
-    def inverse_transform(self, input: Tensor) -> Tensor:
-        r"""Return the inverse flow-transform of the inputs.
-
-        The inverse transform is the transformation that maps the inputs back to the
-        base distribution (noise) space.
-
-        Args:
-            input: Inputs to evaluate the inverse transform on of shape
-                `(*batch_shape, *input_shape)`.
-
-        Returns:
-            noise: Transformed inputs of shape `(*batch_shape, *input_shape)`.
-        """
-        dists = self.net()
-        noise = dists.transform(input)
-
-        return noise
-
     def log_prob(self, input: Tensor) -> Tensor:
         r"""Return the log probabilities of the inputs
 

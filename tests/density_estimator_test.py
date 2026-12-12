@@ -39,11 +39,7 @@ from sbi.neural_nets.net_builders import (
     build_zuko_sospf,
     build_zuko_unaf,
 )
-from sbi.neural_nets.net_builders.flow import (
-    ContextSplineMap,
-    build_zuko_flow,
-    build_zuko_unconditional_flow,
-)
+from sbi.neural_nets.net_builders.flow import ContextSplineMap, build_zuko_flow
 from sbi.neural_nets.ratio_estimators import RatioEstimator
 from sbi.utils.torchutils import BoxUniform
 
@@ -885,31 +881,6 @@ def test_inverse_transform_maps_samples_to_the_base_distribution(build_fn):
 
     assert torch.allclose(noise.mean(0), torch.zeros(2), atol=0.15)
     assert torch.allclose(noise.std(0), torch.ones(2), atol=0.15)
-
-
-@pytest.mark.parametrize("which_nf", ["MAF", "NSF"])
-@pytest.mark.parametrize("z_score_x", ["none", "independent", "structured"])
-def test_zuko_unconditional_flow_inverse_transform(which_nf, z_score_x):
-    """ZukoUnconditionalFlow.inverse_transform maps inputs to the base noise tensor."""
-    x = 50.0 + 5.0 * torch.randn(200, 3)
-    flow = build_zuko_unconditional_flow(which_nf, x, z_score_x=z_score_x)
-
-    with torch.no_grad():
-        samples = flow.sample((2000,))
-        noise = flow.inverse_transform(samples)
-        assert isinstance(noise, Tensor)
-        assert noise.shape == (2000, 3)
-        assert torch.allclose(noise.mean(0), torch.zeros(3), atol=0.15)
-        assert torch.allclose(noise.std(0), torch.ones(3), atol=0.15)
-
-        # Single unbatched input and multi-dimensional batched input.
-        noise_single = flow.inverse_transform(samples[0])
-        assert noise_single.shape == (3,)
-        assert torch.allclose(noise_single, noise[0], atol=1e-5)
-
-        noise_3d = flow.inverse_transform(samples[:6].reshape(2, 3, 3))
-        assert noise_3d.shape == (2, 3, 3)
-        assert torch.allclose(noise_3d.reshape(6, 3), noise[:6], atol=1e-5)
 
 
 def test_zuko_flow_embedding_net_with_unbatched_and_multi_batch_conditions():
