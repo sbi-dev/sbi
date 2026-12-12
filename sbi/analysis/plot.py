@@ -2093,7 +2093,9 @@ def _plot_ranks_as_hist(
         ax.set_ylabel("counts")
     else:
         # tick_params keeps the ticks of axes sharing this y-axis.
-        ax.tick_params(axis="y", left=False, labelleft=False)
+        ax.tick_params(
+            axis="y", left=False, right=False, labelleft=False, labelright=False
+        )
         ax.grid(False, axis="y")
 
     ax.set_xlim(-xlim_offset, num_posterior_samples + xlim_offset)
@@ -2165,7 +2167,7 @@ def _plot_ranks_as_cdf(
     else:
         # Plot ticks only; tick_params keeps the labels of axes sharing this y-axis.
         ax.set_yticks(yticks)
-        ax.tick_params(axis="y", labelleft=False)
+        ax.tick_params(axis="y", labelleft=False, labelright=False)
 
     if diff:
         ax.axhline(y=0, color="gray", linestyle="--", alpha=0.5)
