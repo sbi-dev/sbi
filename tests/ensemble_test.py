@@ -107,10 +107,11 @@ def test_c2st_posterior_ensemble_on_linearGaussian(
 
     # Checks for log_prob()
     # For the Gaussian prior, we compute the KLd between ground truth and posterior.
+    # This step is skipped for NLE since the probabilities are not normalised.
     if isinstance(inferer, (NPE_C, NRE_A)):
         dkl = get_dkl_gaussian_prior(
             posterior,
-            x_o,
+            x_o[0],
             likelihood_shift,
             likelihood_cov,
             prior_mean,

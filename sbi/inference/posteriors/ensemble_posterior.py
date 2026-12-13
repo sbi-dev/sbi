@@ -13,6 +13,7 @@ from sbi.inference.posteriors.base_posterior import (
     _IID_SAMPLERS,
     _ONE_AT_A_TIME,
     NeuralPosterior,
+    _require_one_observation,
 )
 from sbi.inference.potentials.base_potential import (
     _UNSET,
@@ -142,12 +143,6 @@ class EnsemblePosterior(NeuralPosterior):
         super().to(device)
         self._weights = self.potential_fn._weights
         return self
-
-    def __setstate__(self, state_dict: dict):
-        """Restore the state, including ensembles pickled before their components
-        were normalized."""
-        state_dict.setdefault("num_normalization_samples", 10_000)
-        super().__setstate__(state_dict)
 
     def _build_potential_fns(self):
         potential_fns = []
@@ -395,8 +390,9 @@ class EnsemblePosterior(NeuralPosterior):
         Args:
             theta: Parameters $\theta$.
             x: Conditioning context. If None, the default `x` of the ensemble, else
-                the `x` that all its posteriors use. Several observations are combined
-                as iid trials if the components support it.
+                the `x` that all its posteriors use. The mixture of an ensemble with
+                NPE or vector field posteriors takes one observation, unless
+                `individually=True`.
             individually: If true, returns log weights and the normalized log-probs of
                 the components individually.
             kwargs: Only `track_gradients` is used, because the ensemble evaluates the
@@ -406,7 +402,7 @@ class EnsemblePosterior(NeuralPosterior):
             `(len(θ),)`-shaped log posterior probability $\log p(\theta|x)$ for θ in
             the support of the prior, -∞ (corresponding to 0 probability) outside.
         """
-        x = self._bind_mixture(x)
+        x = self._bind_mixture(x, "log_prob", check_mixture=not individually)
 
         theta = self._theta_batched(theta)
         track_gradients = kwargs.pop("track_gradients", False)
@@ -476,9 +472,35 @@ class EnsemblePosterior(NeuralPosterior):
         for posterior in self.posteriors:
             posterior._check_x(posterior._process_x(x), **kwargs)
 
-    def _bind_mixture(self, x: Optional[Tensor]) -> Tensor:
+    def _check_mixture_observations(self, num_observations: int, method: str) -> None:
+        """Raise if a weighted mixture of NPE or vector field components gets several
+        observations.
+
+        For several observations, the iid potential of each such component has its
+        own normalizing constant, which the mixture would count as part of its
+        weight. Components that take one observation are left to their own check.
+        """
+        if any(
+            posterior.potential_fn.iid_breaks_normalization
+            and posterior._one_observation_hint is None
+            for posterior in self.posteriors
+        ):
+            _require_one_observation(
+                num_observations,
+                f"`{method}()` of an ensemble with NPE or vector field posteriors",
+                "The normalizing constants of the components would skew the ensemble "
+                "weights (issue #2135). Use `sample()`, or `individually=True` where "
+                "available (see the how-to guide on iid sampling).",
+            )
+
+    def _bind_mixture(
+        self, x: Optional[Tensor], method: str, check_mixture: bool = True
+    ) -> Tensor:
         """Bind the mixture of component potentials to `x`, else the default `x`."""
         x = self._x_else_default_x(x)
+        self._check_num_observations(x.shape[0])
+        if check_mixture:
+            self._check_mixture_observations(x.shape[0], method)
         self.potential_fn = self._bind_iid(x)
         return x
 
@@ -495,13 +517,14 @@ class EnsemblePosterior(NeuralPosterior):
         Args:
             theta: Parameters $\theta$, each evaluated given all of `x`.
             x: Observation. If None, the default `x` of the ensemble, else the `x`
-                that all its posteriors use. Several observations are combined as iid
-                trials if the components support it.
+                that all its posteriors use. Several observations are combined as
+                iid trials; an ensemble with NPE or vector field posteriors
+                raises.
             track_gradients: Whether the returned tensor supports tracking gradients.
                 This can be helpful for e.g. sensitivity analysis, but increases memory
                 consumption.
         """
-        self._bind_mixture(x)
+        self._bind_mixture(x, "potential")
 
         theta = self._theta_batched(theta)
 
@@ -538,9 +561,10 @@ class EnsemblePosterior(NeuralPosterior):
         Args:
             x: No longer supported; use `.set_default_x()` before `.map()`. The
                 joint MAP uses the default `x` of the ensemble, else the `x` that all
-                its posteriors use. Several observations are combined as iid trials
-                if the components support it. With `individually=True`, each posterior
-                uses its default `x`, which must be the same for all of them.
+                its posteriors use. The joint MAP of an ensemble with NPE or vector
+                field posteriors takes one observation. With `individually=True`,
+                each posterior uses its default `x`, which must be the same for all
+                of them.
             num_iter: Number of optimization steps that the algorithm takes
                 to find the MAP.
             num_to_optimize: From the drawn `num_init_samples`, use the
@@ -604,7 +628,7 @@ class EnsemblePosterior(NeuralPosterior):
             return log_weights, maps
 
         else:
-            x = self._bind_mixture(None)
+            x = self._bind_mixture(None, "map")
             inits = self._map_inits(
                 init_method, num_init_samples, x, show_progress_bars
             )
@@ -742,14 +766,6 @@ class EnsemblePotential(BasePotential):
             self._log_normalizer_cache, self.device
         )
         return self
-
-    def __setstate__(self, state_dict: dict):
-        """Restore the state of ensembles pickled before they normalized their
-        components."""
-        state_dict.setdefault("num_normalization_samples", 10_000)
-        state_dict.setdefault("_log_normalizer_cache", None)
-        state_dict.setdefault("_normalization_iid", None)
-        self.__dict__ = state_dict
 
     @property
     def x_event_shape(self) -> Optional[torch.Size]:
