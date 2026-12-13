@@ -679,8 +679,6 @@ def _resolve_x_event_shape(potentials: List) -> Optional[torch.Size]:
     return torch.Size(known_shapes.pop())
 
 
-# Draws per importance-sampling step. A single step evaluates every prior draw at
-# once, and an NLE potential copies the draws for each observation it gets.
 _NORMALIZATION_CHUNK_SIZE = 1_000
 
 
