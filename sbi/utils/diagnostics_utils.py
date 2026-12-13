@@ -38,6 +38,8 @@ def get_posterior_samples_on_batch(
         posterior_samples: of shape sample_shape + (batch_size, dim_parameters).
     """
     num_xs = len(xs)
+    if num_xs == 0:
+        raise ValueError("xs must contain at least one observation, got 0.")
 
     if use_batched_sampling:
         try:

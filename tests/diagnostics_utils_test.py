@@ -32,3 +32,13 @@ def test_get_posterior_samples_preserves_sample_shape(
     )
 
     assert samples.shape == (*sample_shape, len(xs), DummyPosterior.parameter_dim)
+
+
+@pytest.mark.parametrize("use_batched_sampling", [True, False])
+def test_get_posterior_samples_on_batch_empty_xs_raises(use_batched_sampling):
+    """Empty observation batches should raise a clear ValueError."""
+    xs = torch.empty(0, 1)
+    with pytest.raises(ValueError, match="xs must contain at least one observation"):
+        get_posterior_samples_on_batch(
+            xs, DummyPosterior(), (5,), use_batched_sampling=use_batched_sampling
+        )
