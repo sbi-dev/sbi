@@ -1641,9 +1641,10 @@ def seed_random_states(seed: Optional[Union[int, Tensor]] = None) -> None:
     also requests deterministic algorithms.
 
     Args:
-        seed: Seed for the random states. If None, PyTorch's state is left alone
-            and Python and numpy are seeded from a PyTorch draw, so an upstream
-            `torch.manual_seed` keeps the call reproducible.
+        seed: Seed in [0, 2**64). PyTorch's CPU generator reads only its lowest 32
+            bits. If None, PyTorch is not reseeded and Python and numpy are seeded
+            from a PyTorch draw, so an upstream `torch.manual_seed` keeps the call
+            reproducible.
     """
     if seed is None:
         # Reseeding PyTorch from its own draw would make repeated calls cycle.
@@ -1652,10 +1653,8 @@ def seed_random_states(seed: Optional[Union[int, Tensor]] = None) -> None:
 
     # Cast Tensor to int (required by math.random since Python 3.11)
     seed = int(seed)
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
+    _seed_python_and_numpy(seed)
+    torch.manual_seed(seed)  # Seeds all devices.
 
 
 def seed_all_backends(seed: Optional[Union[int, Tensor]] = None) -> None:
