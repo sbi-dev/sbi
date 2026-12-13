@@ -679,21 +679,38 @@ def _resolve_x_event_shape(potentials: List) -> Optional[torch.Size]:
     return torch.Size(known_shapes.pop())
 
 
+# Draws per importance-sampling step. A single step evaluates every prior draw at
+# once, and an NLE potential copies the draws for each observation it gets.
+_NORMALIZATION_CHUNK_SIZE = 1_000
+
+
 def _estimate_log_normalization_constant(
-    potential: BasePotential, prior: Distribution, num_samples: int
+    potential: BasePotential,
+    prior: Distribution,
+    num_samples: int,
+    chunk_size: int = _NORMALIZATION_CHUNK_SIZE,
 ) -> Tensor:
     r"""Return the log normalizing constant of `potential` by importance sampling.
+
+    The prior draws are evaluated in chunks, so that the peak memory does not grow
+    with `num_samples`.
 
     Args:
         potential: Potential bound to the observation, which is not normalized.
         prior: Prior of the potential, used as the proposal.
         num_samples: Number of samples drawn from the prior.
+        chunk_size: Number of prior draws evaluated at once.
 
     Returns:
         The log normalizing constant of the potential.
     """
-    _, log_weights = importance_sample(potential, prior, num_samples)
-    return torch.logsumexp(log_weights, dim=0) - math.log(num_samples)
+    chunk_size = max(1, chunk_size)
+    chunk_sums = []
+    for start in range(0, num_samples, chunk_size):
+        size = min(chunk_size, num_samples - start)
+        _, log_weights = importance_sample(potential, prior, size)
+        chunk_sums.append(torch.logsumexp(log_weights, dim=0))
+    return torch.logsumexp(torch.stack(chunk_sums), dim=0) - math.log(num_samples)
 
 
 class EnsemblePotential(BasePotential):
