@@ -361,6 +361,6 @@ def _call_seeds(num_seeds: int, seed: Optional[int]) -> List[int]:
     global numpy random state.
     """
     if seed is None:
-        seed = np.random.randint(2**31)
+        seed = int(np.random.randint(2**63, dtype=np.int64))
     start = int(np.random.default_rng(seed).integers(2**63))
     return list(range(start, start + num_seeds))

@@ -1673,9 +1673,10 @@ def seed_all_backends(seed: Optional[Union[int, Tensor]] = None) -> None:
 
 
 def _seed_python_and_numpy(seed: int) -> None:
-    """Seeds Python's `random` and numpy with all bits of a seed below 2**64."""
+    """Seeds Python's `random` and numpy with all bits of a non-negative seed."""
     random.seed(seed)
-    np.random.seed([seed & 0xFFFFFFFF, seed >> 32])  # It takes 32-bit words.
+    # Hashed, as numpy and `random` given the same words draw the same numbers.
+    np.random.seed(np.random.SeedSequence(seed).generate_state(2))
 
 
 def log_prob_or_potential(

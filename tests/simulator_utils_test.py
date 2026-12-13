@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import random
+
 import numpy as np
 import pytest
 import torch
@@ -41,14 +43,19 @@ def test_simulate_in_batches(
         assert torch.equal(x1, x2)
 
 
-def test_unseeded_calls_do_not_repeat_draws():
-    torch.manual_seed(42)
-    draws = set()
-    for _ in range(5000):
-        seed_random_states(None)
-        draws.add((torch.rand(1).item(), np.random.rand()))
+def test_unseeded_calls_do_not_repeat_draws_and_follow_torch():
+    def draws():
+        torch.manual_seed(42)
+        result = []
+        for _ in range(5000):
+            seed_random_states(None)
+            result.append((torch.rand(1).item(), np.random.rand(), random.random()))
+        return result
 
-    assert len(draws) == 5000
+    first = draws()
+
+    assert len(set(first)) == 5000
+    assert first == draws()
 
 
 @pytest.fixture
