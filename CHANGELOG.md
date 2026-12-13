@@ -15,6 +15,7 @@
 * **Alpha VI with `dreg=True` uses the right gradient weights** ([#2273](https://github.com/sbi-dev/sbi/pull/2273) by @Rohan-Dedhia): the gradients were `n_particles` times too large at alpha=0, and biased for alpha other than 0 and 1. `unbiased=True` with `dreg=True` now raises a ValueError. The VI warm-up now ends with a fresh optimizer state, so its Adam moments no longer slow down losses with small gradients, such as IW or alpha=0 VI with `dreg=True`.
 * **`plot_summary` draws into a passed `fig` or `axes` alone, keeps a `label` in `plot_kwargs` and warns about subsampling for every tag** ([#2290](https://github.com/sbi-dev/sbi/pull/2290) by @janfb)
 * **Simulating no longer turns on deterministic cuDNN for the rest of the session** ([#2177](https://github.com/sbi-dev/sbi/pull/2177) by @BHARATH0153): for deterministic convolutions, call `seed_all_backends(seed)` from `sbi.utils.sbiutils`.
+* **Unseeded `simulate_for_sbi` calls no longer repeat earlier parameters and noise after about 1000 calls** ([#PRNUM](https://github.com/sbi-dev/sbi/pull/PRNUM) by @janfb): with `seed=None`, PyTorch's random state is no longer reseeded, so unseeded runs give different draws than before.
 
 ## v0.28.0
 

@@ -2,7 +2,6 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 import pickle
-import random
 from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -13,7 +12,7 @@ from torch import Tensor, float32
 
 from sbi.sbi_types import Array, Proposal, SimulationOutput
 from sbi.utils.pbar import tqdm
-from sbi.utils.sbiutils import seed_random_states
+from sbi.utils.sbiutils import _seed_python_and_numpy, seed_random_states
 
 
 def simulate_for_sbi(
@@ -346,8 +345,7 @@ def _seed_cpu_random_states(seed: int) -> None:
     Unlike `seed_random_states`, it skips PyTorch's GPU generators, which take ten
     times as long to seed.
     """
-    random.seed(seed)
-    np.random.seed([seed & 0xFFFFFFFF, seed >> 32])  # It takes 32-bit words.
+    _seed_python_and_numpy(seed)
     torch.default_generator.manual_seed(seed)
 
 

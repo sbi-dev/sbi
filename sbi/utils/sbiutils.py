@@ -1641,14 +1641,17 @@ def seed_random_states(seed: Optional[Union[int, Tensor]] = None) -> None:
     also requests deterministic algorithms.
 
     Args:
-        seed: Seed for the random states. If None, a seed is drawn from PyTorch's
-            random state, so an upstream `torch.manual_seed` keeps the call
-            reproducible.
+        seed: Seed for the random states. If None, PyTorch's state is left alone
+            and Python and numpy are seeded from a PyTorch draw, so an upstream
+            `torch.manual_seed` keeps the call reproducible.
     """
+    if seed is None:
+        # Reseeding PyTorch from its own draw would make repeated calls cycle.
+        _seed_python_and_numpy(int(torch.randint(2**62, size=(1,))))
+        return
 
     # Cast Tensor to int (required by math.random since Python 3.11)
-    seed = int(torch.randint(1000000, size=(1,))) if seed is None else int(seed)
-
+    seed = int(seed)
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -1662,12 +1665,18 @@ def seed_all_backends(seed: Optional[Union[int, Tensor]] = None) -> None:
     session, which can slow down convolutions on a GPU.
 
     Args:
-        seed: Seed for all random states. If None, it is drawn from PyTorch's.
+        seed: Seed for all random states. If None, see `seed_random_states`.
     """
     seed_random_states(seed)
 
     torch.backends.cudnn.deterministic = True  # type: ignore
     torch.backends.cudnn.benchmark = False  # type: ignore
+
+
+def _seed_python_and_numpy(seed: int) -> None:
+    """Seeds Python's `random` and numpy with all bits of a seed below 2**64."""
+    random.seed(seed)
+    np.random.seed([seed & 0xFFFFFFFF, seed >> 32])  # It takes 32-bit words.
 
 
 def log_prob_or_potential(
