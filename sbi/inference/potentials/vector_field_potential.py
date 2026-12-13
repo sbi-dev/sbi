@@ -112,12 +112,10 @@ class VectorFieldBasedPotential(BasePotential):
     def log_normalization_constant(self, num_samples: int) -> Optional[Tensor]:
         """Return the log mass of the potential inside the prior support.
 
-        The flow density is normalized, but `__call__` masks it to the prior
-        support, which leaves the truncated mass. Drawing from the flow gives that
-        mass directly, and stays accurate when the flow is much narrower than a
-        bounded prior. Returns None for several observations, whose product the
-        ensemble estimates from the prior instead, and if no flow draw reaches the
-        support.
+        The flow density is normalized, but `__call__` masks it to the prior support,
+        which leaves the truncated mass. Drawing from the flow gives it directly, and
+        stays accurate when the flow is much narrower than a bounded prior. Returns
+        None for several observations, or if no draw reaches the support.
         """
         if self._x_o is None or self.num_iid_observations > 1:
             return None

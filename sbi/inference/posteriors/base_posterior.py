@@ -341,11 +341,9 @@ class NeuralPosterior:
     def log_prob_is_normalized(self, x: Optional[Tensor] = None) -> bool:
         """Whether `log_prob(theta, x=x)` returns a normalized density over `theta`.
 
-        An ensemble divides out the constant that a component misses before it mixes
-        the components. MCMC and rejection posteriors know their posterior only up
-        to a constant and return that potential from `log_prob()`, so they report
-        `False`. Posteriors that evaluate a normalized density, e.g. a direct or
-        variational posterior, report `True`.
+        An ensemble divides out the constant that a component misses before it mixes.
+        MCMC and rejection posteriors return their potential from `log_prob()`, so
+        they report False.
 
         Args:
             x: The observation that `log_prob()` is evaluated at.

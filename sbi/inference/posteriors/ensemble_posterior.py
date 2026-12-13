@@ -378,14 +378,9 @@ class EnsemblePosterior(NeuralPosterior):
 
         The components are normalized before they are mixed: a component whose
         density is known only up to a constant is divided by an estimate of that
-        constant, so that its weight is not skewed by it (issue #2135). This makes
-        `log_prob()` agree with `potential()` and `sample()`.
-
-        Each component contributes the density its own `log_prob()` returns, so a
-        fitted `q` of a `VIPosterior` or a filtered NPE-PFN context is preserved.
-        A component whose `log_prob()` is not a normalized density, e.g. an
-        `MCMCPosterior`, is evaluated through its potential, which is divided by
-        its normalization constant.
+        constant, so that its weight is not skewed by it (issue #2135). A component
+        whose `log_prob()` is not a normalized density, e.g. an `MCMCPosterior`, is
+        evaluated through its potential.
 
         Args:
             theta: Parameters $\theta$.
@@ -842,20 +837,14 @@ class EnsemblePotential(BasePotential):
     def log_normalizers(self, estimate_for: Optional[Sequence[bool]] = None) -> Tensor:
         """Returns the log constant that each component's potential misses.
 
-        A normalized component adds zero. The others are known only up to a
-        constant, which a mixture would otherwise add to their weights (issue
-        #2135). A component that cannot estimate its own constant gets it estimated
-        by importance sampling from the prior. The estimates are cached for the
-        bound observation and `num_normalization_samples`, one entry per component,
-        so a later call that needs other components reuses them.
+        A normalized component adds zero. The others are known only up to a constant
+        that would otherwise skew their weights in the mixture (issue #2135), so it is
+        estimated from the prior and cached for the bound observation.
 
         Args:
-            estimate_for: One flag per component. A `False` component adds zero and
-                is not estimated here, but a cached estimate of it is kept for later
-                calls. Defaults to estimating every component.
-
-        A component that reports `None` without a prior counts as normalized, because
-        the ensemble has nothing to estimate from.
+            estimate_for: One flag per component. A `False` component adds zero and is
+                not estimated here, but a cached estimate of it is kept. Defaults to
+                estimating every component.
 
         Raises:
             ValueError: If a constant must be estimated by importance sampling, but

@@ -117,12 +117,10 @@ class PosteriorBasedPotential(BasePotential):
         """Return the log mass of the potential inside the prior support.
 
         The estimator density is normalized, but `__call__` masks it to the prior
-        support, which leaves the truncated mass. Drawing from the estimator gives
-        that mass directly, and stays accurate when the posterior is much narrower
-        than a bounded prior. Returns one mass per observation, because the
-        potential then pairs `theta` with one observation per row. Returns None for
-        several iid observations, whose product the ensemble estimates from the
-        prior instead, and if no estimator draw reaches the support.
+        support, which leaves the truncated mass. Drawing from the estimator gives it
+        directly, and stays accurate when the posterior is much narrower than a
+        bounded prior. Returns one mass per observation, and None for several iid
+        observations or if no draw reaches the support.
         """
         if self._x_o is None or (self.x_is_iid and self._x_o.shape[0] > 1):
             return None
