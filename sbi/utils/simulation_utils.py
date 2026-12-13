@@ -356,8 +356,11 @@ def _is_int(value: Any) -> bool:
 def _call_seeds(num_seeds: int, seed: Optional[int]) -> List[int]:
     """Returns one 64-bit seed per call; call i gets the same seed for any `num_seeds`.
 
-    With `seed=None`, the seeds follow the global numpy random state.
+    The seeds are consecutive, so their lowest 32 bits, all that PyTorch's CPU
+    generator reads, differ between calls. With `seed=None`, the seeds follow the
+    global numpy random state.
     """
     if seed is None:
         seed = np.random.randint(2**31)
-    return np.random.default_rng(seed).integers(2**63, size=num_seeds).tolist()
+    start = int(np.random.default_rng(seed).integers(2**63))
+    return list(range(start, start + num_seeds))
