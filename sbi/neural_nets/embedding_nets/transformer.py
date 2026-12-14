@@ -128,7 +128,7 @@ class RotaryEncoder(nn.Module):
 
 
 class FullAttention(nn.Module):
-    # Adapted from https://github.com/huggingface/transformers/main/src/transformers/
+    # Adapted from https://github.com/huggingface/transformers/blob/main/src/transformers/
     # models/phi3/modeling_phi3.py
 
     def __init__(self, config):
@@ -262,7 +262,7 @@ class FullAttention(nn.Module):
             )
 
         attn_output = attn_output.transpose(1, 2).contiguous()
-        attn_output = attn_output.reshape(bsz, q_len, self.feature_space_dim)
+        attn_output = attn_output.flatten(2)
         attn_output = self.o_proj(attn_output)
 
         if not output_attentions:
@@ -272,7 +272,7 @@ class FullAttention(nn.Module):
 
 
 class MLP(nn.Module):
-    # Adapted from https://github.com/huggingface/transformers/main/src/
+    # Adapted from https://github.com/huggingface/transformers/blob/main/src/
     # transformers/models/phi3/modeling_phi3.py
 
     def __init__(self, config):
@@ -719,7 +719,7 @@ class TransformerEmbedding(nn.Module):
         import torch
 
         x = torch.randn(16, 100)       # (batch, seq_len)
-        emb = TransformerEmbedding(feature_space_dim=64)
+        emb = TransformerEmbedding(feature_space_dim=48)
         z = emb(x)
 
     **Image input (ViT-style)**::
@@ -733,7 +733,7 @@ class TransformerEmbedding(nn.Module):
             image_size=64,
             patch_size=8,
             num_channels=3,
-            feature_space_dim=128,
+            feature_space_dim=96,
         )
         z = emb(x)
     """
@@ -771,7 +771,7 @@ class TransformerEmbedding(nn.Module):
         Args:
             pos_emb: position encoding to be used, currently available:
                 {"rotary", "positional", "none"}
-            pos_emb_base: base used to construct the positinal encoding
+            pos_emb_base: base used to construct the positional encoding
             rms_norm_eps: noise added to the rms variance computation
             ffn: feedforward layer after used after computing the attention:
                 {"mlp", "moe"}
@@ -799,7 +799,7 @@ class TransformerEmbedding(nn.Module):
                 preprocessing the images
             image_size: dimension of the squared image used to created
                 the positional encoders
-                a rectagular image can be used at training/inference time by
+                a rectangular image can be used at training/inference time by
                 resampling the encoders
             patch_size: size of the square patches used to create the
                 positional encoders
@@ -858,7 +858,9 @@ class TransformerEmbedding(nn.Module):
             feature_space_dim,
             final_emb_dimension,
         )
-        self.causal_mask_cache_ = (None, None, None)
+        self.causal_mask_cache_: Tuple[
+            Optional[torch.Tensor], Optional[torch.Tensor], Optional[tuple]
+        ] = (None, None, None)
 
     def causal_mask(
         self,
@@ -919,11 +921,11 @@ class TransformerEmbedding(nn.Module):
     def forward(
         self,
         input: torch.Tensor,
-        attention_mask: Optional[torch.tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
-        cache_attention_mask: Optional[bool] = True,
+        cache_attention_mask: bool = True,
         **kwargs,
-    ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
+    ) -> torch.Tensor:
         """
         Args:
             input:
@@ -931,13 +933,17 @@ class TransformerEmbedding(nn.Module):
                 or `(batch, num_channels, height, width)` if using ViT
             attention_mask:
                 attention mask of size `(batch_size, sequence_length)`
-            output_attentions:
-                Whether or not to return the attention tensors
+            position_ids:
+                position ids passed to the positional encoding, by default
+                `0, ..., sequence_length - 1`
             cache_attention_mask:
                 Whether or not to cache the expanded attention mask, useful if using
                 multiple batched with identical input shapes
             kwargs:
                 Arbitrary kwargs
+
+        Returns:
+            Embedding of shape `(batch, final_emb_dimension)`.
         """
 
         input = self.preprocess(input)
@@ -949,29 +955,34 @@ class TransformerEmbedding(nn.Module):
         if self.is_causal:
             dtype, device = input.dtype, input.device
 
-            cached_attn_mask, cached_mask, cached_shape = self.causal_mask_cache_
-            if (
-                cache_attention_mask
-                and input.shape == cached_shape
-                and cached_attn_mask == attention_mask
-            ):
+            cached_attn_mask, cached_mask, cached_key = self.causal_mask_cache_
+            key = (input.shape, dtype, device)
+            cache_hit = False
+            if cache_attention_mask and key == cached_key:
+                if attention_mask is None or cached_attn_mask is None:
+                    cache_hit = attention_mask is cached_attn_mask
+                else:
+                    cache_hit = attention_mask.device == cached_attn_mask.device and (
+                        torch.equal(attention_mask, cached_attn_mask)
+                    )
+            if cache_hit:
                 attention_mask = cached_mask
             else:
-                cache = (
-                    (attention_mask.clone(),) if attention_mask is not None else (None,)
-                )
+                padding_mask = attention_mask
                 attention_mask = self.causal_mask(
                     sequence_length=input.shape[1],
-                    attention_mask=attention_mask,
+                    attention_mask=padding_mask,
                     dtype=input.dtype,
                     device=device,
                     batch_size=input.shape[0],
                     min_dtype=torch.finfo(dtype).min,
                 )
-                cache += (attention_mask,)
-                cache += (input.shape,)
                 if cache_attention_mask:
-                    self.causal_mask_cache_ = cache
+                    self.causal_mask_cache_ = (
+                        None if padding_mask is None else padding_mask.clone(),
+                        attention_mask,
+                        key,
+                    )
         else:
             attention_mask = None
 
