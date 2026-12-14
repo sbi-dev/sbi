@@ -1194,7 +1194,7 @@ def test_npe_a_gaussian_proposal_equal_to_prior_keeps_the_density():
 
 
 def test_npe_b_all_out_of_prior_batch_returns_zero_without_nan():
-    """All-outside-prior batches must yield zero loss rather than softmax NaNs."""
+    """All-outside-prior batches must yield backward-safe zero loss without NaNs."""
     prior = utils.BoxUniform(zeros(2), torch.ones(2))
     inference = NPE_B(prior, density_estimator=MDNConfig(), show_progress_bars=False)
     theta0 = prior.sample((20,))
@@ -1207,15 +1207,20 @@ def test_npe_b_all_out_of_prior_batch_returns_zero_without_nan():
 
     theta_out = torch.full((4, 2), 5.0)
     x_out = zeros(4, 2)
-    with torch.no_grad():
-        lp = inference._log_prob_proposal_posterior(
-            theta_out, x_out, torch.zeros(4, dtype=torch.bool), proposal
-        )
+    inference._neural_net.zero_grad()
+    lp = inference._log_prob_proposal_posterior(
+        theta_out, x_out, torch.zeros(4, dtype=torch.bool), proposal
+    )
     assert torch.equal(lp, zeros(4))
+    (-lp).mean().backward()
+    for param in inference._neural_net.parameters():
+        if param.requires_grad:
+            assert param.grad is not None
+            assert torch.equal(param.grad, torch.zeros_like(param))
 
 
-def test_npe_b_zero_weight_with_neginf_log_prob_is_finite(monkeypatch):
-    """Zero-weight samples with -inf log_prob must not produce 0 * -inf NaN."""
+def test_npe_b_zero_weight_with_neginf_log_prob_is_finite():
+    """Zero-weight rows must not send NaN gradients through MDN logsumexp."""
     prior = utils.BoxUniform(zeros(2), torch.ones(2))
     inference = NPE_B(prior, density_estimator=MDNConfig(), show_progress_bars=False)
     theta0 = prior.sample((20,))
@@ -1226,23 +1231,20 @@ def test_npe_b_zero_weight_with_neginf_log_prob_is_finite(monkeypatch):
     inference._round = 1
     inference._start_idx = 0
 
-    orig_log_prob = inference._neural_net.log_prob
-
-    def log_prob_with_neginf(theta, x, **kwargs):
-        out = orig_log_prob(theta, x, **kwargs)
-        out[..., 0] = float("-inf")
-        return out
-
-    monkeypatch.setattr(inference._neural_net, "log_prob", log_prob_with_neginf)
-
-    theta = torch.tensor([[5.0, 5.0], [0.5, 0.5]])
+    # Extreme out-of-prior row (1e25) overflows MDN quadratic terms to -inf.
+    theta = torch.tensor([[1e25, 1e25], [0.5, 0.5]])
     x = zeros(2, 2)
-    with torch.no_grad():
-        lp = inference._log_prob_proposal_posterior(
-            theta, x, torch.zeros(2, dtype=torch.bool), proposal
-        )
+    inference._neural_net.zero_grad()
+    lp = inference._log_prob_proposal_posterior(
+        theta, x, torch.zeros(2, dtype=torch.bool), proposal
+    )
     assert torch.isfinite(lp).all()
     assert lp[0] == 0.0
+    (-lp).mean().backward()
+    for param in inference._neural_net.parameters():
+        if param.requires_grad:
+            assert param.grad is not None
+            assert torch.isfinite(param.grad).all()
 
 
 def test_npe_b_loss_invariant_to_batch_size():

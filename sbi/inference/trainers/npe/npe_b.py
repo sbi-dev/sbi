@@ -185,7 +185,17 @@ class NPE_B(PosteriorEstimatorTrainer):
         # Samples outside the prior support (log_prior == -inf) get weight 0.
         out_of_support = torch.isneginf(log_prior)
         if out_of_support.all():
-            return torch.zeros(num_theta, device=theta.device, dtype=theta.dtype)
+            zero_loss = sum(
+                (
+                    p.sum() * 0.0
+                    for p in self._neural_net.parameters()
+                    if p.requires_grad
+                ),
+                start=torch.zeros((), device=theta.device, dtype=theta.dtype),
+            )
+            return zero_loss.to(device=theta.device, dtype=theta.dtype).expand(
+                num_theta
+            )
 
         log_weights = torch.where(
             out_of_support, float("-inf"), log_prior - log_proposal
@@ -195,12 +205,15 @@ class NPE_B(PosteriorEstimatorTrainer):
         # independent of mini-batch size.
         importance_weights = num_theta * torch.softmax(log_weights, dim=0)
 
-        theta = reshape_to_sample_batch_event(theta, theta.shape[1:])
-        # Reshape the density estimator log probs
-        # from (sample_shape, batch_shape) to (batch_shape)
-        posterior_log_probs = self._neural_net.log_prob(theta, x).squeeze(dim=0)
+        # Evaluate the estimator only on positive-weight rows so zero-weight rows
+        # (which may have -inf MDN log_prob) contribute neither loss nor gradients.
+        positive = importance_weights > 0
+        theta_pos = reshape_to_sample_batch_event(theta[positive], theta.shape[1:])
+        pos_log_probs = self._neural_net.log_prob(theta_pos, x[positive]).squeeze(dim=0)
 
-        # Avoid `0.0 * (-inf) = nan` when zero-weight samples have -inf log prob.
-        safe_log_probs = torch.where(importance_weights == 0, 0.0, posterior_log_probs)
+        posterior_log_probs = torch.zeros(
+            num_theta, device=pos_log_probs.device, dtype=pos_log_probs.dtype
+        )
+        posterior_log_probs[positive] = pos_log_probs
 
-        return importance_weights * safe_log_probs
+        return importance_weights * posterior_log_probs
