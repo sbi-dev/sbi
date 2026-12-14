@@ -209,7 +209,31 @@ class NPE_B(PosteriorEstimatorTrainer):
         # (which may have -inf MDN log_prob) contribute neither loss nor gradients.
         positive = importance_weights > 0
         theta_pos = reshape_to_sample_batch_event(theta[positive], theta.shape[1:])
-        pos_log_probs = self._neural_net.log_prob(theta_pos, x[positive]).squeeze(dim=0)
+        # BatchNorm layers fail on a singleton batch in training mode; temporarily
+        # switch them to eval mode for that single-row forward pass.
+        bn_training = []
+        if theta_pos.shape[1] == 1:
+            for mod in self._neural_net.modules():
+                if (
+                    isinstance(
+                        mod,
+                        (
+                            torch.nn.BatchNorm1d,
+                            torch.nn.BatchNorm2d,
+                            torch.nn.BatchNorm3d,
+                        ),
+                    )
+                    and mod.training
+                ):
+                    mod.eval()
+                    bn_training.append(mod)
+        try:
+            pos_log_probs = self._neural_net.log_prob(theta_pos, x[positive]).squeeze(
+                dim=0
+            )
+        finally:
+            for mod in bn_training:
+                mod.train()
 
         posterior_log_probs = torch.zeros(
             num_theta, device=pos_log_probs.device, dtype=pos_log_probs.dtype

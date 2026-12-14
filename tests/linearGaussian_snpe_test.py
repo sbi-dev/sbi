@@ -1273,3 +1273,37 @@ def test_npe_b_loss_invariant_to_batch_size():
             proposal,
         )
     assert torch.allclose((-lp4).mean(), (-lp8).mean(), atol=1e-6)
+
+
+def test_npe_b_singleton_positive_batch_with_batch_norm():
+    """A single in-prior row with BatchNorm enabled must not raise in train mode."""
+    from sbi.neural_nets import MAFConfig
+
+    prior = utils.BoxUniform(zeros(2), torch.ones(2))
+    inference = NPE_B(
+        prior,
+        density_estimator=MAFConfig(use_batch_norm=True),
+        show_progress_bars=False,
+    )
+    theta0 = prior.sample((20,))
+    inference.append_simulations(theta0, theta0).train(max_num_epochs=1)
+    proposal = inference.build_posterior().set_default_x(zeros(1, 2))
+
+    inference.append_simulations(theta0, theta0, proposal=proposal)
+    inference._round = 1
+    inference._start_idx = 0
+    inference._neural_net.train()
+
+    theta = torch.tensor([[5.0, 5.0], [0.5, 0.5]])
+    x = zeros(2, 2)
+    lp = inference._log_prob_proposal_posterior(
+        theta, x, torch.zeros(2, dtype=torch.bool), proposal
+    )
+    assert torch.isfinite(lp).all()
+    assert lp[0] == 0.0
+    (-lp).mean().backward()
+    assert all(
+        m.training
+        for m in inference._neural_net.modules()
+        if isinstance(m, torch.nn.BatchNorm1d)
+    )
