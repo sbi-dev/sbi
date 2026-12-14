@@ -7,6 +7,7 @@
 * **VI trains an NSF by default, and `train_amortized()` trains longer and builds the flow named in `q`** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): for the old behavior of `train()`, pass `q="maf"`; for that of `train_amortized()`, keep `q="nsf"` and pass `max_num_iters=500, stop_after_iters=20`. With `q="gf"`, a Gaussian or a custom `q`, `train_amortized()` raises: pass `flow_type="nsf"`.
 * **`train_amortized()` raises when no validation loss is finite, and `evaluate()` raises for an amortized posterior** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): the first used to return an untrained flow, the second failed inside a metric.
 * **A VI copy (`q=<VIPosterior>`) keeps the prior it is given and raises when that prior has another support than its source's** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): start with a new `q`, e.g. `q="nsf"`.
+* **zuko NSF defaults to 3 transforms instead of 5** ([#NNNN](https://github.com/sbi-dev/sbi/pull/NNNN) by @janfb): for NPE, NLE, MNLE and MNPE with `zuko_nsf`, and for the marginal NSF of `MarginalTrainer`. For the old network, e.g. to load a state dict, pass `num_transforms=5`. `num_transforms` set for a model without transforms, e.g. `"mdn"`, now raises.
 
 ### 🐛 Bug Fixes
 
