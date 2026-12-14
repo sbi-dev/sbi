@@ -1336,10 +1336,14 @@ class AutoGaussCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
         )
         thetas = thetas.reshape(precision_est_budget, conditions.shape[0], num_dim)
 
+        finfo = torch.finfo(thetas.dtype)
+        # Bound fallback floors so summing precisions across observations cannot
+        # overflow `finfo.max` (e.g. inside `ensure_lam_positive_definite`).
+        num_obs = conditions.shape[0]
+        min_floor = max(finfo.eps**2, 16 * num_obs / finfo.max)
+
         if precision_est_only_diag:
-            variances = torch.var(thetas, dim=0).clamp(
-                min=torch.finfo(thetas.dtype).tiny
-            )
+            variances = torch.var(thetas, dim=0).clamp(min=min_floor)
             precisions = 1 / variances
         else:
             thetas_centered = thetas - thetas.mean(dim=0, keepdim=True)
@@ -1352,10 +1356,8 @@ class AutoGaussCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
             if singular.any():
                 eigenvalues, eigenvectors = torch.linalg.eigh(cov[singular])
                 floor = (
-                    10
-                    * torch.finfo(cov.dtype).eps
-                    * eigenvalues.abs().amax(-1, keepdim=True)
-                ).clamp(min=torch.finfo(cov.dtype).tiny)
+                    10 * finfo.eps * eigenvalues.abs().amax(-1, keepdim=True)
+                ).clamp(min=min_floor)
                 eigenvalues = eigenvalues.clamp(min=floor)
                 precisions[singular] = (
                     eigenvectors / eigenvalues[..., None, :]
