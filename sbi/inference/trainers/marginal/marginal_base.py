@@ -16,21 +16,19 @@ from torch.utils import data
 from torch.utils.data.sampler import SubsetRandomSampler
 from torch.utils.tensorboard.writer import SummaryWriter
 
-from sbi.inference.trainers.base import _stacklevel_to_caller
 from sbi.neural_nets.estimators import UnconditionalDensityEstimator
-from sbi.neural_nets.estimators.shape_handling import (
-    reshape_to_batch_event,
-)
 from sbi.neural_nets.factory import ZukoFlowType
 from sbi.neural_nets.net_builders.estimator_configs import (
     MARGINAL_MODELS,
-    _ESTIMATOR_CONFIG_BASES,
     MarginalConfigBase,
     MarginalNSFConfig,
+    _PerModelConfigBase,
     _marginal_config_from_model,
 )
 from sbi.sbi_types import Tracker
 from sbi.utils import check_estimator_arg, get_log_root
+from sbi.utils.pbar import end_progress_line, print_progress
+from sbi.utils.sbiutils import _split_train_validation, _stacklevel_to_caller
 from sbi.utils.torchutils import assert_all_finite, process_device
 from sbi.utils.tracking import TensorBoardTracker
 
@@ -50,7 +48,7 @@ class MarginalTrainer:
     misspecification diagnostics by comparing the estimated marginal $p(x)$ to the
     observed data distribution.
 
-    Example:
+    Example
     --------
 
     ::
@@ -76,7 +74,8 @@ class MarginalTrainer:
         self,
         density_estimator: Optional[DensityEstimatorType] = None,
         device: str = "cpu",
-        summary_writer: Optional[SummaryWriter] = None,
+        *,
+        summary_writer: None = None,
         tracker: Optional[Tracker] = None,
         show_progress_bars: bool = True,
     ):
@@ -91,8 +90,8 @@ class MarginalTrainer:
                 that model. Alternatively, a function that takes a batch of $x$
                 and returns an `UnconditionalDensityEstimator` can be provided.
             device: Device to use for training. Can be "cpu" or "cuda".
-            summary_writer: Deprecated alias for the TensorBoard summary writer.
-                Use ``tracker`` instead.
+            summary_writer: Removed in sbi v0.28.0; passing it raises a `TypeError`.
+                Use `tracker=TensorBoardTracker(summary_writer)` instead.
             tracker: Tracking adapter used to log training progress. If None,
                 a TensorBoard tracker is created.
             show_progress_bars: Whether to show progress bars during training.
@@ -105,14 +104,11 @@ class MarginalTrainer:
         self._val_loss = float("Inf")
 
         if summary_writer is not None:
-            warn(
-                "summary_writer is deprecated. Use tracker instead.",
-                FutureWarning,
-                stacklevel=2,
+            raise TypeError(
+                "`summary_writer` was removed in sbi v0.28.0. Pass "
+                "`tracker=TensorBoardTracker(summary_writer)` instead, with "
+                "`from sbi.utils.tracking import TensorBoardTracker`."
             )
-            if tracker is not None:
-                raise ValueError("Pass only one of summary_writer or tracker.")
-            tracker = TensorBoardTracker(summary_writer)
 
         self._tracker = self._default_tracker() if tracker is None else tracker
 
@@ -129,7 +125,7 @@ class MarginalTrainer:
             self._build_neural_net = MarginalNSFConfig().build
         elif isinstance(density_estimator, MarginalConfigBase):
             self._build_neural_net = density_estimator.build
-        elif isinstance(density_estimator, _ESTIMATOR_CONFIG_BASES):
+        elif isinstance(density_estimator, _PerModelConfigBase):
             # The conditional configs are not callable, so without this branch
             # they would fall through to the unhelpful ValueError below.
             raise TypeError(
@@ -138,7 +134,7 @@ class MarginalTrainer:
                 "e.g. MarginalNSFConfig()."
             )
         elif isinstance(density_estimator, type) and issubclass(
-            density_estimator, _ESTIMATOR_CONFIG_BASES
+            density_estimator, _PerModelConfigBase
         ):
             # A config class is callable, so a forgotten `()` would pass the
             # callable branch below and only fail once training starts.
@@ -148,8 +144,9 @@ class MarginalTrainer:
             )
         elif isinstance(density_estimator, ZukoFlowType):
             warn(
-                "Passing a ZukoFlowType is deprecated. Use a marginal config "
-                "instead, e.g. `from sbi.neural_nets import MarginalNSFConfig`.",
+                "Passing a ZukoFlowType is deprecated and will be removed in sbi "
+                "v0.29.0. Use a marginal config instead, e.g. "
+                "`from sbi.neural_nets import MarginalNSFConfig`.",
                 FutureWarning,
                 stacklevel=2,
             )
@@ -159,8 +156,8 @@ class MarginalTrainer:
             ).build
         elif isinstance(density_estimator, str):
             warn(
-                "Passing a string for `density_estimator` is deprecated. Use a "
-                "marginal config instead, e.g. "
+                "Passing a string for `density_estimator` is deprecated and will be "
+                "removed in sbi v0.30.0. Use a marginal config instead, e.g. "
                 "`from sbi.neural_nets import MarginalNSFConfig`.",
                 FutureWarning,
                 stacklevel=2,
@@ -191,16 +188,11 @@ class MarginalTrainer:
 
         # Get total number of training examples.
         num_examples = x.size(0)
-        # Select random train and validation splits from (theta, x) pairs.
-        num_training_examples = int((1 - validation_fraction) * num_examples)
-        num_validation_examples = num_examples - num_training_examples
-
-        # Separate indices for training and validation
-        permuted_indices = torch.randperm(num_examples)
-        self.train_indices, self.val_indices = (
-            permuted_indices[:num_training_examples],
-            permuted_indices[num_training_examples:],
+        self.train_indices, self.val_indices = _split_train_validation(
+            num_examples, validation_fraction, "append_samples"
         )
+        num_training_examples = len(self.train_indices)
+        num_validation_examples = len(self.val_indices)
 
         train_loader_kwargs = {
             "batch_size": min(training_batch_size, num_training_examples),
@@ -223,6 +215,11 @@ class MarginalTrainer:
         return train_loader, val_loader
 
     def append_samples(self, x) -> "MarginalTrainer":
+        if not isinstance(x, Tensor) or x.dtype != torch.float32:
+            raise ValueError(
+                "x must be a torch.Tensor of dtype float32, got "
+                f"{type(x).__name__} of dtype {getattr(x, 'dtype', None)}."
+            )
         self._x = x
         return self
 
@@ -242,7 +239,8 @@ class MarginalTrainer:
                 "Neural network has not been initialized. Please call `train` first."
             )
         else:
-            x = reshape_to_batch_event(x, event_shape=self._neural_net.input_shape)
+            # Built-in flows take flat rows; `reshape` raises on a size mismatch.
+            x = x.reshape(x.shape[0], *self._neural_net.input_shape)
         loss = self._neural_net.loss(x)
         assert_all_finite(loss, "loss")
         return loss
@@ -270,13 +268,11 @@ class MarginalTrainer:
                 we train until validation loss increases (see also `stop_after_epochs`).
             clip_max_norm: Value at which to clip the total gradient norm in order to
                 prevent exploding gradients. Use None for no clipping.
-            show_train_summary: Whether to print the number of epochs and validation
-                loss after the training.
             dataloader_kwargs: Additional or updated kwargs to be passed to the training
                 and validation dataloaders (like, e.g., a collate_fn)
 
         Returns:
-            Density estimator that approximates the distribution $p(\theta|x)$.
+            Density estimator that approximates the distribution $p(x)$.
         """
 
         # fake round setting just for compatibility with NeuralInference
@@ -356,6 +352,7 @@ class MarginalTrainer:
 
             converged = self._converged(self.epoch, stop_after_epochs)
 
+        end_progress_line()
         if not converged:
             if self._best_model_state_dict is not None:
                 self._neural_net.load_state_dict(self._best_model_state_dict)
@@ -493,7 +490,4 @@ class MarginalTrainer:
     @staticmethod
     def _maybe_show_progress(show: bool, epoch: int) -> None:
         if show:
-            # end="\r" deletes the print statement when a new one appears.
-            # https://stackoverflow.com/questions/3419984/. `\r` in the beginning due
-            # to #330.
-            print("\r", f"Training neural network. Epochs trained: {epoch}", end="")
+            print_progress(f"Training neural network. Epochs trained: {epoch}")

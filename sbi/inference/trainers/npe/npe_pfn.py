@@ -5,9 +5,8 @@ from copy import deepcopy
 from dataclasses import asdict
 from typing import Any, Dict, Literal, Optional, Self, Sequence, Tuple, Union
 
-from torch import Tensor, ones
+from torch import Tensor
 from torch.distributions import Distribution
-from torch.utils.tensorboard.writer import SummaryWriter
 
 from sbi import utils as utils
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
@@ -29,8 +28,8 @@ from sbi.neural_nets.estimators.base import (
 )
 from sbi.neural_nets.estimators.tabpfn_flow import TabPFNFlow
 from sbi.neural_nets.net_builders.estimator_configs import (
-    _ESTIMATOR_CONFIG_BASES,
     TabPFNConfig,
+    _PerModelConfigBase,
 )
 from sbi.sbi_types import TorchTransform, Tracker
 from sbi.utils import (
@@ -41,6 +40,14 @@ from sbi.utils import (
     warn_if_invalid_for_zscoring,
 )
 from sbi.utils.sbiutils import ImproperEmpirical, mask_sims_from_prior
+
+_Sampler = Literal["direct", "filtered_direct", "rejection", "importance"]
+_SAMPLE_WITH: Dict[type, _Sampler] = {
+    DirectPosteriorParameters: "direct",
+    FilteredDirectPosteriorParameters: "filtered_direct",
+    RejectionPosteriorParameters: "rejection",
+    ImportanceSamplingPosteriorParameters: "importance",
+}
 
 
 class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
@@ -60,8 +67,9 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
             Union[TabPFNConfig, ConditionalEstimatorBuildFn[TabPFNFlow]]
         ] = None,
         device: str = "cpu",
-        logging_level: Union[int, str] = "WARNING",
-        summary_writer: Optional[SummaryWriter] = None,
+        logging_level: Optional[Union[int, str]] = None,
+        *,
+        summary_writer: None = None,
         tracker: Optional[Tracker] = None,
         show_progress_bars: bool = True,
     ):
@@ -75,10 +83,10 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
                 Alternatively, a function that builds such an estimator needs to
                 be provided.
             device: Training device, e.g., "cpu", "cuda" or "cuda:{0, 1, ...}".
-            logging_level: Minimum severity of messages to log. One of the strings
-                INFO, WARNING, DEBUG, ERROR and CRITICAL.
-            summary_writer: Deprecated alias for the TensorBoard summary writer.
-                Use ``tracker`` instead.
+            logging_level: Deprecated, it has no effect and goes in sbi v0.29.0.
+                Use `logging.getLogger("sbi").setLevel(...)` instead.
+            summary_writer: Removed in sbi v0.28.0; passing it raises a `TypeError`.
+                Use `tracker=TensorBoardTracker(summary_writer)` instead.
             tracker: Tracking adapter used to log training metrics. If None, a
                 TensorBoard tracker is used with a default log directory.
             show_progress_bars: Whether to show a progressbar during training.
@@ -99,7 +107,7 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
             density_estimator = TabPFNConfig()
         if isinstance(density_estimator, TabPFNConfig):
             self._build_neural_net = self._wrap_builder(density_estimator)
-        elif isinstance(density_estimator, _ESTIMATOR_CONFIG_BASES):
+        elif isinstance(density_estimator, _PerModelConfigBase):
             raise TypeError(
                 "NPE_PFN requires a TabPFNConfig; got "
                 f"{type(density_estimator).__name__}."
@@ -193,10 +201,7 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
         self._proposal_roundwise.append(proposal)
 
         if self._prior is None or isinstance(self._prior, ImproperEmpirical):
-            theta_prior = self.get_simulations()[0].to(self._device)
-            self._prior = ImproperEmpirical(
-                theta_prior, ones(theta_prior.shape[0], device=self._device)
-            )
+            self._set_improper_prior_from_simulations()
 
         return self
 
@@ -285,17 +290,29 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
                 f"Expected estimator to be TabPFNFlow, got {type(estimator).__name__}."
             )
 
+        # Like the other trainers, a typed `posterior_parameters` selects the sampler.
+        if posterior_parameters is not None:
+            if type(posterior_parameters) not in _SAMPLE_WITH:
+                supported = ", ".join(cls.__name__ for cls in _SAMPLE_WITH)
+                raise TypeError(
+                    f"NPE_PFN does not support {type(posterior_parameters).__name__}. "
+                    f"Pass one of: {supported}."
+                )
+            sample_with = _SAMPLE_WITH[type(posterior_parameters)]
+
         if sample_with == "filtered_direct":
             full_context_input, full_context_condition = full_theta, full_x
-
-            prior = self._resolve_prior(prior, sample_with)
-            estimator = deepcopy(estimator)
 
             resolved_params = self._resolve_posterior_parameters(
                 sample_with,
                 posterior_parameters,
                 filtered_direct_sampling_parameters=filtered_direct_sampling_parameters,
+                direct_sampling_parameters=direct_sampling_parameters,
+                rejection_sampling_parameters=rejection_sampling_parameters,
+                importance_sampling_parameters=importance_sampling_parameters,
             )
+            prior = self._resolve_prior(prior, resolved_params)
+            estimator = deepcopy(estimator)
 
             self._posterior = FilteredDirectPosterior(
                 estimator=estimator,
@@ -314,6 +331,7 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
             prior,
             sample_with,
             posterior_parameters,
+            filtered_direct_sampling_parameters=filtered_direct_sampling_parameters,
             direct_sampling_parameters=direct_sampling_parameters,
             rejection_sampling_parameters=rejection_sampling_parameters,
             importance_sampling_parameters=importance_sampling_parameters,
@@ -363,7 +381,6 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
         potential_fn, theta_transform = posterior_estimator_based_potential(
             posterior_estimator=estimator,
             prior=prior,
-            x_o=None,
         )
         return potential_fn, theta_transform
 

@@ -2,13 +2,15 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 import logging
+import math
 import warnings
 from copy import deepcopy
 
 import pytest
 import torch
-from torch import eye, ones, zeros
+from torch import eye, nn, ones, zeros
 from torch.distributions import MultivariateNormal
+from torch.optim.adam import Adam
 
 from sbi import utils as utils
 from sbi.diagnostics import run_sbc
@@ -335,6 +337,71 @@ def test_restriction_estimator_runs_max_num_epochs_and_keeps_the_best_weights():
     )
 
 
+def _restricted_box_prior(num_simulations: int = 300, max_num_epochs: int = 2):
+    prior = utils.BoxUniform(-2 * ones(2), 2 * ones(2))
+    theta = prior.sample((num_simulations,))
+    x = theta.clone()
+    x[theta[:, 0] > 1.0] = float("nan")
+    restriction_estimator = RestrictionEstimator(prior=prior)
+    restriction_estimator.append_simulations(theta, x).train(
+        max_num_epochs=max_num_epochs
+    )
+    return restriction_estimator
+
+
+def test_restriction_estimator_train_accepts_auto_subsample_weight():
+    """`subsample_invalid_sims="auto"` is applied to the validation loss."""
+    prior = MultivariateNormal(torch.zeros(2), torch.eye(2))
+    theta = prior.sample((200,))
+    x = theta + 0.1 * torch.randn_like(theta)
+    x[:100] = float("nan")
+
+    estimator = RestrictionEstimator(prior=prior)
+    classifier = estimator.append_simulations(theta, x).train(
+        subsample_invalid_sims="auto",
+        training_batch_size=20,
+        max_num_epochs=1,
+    )
+
+    assert isinstance(classifier, nn.Module)
+
+
+def test_restrict_prior_uses_the_passed_classifier():
+    """`restrict_prior(classifier=...)` decides with the classifier it is given.
+
+    The given classifier predicts `valid` exactly where theta_0 < 0, while the
+    trained one accepts up to theta_0 = 1.
+    """
+    restriction_estimator = _restricted_box_prior()
+    classifier = nn.Linear(2, 2)
+    with torch.no_grad():
+        classifier.weight.copy_(torch.tensor([[0.0, 0.0], [-100.0, 0.0]]))
+        classifier.bias.zero_()
+
+    restricted_prior = restriction_estimator.restrict_prior(
+        classifier=classifier, reweigh_factor=0.5
+    )
+    samples = restricted_prior.sample((200,), print_rejected_frac=False)
+
+    assert (samples[:, 0] < 0.0).all()
+
+
+def test_restrict_prior_with_reweigh_factor():
+    """With `reweigh_factor`, samples lie where simulations are valid (theta_0 <= 1),
+    and a larger factor accepts fewer parameter sets."""
+    restriction_estimator = _restricted_box_prior(1000, max_num_epochs=20)
+
+    restricted_prior = restriction_estimator.restrict_prior(reweigh_factor=0.5)
+    samples = restricted_prior.sample((500,), print_rejected_frac=False)
+    assert (samples[:, 0] > 1.0).float().mean() < 0.05
+
+    acceptance = [
+        restriction_estimator.restrict_prior(reweigh_factor=factor).prior_acceptance()
+        for factor in (0.1, 0.9)
+    ]
+    assert acceptance[1] < acceptance[0]
+
+
 @pytest.mark.parametrize("prior", ("uniform", "gaussian"))
 def test_restricted_prior_log_prob(prior):
     """Test whether the log-prob method of the restricted prior works appropriately."""
@@ -388,7 +455,7 @@ def test_restricted_prior_log_prob(prior):
         "Accepted theta have zero probability."
     )
     assert torch.all(restricted_prior_probs[torch.logical_not(valid_thetas)] == 0.0), (
-        "Rejected theta has non-zero probablity."
+        "Rejected theta has non-zero probability."
     )
 
 
@@ -407,3 +474,145 @@ def test_restricted_prior_sir_uses_oversampling_factor():
     restricted_prior.sample((10,), oversampling_factor=4)
 
     assert sum(num_candidates) == 40
+
+
+def test_restricted_prior_log_prob_one_value_per_theta():
+    """log_prob and SIR work when prior and restriction return shape (N, 1)."""
+    # A univariate prior without `Independent` returns log probs of shape (N, 1).
+    prior = torch.distributions.Normal(zeros(1), ones(1))
+
+    def accept_reject_fn(theta):
+        return theta > 0.0
+
+    restricted_prior = utils.RestrictedPrior(prior, accept_reject_fn)
+    theta = torch.tensor([[0.5], [-0.5], [1.0]])
+    log_prob = restricted_prior.log_prob(theta, norm_restricted_prior=False)
+
+    expected = prior.log_prob(theta).squeeze(1)
+    expected[1] = float("-inf")
+    assert torch.equal(log_prob, expected)
+
+    # Keep sizes tiny: a shape bug here builds (N, N) importance weights.
+    restricted_prior = utils.RestrictedPrior(
+        prior, accept_reject_fn, posterior=prior, sample_with="sir"
+    )
+    samples = restricted_prior.sample((2,), oversampling_factor=4)
+    assert samples.shape == (2, 1) and bool((samples > 0).all())
+
+
+def test_restricted_prior_log_prob_has_the_prior_gradient():
+    """log_prob has the prior's gradient, which VI and the FNPE iid score need."""
+    restricted_prior = utils.RestrictedPrior(
+        MultivariateNormal(zeros(2), eye(2)),
+        # NumPy, and only for shape (N, dim), like a classifier.
+        lambda theta: torch.as_tensor(theta.numpy()[:, 0] > -1.0),
+    )
+    # The FNPE iid score passes theta of shape (N, 1, dim).
+    theta = torch.tensor(
+        [[[-2.0, 1.0]], [[0.5, 1.0]], [[2.0, 1.0]]], requires_grad=True
+    )
+    (grad,) = torch.autograd.grad(restricted_prior.log_prob(theta).sum(), theta)
+    # MVN(0, I) has the log-density gradient -theta; the rejected theta has none.
+    expected = torch.tensor([[[0.0, 0.0]], [[-0.5, -1.0]], [[-2.0, -1.0]]])
+    assert torch.allclose(grad, expected)
+
+
+def test_density_thresholder_keeps_quantile_of_univariate_prior():
+    """The threshold is the quantile also when log_prob returns shape (N, 1)."""
+    torch.manual_seed(0)
+    prior = torch.distributions.Normal(zeros(1), ones(1))
+    thresholder = utils.get_density_thresholder(
+        prior, quantile=0.1, num_samples_to_estimate_support=10_000
+    )
+    accepted = thresholder(prior.sample((10_000,))).float().mean()
+    assert abs(accepted - 0.9) < 0.02, f"accepted fraction {accepted:.3f}"
+
+
+def test_restricted_prior_sir_samples_truncated_prior():
+    """SIR samples follow the prior truncated to the restriction."""
+    torch.manual_seed(0)
+    prior = MultivariateNormal(zeros(2), eye(2))
+    # A shifted proposal, like a posterior, needs reweighting by the prior.
+    proposal = MultivariateNormal(torch.tensor([0.5, 0.0]), eye(2))
+
+    def accept_reject_fn(theta):
+        return theta[:, 0] > 0.0
+
+    restricted_prior = utils.RestrictedPrior(
+        prior, accept_reject_fn, posterior=proposal, sample_with="sir"
+    )
+    samples = restricted_prior.sample((5_000,), oversampling_factor=64)
+
+    assert torch.all(samples[:, 0] > 0.0)
+    # theta_0 follows a standard half-normal distribution, with mean sqrt(2 / pi).
+    assert abs(samples[:, 0].mean().item() - math.sqrt(2 / math.pi)) < 0.05
+
+
+def test_restricted_prior_sir_raises_without_accepted_candidates():
+    """SIR sampling raises instead of looping forever when no candidate is accepted."""
+    prior = utils.BoxUniform(-ones(2), ones(2))
+
+    def reject_all(theta):
+        return zeros(theta.shape[0], dtype=torch.bool)
+
+    restricted_prior = utils.RestrictedPrior(
+        prior, reject_all, posterior=prior, sample_with="sir"
+    )
+    with pytest.raises(RuntimeError, match="finite importance weight"):
+        restricted_prior.sample((10,), oversampling_factor=16)
+
+
+def test_restricted_prior_sir_ignores_rejected_candidates_at_zero_draw(monkeypatch):
+    """A uniform draw of exactly 0 in SIR does not select a rejected candidate."""
+    torch.manual_seed(0)
+    prior = MultivariateNormal(zeros(2), eye(2))
+
+    def accept_reject_fn(theta):
+        return theta[:, 0] > 0.0
+
+    restricted_prior = utils.RestrictedPrior(
+        prior, accept_reject_fn, posterior=prior, sample_with="sir"
+    )
+    monkeypatch.setattr(torch, "rand", lambda *args, **kwargs: zeros(args[0], 1))
+    samples = restricted_prior.sample((100,), oversampling_factor=8)
+
+    assert torch.all(samples[:, 0] > 0.0)
+
+
+def test_restriction_estimator_rejects_empty_split_then_trains(monkeypatch):
+    """One simulation raises a clear error. After appending more, fewer rows than
+    `training_batch_size` still train the classifier, and the prior can be restricted.
+    """
+    steps = []
+    monkeypatch.setattr(Adam, "step", lambda *a, **kw: steps.append(1))
+    torch.manual_seed(0)
+    prior = utils.BoxUniform(-ones(2), ones(2))
+    theta = prior.sample((1,))
+    restriction_estimator = RestrictionEstimator(prior=prior)
+    restriction_estimator.append_simulations(theta, theta.clone())
+    with pytest.raises(ValueError, match="validation_fraction"):
+        restriction_estimator.train(max_num_epochs=1)
+
+    # 100 valid and 900 invalid simulations: "auto" draws about 180 rows per epoch.
+    theta = prior.sample((1000,))
+    x = theta.clone()
+    x[100:] = float("nan")
+    restriction_estimator.append_simulations(theta, x)
+    restriction_estimator.train(
+        training_batch_size=200, max_num_epochs=1, subsample_invalid_sims="auto"
+    )
+    assert steps
+    restriction_estimator.restrict_prior()
+
+
+def test_restriction_estimator_rejects_fewer_than_two_draws():
+    """Sampling weights that draw one training row raise a clear error."""
+    prior = utils.BoxUniform(-ones(2), ones(2))
+    theta = prior.sample((10,))
+    restriction_estimator = RestrictionEstimator(
+        prior=prior, decision_criterion=lambda x: zeros(len(x))
+    )
+    restriction_estimator.append_simulations(theta, theta.clone())
+    with pytest.raises(ValueError, match="subsample_invalid_sims"):
+        # Nine invalid training rows at weight 0.15 draw one row per epoch.
+        restriction_estimator.train(subsample_invalid_sims=0.15)

@@ -17,7 +17,6 @@ from typing import (
 
 from torch import Tensor
 from torch.distributions import Distribution
-from torch.utils.tensorboard.writer import SummaryWriter
 
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.inference.posteriors.posterior_parameters import (
@@ -38,10 +37,10 @@ from sbi.neural_nets.estimators.shape_handling import (
 )
 from sbi.neural_nets.net_builders.estimator_configs import (
     _DENSITY_CONFIGS,
-    _ESTIMATOR_CONFIG_BASES,
     DensityConfigBase,
     MAFConfig,
     PretrainedConfigBase,
+    _PerModelConfigBase,
 )
 from sbi.sbi_types import TorchTransform, Tracker
 from sbi.utils import check_estimator_arg, x_shape_from_simulation
@@ -64,8 +63,9 @@ class LikelihoodEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], A
             None,
         ] = None,
         device: str = "cpu",
-        logging_level: Union[int, str] = "WARNING",
-        summary_writer: Optional[SummaryWriter] = None,
+        logging_level: Optional[Union[int, str]] = None,
+        *,
+        summary_writer: None = None,
         tracker: Optional[Tracker] = None,
         show_progress_bars: bool = True,
     ):
@@ -113,14 +113,15 @@ class LikelihoodEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], A
                     f"{density_estimator!r}. {pretrained._REJECTION_HINT}"
                 )
             warnings.warn(
-                "Passing a string for `density_estimator` is deprecated. "
+                "Passing a string for `density_estimator` is deprecated and will be "
+                "removed in sbi v0.30.0. "
                 "Use a per-model config instead, e.g. "
                 "`from sbi.neural_nets import MAFConfig`.",
                 FutureWarning,
                 stacklevel=3,
             )
             self._build_neural_net = likelihood_nn(model=density_estimator)
-        elif isinstance(density_estimator, _ESTIMATOR_CONFIG_BASES):
+        elif isinstance(density_estimator, _PerModelConfigBase):
             if not isinstance(density_estimator, self._ALLOWED_BUILDER_TYPES):
                 allowed = " or ".join(t.__name__ for t in self._ALLOWED_BUILDER_TYPES)
                 hint = self._BUILDER_TYPE_HINT or getattr(
@@ -276,16 +277,18 @@ class LikelihoodEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], A
         density_estimator: Optional[ConditionalDensityEstimator] = None,
         prior: Optional[Distribution] = None,
         sample_with: Literal["mcmc", "rejection", "vi", "importance"] = "mcmc",
-        mcmc_method: Literal[
-            "slice_np",
-            "slice_np_vectorized",
-            "hmc_pyro",
-            "nuts_pyro",
-            "slice_pymc",
-            "hmc_pymc",
-            "nuts_pymc",
-        ] = "slice_np_vectorized",
-        vi_method: Literal["rKL", "fKL", "IW", "alpha"] = "rKL",
+        mcmc_method: Optional[
+            Literal[
+                "slice_np",
+                "slice_np_vectorized",
+                "hmc_pyro",
+                "nuts_pyro",
+                "slice_pymc",
+                "hmc_pymc",
+                "nuts_pymc",
+            ]
+        ] = None,
+        vi_method: Optional[Literal["rKL", "fKL", "IW", "alpha"]] = None,
         mcmc_parameters: Optional[Dict[str, Any]] = None,
         vi_parameters: Optional[Dict[str, Any]] = None,
         rejection_sampling_parameters: Optional[Dict[str, Any]] = None,
@@ -312,7 +315,9 @@ class LikelihoodEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], A
             prior: Prior distribution.
             sample_with: Method to use for sampling from the posterior. Must be one of
                 [`mcmc` | `rejection` | `vi` | `importance`].
-            mcmc_method: Method used for MCMC sampling, one of `slice_np`,
+            mcmc_method: Deprecated, removed in sbi v0.29.0: pass
+                `MCMCPosteriorParameters(method=...)` instead. Method used for MCMC
+                sampling (default `slice_np_vectorized`), one of `slice_np`,
                 `slice_np_vectorized`, `hmc_pyro`, `nuts_pyro`, `slice_pymc`,
                 `hmc_pymc`, `nuts_pymc`. `slice_np` is a custom
                 numpy implementation of slice sampling. `slice_np_vectorized` is
@@ -320,7 +325,9 @@ class LikelihoodEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], A
                 vectorized for `slice_np_vectorized` whereas they are run sequentially
                 for `slice_np`. The samplers ending on `_pyro` are using Pyro, and
                 likewise the samplers ending on `_pymc` are using PyMC.
-            vi_method: Method used for VI, one of [`rKL`, `fKL`, `IW`, `alpha`]. Note
+            vi_method: Deprecated, removed in sbi v0.29.0: pass
+                `VIPosteriorParameters(vi_method=...)` instead. Method used for VI
+                (default `rKL`), one of [`rKL`, `fKL`, `IW`, `alpha`]. Note
                 some of the methods admit a `mode seeking` property (e.g. rKL) whereas
                 some admit a `mass covering` one (e.g fKL).
             mcmc_parameters: Additional kwargs passed to `MCMCPosterior`.
@@ -336,8 +343,8 @@ class LikelihoodEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], A
                 - `MCMCPosteriorParameters`
                 - `RejectionPosteriorParameters`
         Returns:
-            Posterior $p(\theta|x)$  with `.sample()` and `.log_prob()` methods
-            (the returned log-probability is unnormalized).
+            Posterior $p(\theta|x)$  with `.sample()` and `.potential()` methods
+            (the potential is the unnormalized log-probability).
         """
 
         return super().build_posterior(
@@ -373,7 +380,6 @@ class LikelihoodEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], A
         potential_fn, theta_transform = likelihood_estimator_based_potential(
             likelihood_estimator=estimator,
             prior=prior,
-            x_o=None,
         )
         return potential_fn, theta_transform
 

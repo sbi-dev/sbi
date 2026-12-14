@@ -6,9 +6,7 @@ from typing import Callable, Dict, List, Tuple, Union
 
 import torch
 from scipy.stats import kstest, uniform
-from torch import Tensor, ones, zeros
-from torch.distributions import Uniform
-from tqdm.auto import tqdm
+from torch import Tensor
 
 from sbi.inference import DirectPosterior, VectorFieldPosterior
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
@@ -18,6 +16,7 @@ from sbi.utils.diagnostics_utils import (
     remove_nans_and_infs_in_x,
 )
 from sbi.utils.metrics import c2st
+from sbi.utils.pbar import tqdm
 
 
 def run_sbc(
@@ -52,7 +51,8 @@ def run_sbc(
         reduce_fns: Function used to reduce the parameter space into 1D.
             Simulation-based calibration can be recovered by setting this to the
             string `"marginals"`. Sample-based expected coverage can be recovered
-            by setting it to `posterior.log_prob` (as a Callable).
+            by setting it to `posterior.log_prob` (as a Callable), or to
+            `posterior.potential` for MCMC and rejection posteriors.
         num_workers: Number of CPU cores to use in parallel.
         show_progress_bar: Whether to display a progress bar over SBC runs.
         use_batched_sampling: Whether to use batched sampling for posterior samples.
@@ -92,9 +92,10 @@ def run_sbc(
 
             def wrapped_reduce_fn(theta: Tensor, x: Tensor) -> Tensor:
                 """Wrap reduce function to ensure VIPosterior is trained."""
-                # Train the posterior on the current x if needed
-                posterior.set_default_x(x)
-                posterior.train(show_progress_bar=False)
+                # An amortized q covers every x; training would replace it.
+                if posterior._mode != "amortized":
+                    posterior.set_default_x(x)
+                    posterior.train(show_progress_bar=False)
                 return original_reduce_fn(theta, x)
 
             return wrapped_reduce_fn
@@ -234,7 +235,10 @@ def get_nltp(thetas: Tensor, xs: Tensor, posterior: NeuralPosterior) -> Tensor:
     and NPSE.
     With a bounded prior, `log_prob()` estimates a leakage correction for each `x`.
     For vector field posteriors (FMPE, NPSE), this needs ODE sampling for each `x`
-    and can be slow.
+    and can be slow. When no posterior draw for an `x` falls inside the prior, its
+    NLTP is NaN: drop these rows and report how many there are. With 95% confidence,
+    such a row has a mass below about 3e-6 for NPE, but below about 3e-4 for FMPE and
+    NPSE, because their default `max_num_draws` differ (see `leakage_correction()`).
 
     Args:
         thetas: Parameters (sampled from the prior) for which to calculate NLTP values.
@@ -277,19 +281,23 @@ def check_sbc(
 
     Args:
         ranks: Ranks for each SBC run and for each model parameter,
-            shape (N, dim_parameters)
-        prior_samples: N samples from the prior
-        dap_samples: N samples from the data-averaged posterior
+            shape (N, dim_parameters), or (N,) for a single parameter.
+        prior_samples: N samples from the prior, shape (N, dim_parameters), or
+            (N,) for a single parameter.
+        dap_samples: N samples from the data-averaged posterior, shape
+            (N, dim_parameters), or (N,) for a single parameter.
         num_posterior_samples: Number of posterior samples used for SBC ranking.
         num_c2st_repetitions: Number of times C2ST is repeated to estimate robustness.
 
     Returns:
         Dictionary containing:
         - ks_pvals: p-values of the Kolmogorov-Smirnov test of uniformity,
+          one for each dim_parameters. They vary between calls unless the torch
+          seed is fixed, see `check_uniformity_frequentist`.
+        - c2st_ranks: C2ST accuracy between ranks and the discrete uniform baseline,
           one for each dim_parameters.
-        - c2st_ranks: C2ST accuracy between ranks and uniform baseline,
+        - c2st_dap: C2ST accuracy between prior and DAP samples,
           one for each dim_parameters.
-        - c2st_dap: C2ST accuracy between prior and DAP samples, single value.
     """
     if ranks.shape[0] < 100:
         warnings.warn(
@@ -298,6 +306,13 @@ def check_sbc(
             "recommend using at least 100.",
             stacklevel=2,
         )
+
+    if ranks.ndim == 1:
+        ranks = ranks.unsqueeze(1)
+    if prior_samples.ndim == 1:
+        prior_samples = prior_samples.unsqueeze(1)
+    if dap_samples.ndim == 1:
+        dap_samples = dap_samples.unsqueeze(1)
 
     # Run uniformity checks
     ks_pvals = check_uniformity_frequentist(ranks, num_posterior_samples)
@@ -345,9 +360,15 @@ def check_prior_vs_dap(prior_samples: Tensor, dap_samples: Tensor) -> Tensor:
 def check_uniformity_frequentist(ranks: Tensor, num_posterior_samples: int) -> Tensor:
     """Return p-values for uniformity of the ranks using Kolmogorov-Smirnov test.
 
+    The test runs on the ranks plus uniform noise on [0, 1), because it needs
+    continuous samples. For a calibrated posterior, the ranks are uniform on
+    ``0, ..., num_posterior_samples`` (Talts et al., https://arxiv.org/abs/1804.06788),
+    so the noisy ranks are uniform on [0, num_posterior_samples + 1). The p-values
+    therefore vary between calls unless the torch seed is fixed.
+
     Args:
-        ranks: Ranks for each SBC run and for each model parameter,
-            shape (N, dim_parameters)
+        ranks: Ranks for each SBC run and for each model parameter, as returned by
+            `run_sbc`, shape (N, dim_parameters)
         num_posterior_samples: Number of posterior samples used for SBC ranking.
 
     Returns:
@@ -356,7 +377,10 @@ def check_uniformity_frequentist(ranks: Tensor, num_posterior_samples: int) -> T
     """
     kstest_pvals = torch.tensor(
         [
-            kstest(rks, uniform(loc=0, scale=num_posterior_samples).cdf)[1]
+            kstest(
+                (rks + torch.rand_like(rks, dtype=torch.float32)).cpu(),
+                uniform(loc=0, scale=num_posterior_samples + 1).cdf,
+            )[1]
             for rks in ranks.T
         ],
         dtype=torch.float32,
@@ -370,16 +394,18 @@ def check_uniformity_c2st(
 ) -> Tensor:
     """Return C2ST scores for uniformity of the ranks.
 
-    Run a C2ST between ranks and uniform samples.
+    Run a C2ST between the ranks and samples from the discrete uniform distribution
+    on ``0, ..., num_posterior_samples``, the distribution of the ranks under a
+    calibrated posterior (Talts et al., https://arxiv.org/abs/1804.06788).
 
     Args:
-        ranks: Ranks for each SBC run and for each model parameter,
-            shape (N, dim_parameters)
+        ranks: Ranks for each SBC run and for each model parameter, as returned by
+            `run_sbc`, shape (N, dim_parameters)
         num_posterior_samples: Number of posterior samples used for SBC ranking.
         num_repetitions: Repetitions of C2ST tests to estimate classifier variance.
 
     Returns:
-        c2st_ranks: C2ST accuracy between ranks and uniform baseline,
+        c2st_ranks: C2ST accuracy between ranks and the discrete uniform baseline,
             one for each dim_parameters.
     """
     # Run C2ST multiple times to estimate stability
@@ -387,8 +413,11 @@ def check_uniformity_c2st(
         [
             c2st(
                 rks.unsqueeze(1),
-                Uniform(zeros(1), num_posterior_samples * ones(1)).sample(
-                    torch.Size((ranks.shape[0],))
+                torch.randint(
+                    0,
+                    num_posterior_samples + 1,
+                    (ranks.shape[0], 1),
+                    device=ranks.device,
                 ),
             )
             for rks in ranks.T

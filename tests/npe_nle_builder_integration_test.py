@@ -8,7 +8,12 @@ import torch
 from torch import eye, zeros
 from torch.distributions import MultivariateNormal
 
-from sbi.inference import MNLE, MNPE, NLE_A, NPE_A, NPE_C, NPE_PFN
+from sbi.inference import MNLE, MNPE, NLE_A, NPE_A, NPE_C, NPE_PFN, DirectPosterior
+from sbi.inference.posteriors.filtered_direct_posterior import FilteredDirectPosterior
+from sbi.inference.posteriors.posterior_parameters import (
+    DirectPosteriorParameters,
+    FilteredDirectPosteriorParameters,
+)
 from sbi.neural_nets import likelihood_nn, posterior_nn
 from sbi.neural_nets.estimators import MixedDensityEstimator
 from sbi.neural_nets.estimators.base import ConditionalDensityEstimator
@@ -154,13 +159,13 @@ def test_mixed_rejects_a_continuous_model_it_cannot_build(continuous):
         MixedConfig(continuous=continuous)
 
 
-def test_mixed_requires_explicit_auxiliary_widths_for_per_transform_widths():
+def test_mixed_requires_explicit_auxiliary_widths_for_layer_widths():
     """Fallback widths require the continuous config to hold one integer."""
     with pytest.raises(ValueError, match="hidden_features"):
         MixedConfig(continuous=ZukoNSFConfig(hidden_features=[16, 16]))
 
 
-def test_mixed_accepts_per_transform_widths_with_explicit_auxiliary_widths():
+def test_mixed_accepts_layer_widths_with_explicit_auxiliary_widths():
     """The categorical and combined nets can be sized independently."""
     config = MixedConfig(
         continuous=ZukoNSFConfig(hidden_features=[16, 16]),
@@ -423,6 +428,27 @@ def test_npe_pfn_accepts_tabpfn_config():
     assert callable(trainer._build_neural_net)
 
 
+@pytest.mark.parametrize(
+    "posterior_parameters, sample_with, posterior_cls",
+    [
+        (DirectPosteriorParameters(), "filtered_direct", DirectPosterior),
+        (FilteredDirectPosteriorParameters(), "direct", FilteredDirectPosterior),
+    ],
+)
+def test_npe_pfn_posterior_parameters_select_the_sampler(
+    posterior_parameters, sample_with, posterior_cls
+):
+    prior = MultivariateNormal(zeros(2), eye(2))
+    trainer = NPE_PFN(prior, show_progress_bars=False)
+    theta = prior.sample((20,))
+    trainer.append_simulations(theta, theta + torch.randn_like(theta))
+
+    posterior = trainer.build_posterior(
+        sample_with=sample_with, posterior_parameters=posterior_parameters
+    )
+    assert type(posterior) is posterior_cls
+
+
 @pytest.mark.parametrize("trainer_cls", [MNPE, MNLE], ids=["mnpe", "mnle"])
 def test_mixed_trainer_rejects_plain_density_config(trainer_cls):
     """MNPE/MNLE require the mixed config, not a plain density config."""
@@ -446,22 +472,37 @@ def test_npe_a_string_warns():
         NPE_A(prior, density_estimator="mdn_snpe_a")
 
 
-@pytest.mark.parametrize("num_components", [3, 7], ids=["three", "seven"])
-def test_npe_a_binds_num_components_at_initialization(num_components):
-    """The trainer's component count is bound once during initialization."""
+@pytest.mark.filterwarnings("ignore:Passing a string:FutureWarning")
+@pytest.mark.parametrize(
+    "density_estimator",
+    [MDNConfig(hidden_features=16), "mdn_snpe_a", posterior_nn("mdn_snpe_a")],
+    ids=["config", "string", "factory"],
+)
+@pytest.mark.parametrize(
+    "final_round, expected",
+    [(False, 1), (True, 3), (None, 3)],
+    ids=["round", "final", "default"],
+)
+def test_npe_a_builds_one_gaussian_before_the_final_round(
+    density_estimator, final_round, expected
+):
+    """Every builder gets one component, or `num_components` in a final round. By
+    default, the first round is final."""
     prior = MultivariateNormal(zeros(2), eye(2))
-    theta = prior.sample((20,))
+    theta = prior.sample((50,))
     x = theta + 0.1 * torch.randn_like(theta)
 
     trainer = NPE_A(
         prior,
-        density_estimator=MDNConfig(hidden_features=16),
-        num_components=num_components,
+        density_estimator=density_estimator,
+        num_components=3,
         show_progress_bars=False,
     )
-    estimator = trainer._build_neural_net(theta, x)
+    estimator = trainer.append_simulations(theta, x).train(
+        max_num_epochs=1, final_round=final_round
+    )
 
-    assert estimator.net._num_components == num_components
+    assert estimator.net.num_components == expected
 
 
 def test_npe_a_rejects_a_conflicting_num_components():

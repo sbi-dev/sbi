@@ -7,11 +7,11 @@ from typing import Any, Callable, Dict, Literal, Optional, Union
 import torch
 from torch import Tensor, eye, ones
 from torch.distributions import Distribution, MultivariateNormal, Uniform
-from torch.utils.tensorboard.writer import SummaryWriter
 
 from sbi.inference.posteriors.direct_posterior import DirectPosterior
 from sbi.inference.trainers.npe.npe_base import (
     PosteriorEstimatorTrainer,
+    _z_scored_prior_mog,
 )
 from sbi.neural_nets.estimators.base import (
     ConditionalDensityEstimator,
@@ -20,7 +20,7 @@ from sbi.neural_nets.estimators.base import (
 from sbi.neural_nets.estimators.mixture_density_estimator import (
     MixtureDensityEstimator,
 )
-from sbi.neural_nets.estimators.mog import MoG
+from sbi.neural_nets.estimators.mog import MoG, MoGNotFiniteError
 from sbi.neural_nets.estimators.shape_handling import (
     reshape_to_batch_event,
     reshape_to_sample_batch_event,
@@ -37,6 +37,18 @@ from sbi.utils import (
 )
 from sbi.utils.torchutils import assert_all_finite
 
+_DEGENERATE_MOG_LOSS_MSG = (
+    "The multi-round loss of NPE with a mixture density network gives NaN or Inf: "
+    "some mixture components of the posterior estimate are so ill-conditioned that "
+    "float32 round-off breaks the closed-form loss. With a bounded prior, such "
+    "components can follow strong leakage in earlier rounds, i.e., most of the "
+    "posterior estimate lies outside the prior bounds (see the warning 'Only x% "
+    "proposal samples are accepted' when sampling the proposal). Truncated proposals "
+    "(TSNPE) can keep leakage from growing over rounds, and single-round NPE avoids "
+    "this loss, see "
+    "https://sbi.readthedocs.io/en/latest/faq/question_01_leakage.html"
+)
+
 
 class NPE_C(PosteriorEstimatorTrainer):
     r"""Neural Posterior Estimation algorithm (NPE-C) as in Greenberg et al. (2019) [1].
@@ -46,9 +58,11 @@ class NPE_C(PosteriorEstimatorTrainer):
     specific observation x_o. In the first round, NPE-C is equivalent to other NPE
     methods and is fully amortized (direct inference for any new observation). After
     the first round, NPE-C automatically selects between two loss variants depending
-    on the chosen density estimator: the non-atomic loss (for Mixture of Gaussians)
-    which is stable and avoids leakage, or the atomic loss (for flows) which is more
-    flexible but may suffer from leakage issues.
+    on the chosen density estimator: the non-atomic loss (for Mixture of Gaussians),
+    which computes the proposal posterior in closed form, or the atomic loss (for
+    flows), which approximates it with atoms. With either loss, the posterior estimate
+    can leak more and more mass outside the prior bounds over the rounds. Truncated
+    proposals (TSNPE) can keep it from growing, see the FAQ on leakage.
 
     For single-round inference, NPE-A, NPE-B, and NPE-C are equivalent and use
     plain NLL loss.
@@ -56,7 +70,7 @@ class NPE_C(PosteriorEstimatorTrainer):
     [1] *Automatic Posterior Transformation for Likelihood-free Inference*,
         Greenberg et al., ICML 2019, https://arxiv.org/abs/1905.07488.
 
-    Example:
+    Example
     --------
 
     ::
@@ -99,8 +113,9 @@ class NPE_C(PosteriorEstimatorTrainer):
             None,
         ] = None,
         device: str = "cpu",
-        logging_level: Union[int, str] = "WARNING",
-        summary_writer: Optional[SummaryWriter] = None,
+        logging_level: Optional[Union[int, str]] = None,
+        *,
+        summary_writer: None = None,
         tracker: Optional[Tracker] = None,
         show_progress_bars: bool = True,
     ):
@@ -116,10 +131,10 @@ class NPE_C(PosteriorEstimatorTrainer):
                 that builds a custom neural network can be provided. If None, it
                 uses ``MAFConfig()``.
             device: Training device, e.g., "cpu", "cuda" or "cuda:{0, 1, ...}".
-            logging_level: Minimum severity of messages to log. One of the strings
-                INFO, WARNING, DEBUG, ERROR and CRITICAL.
-            summary_writer: Deprecated alias for the TensorBoard summary writer.
-                Use ``tracker`` instead.
+            logging_level: Deprecated, it has no effect and goes in sbi v0.29.0.
+                Use `logging.getLogger("sbi").setLevel(...)` instead.
+            summary_writer: Removed in sbi v0.28.0; passing it raises a `TypeError`.
+                Use `tracker=TensorBoardTracker(summary_writer)` instead.
             tracker: Tracking adapter used to log training metrics. If None, a
                 TensorBoard tracker is used with a default log directory.
             show_progress_bars: Whether to show a progressbar during training.
@@ -127,6 +142,9 @@ class NPE_C(PosteriorEstimatorTrainer):
 
         kwargs = del_entries(locals(), entries=("self", "__class__"))
         super().__init__(**kwargs)
+        # State of the MoG loss, set in `_initialize_neural_network()`.
+        self._proposal_mog: Optional[MoG] = None
+        self._prior_mog: Optional[MoG] = None
 
     def train(
         self,
@@ -217,31 +235,59 @@ class NPE_C(PosteriorEstimatorTrainer):
             algorithm = "non-atomic" if self.use_non_atomic_loss else "atomic"
             print(f"Using {type(self).__name__} with {algorithm} loss")
 
-            if self.use_non_atomic_loss:
-                # Take care of z-scoring, pre-compute and store prior terms.
-                self._set_state_for_mog_proposal()
-
         density_estimator = super().train(**kwargs)
         if self._round > 0 and self.use_non_atomic_loss and not force_first_round_loss:
-            self._warn_if_pairs_not_normalizable(proposal, training_batch_size)
+            self._warn_if_pairs_not_normalizable(training_batch_size)
         return density_estimator
 
-    def _warn_if_pairs_not_normalizable(
-        self, proposal: DirectPosterior, batch_size: int
+    def _initialize_neural_network(
+        self, retrain_from_scratch: bool, start_idx: int
     ) -> None:
-        """Warn if the trained estimator has pairs that the MoG loss gives zero weight.
+        """Initialize the network, then the state of the MoG loss.
+
+        The state of the MoG loss depends on the network's z-score, so it is set
+        after the network is (re)built.
+        """
+        super()._initialize_neural_network(retrain_from_scratch, start_idx)
+        if self._round > 0 and self.use_non_atomic_loss:
+            self._set_prior_state()
+            self._proposal_mog = self._proposal_mog_in_z_space(
+                self._proposal_roundwise[-1]
+            )
+
+    def _proposal_mog_in_z_space(self, proposal: DirectPosterior) -> MoG:
+        """Return the proposal's MoG at its default_x in the network's z-scored space.
+
+        The proposal's estimator can have another z-score than the network, e.g.
+        after `retrain_from_scratch=True`, so its MoG is mapped from that z-scored
+        space into the network's.
 
         Args:
             proposal: The proposal of the latest round.
+
+        Returns:
+            MoG of the proposal on the training device.
+        """
+        assert isinstance(self._neural_net, MixtureDensityEstimator)
+        proposal_estimator = proposal.posterior_estimator
+        assert isinstance(proposal_estimator, MixtureDensityEstimator)
+        assert proposal.default_x is not None, "Proposal must have default_x set"
+        with torch.no_grad():
+            mog = proposal_estimator.get_uncorrected_mog(proposal.default_x)
+            mog = self._neural_net.transform_mog_from(proposal_estimator, mog)
+            return mog.to(self._device)
+
+    def _warn_if_pairs_not_normalizable(self, batch_size: int) -> None:
+        """Warn if the trained estimator has pairs that the MoG loss gives zero weight.
+
+        Args:
             batch_size: Number of simulations to evaluate at once.
         """
         assert isinstance(self._neural_net, MixtureDensityEstimator)
-        assert isinstance(proposal.posterior_estimator, MixtureDensityEstimator)
+        assert self._proposal_mog is not None
         _, x, _ = self.get_simulations(starting_round=self._round)
+        precisions_p = self._proposal_mog.precisions
         with torch.no_grad():
-            precisions_p = proposal.posterior_estimator.get_uncorrected_mog(
-                proposal.default_x
-            ).precisions
             for x_batch in torch.split(x, batch_size):
                 precisions_d = self._neural_net.get_uncorrected_mog(
                     x_batch.to(self._device)
@@ -250,88 +296,36 @@ class NPE_C(PosteriorEstimatorTrainer):
                     precisions_p, precisions_d
                 )
                 if not normalizable.all():
+                    # Without a prior term, a pair's precision is the sum of two
+                    # positive definite matrices: it fails only numerically.
+                    cause = (
+                        "are not positive definite in float32: their components are "
+                        "extremely ill-conditioned"
+                        if self._prior_mog is None
+                        else "still have infinite mass: the proposal and the density "
+                        "estimator are both wider than the prior"
+                    )
                     warnings.warn(
-                        "After training, some components of the MoG proposal "
-                        "posterior still have infinite mass: the proposal and the "
-                        "density estimator are both wider than the prior. The loss "
-                        "gives them zero weight, so the posterior estimate may be "
-                        "biased. A flow density estimator does not use this "
-                        "closed-form loss.",
+                        f"After training, some components of the MoG proposal "
+                        f"posterior {cause}. The loss gives them zero weight, so the "
+                        "posterior estimate may be biased. A flow density estimator "
+                        "does not use this closed-form loss.",
                         stacklevel=3,
                     )
                     return
 
-    def _set_state_for_mog_proposal(self) -> None:
-        """Set state variables that are used at each training step of non-atomic SNPE-C.
+    def _set_prior_state(self) -> None:
+        r"""Set the prior state that is used at each training step of the MoG loss.
 
-        Three things are computed:
-        1) Check if z-scoring was requested. We check if the MixtureDensityEstimator
-            has an input transform enabled via the has_input_transform property.
-        2) Define a (potentially standardized) prior. It's standardized if z-scoring
-            had been requested.
-        3) Compute (Precision * mean) for the prior. This quantity is used at every
-            training step if the prior is Gaussian.
+        The proposal posterior is
+        $pp(\theta|x) = 1/Z * q(\theta|x) * prop(\theta) / p(\theta)$.
+        The MoG loss evaluates it in the network's z-scored space, so the prior is
+        mapped into that space too. A uniform prior is constant on its support and
+        drops out of the loss, so only a Gaussian prior is stored.
         """
-        # Check if z-scoring is enabled on the MixtureDensityEstimator
         assert isinstance(self._neural_net, MixtureDensityEstimator)
-        if getattr(self._neural_net, "_prior_transform", None) is not None:
-            raise NotImplementedError(
-                "NPE-C's analytic proposal correction does not support "
-                "z_score_theta='transform_to_unconstrained' (it assumes an affine "
-                "z-score). Use 'independent'/'structured', or single-round NPE."
-            )
-        self.z_score_theta = self._neural_net.has_input_transform
-
-        self._set_maybe_z_scored_prior()
-
-        if isinstance(self._maybe_z_scored_prior, MultivariateNormal):
-            self.prec_m_prod_prior = torch.mv(
-                self._maybe_z_scored_prior.precision_matrix,  # type: ignore
-                self._maybe_z_scored_prior.loc,  # type: ignore
-            )
-
-    def _set_maybe_z_scored_prior(self) -> None:
-        r"""Compute and store potentially standardized prior (if z-scoring was done).
-
-        The proposal posterior is:
-        $pp(\theta|x) = 1/Z * q(\theta|x) * prop(\theta) / p(\theta)$
-
-        Let's denote z-scored theta by `a`: a = (theta - mean) / std
-        Then pp'(a|x) = 1/Z_2 * q'(a|x) * prop'(a) / p'(a)$
-
-        The ' indicates that the evaluation occurs in standardized space. The constant
-        scaling factor has been absorbed into Z_2.
-        From the above equation, we see that we need to evaluate the prior **in
-        standardized space**. We build the standardized prior in this function.
-
-        A uniform prior is constant on its support and drops out of the loss, so only
-        a Gaussian prior is stored; otherwise the stored prior is None.
-        """
-
-        # `process_prior` wraps some Gaussian priors, e.g. float64 ones.
-        is_gaussian, gaussian_prior = check_dist_class(
-            self._prior, class_to_check=MultivariateNormal
-        )
-        if not is_gaussian:
-            self._maybe_z_scored_prior = None
-            return
-        assert isinstance(gaussian_prior, MultivariateNormal)
-
-        if self.z_score_theta:
-            # a = (theta - shift) / scale maps N(m, C) to
-            # N((m - shift) / scale, C / (scale scale^T)).
-            assert isinstance(self._neural_net, MixtureDensityEstimator)
-            shift = self._neural_net._transform_shift
-            mean = gaussian_prior.mean.to(shift)
-            cov = gaussian_prior.covariance_matrix.to(shift)
-            # The scale is 0-dim in estimators pickled with sbi <= 0.27.
-            scale = self._neural_net._transform_scale.expand_as(mean)
-            self._maybe_z_scored_prior = MultivariateNormal(
-                (mean - shift) / scale,
-                covariance_matrix=cov / torch.outer(scale, scale),
-            )
-        else:
-            self._maybe_z_scored_prior = gaussian_prior
+        prior_mog = _z_scored_prior_mog(self._prior, self._neural_net)
+        self._prior_mog = prior_mog.to(self._device) if prior_mog is not None else None
 
     def _multiround_loss_is_per_row(self, proposal: Optional[Any]) -> bool:
         """Return whether the MoG closed-form correction applies to `proposal`.
@@ -367,8 +361,7 @@ class NPE_C(PosteriorEstimatorTrainer):
         """Return the log-probability of the proposal posterior.
 
         If the proposal is a MoG, the density estimator is a MoG, and the prior is
-        either Gaussian or uniform, we use non-atomic loss. Else, use atomic loss (which
-        suffers from leakage).
+        either Gaussian or uniform, we use non-atomic loss. Else, use atomic loss.
 
         Args:
             theta: Batch of parameters θ.
@@ -381,7 +374,7 @@ class NPE_C(PosteriorEstimatorTrainer):
         """
 
         if self.use_non_atomic_loss:
-            return self._log_prob_proposal_posterior_mog(theta, x, proposal)
+            return self._log_prob_proposal_posterior_mog(theta, x)
         else:
             return self._log_prob_proposal_posterior_atomic(theta, x, masks)
 
@@ -471,13 +464,11 @@ class NPE_C(PosteriorEstimatorTrainer):
 
         return log_prob_proposal_posterior
 
-    def _log_prob_proposal_posterior_mog(
-        self, theta: Tensor, x: Tensor, proposal: DirectPosterior
-    ) -> Tensor:
+    def _log_prob_proposal_posterior_mog(self, theta: Tensor, x: Tensor) -> Tensor:
         """Return log-probability of the proposal posterior for MoG proposal.
 
         For MoG proposals and MoG density estimators, this can be done in closed form
-        and does not require atomic loss (i.e. there will be no leakage issues).
+        and does not require atomic loss.
 
         Notation:
 
@@ -494,57 +485,60 @@ class NPE_C(PosteriorEstimatorTrainer):
         Args:
             theta: Batch of parameters θ.
             x: Batch of data.
-            proposal: Proposal distribution.
 
         Returns:
             Log-probability of the proposal posterior.
         """
-        # Get the proposal MoG at the default_x
-        assert isinstance(proposal.posterior_estimator, MixtureDensityEstimator)
-        assert proposal.default_x is not None, "Proposal must have default_x set"
-        mog_p = proposal.posterior_estimator.get_uncorrected_mog(proposal.default_x)
+        # The proposal MoG at its default_x, in the network's z-scored space.
+        mog_p = self._proposal_mog
+        assert mog_p is not None
         norm_logits_p = mog_p.log_weights  # Already normalized
         m_p = mog_p.means
         prec_p = mog_p.precisions
 
-        # Get the density estimator MoG at the training data x
         assert isinstance(self._neural_net, MixtureDensityEstimator)
-        mog_d = self._neural_net.get_uncorrected_mog(x)
-        norm_logits_d = mog_d.log_weights  # Already normalized
-        m_d = mog_d.means
-        prec_d = mog_d.precisions
+        theta = self._neural_net._transform_input(theta)
 
-        # z-score theta if z-scoring was requested.
-        theta = self._maybe_z_score_theta(theta)
+        # Numerical failures (non-finite parameters, matrices that are not positive
+        # definite in float32) get one error that names their usual cause. Other
+        # errors of the network, e.g. of its embedding, keep their own.
+        try:
+            # Get the density estimator MoG at the training data x
+            mog_d = self._neural_net.get_uncorrected_mog(x)
+        except MoGNotFiniteError as e:
+            raise ValueError(_DEGENERATE_MOG_LOSS_MSG) from e
+        try:
+            # Compute the MoG parameters of the proposal posterior.
+            (
+                logits_pp,
+                m_pp,
+                prec_pp,
+                cov_pp,
+            ) = self._automatic_posterior_transformation(
+                norm_logits_p,
+                m_p,
+                prec_p,
+                mog_d.log_weights,  # Already normalized
+                mog_d.means,
+                mog_d.precisions,
+            )
 
-        # Compute the MoG parameters of the proposal posterior.
-        (
-            logits_pp,
-            m_pp,
-            prec_pp,
-            cov_pp,
-        ) = self._automatic_posterior_transformation(
-            norm_logits_p, m_p, prec_p, norm_logits_d, m_d, prec_d
-        )
-
-        # Create MoG for proposal posterior and compute log_prob
-        # We need precision_factors for MoG, compute via Cholesky
-        precf_pp = torch.linalg.cholesky(prec_pp, upper=True)
-        mog_pp = MoG(
-            logits=logits_pp,
-            means=m_pp,
-            precisions=prec_pp,
-            precision_factors=precf_pp,
-        )
+            # Create MoG for proposal posterior and compute log_prob
+            # We need precision_factors for MoG, compute via Cholesky
+            precf_pp = torch.linalg.cholesky(prec_pp, upper=True)
+            mog_pp = MoG(
+                logits=logits_pp,
+                means=m_pp,
+                precisions=prec_pp,
+                precision_factors=precf_pp,
+            )
+        except (MoGNotFiniteError, torch.linalg.LinAlgError) as e:
+            raise ValueError(_DEGENERATE_MOG_LOSS_MSG) from e
 
         # Compute the log_prob of theta under the product.
         log_prob_proposal_posterior = mog_pp.log_prob(theta)
-        assert_all_finite(
-            log_prob_proposal_posterior,
-            """the evaluation of the MoG proposal posterior. This is likely due to a
-            numerical instability in the training procedure. Please create an issue on
-            Github.""",
-        )
+        if not torch.isfinite(log_prob_proposal_posterior).all():
+            raise ValueError(_DEGENERATE_MOG_LOSS_MSG)
 
         return log_prob_proposal_posterior
 
@@ -617,6 +611,10 @@ class NPE_C(PosteriorEstimatorTrainer):
         # A pair whose precision is not positive definite has infinite mass; it gets
         # zero weight (MoG rejects -inf logits).
         if not normalizable.any(dim=1).all():
+            if self._prior_mog is None:
+                # Without a prior term, a pair's precision is the sum of two positive
+                # definite matrices: it fails only numerically.
+                raise ValueError(_DEGENERATE_MOG_LOSS_MSG)
             raise ValueError(
                 "No component of the MoG proposal posterior is normalizable for some "
                 "rows: the proposal and the density estimator are both wider than the "
@@ -649,8 +647,8 @@ class NPE_C(PosteriorEstimatorTrainer):
         precisions_d_rep = precisions_d.repeat(1, num_comps_p, 1, 1)
 
         precisions_pp = precisions_p_rep + precisions_d_rep
-        if isinstance(self._maybe_z_scored_prior, MultivariateNormal):
-            precisions_pp -= self._maybe_z_scored_prior.precision_matrix
+        if self._prior_mog is not None:
+            precisions_pp -= self._prior_mog.precisions[0, 0]
 
         normalizable = torch.linalg.cholesky_ex(precisions_pp).info == 0
         identity = eye(
@@ -700,21 +698,14 @@ class NPE_C(PosteriorEstimatorTrainer):
 
         # Means = C_ij * (P_i * m_i + P_x * m_x - P_o * m_o).
         summed_cov_m_prod_rep = prec_m_prod_p_rep + prec_m_prod_d_rep
-        if isinstance(self._maybe_z_scored_prior, MultivariateNormal):
-            summed_cov_m_prod_rep -= self.prec_m_prod_prior
+        if self._prior_mog is not None:
+            summed_cov_m_prod_rep -= batched_mixture_mv(
+                self._prior_mog.precisions, self._prior_mog.means
+            )
 
         means_pp = batched_mixture_mv(covariances_pp, summed_cov_m_prod_rep)
 
         return means_pp
-
-    def _maybe_z_score_theta(self, theta: Tensor) -> Tensor:
-        """Return potentially standardized theta if z-scoring was requested."""
-
-        if self.z_score_theta:
-            assert isinstance(self._neural_net, MixtureDensityEstimator)
-            theta = self._neural_net._transform_input(theta)
-
-        return theta
 
     @staticmethod
     def _logits_proposal_posterior(

@@ -9,6 +9,7 @@ from typing import (
     Dict,
     Literal,
     Optional,
+    Sequence,
     Union,
     cast,
     get_args,
@@ -82,6 +83,15 @@ class PosteriorParameters(ABC):
             raw_value = getattr(self, field_name)
             annotation = field.type
             target_type = cast(type, annotation)
+
+            # `Optional[Literal[...]]` allows None or one of the literal values.
+            union_args = get_args(annotation) if get_origin(annotation) is Union else ()
+            if len(union_args) == 2 and type(None) in union_args:
+                inner = next(arg for arg in union_args if arg is not type(None))
+                if get_origin(inner) is Literal:
+                    if raw_value is None:
+                        continue
+                    annotation = inner
 
             # Check if the value is among the valid choices
             # defined by a Literal annotation
@@ -239,7 +249,7 @@ class MCMCPosteriorParameters(PosteriorParameters):
         init_strategy_parameters: Dictionary of keyword arguments passed to the
             init strategy, e.g., for `init_strategy=sir` this could be
             `num_candidate_samples`, i.e., the number of candidates to find init
-            locations (internal default is `1000`), or `device`.
+            locations (internal default is `10000`), or `device`.
         num_workers: number of cpu cores used to parallelize mcmc
         mp_context: Multiprocessing start method, either `"fork"` or `"spawn"`
             (default), used by Pyro and PyMC samplers. `"fork"` can be significantly
@@ -384,17 +394,20 @@ class VIPosteriorParameters(PosteriorParameters):
             supported. If q is already a `VIPosterior`, arguments are copied
             from it (relevant for multi-round training). Note: For 1D problems,
             prefer "gf" (mixture of Gaussians) or "gaussian" as autoregressive
-            flows may be unstable.
+            flows may be unstable. Defaults to "nsf"; `train_amortized()`
+            replaces the posterior's flow only with a `q` set here.
         vi_method: Variational method for fitting q to the posterior. Options:
             [rKL, fKL, IW, alpha]. Some are "mode seeking" (rKL, alpha > 1) and
             some are "mass covering" (fKL, IW, alpha < 1). Amortized VI
             supports only rKL; `train_amortized` raises `NotImplementedError`
-            for the others.
+            for the others. Defaults to the method of `q` if `q` is a
+            `VIPosterior`, else rKL.
         num_transforms: Number of transforms in the normalizing flow. Used for
             both single-x VI (via set_q/train) and amortized VI (via
             train_amortized).
-        hidden_features: Hidden layer size in the flow networks. Used for both
-            single-x VI and amortized VI.
+        hidden_features: Hidden-layer widths of each transform's network (an int
+            gives two layers). Used for both single-x VI and amortized VI.
+            Single-x VI with `q="gf"` builds no such network and ignores it.
         z_score_theta: Method for z-scoring θ (the parameters being sampled).
             One of "none", "independent", "structured". Used for both single-x
             VI and amortized VI. Use "structured" for parameters with
@@ -409,25 +422,27 @@ class VIPosteriorParameters(PosteriorParameters):
         pass these via `VIPosterior.set_q(q, parameters=..., modules=...)` instead.
     """
 
-    q: Union[
-        Literal[
-            "maf",
-            "nsf",
-            "naf",
-            "unaf",
-            "nice",
-            "sospf",
-            "gf",
-            "gaussian",
-            "gaussian_diag",
-        ],
-        Distribution,
-        "VIPosterior",
-        Callable,
-    ] = "maf"
-    vi_method: Literal["rKL", "fKL", "IW", "alpha"] = "rKL"
+    q: Optional[
+        Union[
+            Literal[
+                "maf",
+                "nsf",
+                "naf",
+                "unaf",
+                "nice",
+                "sospf",
+                "gf",
+                "gaussian",
+                "gaussian_diag",
+            ],
+            Distribution,
+            "VIPosterior",
+            Callable,
+        ]
+    ] = None
+    vi_method: Optional[Literal["rKL", "fKL", "IW", "alpha"]] = None
     num_transforms: int = 5
-    hidden_features: int = 50
+    hidden_features: Union[int, Sequence[int]] = 50
     z_score_theta: Literal["none", "independent", "structured"] = "independent"
     z_score_x: Literal["none", "independent", "structured"] = "independent"
 
@@ -447,14 +462,25 @@ class VIPosteriorParameters(PosteriorParameters):
 
         if isinstance(self.q, str) and self.q not in valid_q:
             raise ValueError(f"If `q` is a string, it must be one of {valid_q}")
-        elif not isinstance(self.q, (Distribution, VIPosterior, Callable, str)):
+        elif self.q is not None and not isinstance(
+            self.q, (Distribution, VIPosterior, Callable, str)
+        ):
             raise TypeError(
                 "q must be either of type Distribution, VIPosterior, or Callable"
             )
 
         if self.num_transforms < 1:
             raise ValueError(f"num_transforms must be >= 1, got {self.num_transforms}")
-        if self.hidden_features < 1:
+        if isinstance(self.hidden_features, Sequence) and not isinstance(
+            self.hidden_features, (str, bytes)
+        ):
+            widths = self.hidden_features
+            if not widths:
+                raise ValueError("hidden_features must not be an empty sequence")
+        else:
+            object.__setattr__(self, "hidden_features", int(self.hidden_features))
+            widths = [self.hidden_features]
+        if any(width < 1 for width in widths):
             raise ValueError(
                 f"hidden_features must be >= 1, got {self.hidden_features}"
             )
