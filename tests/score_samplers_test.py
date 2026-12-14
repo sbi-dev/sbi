@@ -511,6 +511,25 @@ def test_jac_gauss_survives_float32_cancellation():
     assert torch.isfinite(scores).all()
 
 
+@pytest.mark.parametrize("score_cls", [GaussCorrectedScoreFn, JacCorrectedScoreFn])
+def test_gauss_corrected_score_matches_between_singleton_and_iid_shapes(score_cls):
+    """Passing [b, N, d] inputs must match [b, 1, d] without overcounting prior."""
+    num_dim, num_iid = 2, 3
+    prior = MultivariateNormal(torch.zeros(num_dim), torch.eye(num_dim))
+    estimator = posterior_flow_nn()(prior.sample((20,)), torch.randn(20, num_dim))
+    score_fn = score_cls(estimator, prior)
+
+    inputs_1 = torch.randn(4, 1, num_dim)
+    inputs_n = inputs_1.expand(4, num_iid, num_dim).clone()
+    x_o = torch.randn(num_iid, num_dim)
+    t = torch.tensor([0.2])
+
+    out_1 = score_fn(inputs_1, x_o, t)
+    out_n = score_fn(inputs_n, x_o, t)
+    assert out_n.shape == (4, num_iid, num_dim)
+    assert torch.allclose(out_n, out_1.expand_as(out_n), atol=1e-6)
+
+
 @pytest.mark.parametrize("sde_type", ["vp", "ve", "subvp"])
 @pytest.mark.parametrize("predictor", ("euler_maruyama",))
 @pytest.mark.parametrize("corrector", (None, "gibbs", "langevin"))
