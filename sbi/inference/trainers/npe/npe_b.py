@@ -181,12 +181,26 @@ class NPE_B(PosteriorEstimatorTrainer):
         log_proposal = torch.logsumexp(log_prop + log_previous_proposals, dim=1)
 
         # Normalized importance weights, in log space: exp() of a log prob underflows
-        # to 0 in float32 for high-dimensional theta
-        importance_weights = torch.softmax(log_prior - log_proposal, dim=0)
+        # to 0 in float32 for high-dimensional theta.
+        # Samples outside the prior support (log_prior == -inf) get weight 0.
+        out_of_support = torch.isneginf(log_prior)
+        if out_of_support.all():
+            return torch.zeros(num_theta, device=theta.device, dtype=theta.dtype)
+
+        log_weights = torch.where(
+            out_of_support, float("-inf"), log_prior - log_proposal
+        )
+        # Scale by `num_theta` so that the batch `.mean()` in `NPE_Base` computes the
+        # self-normalized importance-weighted average (sum of normalized weights = 1),
+        # independent of mini-batch size.
+        importance_weights = num_theta * torch.softmax(log_weights, dim=0)
 
         theta = reshape_to_sample_batch_event(theta, theta.shape[1:])
         # Reshape the density estimator log probs
         # from (sample_shape, batch_shape) to (batch_shape)
         posterior_log_probs = self._neural_net.log_prob(theta, x).squeeze(dim=0)
 
-        return importance_weights * posterior_log_probs
+        # Avoid `0.0 * (-inf) = nan` when zero-weight samples have -inf log prob.
+        safe_log_probs = torch.where(importance_weights == 0, 0.0, posterior_log_probs)
+
+        return importance_weights * safe_log_probs

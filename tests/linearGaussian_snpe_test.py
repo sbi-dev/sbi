@@ -1191,3 +1191,83 @@ def test_npe_a_gaussian_proposal_equal_to_prior_keeps_the_density():
         assert torch.allclose(
             estimator.log_prob(theta, x), estimator.net.log_prob(theta, x), atol=1e-3
         )
+
+
+def test_npe_b_all_out_of_prior_batch_returns_zero_without_nan():
+    """All-outside-prior batches must yield zero loss rather than softmax NaNs."""
+    prior = utils.BoxUniform(zeros(2), torch.ones(2))
+    inference = NPE_B(prior, density_estimator=MDNConfig(), show_progress_bars=False)
+    theta0 = prior.sample((20,))
+    inference.append_simulations(theta0, theta0).train(max_num_epochs=1)
+    proposal = inference.build_posterior().set_default_x(zeros(1, 2))
+
+    inference.append_simulations(theta0, theta0, proposal=proposal)
+    inference._round = 1
+    inference._start_idx = 0
+
+    theta_out = torch.full((4, 2), 5.0)
+    x_out = zeros(4, 2)
+    with torch.no_grad():
+        lp = inference._log_prob_proposal_posterior(
+            theta_out, x_out, torch.zeros(4, dtype=torch.bool), proposal
+        )
+    assert torch.equal(lp, zeros(4))
+
+
+def test_npe_b_zero_weight_with_neginf_log_prob_is_finite(monkeypatch):
+    """Zero-weight samples with -inf log_prob must not produce 0 * -inf NaN."""
+    prior = utils.BoxUniform(zeros(2), torch.ones(2))
+    inference = NPE_B(prior, density_estimator=MDNConfig(), show_progress_bars=False)
+    theta0 = prior.sample((20,))
+    inference.append_simulations(theta0, theta0).train(max_num_epochs=1)
+    proposal = inference.build_posterior().set_default_x(zeros(1, 2))
+
+    inference.append_simulations(theta0, theta0, proposal=proposal)
+    inference._round = 1
+    inference._start_idx = 0
+
+    orig_log_prob = inference._neural_net.log_prob
+
+    def log_prob_with_neginf(theta, x, **kwargs):
+        out = orig_log_prob(theta, x, **kwargs)
+        out[..., 0] = float("-inf")
+        return out
+
+    monkeypatch.setattr(inference._neural_net, "log_prob", log_prob_with_neginf)
+
+    theta = torch.tensor([[5.0, 5.0], [0.5, 0.5]])
+    x = zeros(2, 2)
+    with torch.no_grad():
+        lp = inference._log_prob_proposal_posterior(
+            theta, x, torch.zeros(2, dtype=torch.bool), proposal
+        )
+    assert torch.isfinite(lp).all()
+    assert lp[0] == 0.0
+
+
+def test_npe_b_loss_invariant_to_batch_size():
+    """Self-normalized importance-weighted NLL must not scale with 1 / batch_size."""
+    prior = utils.BoxUniform(zeros(2), torch.ones(2))
+    inference = NPE_B(prior, density_estimator=MDNConfig(), show_progress_bars=False)
+    theta0 = prior.sample((20,))
+    inference.append_simulations(theta0, theta0).train(max_num_epochs=1)
+    proposal = inference.build_posterior().set_default_x(zeros(1, 2))
+
+    inference.append_simulations(theta0, theta0, proposal=proposal)
+    inference._round = 1
+    inference._start_idx = 0
+
+    with torch.no_grad():
+        lp4 = inference._log_prob_proposal_posterior(
+            torch.full((4, 2), 0.5),
+            zeros(4, 2),
+            torch.zeros(4, dtype=torch.bool),
+            proposal,
+        )
+        lp8 = inference._log_prob_proposal_posterior(
+            torch.full((8, 2), 0.5),
+            zeros(8, 2),
+            torch.zeros(8, dtype=torch.bool),
+            proposal,
+        )
+    assert torch.allclose((-lp4).mean(), (-lp8).mean(), atol=1e-6)
