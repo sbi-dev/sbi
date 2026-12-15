@@ -218,20 +218,27 @@ class MarginalTrainer:
         """Store the samples to train on.
 
         Args:
-            x: Samples of shape `(num_samples, *sample_shape)`, flattened per sample
-                for training.
+            x: Samples of shape `(num_samples, num_features)`.
 
         Returns:
             The trainer itself, to chain `.train()`.
 
         Raises:
-            ValueError: If `x` is not a float32 `torch.Tensor`, or contains NaN or
-                Inf.
+            ValueError: If `x` is not a float32 `torch.Tensor` of shape
+                `(num_samples, num_features)`, or contains NaN or Inf.
         """
         if not isinstance(x, Tensor) or x.dtype != torch.float32:
             raise ValueError(
                 "x must be a torch.Tensor of dtype float32, got "
                 f"{type(x).__name__} of dtype {getattr(x, 'dtype', None)}."
+            )
+        # As in NLE: the density is over x itself, so no embedding net can reduce it.
+        if x.ndim != 2:
+            raise ValueError(
+                "x must have shape (num_samples, num_features), but got shape "
+                f"{tuple(x.shape)}. For scalar samples, use `x.unsqueeze(-1)`. Flatten "
+                "multi-dimensional samples with `x.reshape(len(x), -1)`, or pass them "
+                "through a trained, frozen embedding net first."
             )
         if not torch.isfinite(x).all():
             raise ValueError(
