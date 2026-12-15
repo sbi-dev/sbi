@@ -1875,6 +1875,9 @@ def _sbc_rank_plot(
         sharey: whether to share the y-labels, ticks, and limits across subplots.
         fig: figure object to plot in, defaults to the figure of `ax`. Without
             `ax`, the subplots are created on it.
+        legend_kwargs: keyword arguments for the legend. They replace the defaults:
+            one row above the first subplot when it fits in the figure, else the
+            best place inside the axes.
         ax: Axes to plot in: a single Axes, or an array with at least as many
             subplots as parameters when they are plotted in separate subplots.
         figsize: dimensions of figure object, default (8, 5) or (len(ranks) * 4, 5).
@@ -1916,9 +1919,6 @@ def _sbc_rank_plot(
         raise ValueError(
             f"plot type {plot_type} not implemented, use one in {plot_types}."
         )
-
-    if legend_kwargs is None:
-        legend_kwargs = dict(loc="best", handlelength=0.8)
 
     num_sbc_runs, num_parameters = ranks_list[0].shape
     num_ranks = len(ranks_list)
@@ -2031,7 +2031,7 @@ def _sbc_rank_plot(
                             ax=ax.flat[jj],
                         )
         if plot_type == "hist" or num_ranks > 1:
-            _sbc_legend(legend_kwargs, ax=ax.flat[0])
+            _sbc_legend(legend_kwargs, ax=ax.flat[0], above=True)
 
     # When there is only one set of ranks show all params in a single subplot.
     # Only "cdf" and "cdf-diff" get here: "hist" always uses subplots.
@@ -2069,7 +2069,7 @@ def _sbc_rank_plot(
                 diff=diff,
                 ax=ax,
             )
-        _sbc_legend(legend_kwargs, ax=ax)
+        _sbc_legend(legend_kwargs, ax=ax, above=False)
 
     return fig, ax  # pyright: ignore[reportReturnType]
 
@@ -2354,13 +2354,15 @@ def _plot_hist_region_expected_under_uniformity(
     )
 
 
-def _sbc_legend(legend_kwargs: Dict, *, ax: Axes) -> None:
+def _sbc_legend(legend_kwargs: Optional[Dict], *, ax: Axes, above: bool) -> None:
     """Add a legend to `ax` that lists the uniformity band once, after the curves.
 
-    `handles` and `labels` in `legend_kwargs` take precedence; custom `handles`
-    keep their own labels.
+    By default, the legend is one row above `ax` when `above` and the row fits in
+    the figure, so that it covers no data, and at the best place inside `ax`
+    otherwise. `legend_kwargs` replace these defaults; `handles` and `labels` in it
+    take precedence; custom `handles` keep their own labels.
     """
-    if "handles" in legend_kwargs:
+    if legend_kwargs is not None and "handles" in legend_kwargs:
         ax.legend(**legend_kwargs)
         return
     entries = list(zip(*ax.get_legend_handles_labels(), strict=True))
@@ -2372,7 +2374,27 @@ def _sbc_legend(legend_kwargs: Dict, *, ax: Axes) -> None:
     bands = [entry for entry, band in zip(entries, is_band, strict=True) if band]
     handles = [handle for handle, _ in curves + bands[:1]]
     labels = [label for _, label in curves + bands[:1]]
-    ax.legend(**{"handles": handles, "labels": labels, **legend_kwargs})
+    if not handles:
+        return
+    if legend_kwargs is not None:
+        ax.legend(**{"handles": handles, "labels": labels, **legend_kwargs})
+        return
+    if above:
+        legend = ax.legend(
+            handles=handles,
+            labels=labels,
+            loc="lower left",
+            bbox_to_anchor=(0.0, 1.02),
+            ncol=len(handles),
+            frameon=False,
+            borderaxespad=0.0,
+            handlelength=1.0,
+            columnspacing=1.0,
+        )
+        if ax.figure.bbox.contains(*legend.get_window_extent().p1):
+            return
+        legend.remove()
+    ax.legend(handles=handles, labels=labels, loc="best", handlelength=0.8)
 
 
 # Diagnostics for hypothesis tests

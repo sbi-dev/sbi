@@ -668,6 +668,20 @@ def test_sbc_rank_plot_legend_kwargs_override_entries(
     close()
 
 
+@pytest.mark.parametrize("num_parameters, above", ((3, True), (1, False)))
+def test_sbc_rank_plot_legend_above_only_when_it_fits(num_parameters, above):
+    """The legend row goes above the subplots, or inside when it would leave the
+    figure, as for one parameter in the default figure size."""
+    rng = np.random.default_rng(0)
+    ranks = [rng.integers(0, 101, size=(100, num_parameters)) for _ in range(4)]
+    fig, ax = sbc_rank_plot(ranks, 100, plot_type="hist")
+    legend = ax[0].get_legend().get_window_extent()
+    axes = ax[0].get_window_extent()
+    assert fig.bbox.contains(legend.x1, legend.y1)
+    assert (legend.y0 >= axes.y1) == above
+    close()
+
+
 @pytest.mark.parametrize("show_uniform_region", (True, False))
 def test_sbc_rank_plot_hist_draws_the_band_once(show_uniform_region):
     rng = np.random.default_rng(0)

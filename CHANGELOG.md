@@ -12,6 +12,10 @@
 
 * **`num_repeats` of `sbc_rank_plot` has no effect and will be removed in sbi 0.29** ([#2370](https://github.com/sbi-dev/sbi/pull/2370) by @janfb): the empirical CDF is now drawn at the bin edges.
 
+### ⭐ New Features
+
+* **Clearer SBC rank plots** ([#2370](https://github.com/sbi-dev/sbi/pull/2370) by @janfb): cdf curves run from 0 to 1 through the bin edges, the cdf-diff y range fits the curves, histograms of several rank sets are outlined, and the subplot legend sits above the subplots.
+
 ### 🐛 Bug Fixes
 
 * **`VIPosterior` copies, `map()` on bounded priors and amortized VI training** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb)
