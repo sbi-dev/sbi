@@ -470,12 +470,13 @@ class EnsemblePosterior(NeuralPosterior):
 
     def _mix(self, log_probs: List[Tensor]) -> Tensor:
         """Return the log of the weighted sum of the posteriors' densities."""
-        log_weights = torch.log(self.weights)
         # A posterior with weight zero stays out of the sum and of its gradient: its
         # density can be +inf, and the gradient of its density NaN.
         active = self._weights.nonzero().flatten().tolist()
+        log_weights = torch.log(self.weights[active])
         return torch.logsumexp(
-            torch.stack([log_weights[k] + log_probs[k] for k in active]), dim=0
+            torch.stack([log_weights[i] + log_probs[k] for i, k in enumerate(active)]),
+            dim=0,
         )
 
     def potential(
