@@ -1276,7 +1276,9 @@ def build_zuko_unconditional_flow(
         "Unconditional / marginal flows do not implement it; "
         "use one of 'none', 'independent', or 'structured' instead.",
     )
-    x_numel = get_numel(batch_x, embedding_net=None)
+    # The flow works on flat inputs, so z-scoring statistics are per flat feature.
+    batch_x = batch_x.reshape(batch_x.shape[0], -1)
+    x_numel = batch_x.shape[1]
 
     # keep only zuko kwargs
     kwargs = {k: v for k, v in kwargs.items() if k not in nflow_specific_kwargs}
@@ -1295,10 +1297,7 @@ def build_zuko_unconditional_flow(
 
     neural_net = zuko.flows.Flow(transforms, base)
 
-    flow = ZukoUnconditionalFlow(
-        neural_net,
-        input_shape=batch_x[0].shape,
-    )
+    flow = ZukoUnconditionalFlow(neural_net, input_shape=torch.Size([x_numel]))
 
     return flow
 

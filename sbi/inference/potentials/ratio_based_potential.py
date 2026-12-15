@@ -17,6 +17,7 @@ from sbi.inference.potentials.base_potential import (
 from sbi.sbi_types import TorchTransform
 from sbi.utils.sbiutils import match_theta_and_x_batch_shapes, mcmc_transform
 from sbi.utils.torchutils import atleast_2d
+from sbi.utils.user_input_checks import reject_scalar_prior
 
 
 def ratio_estimator_based_potential(
@@ -73,6 +74,7 @@ class RatioBasedPotential(BasePotential):
         """
         self.ratio_estimator = ratio_estimator
         self.ratio_estimator.eval()
+        reject_scalar_prior(prior)
         super().__init__(prior, x_o, device)
 
     @property
