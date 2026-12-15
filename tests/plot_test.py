@@ -509,6 +509,8 @@ def test_sbc_rank_plot_bins_over_full_rank_range(plot_type):
         assert ax.get_xlim() == (0, num_posterior_samples) == (x.min(), x.max())
         if plot_type == "cdf":
             assert np.all(y[: len(y) // 4] == 0)
+            # The curve runs from 0 at rank 0 to 1 at rank N.
+            assert (y[0], y[-1]) == (0, 1)
         else:
             assert np.abs(y).max() > 0.2
     close()
@@ -530,8 +532,9 @@ def test_sbc_rank_plot_bands_for_uniform_integer_ranks(plot_type):
         expected = binom(num_sbc_runs, np.array([1, 2]) / 11).ppf([0.005, 0.995])
         assert (band[:, 1].min(), band[:, 1].max()) == tuple(expected)
     else:
-        # In bin 8 (8 < x < 9), the CDF of uniform integer ranks is 9 / 11.
-        in_bin_8 = band[(band[:, 0] > 8) & (band[:, 0] < 9), 1]
+        # At the right edge of bin 8 (x = 9), the CDF of uniform integer ranks is
+        # 9 / 11.
+        in_bin_8 = band[band[:, 0] == 9, 1]
         expected = binom(num_sbc_runs, 9 / 11).ppf([0.005, 0.995]) / num_sbc_runs
         if plot_type == "cdf-diff":
             expected -= 9 / 11

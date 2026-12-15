@@ -8,6 +8,10 @@
 * **`train_amortized()` raises when no validation loss is finite, and `evaluate()` raises for an amortized posterior** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): the first used to return an untrained flow, the second failed inside a metric.
 * **A VI copy (`q=<VIPosterior>`) keeps the prior it is given and raises when that prior has another support than its source's** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): start with a new `q`, e.g. `q="nsf"`.
 
+### ⚠️ Deprecations
+
+* **`num_repeats` of `sbc_rank_plot` has no effect and will be removed in sbi 0.29** ([#2370](https://github.com/sbi-dev/sbi/pull/2370) by @janfb): the empirical CDF is now drawn at the bin edges.
+
 ### 🐛 Bug Fixes
 
 * **`VIPosterior` copies, `map()` on bounded priors and amortized VI training** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb)

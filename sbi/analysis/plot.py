@@ -1824,7 +1824,7 @@ def _sbc_rank_plot(
     parameter_labels: Optional[List[str]] = None,
     ranks_labels: Optional[List[str]] = None,
     colors: Optional[List[str]] = None,
-    num_repeats: int = 50,
+    num_repeats: Optional[int] = None,
     line_alpha: float = 0.8,
     show_uniform_region: bool = True,
     uniform_region_alpha: float = 0.3,
@@ -1858,7 +1858,8 @@ def _sbc_rank_plot(
             dimension when there is a single set of ranks. Defaults to the
             matplotlib color cycle; histograms of a single set of ranks are
             firebrick, as in Talts et al.
-        num_repeats: number of repeats for each empirical CDF step (resolution).
+        num_repeats: Deprecated and without effect, will be removed in sbi 0.29.
+            The empirical CDF is drawn at the bin edges.
         line_alpha: alpha for cdf lines or histograms.
         show_uniform_region: whether to plot the region expected under uniformity.
         uniform_region_alpha: alpha for the region expected under uniformity.
@@ -1882,6 +1883,14 @@ def _sbc_rank_plot(
         fig, ax: figure and axis objects.
 
     """
+
+    if num_repeats is not None:
+        warn(
+            "`num_repeats` has no effect since the empirical CDF is drawn at the bin "
+            "edges, and will be removed in sbi 0.29.",
+            FutureWarning,
+            stacklevel=3,
+        )
 
     if isinstance(ranks, (Tensor, np.ndarray)):
         ranks_list = [ranks]
@@ -1976,7 +1985,6 @@ def _sbc_rank_plot(
                         ranki[:, jj],  # type: ignore
                         num_bins,
                         num_posterior_samples,
-                        num_repeats,
                         ranks_label=ranks_labels[ii],
                         color=color,
                         xlabel=f"posterior ranks {parameter_labels[jj]}",
@@ -1986,12 +1994,15 @@ def _sbc_rank_plot(
                         ylim=cdf_ylim,
                         ax=ax.flat[jj],
                     )
+                    if ii == 0 and diff:
+                        ax.flat[jj].axhline(
+                            y=0, color="gray", linestyle="--", alpha=0.5
+                        )
                     if ii == 0 and show_uniform_region:
                         _plot_cdf_region_expected_under_uniformity(
                             num_sbc_runs,
                             num_bins,
                             num_posterior_samples,
-                            num_repeats,
                             alpha=uniform_region_alpha,
                             diff=diff,
                             ax=ax.flat[jj],
@@ -2036,7 +2047,6 @@ def _sbc_rank_plot(
                 ranki[:, jj],  # type: ignore
                 num_bins,
                 num_posterior_samples,
-                num_repeats,
                 ranks_label=parameter_labels[jj],
                 color=f"C{jj}" if colors is None else colors[jj],
                 xlabel="posterior rank",
@@ -2046,12 +2056,13 @@ def _sbc_rank_plot(
                 ylim=cdf_ylim,
                 ax=ax,
             )
+        if diff:
+            ax.axhline(y=0, color="gray", linestyle="--", alpha=0.5)
         if show_uniform_region:
             _plot_cdf_region_expected_under_uniformity(
                 num_sbc_runs,
                 num_bins,
                 num_posterior_samples,
-                num_repeats,
                 alpha=uniform_region_alpha,
                 diff=diff,
                 ax=ax,
@@ -2125,7 +2136,6 @@ def _plot_ranks_as_cdf(
     ranks: np.ndarray,
     num_bins: int,
     num_posterior_samples: int,
-    num_repeats: int,
     ranks_label: Optional[str] = None,
     xlabel: Optional[str] = None,
     color: Optional[str] = None,
@@ -2137,7 +2147,7 @@ def _plot_ranks_as_cdf(
     *,
     ax: Axes,
 ) -> None:
-    """Plot ranks as empirical CDFs on `ax`.
+    """Plot ranks as empirical CDFs on `ax`, joined between the bin edges.
 
     With `diff=True`, plot the difference between the empirical CDF and the
     uniform CDF instead. Positive values mean more ranks accumulated than
@@ -2148,8 +2158,6 @@ def _plot_ranks_as_cdf(
         num_bins: number of bins for the histogram, recommendation is
             num_sbc_runs / 10.
         num_posterior_samples: number of posterior samples used for ranking.
-        num_repeats: number of repeats of each CDF step, i.e., resolution of the
-            empirical CDF.
         ranks_label: label for the ranks, e.g., when comparing ranks of different
             methods.
         xlabel: label for the current parameter.
@@ -2163,17 +2171,16 @@ def _plot_ranks_as_cdf(
 
     """
     if diff:
-        offset = _uniform_rank_bin_probs(num_bins, num_posterior_samples).cumsum()
+        offset = _uniform_cdf(num_bins, num_posterior_samples)
         ylabel = "empirical CDF - uniform CDF"
     else:
         offset = 0.0
         ylabel = "empirical CDF"
     yticks = np.linspace(*ylim, 3)
 
-    # Plot cdf and repeat each stair step
     ax.plot(
-        _cdf_x(num_bins, num_posterior_samples, num_repeats),
-        np.repeat(_ecdf(ranks, num_bins, num_posterior_samples) - offset, num_repeats),
+        _bin_edges(num_bins, num_posterior_samples),
+        _ecdf(ranks, num_bins, num_posterior_samples) - offset,
         label=ranks_label,
         color=color,
         alpha=alpha,
@@ -2187,8 +2194,6 @@ def _plot_ranks_as_cdf(
         ax.set_yticks(yticks)
         ax.tick_params(axis="y", labelleft=False, labelright=False)
 
-    if diff:
-        ax.axhline(y=0, color="gray", linestyle="--", alpha=0.5)
     ax.set_ylim(*ylim)
     ax.set_xlim(0, num_posterior_samples)
     ax.set_xticks(np.linspace(0, num_posterior_samples, num_ticks))
@@ -2200,10 +2205,10 @@ _UNIFORM_REGION_GID = "sbc-uniform-region"
 
 
 def _ecdf(ranks: np.ndarray, num_bins: int, num_posterior_samples: int) -> np.ndarray:
-    """Empirical CDF of the ranks at the right edge of each bin over [0, N]."""
+    """Empirical CDF of the ranks at the num_bins + 1 bin edges over [0, N]."""
     hist, _ = np.histogram(ranks, bins=num_bins, range=(0, num_posterior_samples))
     histcs = hist.cumsum()
-    return histcs / histcs.max()
+    return np.concatenate([[0.0], histcs / histcs.max()])
 
 
 def _cdf_diff_ylim(
@@ -2216,7 +2221,7 @@ def _cdf_diff_ylim(
 
     The range is at least (-0.5, 0.5) and grows in steps of 0.1 up to (-1, 1).
     """
-    uniform_cdf = _uniform_rank_bin_probs(num_bins, num_posterior_samples).cumsum()
+    uniform_cdf = _uniform_cdf(num_bins, num_posterior_samples)
     deviations = [
         _ecdf(param_ranks, num_bins, num_posterior_samples) - uniform_cdf
         for ranks in ranks_list
@@ -2248,16 +2253,22 @@ def _uniform_rank_bin_probs(num_bins: int, num_posterior_samples: int) -> np.nda
     return counts / (num_posterior_samples + 1)
 
 
-def _cdf_x(num_bins: int, num_posterior_samples: int, num_repeats: int) -> np.ndarray:
-    """x positions of the CDF steps in rank units, num_repeats per bin."""
-    return np.linspace(0, num_posterior_samples, num_repeats * num_bins)
+def _uniform_cdf(num_bins: int, num_posterior_samples: int) -> np.ndarray:
+    """CDF of uniform integer ranks on 0, ..., N at the num_bins + 1 bin edges."""
+    bin_probs = _uniform_rank_bin_probs(num_bins, num_posterior_samples)
+    return np.concatenate([[0.0], bin_probs.cumsum()])
+
+
+def _bin_edges(num_bins: int, num_posterior_samples: int) -> np.ndarray:
+    """The num_bins + 1 bin edges over [0, N] in rank units."""
+    return np.linspace(0, num_posterior_samples, num_bins + 1)
 
 
 def _uniform_cdf_band(
     num_sbc_runs: int, num_bins: int, num_posterior_samples: int
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Uniform CDF at each bin, and the 99% band of the empirical CDF around it."""
-    uniform_cdf = _uniform_rank_bin_probs(num_bins, num_posterior_samples).cumsum()
+    """Uniform CDF at each bin edge, and the 99% band of the empirical CDF around it."""
+    uniform_cdf = _uniform_cdf(num_bins, num_posterior_samples)
     # Decrease the last entry by epsilon to find valid confidence intervals.
     p = uniform_cdf.copy()
     p[-1] -= 1e-9
@@ -2270,7 +2281,6 @@ def _plot_cdf_region_expected_under_uniformity(
     num_sbc_runs: int,
     num_bins: int,
     num_posterior_samples: int,
-    num_repeats: int,
     alpha: float = 0.2,
     color: str = "gray",
     diff: bool = False,
@@ -2289,9 +2299,9 @@ def _plot_cdf_region_expected_under_uniformity(
 
     # Plot grey area with expected ECDF.
     ax.fill_between(
-        x=_cdf_x(num_bins, num_posterior_samples, num_repeats),
-        y1=np.repeat(lower - offset, num_repeats),
-        y2=np.repeat(upper - offset, num_repeats),
+        x=_bin_edges(num_bins, num_posterior_samples),
+        y1=lower - offset,
+        y2=upper - offset,
         color=color,
         alpha=alpha,
         label=_UNIFORM_REGION_LABEL,
