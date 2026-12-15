@@ -236,9 +236,9 @@ class MarginalTrainer:
         if x.ndim != 2:
             raise ValueError(
                 "x must have shape (num_samples, num_features), but got shape "
-                f"{tuple(x.shape)}. For scalar samples, use `x.unsqueeze(-1)`. Flatten "
-                "multi-dimensional samples with `x.reshape(len(x), -1)`, or pass them "
-                "through a trained, frozen embedding net first."
+                f"{tuple(x.shape)}. For scalar samples, use `x.reshape(-1, 1)`. "
+                "Flatten multi-dimensional samples with `x.reshape(len(x), -1)`, or "
+                "pass them through a trained, frozen embedding net first."
             )
         if not torch.isfinite(x).all():
             raise ValueError(
