@@ -332,9 +332,8 @@ class EnsemblePosterior(NeuralPosterior):
         r"""Return samples from the posterior ensemble for a batch of observations.
 
         The posterior of each sample is drawn for every observation separately. Each
-        posterior is asked once, for the largest number of samples that any
-        observation needs from it, so up to `num_components` times more samples are
-        drawn than returned.
+        posterior is asked once: for the observations that need samples from it, and
+        for the largest number of samples that one of them needs.
 
         All kwargs are passed directly through to `posterior.sample_batched()`.
 
@@ -358,10 +357,12 @@ class EnsemblePosterior(NeuralPosterior):
         for k, posterior in enumerate(self.posteriors):
             counts = (index == k).sum(dim=1)
             num_draws = int(counts.max())
-            draws = posterior.sample_batched((num_draws,), x=x, **kwargs)
+            # Without any draw, the posterior gets a request for zero samples.
+            needed = counts > 0 if num_draws else counts == 0
+            draws = posterior.sample_batched((num_draws,), x=x[needed], **kwargs)
             _require_all_samples(draws.shape[0], num_draws)
             # Observation b keeps the first `counts[b]` draws.
-            keep = torch.arange(num_draws, device=counts.device) < counts[:, None]
+            keep = torch.arange(num_draws, device=counts.device) < counts[needed, None]
             samples.append(draws.transpose(0, 1)[keep])
         # The samples are sorted by posterior: move each to its place in `index`.
         order = torch.argsort(index.flatten(), stable=True)
