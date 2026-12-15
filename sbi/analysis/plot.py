@@ -26,7 +26,7 @@ from matplotlib import cm
 from matplotlib import pyplot as plt
 from matplotlib.artist import Artist
 from matplotlib.axes import Axes
-from matplotlib.colors import Normalize
+from matplotlib.colors import Normalize, to_rgba
 from matplotlib.figure import Figure, FigureBase
 from matplotlib.patches import Rectangle
 from scipy.stats import binom, gaussian_kde, iqr
@@ -1860,7 +1860,8 @@ def _sbc_rank_plot(
             firebrick, as in Talts et al.
         num_repeats: Deprecated and without effect, will be removed in sbi 0.29.
             The empirical CDF is drawn at the bin edges.
-        line_alpha: alpha for cdf lines or histograms.
+        line_alpha: alpha for cdf lines, histogram bars of a single set of ranks,
+            and histogram outlines of several.
         show_uniform_region: whether to plot the region expected under uniformity.
         uniform_region_alpha: alpha for the region expected under uniformity.
         xlim_offset_factor: factor for empty space left and right of the histogram.
@@ -2018,6 +2019,7 @@ def _sbc_rank_plot(
                         show_ylabel=bool(show_ylabel),
                         alpha=line_alpha,
                         xlim_offset_factor=xlim_offset_factor,
+                        outlined=num_ranks > 1,
                         ax=ax.flat[jj],
                     )
                     if ii == 0 and show_uniform_region:
@@ -2083,6 +2085,7 @@ def _plot_ranks_as_hist(
     show_ylabel: bool = False,
     num_ticks: int = 3,
     xlim_offset_factor: float = 0.1,
+    outlined: bool = False,
     *,
     ax: Axes,
 ) -> None:
@@ -2097,20 +2100,31 @@ def _plot_ranks_as_hist(
             methods.
         xlabel: label for the current parameter.
         color: histogram color, default from Talts et al.
-        alpha: histogram transparency.
+        alpha: transparency of the bars, or of the outline when `outlined`.
         show_ylabel: whether to show y-label "counts".
         num_ticks: number of ticks on the x-axis.
         xlim_offset_factor: factor for empty space left and right of the histogram.
+        outlined: draw a light fill with a solid outline instead of bars, so that
+            histograms of several rank sets stay readable on top of each other.
         ax: Axes to plot in.
     """
     xlim_offset = int(num_posterior_samples * xlim_offset_factor)
+    style = (
+        dict(
+            histtype="stepfilled",
+            facecolor=to_rgba(color, 0.4 * alpha),
+            edgecolor=to_rgba(color, alpha),
+            linewidth=1.5,
+        )
+        if outlined
+        else dict(color=color, alpha=alpha)
+    )
     ax.hist(
         ranks,
         bins=num_bins,
         range=(0, num_posterior_samples),
         label=ranks_label,
-        color=color,
-        alpha=alpha,
+        **style,
     )
 
     if show_ylabel:
@@ -2327,7 +2341,7 @@ def _plot_hist_region_expected_under_uniformity(
     lower = binom(num_sbc_runs, p=p.min()).ppf(0.005)
     upper = binom(num_sbc_runs, p=p.max()).ppf(0.995)
 
-    # Plot grey area with expected ECDF.
+    # Behind the histograms, which are drawn before and after it.
     ax.fill_between(
         x=np.linspace(0, num_posterior_samples, num_bins),
         y1=np.repeat(lower, num_bins),
@@ -2336,6 +2350,7 @@ def _plot_hist_region_expected_under_uniformity(
         alpha=alpha,
         label=_UNIFORM_REGION_LABEL,
         gid=_UNIFORM_REGION_GID,
+        zorder=0.5,
     )
 
 
