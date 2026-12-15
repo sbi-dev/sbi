@@ -11,7 +11,7 @@ from matplotlib.axes import Axes
 from matplotlib.colors import to_hex
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
-from matplotlib.pyplot import close, figure, subplots
+from matplotlib.pyplot import close, figure, get_fignums, subplots
 from scipy.stats import binom
 from torch.utils.tensorboard.writer import SummaryWriter
 
@@ -454,15 +454,20 @@ def test_sbc_rank_plot(num_parameters, num_cols, custom_figure, plot_type):
 
 
 def test_sbc_rank_plot_into_passed_axes():
-    """1D ranks in a list plot into a passed Axes and leave the list unchanged."""
+    """1D ranks in a list plot into a passed Axes and leave the list unchanged.
+
+    The Axes belong to a figure made without pyplot: pyplot must not take it over,
+    which fails on Matplotlib 3.10.
+    """
     ranks = [torch.randint(0, 101, (100,))]
-    _, ax = subplots()
+    ax = Figure().subplots()
+    fignums = get_fignums()
 
     sbc_rank_plot(ranks, 100, plot_type="hist", ax=ax)
 
     assert len(ax.patches) > 0
+    assert get_fignums() == fignums
     assert isinstance(ranks[0], torch.Tensor)
-    close()
 
 
 @pytest.mark.parametrize("plot_type", ("hist", "cdf"))
