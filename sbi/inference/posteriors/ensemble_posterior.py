@@ -377,8 +377,16 @@ class EnsemblePosterior(NeuralPosterior):
             for posterior in self.posteriors
         )
 
-    def _require_normalized(self, num_observations: int) -> None:
+    def _require_normalized(
+        self, num_observations: int, norm_posterior: bool = True, **kwargs: Any
+    ) -> None:
         """Raise unless the `log_prob()` of every posterior is normalized."""
+        if not norm_posterior:
+            raise ValueError(
+                "The mixture density of an ensemble needs normalized posteriors, "
+                "so it does not support `norm_posterior=False`. Use "
+                "`log_prob(individually=True)` for the unnormalized values."
+            )
         names = sorted({
             type(posterior).__name__
             for posterior in self.posteriors
@@ -426,21 +434,43 @@ class EnsemblePosterior(NeuralPosterior):
         """
         x = self._x_else_default_x(x)
         if not individually:
-            self._require_normalized(x.shape[0])
-            if kwargs.get("norm_posterior") is False:
-                raise ValueError(
-                    "The mixture density of an ensemble needs normalized posteriors, "
-                    "so it does not support `norm_posterior=False`. Use "
-                    "`individually=True` for the unnormalized values."
-                )
+            self._require_normalized(x.shape[0], **kwargs)
 
         log_probs = [
             posterior.log_prob(theta, x=x, **kwargs) for posterior in self.posteriors
         ]
-        log_weights = torch.log(self.weights).reshape(-1, *[1] * log_probs[0].ndim)
-
         if individually:
+            log_weights = torch.log(self.weights).reshape(-1, *[1] * log_probs[0].ndim)
             return log_weights, torch.stack(log_probs)
+        return self._mix(log_probs)
+
+    def log_prob_batched(self, theta: Tensor, x: Tensor, **kwargs) -> Tensor:
+        r"""Returns the log-probability of the ensemble for a batch of observations.
+
+        Each $\theta$ is evaluated under the observation at its batch position, as in
+        `sample_batched()`. All kwargs are passed to the `log_prob_batched()` of the
+        posteriors, which all need to have this method.
+
+        Args:
+            theta: Parameters of shape `(*sample_shape, batch_dim, *theta_shape)`.
+            x: Batch of observations of shape `(batch_dim, *x_shape)`.
+
+        Raises:
+            ValueError: If the `log_prob()` of a posterior is not normalized (MCMC
+                and rejection posteriors), or with `norm_posterior=False`.
+
+        Returns:
+            Log-probabilities of shape `(*sample_shape, batch_dim)`.
+        """
+        self._require_normalized(1, **kwargs)
+        return self._mix([
+            posterior.log_prob_batched(theta, x=x, **kwargs)
+            for posterior in self.posteriors
+        ])
+
+    def _mix(self, log_probs: List[Tensor]) -> Tensor:
+        """Return the log of the weighted sum of the posteriors' densities."""
+        log_weights = torch.log(self.weights)
         # A posterior with weight zero stays out of the sum and of its gradient: its
         # density can be +inf, and the gradient of its density NaN.
         active = self._weights.nonzero().flatten().tolist()

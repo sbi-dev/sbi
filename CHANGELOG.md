@@ -10,11 +10,15 @@
 * **`train_amortized()` raises when no validation loss is finite, and `evaluate()` raises for an amortized posterior** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): the first used to return an untrained flow, the second failed inside a metric.
 * **A VI copy (`q=<VIPosterior>`) keeps the prior it is given and raises when that prior has another support than its source's** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): start with a new `q`, e.g. `q="nsf"`.
 
+### ⭐ New Features
+
+* **`EnsemblePosterior.log_prob_batched()`** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb): the mixture density for a batch of observations, for posteriors that have `log_prob_batched()`.
+
 ### 🐛 Bug Fixes
 
 * **`EnsemblePosterior.log_prob()` works for mixed and nested ensembles, and `potential()` of NPE ensembles includes the leakage correction** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb)
 * **`EnsemblePosterior.sample_batched()` draws the posterior of each sample per observation** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb): before, all observations shared one posterior at each sample index.
-* **`ImportanceSamplingPosterior.sample((0,))` returns an empty tensor** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb)
+* **`ImportanceSamplingPosterior.sample((0,))`, `MCMCPosterior.sample((0,))` and `MCMCPosterior.sample_batched((0,), x)` return an empty tensor** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb)
 * **`ImportanceSamplingPosterior.log_prob()` returns shape `(N,)` for a potential that returns `(N, 1)`** ([#2338](https://github.com/sbi-dev/sbi/issues/2338) by @janfb)
 * **`VIPosterior` copies, `map()` on bounded priors and amortized VI training** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb)
 * **Priors and posteriors that hold a Python module work with VI and device moves** ([#2326](https://github.com/sbi-dev/sbi/pull/2326) by @janfb): the tensor walks behind device detection and device moves no longer enter Python modules, so a prior with, e.g., an array namespace `xp = numpy` no longer fails.

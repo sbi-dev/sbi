@@ -476,6 +476,27 @@ def test_ensemble_sample_batched_draws_the_posterior_per_observation():
     assert (samples < 0).any() and (samples > 0).any()
 
 
+def test_ensemble_log_prob_batched_is_the_mixture_under_each_observation():
+    """Each column of `log_prob_batched()` equals `log_prob()` for its observation."""
+    gaussian = MultivariateNormal(zeros(2), eye(2))
+    build = posterior_nn("maf", hidden_features=8, num_transforms=1)
+    posteriors = [
+        DirectPosterior(build(gaussian.sample((10,)), torch.randn(10, 2)), gaussian)
+        for _ in range(2)
+    ]
+    ensemble = EnsemblePosterior(posteriors, weights=[3.0, 1.0])
+    theta, x = torch.randn(5, 3, 2), torch.randn(3, 2)
+
+    log_probs = ensemble.log_prob_batched(theta, x=x)
+
+    assert log_probs.shape == (5, 3)
+    for b in range(3):
+        expected = ensemble.log_prob(theta[:, b], x=x[b : b + 1])
+        assert_close(log_probs[:, b], expected, rtol=1e-4, atol=1e-4)
+    with pytest.raises(ValueError, match="norm_posterior=False"):
+        ensemble.log_prob_batched(theta, x=x, norm_posterior=False)
+
+
 class _TimedOutTractablePosterior(TractablePosterior):
     """Returns 3 samples, like a sampler that timed out with partial results."""
 
