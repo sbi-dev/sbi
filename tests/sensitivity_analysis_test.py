@@ -322,6 +322,42 @@ def test_find_directions_reads_prior_from_potential_fn(norm_gradients) -> None:
     assert evecs.shape == (3, 3)
 
 
+def test_find_directions_reads_private_prior_attribute() -> None:
+    """VIPosterior keeps the prior as `_prior`."""
+    posterior = _PotentialBasedPosteriorStub(d=3)
+    posterior._prior = posterior.potential_fn.prior
+    del posterior.potential_fn
+    theta, y = torch.randn(64, 3), torch.randn(64, 1)
+    a = ActiveSubspace(posterior)
+    a.add_property(theta=theta, emergent_property=y, model="mlp", hidden_features=8)
+    a.train(training_batch_size=16, stop_after_epochs=1, max_num_epochs=2)
+
+    evals, evecs = a.find_directions(
+        posterior_log_prob_as_property=False,
+        norm_gradients_to_prior=True,
+        num_monte_carlo_samples=32,
+    )
+    assert evals.shape == (3,)
+    assert evecs.shape == (3, 3)
+
+
+def test_find_directions_raises_without_prior(toy_theta_property) -> None:
+    """Ask for prior normalization only when the posterior has a prior."""
+    theta, y = toy_theta_property
+    posterior = _PosteriorStub(d=3)
+    del posterior.prior
+    a = ActiveSubspace(posterior)
+    a.add_property(theta=theta, emergent_property=y, model="mlp", hidden_features=8)
+    a.train(training_batch_size=16, stop_after_epochs=1, max_num_epochs=2)
+
+    with pytest.raises(ValueError, match="norm_gradients_to_prior=False"):
+        a.find_directions(
+            posterior_log_prob_as_property=False,
+            norm_gradients_to_prior=True,
+            num_monte_carlo_samples=32,
+        )
+
+
 @pytest.mark.parametrize("norm_gradients", [True, False])
 def test_project_after_find_directions(
     norm_gradients, toy_theta_property, posterior_stub
