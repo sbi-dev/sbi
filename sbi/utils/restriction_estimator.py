@@ -192,7 +192,7 @@ class RestrictionEstimator:
             `RestrictionEstimator` object (returned so that this function is chainable).
         """
 
-        x_is_flat = isinstance(x, Tensor) and x.ndim == 1
+        x_is_flat = isinstance(x, Tensor) and x.ndim < 2
         theta, x = validate_theta_and_x(theta, x, training_device=self._device)
         if x_is_flat:
             # x only gives the labels here: keep the shape the criterion expects.

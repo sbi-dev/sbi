@@ -802,7 +802,8 @@ def validate_theta_and_x(
     3) If they are of `dtype=float32`.
 
     A one-dimensional theta or x, passed as shape `(num_simulations,)`, gets a
-    column: `(num_simulations, 1)`. theta and x are handled independently.
+    column: `(num_simulations, 1)`. A zero-dimensional theta or x is one simulation:
+    `(1, 1)`. theta and x are handled independently.
 
     Additionally, We move the data to the specified `data_device`. This is where the
     data is stored and can be separate from `training_device`, where the
@@ -824,6 +825,12 @@ def validate_theta_and_x(
     x = _validate_tensor_properties_and_device(
         x, "x", data_device, training_device, torch.float32
     )
+
+    # A zero-dimensional tensor is one simulation of one parameter or feature.
+    if theta.ndim == 0:
+        theta = theta.reshape(1)
+    if x.ndim == 0:
+        x = x.reshape(1)
 
     if theta.shape[0] != x.shape[0]:
         raise ValueError(
