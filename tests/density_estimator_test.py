@@ -853,6 +853,60 @@ def test_tabpfn_flow_shapes(batch_dim, input_sample_dim):
         estimator.loss(inputs[0], condition=condition)
 
 
+class _InfOnFirstDrawCriterion:
+    """Bar-distribution stub whose very first draw is +inf in row 0."""
+
+    borders = torch.zeros(1)
+
+    def __init__(self):
+        self.num_draws = 0
+
+    def sample(self, logits):
+        draw = torch.zeros(logits.shape[0])
+        if self.num_draws == 0:
+            draw[0] = float("inf")
+        self.num_draws += 1
+        return draw
+
+    def __call__(self, logits, target):
+        # Negative log-prob that tags each row by its first logit.
+        return -logits[:, 0]
+
+
+class _StubTabPFNRegressor:
+    """Mimics TabPFNRegressor: rejects inf features, accepts NaN as missing."""
+
+    def __init__(self):
+        self.criterion = _InfOnFirstDrawCriterion()
+
+    def fit(self, X, y):
+        pass
+
+    def predict(self, X, output_type, quantiles):
+        assert not X.isinf().any(), "TabPFN rejects infinite features."
+        # Row-identifying logits: the first condition feature.
+        return {"criterion": self.criterion, "logits": X[:, :1].clone()}
+
+
+def test_tabpfn_flow_redraws_non_finite_samples():
+    """An infinite bar-distribution draw is redrawn, never returned."""
+    pytest.importorskip("tabpfn")
+    estimator = build_tabpfn_flow(
+        batch_x=torch.randn(20, 2), batch_y=torch.randn(20, 2)
+    )
+    estimator._model = _StubTabPFNRegressor()
+    condition = torch.arange(4.0)[:, None].repeat(1, 2)
+
+    samples, log_probs = estimator.sample_and_log_prob((3,), condition=condition)
+
+    assert samples.shape == (3, 4, 2)
+    assert torch.isfinite(samples).all()
+    # Two dims, each with log-prob equal to the row's condition value.
+    assert torch.equal(log_probs, 2 * condition[:, 0].expand(3, 4))
+    # The rejected row was drawn again for both dims.
+    assert estimator._model.criterion.num_draws == 4
+
+
 def test_context_spline_map_hidden_layers_have_their_own_weights():
     """Repeating one layer object would make all hidden layers share weights."""
     net = ContextSplineMap(
