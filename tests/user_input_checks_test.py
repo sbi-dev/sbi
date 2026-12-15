@@ -57,6 +57,7 @@ from sbi.utils.user_input_checks import (
     process_prior,
     process_simulator,
     process_x,
+    validate_theta_and_x,
 )
 from sbi.utils.user_input_checks_utils import (
     CustomPriorWrapper,
@@ -412,6 +413,23 @@ def test_process_x(x, x_shape):
 def test_process_x_rejects_empty_batch(x_event_shape):
     with pytest.raises(ValueError, match="batch dimension is empty"):
         process_x(torch.empty(0, 3), x_event_shape)
+
+
+@pytest.mark.parametrize(
+    "theta_shape, x_shape, theta_out, x_out",
+    (
+        ((5,), (5, 3), (5, 1), (5, 3)),
+        ((5, 2), (5,), (5, 2), (5, 1)),
+        ((), (), (1, 1), (1, 1)),
+    ),
+)
+def test_validate_theta_and_x_gives_each_input_a_column(
+    theta_shape, x_shape, theta_out, x_out
+):
+    """Test that flat or 0-d theta and x each get a column, independently."""
+    theta, x = validate_theta_and_x(torch.zeros(theta_shape), torch.zeros(x_shape))
+    assert theta.shape == theta_out
+    assert x.shape == x_out
 
 
 @pytest.fixture(scope="module")
