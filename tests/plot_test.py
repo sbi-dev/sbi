@@ -586,15 +586,22 @@ def test_sbc_rank_plot_cdf_hides_y_labels_on_request(params_in_subplots):
     close()
 
 
-def test_sbc_rank_plot_cdf_diff_axis_keeps_default_for_small_deviations():
+def test_sbc_rank_plot_cdf_diff_axis_fits_small_deviations():
+    """Small deviations and the band fill the axis instead of a fixed (-0.5, 0.5)."""
     ranks = np.random.default_rng(0).integers(0, 101, size=(1000, 2))
     _, ax = sbc_rank_plot(ranks, 100, plot_type="cdf-diff")
-    assert ax.get_ylim() == (-0.5, 0.5)
+    band = ax.collections[0].get_paths()[0].vertices[:, 1]
+    largest = max(
+        np.abs(band).max(), *(np.abs(line.get_ydata()).max() for line in ax.lines)
+    )
+    _, top = ax.get_ylim()
+    assert largest < top <= 1.1 * largest + 0.05
     close()
 
 
 def test_sbc_rank_plot_cdf_diff_axis_ignores_hidden_band():
-    # With 5 runs the band reaches beyond 0.5; the curve deviates by 0.4.
+    # With 5 runs the band reaches beyond 0.5; the curve deviates by 0.4, which
+    # gets 10% headroom and rounds up to 0.45.
     _, ax = sbc_rank_plot(
         np.full((5, 1), 50.0),
         100,
@@ -602,7 +609,7 @@ def test_sbc_rank_plot_cdf_diff_axis_ignores_hidden_band():
         plot_type="cdf-diff",
         show_uniform_region=False,
     )
-    assert ax.get_ylim() == (-0.5, 0.5)
+    assert ax.get_ylim() == (-0.45, 0.45)
     close()
 
 

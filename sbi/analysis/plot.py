@@ -2219,7 +2219,8 @@ def _cdf_diff_ylim(
 ) -> Tuple[float, float]:
     """Symmetric y range for cdf-diff plots that fits every curve and the band.
 
-    The range is at least (-0.5, 0.5) and grows in steps of 0.1 up to (-1, 1).
+    The range leaves 10% headroom above the largest deviation, is rounded up to a
+    multiple of 0.05, and lies between (-0.05, 0.05) and (-1, 1).
     """
     uniform_cdf = _uniform_cdf(num_bins, num_posterior_samples)
     deviations = [
@@ -2234,8 +2235,9 @@ def _cdf_diff_ylim(
         )
         deviations += [lower - uniform_cdf, upper - uniform_cdf]
     largest = max(np.abs(deviation).max() for deviation in deviations)
-    # Round before ceil, so that 0.9 does not become 1.0 from float error.
-    half_range = max(0.5, float(np.ceil(round(largest * 10, 6))) / 10)
+    # Round before ceil, so that 0.45 does not become 0.5 from float error.
+    half_range = float(np.ceil(round(1.1 * largest * 20, 6))) / 20
+    half_range = min(max(half_range, 0.05), 1.0)
     return -half_range, half_range
 
 
