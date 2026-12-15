@@ -853,18 +853,19 @@ def test_tabpfn_flow_shapes(batch_dim, input_sample_dim):
         estimator.loss(inputs[0], condition=condition)
 
 
-class _InfOnFirstDrawCriterion:
-    """Bar-distribution stub whose very first draw is +inf in row 0."""
+class _BadFirstDrawCriterion:
+    """Bar-distribution stub whose very first draw is `first_value` in row 0."""
 
     borders = torch.zeros(1)
 
-    def __init__(self):
+    def __init__(self, first_value):
+        self.first_value = first_value
         self.num_draws = 0
 
     def sample(self, logits):
         draw = torch.zeros(logits.shape[0])
         if self.num_draws == 0:
-            draw[0] = float("inf")
+            draw[0] = self.first_value
         self.num_draws += 1
         return draw
 
@@ -876,8 +877,8 @@ class _InfOnFirstDrawCriterion:
 class _StubTabPFNRegressor:
     """Mimics TabPFNRegressor: rejects inf features, accepts NaN as missing."""
 
-    def __init__(self):
-        self.criterion = _InfOnFirstDrawCriterion()
+    def __init__(self, first_value):
+        self.criterion = _BadFirstDrawCriterion(first_value)
 
     def fit(self, X, y):
         pass
@@ -888,21 +889,30 @@ class _StubTabPFNRegressor:
         return {"criterion": self.criterion, "logits": X[:, :1].clone()}
 
 
-def test_tabpfn_flow_redraws_non_finite_samples():
-    """An infinite bar-distribution draw is redrawn, never returned."""
+@pytest.mark.parametrize(
+    "first_value, dtype",
+    [
+        (float("inf"), torch.float32),
+        # Finite in the criterion's float32, but overflows to inf in float16.
+        (7e4, torch.float16),
+    ],
+)
+def test_tabpfn_flow_redraws_non_finite_samples(first_value, dtype):
+    """A draw that is infinite in the input dtype is redrawn, never returned."""
     pytest.importorskip("tabpfn")
     estimator = build_tabpfn_flow(
         batch_x=torch.randn(20, 2), batch_y=torch.randn(20, 2)
     )
-    estimator._model = _StubTabPFNRegressor()
-    condition = torch.arange(4.0)[:, None].repeat(1, 2)
+    estimator._model = _StubTabPFNRegressor(first_value)
+    condition = torch.arange(4.0, dtype=dtype)[:, None].repeat(1, 2)
 
     samples, log_probs = estimator.sample_and_log_prob((3,), condition=condition)
 
     assert samples.shape == (3, 4, 2)
+    assert samples.dtype == dtype
     assert torch.isfinite(samples).all()
     # Two dims, each with log-prob equal to the row's condition value.
-    assert torch.equal(log_probs, 2 * condition[:, 0].expand(3, 4))
+    assert torch.equal(log_probs, 2 * condition[:, 0].float().expand(3, 4))
     # The rejected row was drawn again for both dims.
     assert estimator._model.criterion.num_draws == 4
 

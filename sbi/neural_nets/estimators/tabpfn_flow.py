@@ -348,6 +348,10 @@ class TabPFNFlow(ConditionalDensityEstimator):
             )
 
             sampled_dim = pred_dist["criterion"].sample(pred_dist["logits"])
+            # predict() needs CPU inputs; since tabpfn 9.1, samples keep the
+            # criterion's device and dtype. Convert before the finiteness check,
+            # since a finite draw can overflow in a narrower dtype (e.g. float16).
+            sampled_dim = sampled_dim.to(autoregressive_inputs)
             # predict() rejects inf features but treats NaN as missing, so later
             # dims still get a draw; the caller redraws rows containing NaN.
             sampled_dim = torch.where(sampled_dim.isfinite(), sampled_dim, torch.nan)
@@ -367,9 +371,6 @@ class TabPFNFlow(ConditionalDensityEstimator):
                 )
                 log_prob += dim_log_prob
 
-            # predict() needs CPU inputs; since tabpfn 9.1, samples keep the
-            # criterion's device and dtype.
-            sampled_dim = sampled_dim.to(autoregressive_inputs)
             autoregressive_inputs = torch.cat(
                 [autoregressive_inputs, sampled_dim[:, None]], dim=1
             )
