@@ -761,20 +761,14 @@ def _validate_tensor_properties_and_device(
     name: str,
     data_device: str,
     training_device: str,
-    expected_dtype: Union[torch.dtype, Tuple[torch.dtype, ...]],
+    expected_dtype: torch.dtype,
 ) -> Tensor:
     """Helper to validate a single tensor's type and dtype,
     and move it to the data_device."""
     if not isinstance(tensor, Tensor):
         raise TypeError(f"{name} must be a `torch.Tensor`, but got {type(tensor)}.")
 
-    if isinstance(expected_dtype, tuple):
-        if tensor.dtype not in expected_dtype:
-            raise TypeError(
-                f"Type of {name} must be one of {expected_dtype}, but got "
-                f"{tensor.dtype}."
-            )
-    elif tensor.dtype != expected_dtype:
+    if tensor.dtype != expected_dtype:
         raise TypeError(
             f"Type of {name} must be {expected_dtype}, but got {tensor.dtype}."
         )
