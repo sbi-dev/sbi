@@ -194,15 +194,15 @@ class RestrictionEstimator:
 
         x_is_flat = isinstance(x, Tensor) and x.ndim < 2
         theta, x = validate_theta_and_x(theta, x, training_device=self._device)
-        if x_is_flat:
-            # x only gives the labels here: keep the shape the criterion expects.
-            x = x.squeeze(-1)
+        # The criterion gets flat x as passed; x is stored with a column, so batches
+        # of either shape concatenate.
+        criterion_x = x.squeeze(-1) if x_is_flat else x
 
         if self._valid_or_invalid_criterion == "nan":
-            label, _, _ = handle_invalid_x(x)
+            label, _, _ = handle_invalid_x(criterion_x)
         else:
             assert isinstance(self._valid_or_invalid_criterion, Callable)
-            label = self._valid_or_invalid_criterion(x)
+            label = self._valid_or_invalid_criterion(criterion_x)
 
         label = label.long()
 
