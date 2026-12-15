@@ -99,6 +99,7 @@ from sbi.utils.user_input_checks import (
     check_sbi_inputs,
     process_prior,
     process_simulator,
+    reject_scalar_prior,
 )
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
 
@@ -1468,6 +1469,8 @@ class NeuralInference(
             NeuralInference object (returned so that this function is chainable).
         """
 
+        # NLE and NRE posteriors reject a scalar prior: say so before training.
+        reject_scalar_prior(self._prior)
         if data_device is None:
             data_device = self._device
         theta, x = validate_theta_and_x(
