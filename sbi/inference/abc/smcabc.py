@@ -430,6 +430,7 @@ class SMCABC(ABCBASE):
         finite_mask = torch.isfinite(distances)
         num_finite = int(finite_mask.sum().item())
 
+        # Keep particles, simulations and distances aligned.
         if num_finite < num_particles:
             raise ValueError(
                 f"SMCABC initial population contains only {num_finite} simulations "
@@ -438,7 +439,6 @@ class SMCABC(ABCBASE):
                 "returns finite outputs."
             )
 
-            # Keep particles, simulations and distances aligned.
         finite_distances = distances[finite_mask]
         finite_theta = theta[finite_mask]
         finite_x = x[finite_mask]
