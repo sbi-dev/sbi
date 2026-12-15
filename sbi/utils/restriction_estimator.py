@@ -33,7 +33,7 @@ from sbi.utils.torchutils import (
     move_tensors,
     process_device,
 )
-from sbi.utils.user_input_checks import validate_theta_and_x
+from sbi.utils.user_input_checks import reject_scalar_prior, validate_theta_and_x
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
 
 
@@ -111,7 +111,11 @@ class RestrictionEstimator:
                 classifier.
             embedding_net: Neural network used to encode the parameters before they are
                 passed to the classifier.
+
+        Raises:
+            ValueError: If the prior is a scalar distribution, e.g. `Normal(0.0, 1.0)`.
         """
+        reject_scalar_prior(prior)
         self._prior = prior
         self._classifier = None
 
