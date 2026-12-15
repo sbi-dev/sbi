@@ -744,7 +744,7 @@ def handle_invalid_x(
     if exclude_invalid_x:
         is_valid_x = ~x_is_nan & ~x_is_inf
     else:
-        is_valid_x = ones(batch_size, dtype=torch.bool)
+        is_valid_x = ones(batch_size, dtype=torch.bool, device=x.device)
 
     if is_valid_x.sum() == 0:
         raise ValueError(
