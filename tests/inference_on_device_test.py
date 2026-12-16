@@ -984,11 +984,13 @@ def test_npe_pfn_on_device(prior_device, posterior_parameters):
         f"Samples are on {samples.device}, expected {prior_device}."
     )
 
-    log_probs = posterior.log_prob(samples)
-    assert log_probs.shape == (5,)
-    assert log_probs.device.type == expected_device, (
-        f"log_prob is on {log_probs.device}, expected {prior_device}."
-    )
+    # `RejectionPosterior.log_prob()` is deprecated; `potential()` covers it.
+    if not isinstance(posterior_parameters, RejectionPosteriorParameters):
+        log_probs = posterior.log_prob(samples)
+        assert log_probs.shape == (5,)
+        assert log_probs.device.type == expected_device, (
+            f"log_prob is on {log_probs.device}, expected {prior_device}."
+        )
     assert posterior.potential(samples).device.type == expected_device
 
     assert (
