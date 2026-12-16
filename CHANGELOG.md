@@ -15,6 +15,7 @@
 * **Alpha VI with `dreg=True` uses the right gradient weights** ([#2273](https://github.com/sbi-dev/sbi/pull/2273) by @Rohan-Dedhia): the gradients were `n_particles` times too large at alpha=0, and biased for alpha other than 0 and 1. `unbiased=True` with `dreg=True` now raises a ValueError. The VI warm-up now ends with a fresh optimizer state, so its Adam moments no longer slow down losses with small gradients, such as IW or alpha=0 VI with `dreg=True`.
 * **`plot_summary` draws into a passed `fig` or `axes` alone, keeps a `label` in `plot_kwargs` and warns about subsampling for every tag** ([#2290](https://github.com/sbi-dev/sbi/pull/2290) by @janfb)
 * **Simulating no longer turns on deterministic cuDNN for the rest of the session** ([#2177](https://github.com/sbi-dev/sbi/pull/2177) by @BHARATH0153): for deterministic convolutions, call `seed_all_backends(seed)` from `sbi.utils.sbiutils`.
+* **NPE-PFN samples with `sample_with="rejection"`** (by @janfb): TabPFN has no gradients, so the envelope is now the largest ratio among the proposal draws, without gradient ascent.
 
 ## v0.28.0
 

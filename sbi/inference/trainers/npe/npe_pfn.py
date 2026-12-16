@@ -2,7 +2,7 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any, Dict, Literal, Optional, Self, Sequence, Tuple, Union
 
 from torch import Tensor
@@ -249,7 +249,9 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
                 `filter_size` and `filter_type` (`'knn'`, `'first'`, or a callable
                 returning indices).
             rejection_sampling_parameters: Additional kwargs passed to
-                `RejectionPosterior`.
+                `RejectionPosterior`. TabPFN has no gradients, so the envelope is
+                found among `num_samples_to_find_max` proposal draws without
+                gradient ascent, and `num_iter_to_find_max` must stay at its default.
             importance_sampling_parameters: Additional kwargs passed to
                 `ImportanceSamplingPosterior`.
             posterior_parameters: Configuration passed to the init method for the
@@ -300,17 +302,28 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
                 )
             sample_with = _SAMPLE_WITH[type(posterior_parameters)]
 
+        resolved_params = self._resolve_posterior_parameters(
+            sample_with,
+            posterior_parameters,
+            filtered_direct_sampling_parameters=filtered_direct_sampling_parameters,
+            direct_sampling_parameters=direct_sampling_parameters,
+            rejection_sampling_parameters=rejection_sampling_parameters,
+            importance_sampling_parameters=importance_sampling_parameters,
+        )
+        if isinstance(resolved_params, RejectionPosteriorParameters):
+            # TabPFN has no gradients, so the envelope is the largest ratio among
+            # the proposal draws, without gradient ascent.
+            num_iter = resolved_params.num_iter_to_find_max
+            if num_iter not in (0, RejectionPosteriorParameters.num_iter_to_find_max):
+                raise ValueError(
+                    "NPE_PFN cannot run the gradient ascent of rejection sampling "
+                    "because TabPFN provides no gradients. Leave "
+                    f"`num_iter_to_find_max` at its default (got {num_iter})."
+                )
+            resolved_params = replace(resolved_params, num_iter_to_find_max=0)
+
         if sample_with == "filtered_direct":
             full_context_input, full_context_condition = full_theta, full_x
-
-            resolved_params = self._resolve_posterior_parameters(
-                sample_with,
-                posterior_parameters,
-                filtered_direct_sampling_parameters=filtered_direct_sampling_parameters,
-                direct_sampling_parameters=direct_sampling_parameters,
-                rejection_sampling_parameters=rejection_sampling_parameters,
-                importance_sampling_parameters=importance_sampling_parameters,
-            )
             prior = self._resolve_prior(prior, resolved_params)
             estimator = deepcopy(estimator)
 
@@ -326,16 +339,7 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
 
         estimator.set_context(full_theta, full_x)
 
-        return super().build_posterior(
-            estimator,
-            prior,
-            sample_with,
-            posterior_parameters,
-            filtered_direct_sampling_parameters=filtered_direct_sampling_parameters,
-            direct_sampling_parameters=direct_sampling_parameters,
-            rejection_sampling_parameters=rejection_sampling_parameters,
-            importance_sampling_parameters=importance_sampling_parameters,
-        )
+        return super().build_posterior(estimator, prior, sample_with, resolved_params)
 
     def _get_start_index(self, context: StartIndexContext) -> int:
         """
