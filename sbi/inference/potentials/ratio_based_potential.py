@@ -14,6 +14,7 @@ from sbi.inference.potentials.base_potential import (
     resolve_track_gradients,
     unpaired_batch_error,
 )
+from sbi.neural_nets.ratio_estimators import RatioEstimator
 from sbi.sbi_types import TorchTransform
 from sbi.utils.sbiutils import match_theta_and_x_batch_shapes, mcmc_transform
 from sbi.utils.torchutils import atleast_2d
@@ -140,7 +141,11 @@ class RatioBasedPotential(BasePotential):
                 x_batch_size = self.x_o.shape[0]
                 if x_batch_size not in (1, theta_batch_size):
                     raise unpaired_batch_error(theta_batch_size, x_batch_size)
-                x = self.x_o.expand(theta_batch_size, *self.x_o.shape[1:])
+                x = self.x_o
+                if not isinstance(self.ratio_estimator, RatioEstimator):
+                    # Custom estimators may expect matched batches.
+                    x = x.expand(theta_batch_size, *x.shape[1:])
+                # A `RatioEstimator` broadcasts a single x, embedding it only once.
                 log_ratio_batches = self.ratio_estimator(theta, x).reshape(-1)
                 return log_ratio_batches + self.prior.log_prob(theta)  # type: ignore
 
@@ -152,7 +157,9 @@ def _log_ratios_over_trials(x: Tensor, theta: Tensor, net: nn.Module) -> Tensor:
     be iid trials, i.e., data generated based on the same parameters / experimental
     conditions.
 
-    Repeats `x` and $\theta$ to cover all their combinations of batch entries.
+    Evaluates all combinations of `x` and $\theta$. A `RatioEstimator` broadcasts
+    them, so each `x` and each $\theta$ is embedded only once. Other modules get
+    `x` and $\theta$ repeated to matching batches.
 
     Args:
         x: Batch of iid data of shape `(iid_dim, *event_shape)`.
@@ -163,17 +170,17 @@ def _log_ratios_over_trials(x: Tensor, theta: Tensor, net: nn.Module) -> Tensor:
         log_ratio_trial_sum: log ratio for each parameter, summed over all
             batch entries (iid trials) in `x`.
     """
-    theta_repeated, x_repeated = match_theta_and_x_batch_shapes(
-        theta=atleast_2d(theta), x=atleast_2d(x)
-    )
-    assert x_repeated.shape[0] == theta_repeated.shape[0], (
-        "x and theta must match in batch shape."
-    )
+    theta, x = atleast_2d(theta), atleast_2d(x)
     assert (
         next(net.parameters()).device == x.device and x.device == theta.device
     ), f"""device mismatch: net, x, theta: {next(net.parameters()).device}, {x.device},
         {theta.device}."""
 
-    # Calculate ratios in one batch, then sum over trial-log ratios.
-    log_ratio_trial_batch = net(theta_repeated, x_repeated)
-    return log_ratio_trial_batch.reshape(x.shape[0], -1).sum(0)
+    # Ratios for all (trial, theta) pairs, shape (iid_dim, batch_dim), summed over
+    # trials.
+    if isinstance(net, RatioEstimator):
+        log_ratio_trial_batch = net(theta.unsqueeze(0), x.unsqueeze(1))
+    else:
+        theta_repeated, x_repeated = match_theta_and_x_batch_shapes(theta, x)
+        log_ratio_trial_batch = net(theta_repeated, x_repeated)
+    return log_ratio_trial_batch.reshape(x.shape[0], theta.shape[0]).sum(0)

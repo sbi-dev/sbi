@@ -88,13 +88,17 @@ class NFlowsFlow(ConditionalDensityEstimator):
         Returns:
             Sample-wise log probabilities, shape `(sample_dim, batch_dim)`.
         """
-        input, condition, batch_dim = self._broadcast_and_align(input, condition)
-        sample_dim = input.shape[0]
+        input, embedded_condition = self._broadcast_and_embed(input, condition)
+        sample_dim, batch_dim = input.shape[:2]
         input = input.reshape(sample_dim * batch_dim, -1)
-        condition = condition.reshape(sample_dim * batch_dim, *self.condition_shape)
+        embedded_condition = embedded_condition.reshape(
+            sample_dim * batch_dim, embedded_condition.shape[-1]
+        )
 
-        log_probs = self.net.log_prob(input, context=condition)
-        return log_probs.reshape(sample_dim, batch_dim)
+        # Same as `Flow.log_prob`, but with the condition embedded beforehand.
+        noise, logabsdet = self.net._transform(input, context=embedded_condition)
+        log_probs = self.net._distribution.log_prob(noise, context=embedded_condition)
+        return (log_probs + logabsdet).reshape(sample_dim, batch_dim)
 
     def loss(self, input: Tensor, condition: Tensor) -> Tensor:
         r"""Return the negative log-probability for training the density estimator.

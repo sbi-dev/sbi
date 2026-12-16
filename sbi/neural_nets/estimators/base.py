@@ -353,6 +353,51 @@ class ConditionalDensityEstimator(ConditionalEstimator):
         r"""Return the embedding network if it exists."""
         return None
 
+    def _broadcast_and_embed(
+        self, input: Tensor, condition: Tensor
+    ) -> Tuple[Tensor, Tensor]:
+        r"""Embed the condition at its own batch size, then broadcast the embedding.
+
+        Expanding the condition before embedding it would push a fixed condition
+        (e.g. one `x_o` evaluated at many `theta`) through the embedding net once
+        per input. Embedding first and expanding the embedding gives the same
+        values at a fraction of the cost. An embedding net in training mode still
+        embeds the expanded condition, because batch norm and dropout depend on the
+        rows of the batch.
+
+        Args:
+            input: Inputs of shape `(sample_dim, batch_dim, *input_event_shape)`
+                or `(batch_dim, *input_event_shape)`.
+            condition: Conditions of shape `(batch_dim, *condition_event_shape)`
+                or `(sample_dim, batch_dim, *condition_event_shape)`.
+
+        Returns:
+            input: Expanded to `(sample_dim, batch_dim, *input_event_shape)`.
+            embedded_condition: Embedded condition, flattened to one feature
+                dimension and expanded to `(sample_dim, batch_dim, num_features)`.
+        """
+        input, expanded_condition, batch_dim = self._broadcast_and_align(
+            input, condition
+        )
+        sample_dim = input.shape[0]
+        embedding_net = self.embedding_net
+        if embedding_net is None:
+            embedding_net = nn.Identity()
+        if embedding_net.training:
+            # Batch norm and dropout depend on the rows of the batch, so training
+            # embeds one condition per input, as without broadcasting.
+            condition = expanded_condition
+
+        if condition.dim() > len(self.condition_shape) + 1:  # Has a sample_dim.
+            leading_shape = condition.shape[:2]
+            condition = condition.reshape(-1, *self.condition_shape)
+        else:
+            leading_shape = (1, condition.shape[0])
+        embedded = embedding_net(condition)
+        num_features = math.prod(embedded.shape[1:])  # `-1` fails on empty batches.
+        embedded = embedded.reshape(*leading_shape, num_features)
+        return input, embedded.expand(sample_dim, batch_dim, num_features)
+
     @abstractmethod
     def log_prob(self, input: Tensor, condition: Tensor, **kwargs) -> Tensor:
         r"""Return the log probabilities of the inputs given a condition or multiple

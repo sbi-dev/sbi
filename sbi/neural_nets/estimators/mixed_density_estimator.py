@@ -145,16 +145,12 @@ class MixedDensityEstimator(ConditionalDensityEstimator):
         Returns:
             Sample-wise log probabilities, shape `(sample_dim, batch_dim)`.
         """
-        input, condition, batch_dim = self._broadcast_and_align(input, condition)
-        sample_dim = input.shape[0]
+        input, embedded_condition = self._broadcast_and_embed(input, condition)
+        sample_dim, batch_dim = input.shape[:2]
         combined_batch_size = sample_dim * batch_dim
-        condition_flat = condition.reshape(combined_batch_size, *self.condition_shape)
 
         num_discrete_variables = self.discrete_net.net.num_variables
         cont_input, disc_input = _separate_input(input, num_discrete_variables)
-        # Embed continuous condition
-        embedded_condition = self.condition_embedding(condition_flat)
-        embedded_condition = embedded_condition.reshape(sample_dim, batch_dim, -1)
         combined_condition = torch.cat((disc_input, embedded_condition), dim=-1)
         combined_condition = combined_condition.reshape(combined_batch_size, -1)
 

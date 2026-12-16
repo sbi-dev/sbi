@@ -170,7 +170,20 @@ class CategoricalMADE(MADE):
             Predicted categorical logits. `(batch_size, *input_shape,
                 num_categories)`
         """
-        embedded_condition = self.embedding_net.forward(condition)
+        return self._logits(input, self.embedding_net.forward(condition))
+
+    def _logits(self, input: Tensor, embedded_condition: Optional[Tensor]) -> Tensor:
+        r"""Return the masked categorical logits given an embedded condition.
+
+        Args:
+            input: Inputs datapoints of shape `(batch_size, *input_shape)`.
+            embedded_condition: Embedded conditioning variable of shape
+                `(batch_size, num_context_features)`.
+
+        Returns:
+            Predicted categorical logits. `(batch_size, *input_shape,
+                num_categories)`
+        """
         out = super().forward(input, context=embedded_condition)
         # masks out logits i.e. for variables with num_categories < max(num_categories)
         return out.masked_fill(~self.mask.bool().flatten(), float("-inf"))
@@ -187,12 +200,27 @@ class CategoricalMADE(MADE):
         Returns:
             Log-probabilities of shape `(batch_size,)`.
         """
+        return self._log_prob_embedded(input, self.embedding_net.forward(condition))
+
+    def _log_prob_embedded(
+        self, input: Tensor, embedded_condition: Optional[Tensor]
+    ) -> Tensor:
+        r"""Return log-probability of samples given an embedded condition.
+
+        Args:
+            input: Input datapoints of shape `(batch_size, *input_shape)`.
+            embedded_condition: Embedded conditioning variable of shape
+                `(batch_size, num_context_features)`.
+
+        Returns:
+            Log-probabilities of shape `(batch_size,)`.
+        """
         if self._needs_mapping:
             mapped_input = self._map_values_to_indices(input)
         else:
             mapped_input = input
 
-        outputs = self.forward(mapped_input, condition=condition)
+        outputs = self._logits(mapped_input, embedded_condition)
 
         outputs = outputs.reshape(*mapped_input.shape, self.max_num_categories)
         log_prob = Categorical(logits=outputs).log_prob(mapped_input).sum(dim=-1)
@@ -216,29 +244,39 @@ class CategoricalMADE(MADE):
         """
         num_samples = int(torch.prod(torch.tensor(sample_shape)))
 
-        # Prepare context
-        if context is not None:
-            batch_dim = context.shape[0]
-            if context.ndim == 2:
-                context = context.unsqueeze(0)
-            if batch_dim == 1:
-                context = torchutils.repeat_rows(context, num_samples)
-        else:
-            context_dim = 0 if self.context_features is None else self.context_features
-            context = torch.zeros(num_samples, context_dim)
-            batch_dim = 1
-
         # Autoregressively sample from the conditional categorical distribution.
         # for i = 1, ..., num_variables:
         #   x_i ~ Categorical(logits=f_i(x_1, ..., x_{i-1}, c))
         with torch.no_grad():
+            # Prepare the context and embed it once, before repeating it.
+            if context is not None:
+                batch_dim = context.shape[0]
+                if context.ndim == 2:
+                    context = context.unsqueeze(0)
+                embedded_context: Tensor = self.embedding_net(context)
+                if batch_dim == 1:
+                    embedded_context = torchutils.repeat_rows(
+                        embedded_context, num_samples
+                    )
+            else:
+                context_dim = (
+                    0 if self.context_features is None else self.context_features
+                )
+                embedded_context = self.embedding_net(
+                    torch.zeros(num_samples, context_dim)
+                )
+                batch_dim = 1
+
             # Zeros is fine here because values will be masked out anyway.
             samples = torch.zeros(
-                num_samples, batch_dim, self.num_variables, device=context.device
+                num_samples,
+                batch_dim,
+                self.num_variables,
+                device=embedded_context.device,
             )
             for i in range(self.num_variables):
                 # generate outputs given all previously sampled variables.
-                outputs = self.forward(samples, context)
+                outputs = self._logits(samples, embedded_context)
                 outputs = outputs.reshape(*samples.shape, self.max_num_categories)
                 # Select logits and sample only for variable i
                 samples[:, :, i] = Categorical(logits=outputs[:, :, i, :]).sample()
@@ -291,11 +329,13 @@ class CategoricalMassEstimator(ConditionalDensityEstimator):
             ValueError: If `input` contains a value that did not occur in the
                 training data.
         """
-        input, condition, batch_dim = self._broadcast_and_align(input, condition)
-        sample_dim = input.shape[0]
+        input, embedded_condition = self._broadcast_and_embed(input, condition)
+        sample_dim, batch_dim = input.shape[:2]
         input = input.reshape(sample_dim * batch_dim, *self.input_shape)
-        condition = condition.reshape(sample_dim * batch_dim, *self.condition_shape)
-        log_probs = self.net.log_prob(input, condition, **kwargs)
+        embedded_condition = embedded_condition.reshape(
+            sample_dim * batch_dim, embedded_condition.shape[-1]
+        )
+        log_probs = self.net._log_prob_embedded(input, embedded_condition)
         return log_probs.reshape(sample_dim, batch_dim)
 
     def sample(self, sample_shape: torch.Size, condition: Tensor, **kwargs) -> Tensor:

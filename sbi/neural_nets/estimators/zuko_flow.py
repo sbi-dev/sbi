@@ -114,17 +114,9 @@ class ZukoFlow(ConditionalDensityEstimator):
         Returns:
             Sample-wise log probabilities, shape `(sample_dim, batch_dim)`.
         """
-        input, condition, batch_dim = self._broadcast_and_align(input, condition)
-        sample_dim = input.shape[0]
-        condition_flat = condition.reshape(
-            sample_dim * batch_dim, *self.condition_shape
-        )
-        emb_cond = self._embedding_net(condition_flat)
-        emb_cond = emb_cond.reshape(sample_dim, batch_dim, -1)
+        input, emb_cond = self._broadcast_and_embed(input, condition)
         dists = self.net(emb_cond)
-        log_probs = dists.log_prob(input)
-
-        return log_probs
+        return dists.log_prob(input)
 
     def loss(self, input: Tensor, condition: Tensor) -> Tensor:
         r"""Return the negative log-probability for training the conditional

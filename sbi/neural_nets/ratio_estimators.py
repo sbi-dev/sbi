@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 from torch import Tensor, nn
 
@@ -84,70 +86,94 @@ class RatioEstimator(ConditionalEstimator):
     def _get_shape_prefix(
         self, theta: Tensor, x: Tensor
     ) -> torch.Size | tuple[int, ...]:
-        r"""This method checks whether theta and x agree on the prefix of their shape.
+        r"""Return the broadcast batch shape of theta and x.
 
         Args:
-            theta: Tensor of shape `(*batch_shape, *theta_shape)`.
-            x: Tensor of shape `(*batch_shape, *x_shape)`.
+            theta: Tensor of shape `(*batch_shape_theta, *theta_shape)`.
+            x: Tensor of shape `(*batch_shape_x, *x_shape)`.
 
         Raises:
-            ValueError: If the `batch_shape`s do not agree.
+            ValueError: If the batch shapes do not broadcast.
         """
-        theta_prefix = theta.shape[: -len(self.theta_shape)]
-        x_prefix = x.shape[: -len(self.x_shape)]
-        if theta_prefix != x_prefix:
+        theta_prefix = theta.shape[: theta.dim() - len(self.theta_shape)]
+        x_prefix = x.shape[: x.dim() - len(self.x_shape)]
+        try:
+            return torch.broadcast_shapes(theta_prefix, x_prefix)
+        except RuntimeError as err:
             raise ValueError(
-                f"{tuple(theta_prefix)=} != {tuple(x_prefix)=}. \
-                             Make them agree, since we do not broadcast for you."
-            )
-        else:
-            return theta_prefix
+                f"{tuple(theta_prefix)=} and {tuple(x_prefix)=} do not broadcast. "
+                "Make them agree, or give one of them size 1 in that dimension."
+            ) from err
 
     def combine_theta_and_x(self, theta: Tensor, x: Tensor) -> Tensor:
-        """After embedding them, concatenate embedded_theta and embedded_x
+        """Embed theta and x, broadcast the embeddings, and concatenate them.
 
-        This method does not broadcast; expand `x` yourself if it lacks a sample
-        dimension.
+        `theta` and `x` are embedded at their own batch shapes and only the
+        embeddings are broadcast. For example, theta of shape
+        `(1, batch_dim, *theta_shape)` and x of shape `(num_trials, 1, *x_shape)`
+        embed `batch_dim` thetas and `num_trials` xs, not all their combinations.
+        An embedding net in training mode embeds every pair, because batch norm and
+        dropout depend on the rows of the batch.
 
         Args:
-            theta: parameters of shape `(*batch_shape, *theta_shape)`, for example
-                `(sample_dim, batch_dim, *theta_shape)`.
-            x: data of shape `(*batch_shape, *x_shape)`, with the same
-                `batch_shape` as `theta`.
+            theta: parameters of shape `(*batch_shape_theta, *theta_shape)`, for
+                example `(sample_dim, batch_dim, *theta_shape)`.
+            x: data of shape `(*batch_shape_x, *x_shape)`, where `batch_shape_x`
+                broadcasts with `batch_shape_theta`.
 
         Returns:
-            combined: shape `(*batch_shape, combined_event_dim)`
+            combined: shape `(*batch_shape, combined_event_dim)`, where
+                `batch_shape` is the broadcast of both batch shapes.
         """
-        dim = -1
         self._check_theta_shape_suffix(theta)
         self._check_x_shape_suffix(x)
         prefix_shape = self._get_shape_prefix(theta, x)
+        # Batch norm and dropout depend on the rows of the batch, so embedding nets in
+        # training mode embed one row per pair, as without broadcasting.
+        if self.embedding_net_theta.training:
+            theta = theta.expand(*prefix_shape, *self.theta_shape)
+        if self.embedding_net_x.training:
+            x = x.expand(*prefix_shape, *self.x_shape)
+        theta_prefix = theta.shape[: theta.dim() - len(self.theta_shape)]
+        x_prefix = x.shape[: x.dim() - len(self.x_shape)]
         embedded_theta = self.embedding_net_theta(theta.reshape(-1, *self.theta_shape))
         embedded_x = self.embedding_net_x(x.reshape(-1, *self.x_shape))
-        return torch.cat([embedded_theta, embedded_x], dim=dim).reshape(
-            *prefix_shape, dim
+        # Flatten the features explicitly: `-1` fails on empty batches.
+        theta_features = math.prod(embedded_theta.shape[1:])
+        x_features = math.prod(embedded_x.shape[1:])
+        embedded_theta = embedded_theta.reshape(*theta_prefix, theta_features)
+        embedded_x = embedded_x.reshape(*x_prefix, x_features)
+        return torch.cat(
+            [
+                embedded_theta.expand(*prefix_shape, theta_features),
+                embedded_x.expand(*prefix_shape, x_features),
+            ],
+            dim=-1,
         )
 
     def unnormalized_log_ratio(self, theta: Tensor, x: Tensor) -> Tensor:
         r"""Return the unnormalized log ratios of the thetas given an x, or multiple
         (batched) xs.
 
-        This method does not broadcast; expand `x` yourself if it lacks a sample
-        dimension.
+        The batch shapes of `theta` and `x` are broadcast, see
+        `combine_theta_and_x`.
 
         Args:
-            theta: parameters of shape `(*batch_shape, *theta_shape)`, for example
-                `(sample_dim, batch_dim, *theta_shape)`.
-            x: data of shape `(*batch_shape, *x_shape)`, with the same
-                `batch_shape` as `theta`.
+            theta: parameters of shape `(*batch_shape_theta, *theta_shape)`, for
+                example `(sample_dim, batch_dim, *theta_shape)`.
+            x: data of shape `(*batch_shape_x, *x_shape)`, where `batch_shape_x`
+                broadcasts with `batch_shape_theta`.
 
         Returns:
-            Sample-wise unnormalized log ratios with shape `batch_shape`.
+            Sample-wise unnormalized log ratios with the broadcast batch shape.
             Just like log_prob, the last dimension should be squeezed.
         """
 
         z = self.combine_theta_and_x(theta, x)
-        return self.net(z).squeeze(-1)
+        # Evaluate the classifier on a flat batch of pairs: layers such as
+        # `nn.BatchNorm1d` read dim 1 of a 3-D input as channels.
+        log_ratios = self.net(z.reshape(-1, z.shape[-1]))
+        return log_ratios.reshape(z.shape[:-1])
 
     def forward(self, *args, **kwargs) -> Tensor:
         r"""Wraps `unnormalized_log_ratio`"""
