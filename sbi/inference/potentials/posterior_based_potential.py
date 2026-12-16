@@ -26,7 +26,11 @@ from sbi.utils.sbiutils import (
     mcmc_transform,
     within_support,
 )
-from sbi.utils.torchutils import ensure_theta_batched, infer_module_device
+from sbi.utils.torchutils import (
+    ensure_theta_batched,
+    infer_module_device,
+    process_device,
+)
 
 
 def posterior_estimator_based_potential(
@@ -58,8 +62,11 @@ def posterior_estimator_based_potential(
         to unconstrained space.
     """
 
-    if device is None:
-        device = infer_module_device(posterior_estimator, fallback="cpu")
+    device = (
+        infer_module_device(posterior_estimator, fallback="cpu")
+        if device is None
+        else process_device(device)
+    )
 
     potential_fn = PosteriorBasedPotential(
         posterior_estimator, prior, x_o, device=device
