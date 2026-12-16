@@ -17,6 +17,9 @@ from sbi.utils.sbiutils import gradient_ascent, log_prob_or_potential
 
 logger = logging.getLogger(__name__)
 
+# Restarts of rejection sampling with a raised envelope, see `rejection_sample`.
+_MAX_ENVELOPE_RESTARTS = 3
+
 
 def _low_acceptance_options(
     suggest_sampling_options: bool,
@@ -82,7 +85,8 @@ def rejection_sample(
             with the maximum ratio of the `potential_fn / proposal` ratio. A higher
             value will ensure that the samples are indeed from the correct
             distribution, but will increase the fraction of rejected samples and thus
-            computation time.
+            computation time. If a draw lies above the envelope, sampling starts
+            again with the envelope raised to that draw times `m`, up to three times.
         max_sampling_time: Optional maximum allowed sampling time (in seconds).
             If this time is exceeded, rejection sampling is aborted and a RuntimeError
             is raised (unless `return_partial_on_timeout=True`). This prevents jobs
@@ -147,28 +151,47 @@ def rejection_sample(
             stacklevel=2,
         )
 
-    log_envelope = max_log_ratio + torch.log(torch.as_tensor(m))
+    log_m = math.log(m)
+    envelope = {"log": max_log_ratio + log_m, "largest_seen": max_log_ratio}
 
     def accept_reject_fn(theta: Tensor) -> Tensor:
-        ratio = torch.exp(potential_over_proposal(theta, False) - log_envelope)
+        log_ratio = potential_over_proposal(theta, False)
+        envelope["largest_seen"] = torch.fmax(
+            envelope["largest_seen"], log_ratio.max().to(max_log_ratio.device)
+        )
+        ratio = torch.exp(log_ratio - envelope["log"])
         return ratio > torch.rand(ratio.shape).to(device)
 
-    samples, acceptance_rate = accept_reject_sample(
-        proposal=lambda sample_shape: proposal.sample(sample_shape).reshape(
-            sample_shape[0], -1
-        ),
-        accept_reject_fn=accept_reject_fn,
-        num_samples=num_samples,
-        show_progress_bars=show_progress_bars,
-        warn_acceptance=warn_acceptance,
-        max_sampling_batch_size=max_sampling_batch_size,
-        alternative_method="build_posterior(..., sample_with='mcmc')",
-        max_sampling_time=max_sampling_time,
-        return_partial_on_timeout=return_partial_on_timeout,
-        low_acceptance_hint="You can set `max_sampling_time` to limit the runtime.",
-        # `reject_outside_prior=False` would sample the proposal, not the posterior.
-        suggest_sampling_options=False,
-    )
+    # A draw above the envelope means the search missed the maximum, and the accepted
+    # samples are biased. Sample again with the envelope raised to that draw.
+    for _ in range(_MAX_ENVELOPE_RESTARTS + 1):
+        samples, acceptance_rate = accept_reject_sample(
+            proposal=lambda sample_shape: proposal.sample(sample_shape).reshape(
+                sample_shape[0], -1
+            ),
+            accept_reject_fn=accept_reject_fn,
+            num_samples=num_samples,
+            show_progress_bars=show_progress_bars,
+            warn_acceptance=warn_acceptance,
+            max_sampling_batch_size=max_sampling_batch_size,
+            alternative_method="build_posterior(..., sample_with='mcmc')",
+            max_sampling_time=max_sampling_time,
+            return_partial_on_timeout=return_partial_on_timeout,
+            low_acceptance_hint="You can set `max_sampling_time` to limit the runtime.",
+            # `reject_outside_prior=False` would sample the proposal, not the
+            # posterior.
+            suggest_sampling_options=False,
+        )
+        if envelope["largest_seen"] <= envelope["log"]:
+            break
+        envelope["log"] = envelope["largest_seen"] + log_m
+    else:
+        warnings.warn(
+            "Rejection sampling drew parameters above its envelope after "
+            f"{_MAX_ENVELOPE_RESTARTS} restarts, so the samples can be biased. "
+            "Increase `num_samples_to_find_max` or `m`.",
+            stacklevel=2,
+        )
     return samples, acceptance_rate[0]
 
 
