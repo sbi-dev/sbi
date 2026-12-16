@@ -8,6 +8,7 @@ import math
 import torch
 from torch import Tensor, nn
 
+from sbi.neural_nets.embedding_cache import embed_condition
 from sbi.neural_nets.estimators.base import ConditionalEstimator
 
 
@@ -137,7 +138,7 @@ class RatioEstimator(ConditionalEstimator):
         theta_prefix = theta.shape[: theta.dim() - len(self.theta_shape)]
         x_prefix = x.shape[: x.dim() - len(self.x_shape)]
         embedded_theta = self.embedding_net_theta(theta.reshape(-1, *self.theta_shape))
-        embedded_x = self.embedding_net_x(x.reshape(-1, *self.x_shape))
+        embedded_x = embed_condition(self.embedding_net_x, x.reshape(-1, *self.x_shape))
         # Flatten the features explicitly: `-1` fails on empty batches.
         theta_features = math.prod(embedded_theta.shape[1:])
         x_features = math.prod(embedded_x.shape[1:])

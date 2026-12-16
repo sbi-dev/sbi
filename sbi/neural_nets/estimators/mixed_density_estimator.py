@@ -6,6 +6,7 @@ from typing import Tuple
 import torch
 from torch import Tensor, nn
 
+from sbi.neural_nets.embedding_cache import embed_condition
 from sbi.neural_nets.estimators.base import ConditionalDensityEstimator
 from sbi.neural_nets.estimators.categorical_net import CategoricalMassEstimator
 
@@ -88,7 +89,7 @@ class MixedDensityEstimator(ConditionalDensityEstimator):
         """
         num_samples = torch.Size(sample_shape).numel()
         batch_dim = condition.shape[0]
-        embedded_condition = self.condition_embedding(condition)
+        embedded_condition = embed_condition(self.condition_embedding, condition)
 
         with torch.set_grad_enabled(track_gradients):
             # Sample discrete data given parameters.

@@ -20,6 +20,10 @@ from sbi.inference.potentials.vector_field_potential import (
     VectorFieldBasedPotential,
     vector_field_estimator_based_potential,
 )
+from sbi.neural_nets.embedding_cache import (
+    _reuses_condition_embeddings,
+    reuse_condition_embeddings,
+)
 from sbi.neural_nets.estimators.base import ConditionalVectorFieldEstimator
 from sbi.samplers.rejection import rejection
 from sbi.samplers.score.correctors import Corrector
@@ -161,6 +165,7 @@ class VectorFieldPosterior(NeuralPosterior):
         if reasons:
             raise ValueError(" ".join(reasons))
 
+    @_reuses_condition_embeddings
     def sample(
         self,
         sample_shape: Shape = torch.Size(),
@@ -466,6 +471,7 @@ class VectorFieldPosterior(NeuralPosterior):
 
         return samples
 
+    @_reuses_condition_embeddings
     def sample_via_ode(
         self,
         sample_shape: Shape = torch.Size(),
@@ -544,10 +550,13 @@ class VectorFieldPosterior(NeuralPosterior):
         )
 
         theta = self._theta_batched(theta)
-        log_prob = self.potential_fn(
-            theta.to(self._device),
-            track_gradients=track_gradients,
-        )
+        # The ODE evaluates the estimator at many steps. Requested gradients may
+        # include the embedding net's parameters, so they turn off reuse.
+        with reuse_condition_embeddings(enabled=not track_gradients):
+            log_prob = self.potential_fn(
+                theta.to(self._device),
+                track_gradients=track_gradients,
+            )
         if is_iid:
             warnings.warn("The log-probability is unnormalized!", stacklevel=2)
         elif norm_posterior:
@@ -603,7 +612,8 @@ class VectorFieldPosterior(NeuralPosterior):
             return torch.empty(theta.shape[:-1], device=self._device, dtype=theta.dtype)
         self.potential_fn = self.potential_fn.bind(x, **(ode_kwargs or {}))
 
-        log_prob = self.potential_fn(theta, track_gradients=track_gradients)
+        with reuse_condition_embeddings(enabled=not track_gradients):
+            log_prob = self.potential_fn(theta, track_gradients=track_gradients)
 
         if norm_posterior:
             mass = self.leakage_correction(
@@ -612,6 +622,7 @@ class VectorFieldPosterior(NeuralPosterior):
             log_prob = _normalize_by_support_mass(log_prob, mass)
         return log_prob
 
+    @_reuses_condition_embeddings
     def leakage_correction(
         self,
         x: Tensor,
@@ -685,6 +696,7 @@ class VectorFieldPosterior(NeuralPosterior):
         )
         return result.expand(num_observations).squeeze(0)
 
+    @_reuses_condition_embeddings
     def sample_batched(
         self,
         sample_shape: torch.Size,
@@ -829,6 +841,7 @@ class VectorFieldPosterior(NeuralPosterior):
 
         return samples
 
+    @_reuses_condition_embeddings
     def map(
         self,
         x: Optional[Tensor] = None,

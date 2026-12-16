@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
+from sbi.neural_nets.embedding_cache import embed_condition
 from sbi.neural_nets.estimators.base import (
     ConditionalVectorFieldEstimator,
     MaskedConditionalVectorFieldEstimator,
@@ -406,7 +407,7 @@ class FlowMatchingEstimator(_FlowMatchingSDE, ConditionalVectorFieldEstimator):
         )
 
         # embed the conditioning variable
-        condition_emb = self._embedding_net(condition)
+        condition_emb = embed_condition(self._embedding_net, condition)
 
         input = torch.broadcast_to(input, batch_shape + self.input_shape)
         condition_emb = torch.broadcast_to(
@@ -488,7 +489,7 @@ class FlowMatchingEstimator(_FlowMatchingSDE, ConditionalVectorFieldEstimator):
         vector_field = theta_1 - input
 
         # Embed condition
-        condition_emb = self._embedding_net(condition)
+        condition_emb = embed_condition(self._embedding_net, condition)
 
         # Compute time-dependent z-scoring stats for input
         times_flat = times.reshape(-1)

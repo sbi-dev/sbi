@@ -7,6 +7,7 @@ import torch
 from torch import Tensor, nn
 from zuko.flows.core import Flow
 
+from sbi.neural_nets.embedding_cache import embed_condition
 from sbi.neural_nets.estimators.base import (
     ConditionalDensityEstimator,
     UnconditionalDensityEstimator,
@@ -92,7 +93,7 @@ class ZukoFlow(ConditionalDensityEstimator):
         batch_shape = torch.broadcast_shapes(batch_shape_in, batch_shape_cond)
         # Expand the input and condition to the same batch shape
         input = input.expand(batch_shape + (input.shape[-1],))
-        emb_cond = self._embedding_net(condition)
+        emb_cond = embed_condition(self._embedding_net, condition)
         emb_cond = emb_cond.expand(batch_shape + (emb_cond.shape[-1],))
 
         dists = self.net(emb_cond)
@@ -142,7 +143,7 @@ class ZukoFlow(ConditionalDensityEstimator):
         Returns:
             Samples of shape `(*sample_shape, condition_batch_dim)`.
         """
-        emb_cond = self._embedding_net(condition)
+        emb_cond = embed_condition(self._embedding_net, condition)
         dists = self.net(emb_cond)
 
         samples = dists.sample(sample_shape)
@@ -162,7 +163,7 @@ class ZukoFlow(ConditionalDensityEstimator):
             Samples of shape `(*sample_shape, condition_batch_dim, *input_event_shape)`
             and associated log probs of shape `(*sample_shape, condition_batch_dim)`.
         """
-        emb_cond = self._embedding_net(condition)
+        emb_cond = embed_condition(self._embedding_net, condition)
         dists = self.net(emb_cond)
 
         samples, log_probs = dists.rsample_and_log_prob(sample_shape)

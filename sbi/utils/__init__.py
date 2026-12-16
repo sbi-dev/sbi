@@ -77,6 +77,9 @@ from sbi.utils.user_input_checks import (
 )
 from sbi.utils.user_input_checks_utils import MultipleIndependent
 
+# Imported last: `sbi.neural_nets` imports from `sbi.utils`.
+from sbi.neural_nets.embedding_cache import reuse_condition_embeddings
+
 
 __all__ = [
     "process_prior",
@@ -88,6 +91,7 @@ __all__ = [
     "get_density_thresholder",
     "transformed_potential",
     "mcmc_transform",
+    "reuse_condition_embeddings",
 ]
 
 if not TYPE_CHECKING:

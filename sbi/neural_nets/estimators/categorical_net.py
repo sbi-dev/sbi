@@ -9,6 +9,7 @@ from torch import Tensor, nn
 from torch.distributions import Categorical
 from torch.nn import functional as F
 
+from sbi.neural_nets.embedding_cache import embed_condition
 from sbi.neural_nets.estimators.base import ConditionalDensityEstimator
 from sbi.utils.nn_utils import MADEWrapper as MADE
 
@@ -170,7 +171,7 @@ class CategoricalMADE(MADE):
             Predicted categorical logits. `(batch_size, *input_shape,
                 num_categories)`
         """
-        return self._logits(input, self.embedding_net.forward(condition))
+        return self._logits(input, embed_condition(self.embedding_net, condition))
 
     def _logits(self, input: Tensor, embedded_condition: Optional[Tensor]) -> Tensor:
         r"""Return the masked categorical logits given an embedded condition.
@@ -200,7 +201,9 @@ class CategoricalMADE(MADE):
         Returns:
             Log-probabilities of shape `(batch_size,)`.
         """
-        return self._log_prob_embedded(input, self.embedding_net.forward(condition))
+        return self._log_prob_embedded(
+            input, embed_condition(self.embedding_net, condition)
+        )
 
     def _log_prob_embedded(
         self, input: Tensor, embedded_condition: Optional[Tensor]
@@ -253,7 +256,7 @@ class CategoricalMADE(MADE):
                 batch_dim = context.shape[0]
                 if context.ndim == 2:
                     context = context.unsqueeze(0)
-                embedded_context: Tensor = self.embedding_net(context)
+                embedded_context: Tensor = embed_condition(self.embedding_net, context)
                 if batch_dim == 1:
                     embedded_context = torchutils.repeat_rows(
                         embedded_context, num_samples

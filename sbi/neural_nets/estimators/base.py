@@ -8,6 +8,8 @@ from typing import Optional, Protocol, Tuple, TypeVar, Union
 import torch
 from torch import Tensor, nn
 
+from sbi.neural_nets.embedding_cache import embed_condition
+
 BaseConditionalEstimatorType = TypeVar(
     'BaseConditionalEstimatorType',
     bound=Union["ConditionalEstimator", "MaskedConditionalEstimator"],
@@ -393,7 +395,7 @@ class ConditionalDensityEstimator(ConditionalEstimator):
             condition = condition.reshape(-1, *self.condition_shape)
         else:
             leading_shape = (1, condition.shape[0])
-        embedded = embedding_net(condition)
+        embedded = embed_condition(embedding_net, condition)
         num_features = math.prod(embedded.shape[1:])  # `-1` fails on empty batches.
         embedded = embedded.reshape(*leading_shape, num_features)
         return input, embedded.expand(sample_dim, batch_dim, num_features)
