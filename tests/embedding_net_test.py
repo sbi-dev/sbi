@@ -227,9 +227,21 @@ def test_cnn_embedding_rejects_kernel_larger_than_input():
 
 
 @pytest.mark.parametrize("input_shape", [(32,), (16, 16)])
-@pytest.mark.parametrize("normalization", [None, "layer", "group", "batch"])
-def test_cnn_embedding_normalization(input_shape, normalization):
-    """Every normalization embeds a batch to output_dim."""
+@pytest.mark.parametrize(
+    ("normalization", "num_groups", "norm_type", "expected_groups"),
+    [
+        (None, None, None, None),
+        ("layer", None, nn.GroupNorm, 1),
+        ("group", 4, nn.GroupNorm, 4),
+        ("batch", None, nn.BatchNorm1d, None),
+    ],
+)
+def test_cnn_embedding_normalization(
+    input_shape, normalization, num_groups, norm_type, expected_groups
+):
+    """Each normalization adds the expected norm after every convolution."""
+    if normalization == "batch" and len(input_shape) == 2:
+        norm_type = nn.BatchNorm2d
     embedding_net = CNNEmbedding(
         input_shape,
         in_channels=2,
@@ -237,10 +249,38 @@ def test_cnn_embedding_normalization(input_shape, normalization):
         num_conv_layers=3,
         kernel_size=3,
         normalization=normalization,
-        num_groups=4,
+        num_groups=num_groups,
     )
+    layers = list(embedding_net.cnn_subnet)
+    conv_indices = [
+        ii
+        for ii, layer in enumerate(layers)
+        if isinstance(layer, (nn.Conv1d, nn.Conv2d))
+    ]
+    assert len(conv_indices) == 3
+    for ii in conv_indices:
+        after_conv = layers[ii + 1]
+        if norm_type is None:
+            assert isinstance(after_conv, nn.ReLU)
+            continue
+        assert type(after_conv) is norm_type
+        if expected_groups is not None:
+            assert after_conv.num_groups == expected_groups
+        assert isinstance(layers[ii + 2], nn.ReLU)
+
     embedding = embedding_net(torch.randn(5, 2, *input_shape))
     assert embedding.shape == (5, 20)
+
+
+@pytest.mark.parametrize("normalization", [None, "layer"])
+def test_cnn_embedding_accepts_tuple_kernel_size(normalization):
+    """A per-dimension kernel_size gives the per-dimension output size."""
+    embedding_net = CNNEmbedding(
+        (16, 16),
+        kernel_size=(3, 5),  # pyright: ignore[reportArgumentType]
+        normalization=normalization,
+    )
+    assert embedding_net(torch.randn(4, 1, 16, 16)).shape == (4, 20)
 
 
 def test_cnn_embedding_default_keeps_plain_layers():
@@ -253,14 +293,60 @@ def test_cnn_embedding_default_keeps_plain_layers():
     ("kwargs", "match"),
     [
         ({"normalization": "instance"}, "normalization must be"),
+        ({"normalization": "group"}, "requires num_groups"),
         ({"normalization": "group", "num_groups": 4}, "num_groups=4 must divide"),
         ({"normalization": "group", "num_groups": 0}, "at least 1"),
+        ({"num_groups": 2}, "only used with normalization='group'"),
+        ({"normalization": "layer", "num_groups": 2}, "only used with"),
     ],
 )
 def test_cnn_embedding_rejects_invalid_block_options(kwargs, match):
     """Invalid normalization or group count raise."""
     with pytest.raises(ValueError, match=match):
         CNNEmbedding((32,), **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("out_channels", "normalization", "num_groups"),
+    [([6], "group", 6), ([1], "layer", None)],
+)
+def test_cnn_embedding_rejects_single_value_norm_groups(
+    out_channels, normalization, num_groups
+):
+    """A norm group of one value is always zero, so it must raise."""
+    with pytest.raises(ValueError, match="holds a single value"):
+        CNNEmbedding(
+            (1,),
+            out_channels_per_layer=out_channels,
+            num_conv_layers=1,
+            kernel_size=3,
+            pool_kernel_size=1,
+            normalization=normalization,
+            num_groups=num_groups,
+        )
+
+
+def test_npe_builds_with_batch_norm_cnn_of_spatial_size_one():
+    """Building NPE probes the embedding with one sample; batch norm must not fail."""
+    embedding_net = CNNEmbedding(
+        (1,),
+        out_channels_per_layer=[6],
+        num_conv_layers=1,
+        kernel_size=3,
+        pool_kernel_size=1,
+        normalization="batch",
+    )
+    batch_norm = embedding_net.cnn_subnet[1]
+    running_mean = batch_norm.running_mean.clone()
+
+    posterior_nn("maf", embedding_net=embedding_net)(
+        torch.randn(10, 2), torch.randn(10, 1)
+    )
+
+    # The probe restores train mode and leaves the running statistics untouched.
+    assert embedding_net.training and batch_norm.training
+    assert torch.equal(batch_norm.running_mean, running_mean)
+    assert batch_norm.num_batches_tracked == 0
 
 
 def test_causal_cnn_embedding_rejects_dilation_list_longer_than_layers():

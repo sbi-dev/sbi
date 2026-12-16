@@ -23,7 +23,10 @@ def get_numel(
     """
     Return number of elements from an embedded batch of inputs.
 
-    Offers option to warn if the embedded input is one-dimensional.
+    Offers option to warn if the embedded input is one-dimensional. The embedding
+    runs on a single sample in eval mode, so batch norm layers neither fail on a
+    batch of one nor update their running statistics. The training modes of all
+    submodules are restored afterwards.
 
     Args:
         batch_input: Batch of inputs.
@@ -37,8 +40,14 @@ def get_numel(
     if embedding_net is None:
         embedding_net = nn.Identity()
 
-    # Make sure the embedding_net is on the same device as the data.
-    numel = embedding_net.to(batch_input.device)(batch_input[:1]).numel()
+    training_modes = {module: module.training for module in embedding_net.modules()}
+    try:
+        # Make sure the embedding_net is on the same device as the data.
+        embedding_net.to(batch_input.device).eval()
+        numel = embedding_net(batch_input[:1]).numel()
+    finally:
+        for module, training in training_modes.items():
+            module.training = training
     if numel == 1 and warn_on_1d:
         warn(
             "In one-dimensional output space, this flow is limited to Gaussians",

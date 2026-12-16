@@ -88,16 +88,18 @@ def get_new_cnn_output_size(
     return tuple(out_after_pool)  # pyright: ignore[reportReturnType]
 
 
-def _make_norm(
-    normalization: str, num_groups: int, channels: int, use_2d_cnn: bool
-) -> nn.Module:
-    """Returns the normalization layer for a layer with `channels` channels."""
-    if normalization == "layer":
-        # One group normalizes over channels and spatial dimensions jointly.
-        return nn.GroupNorm(1, channels)
-    if normalization == "group":
-        return nn.GroupNorm(num_groups, channels)
-    return nn.BatchNorm2d(channels) if use_2d_cnn else nn.BatchNorm1d(channels)
+# Maps each `normalization` name to a layer built from (channels, num_groups,
+# use_2d_cnn). Used both to validate the name and to build the layer.
+_NORM_LAYERS = {
+    # One group normalizes over channels and spatial dimensions jointly.
+    "layer": lambda channels, num_groups, use_2d_cnn: nn.GroupNorm(1, channels),
+    "group": lambda channels, num_groups, use_2d_cnn: nn.GroupNorm(
+        num_groups, channels
+    ),
+    "batch": lambda channels, num_groups, use_2d_cnn: (
+        nn.BatchNorm2d(channels) if use_2d_cnn else nn.BatchNorm1d(channels)
+    ),
+}
 
 
 class CNNEmbedding(nn.Module):
@@ -136,7 +138,7 @@ class CNNEmbedding(nn.Module):
         kernel_size: int = 5,
         pool_kernel_size: int = 2,
         normalization: Optional[Literal["layer", "group", "batch"]] = None,
-        num_groups: int = 1,
+        num_groups: Optional[int] = None,
     ):
         """Convolutional embedding network.
 
@@ -166,12 +168,20 @@ class CNNEmbedding(nn.Module):
             normalization: Normalization between each convolution and its ReLU:
                 `"layer"` (over channels and spatial dimensions), `"group"`
                 (`num_groups` groups of channels), `"batch"`, or None for none.
-            num_groups: Number of channel groups for `normalization="group"`. Must
-                divide every entry of `out_channels_per_layer`.
+                `"batch"` couples the samples of a training batch: in training
+                mode, each embedding depends on the other samples in its batch.
+            num_groups: Number of channel groups. Required for
+                `normalization="group"` and must divide every entry of
+                `out_channels_per_layer`; must be None otherwise.
 
-        For wide or deep convolution stacks, `normalization="layer"` (or
-        `"group"`) usually trains more reliably. The default builds the plain
+        Unlike `"batch"`, `"layer"` and `"group"` do not depend on the batch
+        size (Wu & He, 2018, "Group Normalization"). The default builds the plain
         network of earlier versions, so saved weights still load.
+
+        Raises:
+            ValueError: If an option is invalid, e.g., if a `"layer"` or
+                `"group"` normalization group would hold a single value, which
+                GroupNorm maps to zero regardless of the input.
         """
         super(CNNEmbedding, self).__init__()
 
@@ -206,19 +216,27 @@ class CNNEmbedding(nn.Module):
                 f"but num_conv_layers is {num_conv_layers}. Pass one entry per "
                 "convolutional layer."
             )
-        if normalization not in (None, "layer", "group", "batch"):
+        if normalization is not None and normalization not in _NORM_LAYERS:
             raise ValueError(
-                "normalization must be None, 'layer', 'group' or 'batch', but got "
-                f"{normalization!r}."
+                f"normalization must be None or one of {list(_NORM_LAYERS)}, but "
+                f"got {normalization!r}."
             )
-        if normalization == "group" and num_groups < 1:
-            raise ValueError(f"num_groups must be at least 1, but got {num_groups}.")
-        if normalization == "group" and any(
-            channels % num_groups != 0 for channels in out_channels_per_layer
-        ):
+        if normalization == "group":
+            if num_groups is None:
+                raise ValueError("normalization='group' requires num_groups.")
+            if num_groups < 1:
+                raise ValueError(
+                    f"num_groups must be at least 1, but got {num_groups}."
+                )
+            if any(channels % num_groups != 0 for channels in out_channels_per_layer):
+                raise ValueError(
+                    f"num_groups={num_groups} must divide every entry of "
+                    f"out_channels_per_layer={out_channels_per_layer}."
+                )
+        elif num_groups is not None:
             raise ValueError(
-                f"num_groups={num_groups} must divide every entry of "
-                f"out_channels_per_layer={out_channels_per_layer}."
+                "num_groups is only used with normalization='group', but got "
+                f"normalization={normalization!r} and num_groups={num_groups}."
             )
 
         # define input shape with channel
@@ -244,14 +262,22 @@ class CNNEmbedding(nn.Module):
             # in earlier versions.
             if normalization is not None:
                 cnn_layers.append(
-                    _make_norm(
-                        normalization,
-                        num_groups,
-                        out_channels_per_layer[ii],
-                        use_2d_cnn,
+                    _NORM_LAYERS[normalization](
+                        out_channels_per_layer[ii], num_groups, use_2d_cnn
                     )
                 )
             cnn_layers += [nn.ReLU(inplace=True), pool]
+            # The norm sees the conv output, i.e., the size before pooling.
+            conv_output_size = [
+                calculate_filter_output_size(
+                    size,
+                    conv_layer.padding[dim],
+                    conv_layer.dilation[dim],
+                    conv_layer.kernel_size[dim],
+                    conv_layer.stride[dim],
+                )
+                for dim, size in enumerate(cnn_output_size)
+            ]
             # Calculate change of output size of each CNN layer
             cnn_output_size = get_new_cnn_output_size(cnn_output_size, conv_layer, pool)
 
@@ -264,6 +290,21 @@ class CNNEmbedding(nn.Module):
                     f"{ii + 1}. Use a smaller kernel_size or pool_kernel_size"
                     f"{fewer_layers_hint}."
                 )
+            if normalization in ("layer", "group"):
+                # num_groups is None for "layer", i.e., a single group.
+                values_per_group = (
+                    out_channels_per_layer[ii]
+                    // (num_groups or 1)
+                    * prod(conv_output_size)
+                )
+                if values_per_group == 1:
+                    raise ValueError(
+                        f"With normalization={normalization!r}, each normalization "
+                        f"group at layer {ii + 1} holds a single value, which "
+                        "GroupNorm maps to zero, so the embedding would ignore "
+                        "its input. Use fewer groups, more channels or a larger "
+                        "conv output (larger input or smaller kernel_size)."
+                    )
 
         self.cnn_subnet = nn.Sequential(*cnn_layers)
 

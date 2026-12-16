@@ -10,7 +10,7 @@
 
 ### ⭐ New Features
 
-* **`CNNEmbedding` gets `normalization` and `num_groups` options** ([#2354](https://github.com/sbi-dev/sbi/pull/2354) by @manuelgloeckler): `normalization="layer"`, `"group"` or `"batch"` adds a norm between each convolution and its ReLU. The default builds the previous network, so saved weights still load.
+* **`CNNEmbedding` gets `normalization` and `num_groups` options** ([#2354](https://github.com/sbi-dev/sbi/pull/2354) by @manuelgloeckler): `normalization="layer"`, `"group"` (with `num_groups`) or `"batch"` adds a norm between each convolution and its ReLU. The default builds the previous network, so saved weights still load.
 
 ### 🐛 Bug Fixes
 
@@ -18,6 +18,7 @@
 * **Priors and posteriors that hold a Python module work with VI and device moves** ([#2326](https://github.com/sbi-dev/sbi/pull/2326) by @janfb): the tensor walks behind device detection and device moves no longer enter Python modules, so a prior with, e.g., an array namespace `xp = numpy` no longer fails.
 * **Alpha VI with `dreg=True` uses the right gradient weights** ([#2273](https://github.com/sbi-dev/sbi/pull/2273) by @Rohan-Dedhia): the gradients were `n_particles` times too large at alpha=0, and biased for alpha other than 0 and 1. `unbiased=True` with `dreg=True` now raises a ValueError. The VI warm-up now ends with a fresh optimizer state, so its Adam moments no longer slow down losses with small gradients, such as IW or alpha=0 VI with `dreg=True`.
 * **`plot_summary` draws into a passed `fig` or `axes` alone, keeps a `label` in `plot_kwargs` and warns about subsampling for every tag** ([#2290](https://github.com/sbi-dev/sbi/pull/2290) by @janfb)
+* **Network builders probe the embedding net in eval mode** ([#2354](https://github.com/sbi-dev/sbi/pull/2354) by @manuelgloeckler): building an estimator no longer fails for a batch-norm embedding whose output has spatial size 1, and no longer updates its running statistics.
 
 ## v0.28.0
 
