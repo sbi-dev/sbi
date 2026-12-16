@@ -1173,3 +1173,18 @@ def test_torch_load_map_location_moves_restricted_prior_proposal():
     assert loaded.proposal.sample((10,)).device.type == "cpu"
     samples = loaded.sample((2,), x=zeros(1, 2), show_progress_bars=False)
     assert samples.device.type == "cpu"
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="measures CUDA memory")
+def test_improper_prior_leaves_cpu_data_on_the_cpu():
+    """Without a prior, `data_device="cpu"` keeps theta off the training GPU."""
+    theta = torch.randn(100_000, 10)
+    trainer = NPE(device="cuda")
+    allocated_before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+
+    trainer.append_simulations(theta, theta, data_device="cpu")
+
+    assert torch.cuda.max_memory_allocated() - allocated_before < theta.nbytes
+    assert trainer._prior.mean.device.type == "cuda"
