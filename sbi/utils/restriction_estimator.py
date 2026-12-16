@@ -201,8 +201,13 @@ class RestrictionEstimator:
         else:
             assert isinstance(self._valid_or_invalid_criterion, Callable)
             label = self._valid_or_invalid_criterion(x)
+            if label.shape not in ((len(x),), (len(x), 1)):
+                raise ValueError(
+                    "`decision_criterion` must return one label per simulation, of "
+                    f"shape ({len(x)},), but returned shape {tuple(label.shape)}."
+                )
 
-        label = label.long()
+        label = label.reshape(len(x)).long()
 
         if self._data_round_index:
             self._data_round_index.append(self._data_round_index[-1] + 1)
