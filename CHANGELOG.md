@@ -16,10 +16,6 @@
 * **`plot_summary` draws into a passed `fig` or `axes` alone, keeps a `label` in `plot_kwargs` and warns about subsampling for every tag** ([#2290](https://github.com/sbi-dev/sbi/pull/2290) by @janfb)
 * **NPE-PFN no longer returns or conditions on infinite samples** ([#2391](https://github.com/sbi-dev/sbi/pull/2391) by @manuelgloeckler): TabPFN's bar distribution can draw ±inf in its tails. Such a value is now treated as missing for the remaining dimensions, and the whole sample is redrawn (up to 10 attempts, then a `RuntimeError`), so `TabPFNFlow` only returns finite samples, with the log-probs of exactly those samples.
 * **Simulating no longer turns on deterministic cuDNN for the rest of the session** ([#2177](https://github.com/sbi-dev/sbi/pull/2177) by @BHARATH0153): for deterministic convolutions, call `seed_all_backends(seed)` from `sbi.utils.sbiutils`.
-* **Rejection sampling no longer biases samples when its envelope search misses the maximum** (by @janfb): a draw above the envelope was accepted with probability one, which widened narrow posteriors; sampling now starts again with the envelope raised to that draw, up to three times, and warns if that is not enough.
-* **NPE-PFN samples with `sample_with="rejection"`** (by @janfb): TabPFN has no gradients, so the envelope is now the largest ratio among the proposal draws, without gradient ascent.
-* **NPE-PFN on a GPU samples with `direct`, `rejection` and `importance`** (by @janfb): these posteriors and their potential now live on the trainer's device, as `filtered_direct` does, instead of on the CPU. `potential()` of a direct or filtered-direct posterior now follows the posterior's device too.
-* **NPE-PFN raises a clear `NotImplementedError` for gradient-based methods** (by @janfb): `map()` and gradient steps in rejection sampling used to fail with "Can't call numpy() on Tensor that requires grad"; TabPFN provides no gradients.
 
 ## v0.28.0
 
