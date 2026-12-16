@@ -989,6 +989,7 @@ def test_npe_pfn_on_device(prior_device, posterior_parameters):
     assert log_probs.device.type == expected_device, (
         f"log_prob is on {log_probs.device}, expected {prior_device}."
     )
+    assert posterior.potential(samples).device.type == expected_device
 
     assert (
         posterior.potential_fn.posterior_estimator._context_input.device.type == "cpu"

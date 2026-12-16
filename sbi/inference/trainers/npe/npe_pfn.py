@@ -18,6 +18,7 @@ from sbi.inference.posteriors.posterior_parameters import (
     ImportanceSamplingPosteriorParameters,
     RejectionPosteriorParameters,
 )
+from sbi.inference.potentials import posterior_estimator_based_potential
 from sbi.inference.potentials.posterior_based_potential import PosteriorBasedPotential
 from sbi.inference.trainers._contracts import LossArgs, StartIndexContext
 from sbi.inference.trainers.base import NeuralInference
@@ -40,7 +41,7 @@ from sbi.utils import (
     validate_theta_and_x,
     warn_if_invalid_for_zscoring,
 )
-from sbi.utils.sbiutils import ImproperEmpirical, mask_sims_from_prior, mcmc_transform
+from sbi.utils.sbiutils import ImproperEmpirical, mask_sims_from_prior
 
 _Sampler = Literal["direct", "filtered_direct", "rejection", "importance"]
 _SAMPLE_WITH: Dict[type, _Sampler] = {
@@ -395,9 +396,9 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
             to unconstrained space.
         """
 
-        potential_fn = PosteriorBasedPotential(estimator, prior, device=self._device)
-        theta_transform = mcmc_transform(prior, device=self._device)
-        return potential_fn, theta_transform
+        return posterior_estimator_based_potential(
+            posterior_estimator=estimator, prior=prior, device=self._device
+        )
 
     def _get_losses(self, batch: Sequence[Tensor], loss_args: LossArgs) -> Tensor:
         """Not implemented because NPE-PFN does not optimize a training loss."""
