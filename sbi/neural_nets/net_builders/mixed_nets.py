@@ -70,6 +70,16 @@ def _build_mixed_density_estimator(
         num_disc = int(torch.sum(_is_discrete(batch_x)))
     else:
         num_disc = len(config.num_categories_per_variable)
+    num_columns = batch_x.shape[-1]
+    if not 0 < num_disc < num_columns:
+        raise ValueError(
+            "The mixed estimator (MNLE, MNPE) needs at least one continuous column "
+            "followed by at least one discrete column, but got "
+            f"{num_columns} column(s), of which {num_disc} discrete. Columns that "
+            "hold whole numbers only count as discrete, unless "
+            "`num_categories_per_variable` is set. For continuous data only, use NLE "
+            "or NPE."
+        )
     cont_x, disc_x = _separate_input(batch_x, num_discrete_columns=num_disc)
 
     embedding_net = build_z_scored_embedding_net(
