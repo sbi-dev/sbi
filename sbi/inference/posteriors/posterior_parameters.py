@@ -24,6 +24,7 @@ from sbi.utils.typechecks import (
     is_nonnegative_int,
     is_positive_float,
     is_positive_int,
+    validate_max_width,
     validate_target_accept,
 )
 
@@ -254,6 +255,14 @@ class MCMCPosteriorParameters(PosteriorParameters):
             test, and `nuts_pymc` keeps PyMC's backend default. Ignored by
             `slice_pymc`, the Pyro samplers (`hmc_pyro`, `nuts_pyro`) and the numpy
             slice samplers.
+        max_width: Maximum total width of a bracket in the slice samplers
+            `slice_np` and `slice_np_vectorized`, in the transformed
+            (unconstrained) space that MCMC runs in. Must be positive. A finite
+            value bounds the stepping-out on heavy-tailed or flat potentials:
+            the bracket width is clipped to `max_width` and the stepping-out
+            budget is split at random between both ends, as in Neal (2003), so
+            sampling stays unbiased. The default `inf` does not cap the
+            bracket. Ignored by the other samplers.
     """
 
     method: Literal[
@@ -273,11 +282,13 @@ class MCMCPosteriorParameters(PosteriorParameters):
     num_workers: int = 1
     mp_context: Literal["fork", "spawn"] = "spawn"
     target_accept: Optional[float] = None
+    max_width: float = float("inf")
 
     def validate(self):
         """Validate MCMCPosteriorParameters fields."""
 
         validate_target_accept(self.target_accept)
+        validate_max_width(self.max_width)
 
         if not (
             self.init_strategy_parameters is None

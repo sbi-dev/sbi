@@ -268,6 +268,129 @@ def test_mcmc_posterior_rejects_invalid_target_accept():
         posterior.sample((1,), method="hmc_pymc", target_accept=0.0)
 
 
+@pytest.mark.parametrize("init_width", (0.01, 1.0, 1))
+def test_slice_np_max_width_bounds_bracket(init_width):
+    """On a flat log prob, no bracket exceeds `max_width`, in tuning or sampling.
+
+    An integer `init_width` must not truncate the tuned widths to zero.
+    """
+    max_width = 0.1
+    sampler = SliceSampler(
+        x=np.zeros(1),
+        lp_f=lambda theta: 0.0,
+        max_width=max_width,
+        init_width=init_width,
+        tuning=20,
+    )
+    sampler.gen(5)  # Tunes the bracket width from brackets capped at `max_width`.
+    assert sampler.width is not None and 0 < sampler.width[0] <= max_width + 1e-12
+
+    for _ in range(20):
+        _, bracket_width = sampler._sample_from_conditional(0, 0.0, np.random)
+        assert bracket_width <= max_width + 1e-12
+
+    vectorized = SliceSamplerVectorized(
+        log_prob_fn=lambda theta: np.zeros(len(theta)),
+        init_params=np.zeros((2, 1)),
+        num_chains=2,
+        max_width=max_width,
+        init_width=init_width,
+        tuning=20,
+        verbose=False,
+    )
+    vectorized.run(5)
+    for chain in vectorized.state.values():
+        assert 0 < chain["width"][0] <= max_width + 1e-12
+        assert chain["ux"] - chain["lx"] <= max_width + 1e-12
+
+
+@pytest.mark.mcmc
+@pytest.mark.parametrize(
+    "slice_sampler",
+    (SliceSamplerVectorized, pytest.param(SliceSamplerSerial, marks=pytest.mark.slow)),
+)
+def test_slice_np_binding_max_width_keeps_uniform_target_invariant(slice_sampler):
+    """A binding `max_width` must not bias the sampler near the support boundary.
+
+    Chains start from the uniform target on [0, 1], so an invariant kernel keeps
+    their final states uniform. Capping each bracket end by its distance from the
+    current value undersamples the edges (edge mass ~0.42 instead of 0.5) and fails.
+    """
+    from scipy.stats import kstest
+
+    def uniform_log_prob(theta):
+        inside = np.all((theta >= 0.0) & (theta <= 1.0), axis=-1)
+        return np.where(inside, 0.0, -np.inf)
+
+    num_chains = 1000
+    np.random.seed(0)
+    torch.manual_seed(0)  # `SliceSamplerSerial` seeds its chains from torch.
+    sampler = slice_sampler(
+        log_prob_fn=uniform_log_prob,
+        init_params=np.random.rand(num_chains, 1),
+        num_chains=num_chains,
+        max_width=0.5,
+        init_width=0.1,  # Fixed width, so the cap binds throughout.
+        tuning=0,
+        verbose=False,
+    )
+    final_states = sampler.run(100)[:, -1, 0]
+
+    assert kstest(final_states, "uniform").pvalue > 0.01
+
+
+@pytest.mark.mcmc
+@pytest.mark.parametrize("method", ("slice_np", "slice_np_vectorized"))
+def test_mcmc_posterior_passes_max_width_to_slice_sampler(method):
+    """`max_width` reaches the numpy slice samplers and stops endless step-out."""
+    num_potential_calls = []
+
+    def flat_potential(theta, x_o):
+        # Without a finite `max_width`, the brackets of a flat potential step out
+        # forever; fail fast instead of hanging if `max_width` is dropped.
+        num_potential_calls.append(1)
+        if len(num_potential_calls) > 100_000:
+            raise RuntimeError("Slice sampler brackets did not stop stepping out.")
+        return zeros(theta.shape[0])
+
+    prior = BoxUniform(-ones(2), ones(2))
+    posterior = MCMCPosterior(
+        flat_potential,
+        proposal=prior,
+        method=method,
+        warmup_steps=5,
+        num_chains=2,
+        init_strategy="proposal",
+        max_width=2.0,
+    )
+    samples = posterior.sample((10,), x=zeros(1), show_progress_bars=False)
+    assert torch.isfinite(samples).all()
+    assert posterior._posterior_sampler.max_width == 2.0
+
+    # A per-call value overrides the one set at init.
+    posterior.sample((10,), x=zeros(1), max_width=0.5, show_progress_bars=False)
+    assert posterior._posterior_sampler.max_width == 0.5
+
+
+@pytest.mark.parametrize("max_width", (0.0, -1.0, float("nan"), "1", True))
+def test_mcmc_max_width_rejects_invalid_values(max_width):
+    """`max_width` must be a positive number at every public boundary."""
+    prior = BoxUniform(-ones(2), ones(2))
+    with pytest.raises(ValueError, match="max_width"):
+        MCMCPosterior(lambda theta, x_o: zeros(1), proposal=prior, max_width=max_width)
+    posterior = MCMCPosterior(lambda theta, x_o: zeros(1), proposal=prior)
+    with pytest.raises(ValueError, match="max_width"):
+        posterior.sample((1,), x=zeros(1), max_width=max_width)
+
+
+def test_mcmc_posterior_parameters_max_width():
+    """`MCMCPosteriorParameters` defaults to an uncapped bracket and validates."""
+    assert MCMCPosteriorParameters().max_width == float("inf")
+    assert MCMCPosteriorParameters(max_width=3).max_width == 3.0
+    with pytest.raises(ValueError, match="max_width"):
+        MCMCPosteriorParameters(max_width=0.0)
+
+
 def _gaussian_potential_posterior():
     prior = BoxUniform(low=-2 * ones(2), high=2 * ones(2))
 
