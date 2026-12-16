@@ -785,7 +785,11 @@ def _validate_tensor_properties_and_device(
 
 
 def validate_theta_and_x(
-    theta: Any, x: Any, data_device: str = "cpu", training_device: str = "cpu"
+    theta: Any,
+    x: Any,
+    data_device: str = "cpu",
+    training_device: str = "cpu",
+    prior: Optional[Distribution] = None,
 ) -> Tuple[Tensor, Tensor]:
     r"""
     Checks if the passed $(\theta, x)$ are valid.
@@ -805,13 +809,16 @@ def validate_theta_and_x(
 
     Raises:
         TypeError: If theta or x is not a float32 `torch.Tensor`.
-        ValueError: If theta and x have different numbers of rows.
+        ValueError: If theta and x have different numbers of rows, or if one row of
+            theta does not hold one value per parameter of the prior.
 
     Args:
         theta: Parameters.
         x: Simulation outputs.
         data_device: Device where data is stored.
         training_device: Training device for net.
+        prior: Prior to check the number of parameters per row of theta against.
+            If None, the number is not checked.
     """
     theta = _validate_tensor_properties_and_device(
         theta, "theta", data_device, training_device, torch.float32
@@ -836,6 +843,18 @@ def validate_theta_and_x(
         theta = theta.unsqueeze(-1)
     if x.ndim == 1:
         x = x.unsqueeze(-1)
+
+    if isinstance(prior, Distribution):
+        # Custom distributions may not declare their shapes, so the sample decides.
+        prior_shape = prior.batch_shape + prior.event_shape
+        num_parameters = prior_shape.numel() if prior_shape else prior.sample().numel()
+        num_values = theta.shape[1:].numel()
+        if num_values != num_parameters:
+            raise ValueError(
+                f"Each simulation in theta holds {num_values} value(s), but the prior "
+                f"has {num_parameters} parameter(s). Pass theta of shape "
+                f"(num_simulations, {num_parameters})."
+            )
 
     return theta, x
 

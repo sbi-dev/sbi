@@ -197,7 +197,9 @@ class RestrictionEstimator:
         """
 
         x_is_flat = isinstance(x, Tensor) and x.ndim < 2
-        theta, x = validate_theta_and_x(theta, x, training_device=self._device)
+        theta, x = validate_theta_and_x(
+            theta, x, training_device=self._device, prior=self._prior
+        )
         # The criterion gets flat x as passed; x is stored with a column, so batches
         # of either shape concatenate.
         criterion_x = x.squeeze(-1) if x_is_flat else x
