@@ -9,9 +9,22 @@ import torch
 
 import sbi.inference
 from sbi import utils
-from sbi.inference import FMPE, NPE, infer
+from sbi.diagnostics import LC2ST
+from sbi.inference import (
+    FMPE,
+    NPE,
+    NPSE,
+    MCMCPosterior,
+    MarginalTrainer,
+    RejectionPosterior,
+    VectorFieldPosterior,
+    infer,
+)
+from sbi.inference.posteriors import EnsemblePosterior
 from sbi.inference.trainers import nle, npe, nre
+from sbi.neural_nets import FlowMatchingConfig
 from sbi.utils.removed_names import REMOVED_MODULES, REMOVED_NAMES, RENAMED_METHODS
+from sbi.utils.sbiutils import log_prob_or_potential
 
 
 def test_infer():
@@ -50,6 +63,20 @@ def test_get_dataloaders(training_batch_size):
     )
 
     assert len(val_loader) * val_loader.batch_size == int(validation_fraction * N)
+
+
+@pytest.mark.parametrize(
+    "num_simulations, validation_fraction",
+    [(1, 0.1), (10, 0.0)],
+)
+def test_get_dataloaders_rejects_empty_split(num_simulations, validation_fraction):
+    """An empty training or validation split raises a clear error."""
+    inferer = NPE()
+    inferer.append_simulations(
+        torch.zeros(num_simulations, 1), torch.zeros(num_simulations, 1)
+    )
+    with pytest.raises(ValueError, match="validation_fraction"):
+        inferer.get_dataloaders(0, validation_fraction=validation_fraction)
 
 
 @pytest.mark.parametrize("name", ("NPE", "NLE", "NRE"))
@@ -109,6 +136,7 @@ def test_removed_names_name_their_replacement(name, replacement):
     "package",
     (
         "sbi.utils",
+        "sbi.inference.potentials",
         "sbi.inference.trainers.npe",
         "sbi.inference.trainers.nle",
         "sbi.inference.trainers.nre",
@@ -204,6 +232,29 @@ def test_canonical_shorthands_do_not_warn():
         assert sbi.inference.NLE is sbi.inference.NLE_A
         assert sbi.inference.NRE is sbi.inference.NRE_B
     assert {"NPE", "NLE", "NRE", "infer"} <= set(sbi.inference.__all__)
+
+
+def test_vector_field_posterior_ode_rejects_iid_and_guidance():
+    """iid methods and guidance adjust the score, which ODE sampling does not use. An
+    ensemble raises as well, also when it would not draw its ODE posterior."""
+    theta, x = torch.randn(20, 2), torch.randn(20, 2)
+    estimator = FlowMatchingConfig().build(theta, x)
+    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
+    posterior = VectorFieldPosterior(estimator, prior, sample_with="ode")
+    sde_posterior = VectorFieldPosterior(estimator, prior, sample_with="sde")
+    ensemble = EnsemblePosterior([sde_posterior, posterior], weights=[1.0, 0.0])
+    potential_fn = posterior.potential_fn
+
+    for sampled in (posterior, ensemble):
+        with pytest.raises(ValueError, match="per observation.*ignores guidance"):
+            sampled.sample(
+                (1,),
+                x=torch.zeros(3, 2),
+                guidance_method="interval",
+                guidance_params={},
+                show_progress_bars=False,
+            )
+    assert posterior.potential_fn is potential_fn, "A rejected call keeps the binding."
 
 
 @pytest.mark.parametrize(
@@ -326,3 +377,63 @@ def test_vector_field_converged_resets_between_runs():
     inference._converged(epoch=0, stop_after_epochs=20)
 
     assert inference._best_val_loss == pytest.approx(stale_best + 10.0)
+
+
+@pytest.mark.parametrize(
+    ("build", "replacement"),
+    [
+        (lambda prior: NPE(prior, summary_writer=object()), "tracker="),
+        (lambda prior: MarginalTrainer(summary_writer=object()), "tracker="),
+        (lambda prior: FMPE(prior, density_estimator=object()), "vf_estimator"),
+        (lambda prior: NPSE(prior, density_estimator=object()), "vf_estimator"),
+        (lambda prior: NPSE(prior, score_estimator=object()), "vf_estimator"),
+    ],
+    ids=["summary_writer", "marginal_summary_writer", "fmpe", "npse", "npse_score"],
+)
+def test_removed_arguments_name_their_replacement(build, replacement):
+    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
+    with pytest.raises(TypeError, match=rf"removed.*v0\.28\.0.*{replacement}"):
+        build(prior)
+
+
+@pytest.mark.parametrize("posterior_cls", (MCMCPosterior, RejectionPosterior))
+def test_log_prob_of_unnormalized_posteriors_warns_and_returns_the_potential(
+    posterior_cls,
+):
+    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
+    posterior = posterior_cls(lambda theta, x_o: prior.log_prob(theta), prior)
+    posterior.set_default_x(torch.zeros(1, 2))
+    theta = prior.sample((3,))
+
+    with pytest.warns(FutureWarning, match=r"removed in sbi v0\.29\.0.*potential"):
+        log_prob = posterior.log_prob(theta)
+
+    assert torch.equal(log_prob, posterior.potential(theta))
+
+
+def test_sbi_scores_an_ensemble_of_unnormalized_posteriors_without_warning():
+    """Samplers and the density thresholder use the ensemble's potential."""
+    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
+    members = [
+        MCMCPosterior(lambda theta, x_o: prior.log_prob(theta), prior) for _ in range(2)
+    ]
+    ensemble = EnsemblePosterior(members).set_default_x(torch.zeros(1, 2))
+    theta = prior.sample((3,))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        log_prob = log_prob_or_potential(ensemble, theta)
+
+    assert torch.equal(log_prob, ensemble.potential(theta))
+
+
+def test_logging_level_warns():
+    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
+    with pytest.warns(FutureWarning, match=r"`logging_level` has no effect"):
+        NPE(prior, logging_level="INFO")
+
+
+def test_lc2st_requires_a_null_trial():
+    samples = torch.zeros(10, 2)
+    with pytest.raises(ValueError, match="num_trials_null must be at least 1"):
+        LC2ST(samples, samples, samples, num_trials_null=0)

@@ -7,8 +7,10 @@ import pytest
 import torch
 from torch import ones, zeros
 
+from sbi.inference import simulate_for_sbi
 from sbi.simulators.linear_gaussian import diagonal_linear_gaussian
 from sbi.simulators.simutils import simulate_in_batches
+from sbi.utils.sbiutils import seed_all_backends
 from sbi.utils.torchutils import BoxUniform
 
 
@@ -66,3 +68,59 @@ def test_simulate_in_batches_with_scalar_parameters(batch_size):
     )
 
     assert torch.equal(x, theta[:, None] + 1)
+
+
+@pytest.fixture
+def nondefault_cudnn_flags():
+    """Set the cuDNN flags to values seeding must not overwrite, then restore them.
+
+    The default of `deterministic=False, benchmark=False` cannot tell whether a call
+    left the flags alone or set them, so we start from a non-default state.
+    """
+    flags = (torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark)
+    torch.backends.cudnn.deterministic = False
+    torch.backends.cudnn.benchmark = True
+    yield
+    torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark = flags
+
+
+def test_seed_all_backends_sets_cudnn_flags(nondefault_cudnn_flags):
+    seed_all_backends(42)
+
+    assert torch.backends.cudnn.deterministic is True
+    assert torch.backends.cudnn.benchmark is False
+
+
+def test_simulating_leaves_cudnn_flags(nondefault_cudnn_flags):
+    """Simulating must not change global cuDNN settings, see #2159."""
+    prior = BoxUniform(zeros(5), ones(5))
+    theta = prior.sample((4,))
+
+    simulate_for_sbi(
+        diagonal_linear_gaussian, prior, 4, seed=42, show_progress_bar=False
+    )
+    simulate_in_batches(
+        diagonal_linear_gaussian, theta, 2, seed=42, show_progress_bars=False
+    )
+
+    assert torch.backends.cudnn.deterministic is False
+    assert torch.backends.cudnn.benchmark is True
+
+
+def _worker_flag_simulator(theta):
+    """Report the cuDNN flag of the process that runs this simulator."""
+    return torch.full((len(theta), 1), float(torch.backends.cudnn.deterministic))
+
+
+def test_workers_leave_cudnn_flags(nondefault_cudnn_flags):
+    # The workers seed themselves, so the simulator reports their flag back.
+    x = simulate_in_batches(
+        _worker_flag_simulator,
+        zeros(4, 2),
+        2,
+        num_workers=2,
+        seed=42,
+        show_progress_bars=False,
+    )
+
+    assert x.unique().tolist() == [0.0]

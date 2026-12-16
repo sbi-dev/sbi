@@ -27,6 +27,7 @@ from sbi.utils.metrics import (
     posterior_shrinkage,
     posterior_zscore,
     regularized_ot_dual,
+    unbiased_mmd_squared,
     unbiased_mmd_squared_hypothesis_test,
     wasserstein_2_squared,
     wasserstein_distance,
@@ -148,6 +149,17 @@ def test_c2st_clones_classifier_instance():
 def test_c2st_invalid_classifier_raises(classifier):
     with pytest.raises(ValueError, match="classifier"):
         c2st(torch.randn(50, 2), torch.randn(50, 2), classifier=classifier)
+
+
+def test_c2st_chance_level_with_unequal_sample_counts():
+    with pytest.warns(UserWarning, match="random samples"):
+        assert 0.4 < c2st(torch.zeros(100, 1), torch.zeros(1000, 1)) < 0.6
+
+
+def test_c2st_with_integer_samples():
+    x = torch.randint(0, 3, (200, 1))
+    y = torch.randint(0, 3, (200, 1))
+    assert c2st(x, y) == c2st(x.float(), y.float())
 
 
 def test_c2st_keeps_inputs_unchanged():
@@ -452,3 +464,26 @@ def test_batched_distance_matches_unbatched(distance, x_o_shape, batch_size):
     actual = Distance(distance, batch_size=batch_size)(x_o, x)
 
     assert torch.allclose(actual, expected)
+
+
+SAMPLE_METRICS = (
+    c2st,
+    unbiased_mmd_squared,
+    biased_mmd,
+    wasserstein_2_squared,
+    posterior_shrinkage,
+)
+
+
+@pytest.mark.parametrize("metric", SAMPLE_METRICS)
+def test_sample_metrics_read_1d_input_as_one_feature(metric):
+    torch.manual_seed(0)
+    x, y = torch.randn(50), torch.randn(60) + 1.0
+
+    assert torch.allclose(metric(x, y), metric(x[:, None], y[:, None]))
+
+
+@pytest.mark.parametrize("metric", SAMPLE_METRICS)
+def test_sample_metrics_reject_different_numbers_of_features(metric):
+    with pytest.raises(ValueError, match="same (number of features|shape per sample)"):
+        metric(torch.randn(50), torch.randn(50, 3))
