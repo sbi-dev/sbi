@@ -3,12 +3,14 @@
 
 
 import contextlib
+import warnings
 from typing import Callable, Optional
 
 import joblib
 import torch
 from torch import Tensor
 
+from sbi.utils.sbiutils import seed_random_states
 from sbi.utils.simulation_utils import simulate_from_theta
 
 
@@ -20,18 +22,13 @@ def simulate_in_batches(
     seed: Optional[int] = None,
     show_progress_bars: bool = True,
 ) -> Tensor:
-    r"""
-    Return simulations $x$ for parameters $\theta$ conducted batchwise.
-
-    Runs `simulate_from_theta` with a simulator that takes a batch of parameter sets.
+    r"""Deprecated, removed in sbi 0.30: use `simulate_from_theta`.
 
     Args:
-        simulator: Simulator callable (a function or a class with `__call__`) that
-            takes a batch of parameter sets.
-        theta: All parameters $\theta$ sampled from prior or posterior.
+        simulator: Simulator that takes a batch of parameter sets.
+        theta: Parameters of shape (num_simulations, \*parameter_shape).
         sim_batch_size: Number of parameter sets per simulator call. If None, all
-            are simulated in one call. When using multiple workers, increasing this
-            batch size can further speed up simulations by reducing overhead.
+            are simulated in one call.
         num_workers: Number of workers for multiprocessing.
         seed: Seed for reproducibility. Every simulator call gets its own seed
             derived from it.
@@ -40,17 +37,14 @@ def simulate_in_batches(
     Returns:
         Simulations $x$.
     """
-    if theta.ndim == 1:
-        # Scalar parameters, e.g. from MCABC with a scalar prior. The simulator still
-        # gets batches of shape (batch_size,).
-        return simulate_in_batches(
-            lambda theta_batch: simulator(theta_batch[:, 0]),
-            theta[:, None],
-            sim_batch_size,
-            num_workers,
-            seed,
-            show_progress_bars,
-        )
+    warnings.warn(
+        "`simulate_in_batches` is deprecated and will be removed in sbi 0.30. Use "
+        "`simulate_from_theta(simulator, theta, simulator_is_batched=True)` from "
+        "`sbi.inference`.",
+        FutureWarning,
+        stacklevel=2,
+    )
+    seed_random_states(seed)
     x = simulate_from_theta(
         simulator,
         theta,

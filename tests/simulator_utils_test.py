@@ -7,13 +7,14 @@ import pytest
 import torch
 from torch import ones, zeros
 
-from sbi.inference import simulate_for_sbi
+from sbi.inference import simulate_for_sbi, simulate_from_theta
 from sbi.simulators.linear_gaussian import diagonal_linear_gaussian
 from sbi.simulators.simutils import simulate_in_batches
 from sbi.utils.sbiutils import seed_all_backends
 from sbi.utils.torchutils import BoxUniform
 
 
+@pytest.mark.filterwarnings("ignore:`simulate_in_batches` is deprecated")
 @pytest.mark.parametrize("num_sims", (0, 10))
 @pytest.mark.parametrize("batch_size", (1, 10))
 @pytest.mark.parametrize(
@@ -40,36 +41,6 @@ def test_simulate_in_batches(
         assert torch.equal(x1, x2)
 
 
-def test_seeded_simulate_in_batches_does_not_depend_on_num_workers():
-    """Every call gets its own seed, so workers do not change or repeat the noise."""
-    theta = zeros(30, 2)
-    x, x_with_workers = [
-        simulate_in_batches(
-            lambda theta: theta + torch.randn_like(theta),
-            theta,
-            num_workers=num_workers,
-            seed=0,
-            show_progress_bars=False,
-        )
-        for num_workers in [1, 2]
-    ]
-
-    assert len(torch.unique(x, dim=0)) == 30
-    assert torch.equal(x, x_with_workers)
-
-
-@pytest.mark.parametrize("batch_size", (1, None))
-def test_simulate_in_batches_with_scalar_parameters(batch_size):
-    """Parameters of shape (num_simulations,), e.g. from MCABC with a scalar prior."""
-    theta = torch.rand(10)
-
-    x = simulate_in_batches(
-        lambda theta: theta[:, None] + 1, theta, batch_size, show_progress_bars=False
-    )
-
-    assert torch.equal(x, theta[:, None] + 1)
-
-
 @pytest.fixture
 def nondefault_cudnn_flags():
     """Set the cuDNN flags to values seeding must not overwrite, then restore them.
@@ -94,13 +65,9 @@ def test_seed_all_backends_sets_cudnn_flags(nondefault_cudnn_flags):
 def test_simulating_leaves_cudnn_flags(nondefault_cudnn_flags):
     """Simulating must not change global cuDNN settings, see #2159."""
     prior = BoxUniform(zeros(5), ones(5))
-    theta = prior.sample((4,))
 
     simulate_for_sbi(
         diagonal_linear_gaussian, prior, 4, seed=42, show_progress_bar=False
-    )
-    simulate_in_batches(
-        diagonal_linear_gaussian, theta, 2, seed=42, show_progress_bars=False
     )
 
     assert torch.backends.cudnn.deterministic is False
@@ -114,13 +81,14 @@ def _worker_flag_simulator(theta):
 
 def test_workers_leave_cudnn_flags(nondefault_cudnn_flags):
     # The workers seed themselves, so the simulator reports their flag back.
-    x = simulate_in_batches(
+    x = simulate_from_theta(
         _worker_flag_simulator,
         zeros(4, 2),
-        2,
         num_workers=2,
+        simulation_batch_size=2,
+        simulator_is_batched=True,
         seed=42,
-        show_progress_bars=False,
+        show_progress_bar=False,
     )
 
     assert x.unique().tolist() == [0.0]

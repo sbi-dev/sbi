@@ -1,6 +1,7 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
+import numpy as np
 import pytest
 import torch
 from torch import Tensor, eye, norm, ones, zeros
@@ -16,7 +17,7 @@ from sbi.simulators.linear_gaussian import (
 from sbi.utils.kde import KDEWrapper
 from sbi.utils.metrics import check_c2st
 from sbi.utils.sbiutils import within_support
-from sbi.utils.torchutils import BoxUniform
+from sbi.utils.torchutils import BoxUniform, process_device
 
 
 @pytest.mark.slow
@@ -565,3 +566,37 @@ def test_lra_removes_parameters_outside_bounded_prior(
     assert len(summary[per_sample_key]) == len(samples)
     if method is SMCABC:
         assert torch.isclose(summary["final_weights"].exp().sum(), torch.tensor(1.0))
+
+
+def _numpy_noise_simulator(theta: Tensor) -> Tensor:
+    noise = torch.as_tensor(np.random.randn(*theta.shape), dtype=theta.dtype)
+    return theta + noise.to(theta.device)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+def test_mcabc_with_workers_is_reproducible_under_torch_seed(device: str):
+    """ABC takes no seed, so `torch.manual_seed` must fix numpy noise in workers."""
+    device = process_device(device)
+    prior = BoxUniform(-ones(2, device=device), ones(2, device=device))
+
+    def run():
+        torch.manual_seed(0)
+        mcabc = MCABC(
+            _numpy_noise_simulator, prior, num_workers=2, show_progress_bars=False
+        )
+        return mcabc(zeros(1, 2), 20, quantile=0.5, return_summary=True)
+
+    (_, first), (_, second) = run(), run()
+
+    assert torch.equal(first["x"], second["x"])
+
+
+def test_mcabc_passes_scalar_parameters_unchanged():
+    """With a scalar prior, the simulator gets batches of shape (batch_size,)."""
+    prior = Uniform(torch.tensor(0.0), torch.tensor(1.0))
+
+    def simulator(theta: Tensor) -> Tensor:
+        assert theta.ndim == 1
+        return theta[:, None]
+
+    MCABC(simulator, prior, show_progress_bars=False)(zeros(1, 1), 10, quantile=0.5)
