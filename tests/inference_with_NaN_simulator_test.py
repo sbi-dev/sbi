@@ -578,12 +578,13 @@ def test_restriction_estimator_rejects_fewer_than_two_draws():
     prior = utils.BoxUniform(-ones(2), ones(2))
     theta = prior.sample((10,))
     restriction_estimator = RestrictionEstimator(
-        prior=prior, decision_criterion=lambda x: zeros(len(x))
+        prior=prior, decision_criterion=lambda x: torch.arange(len(x)) == 0
     )
     restriction_estimator.append_simulations(theta, theta.clone())
     with pytest.raises(ValueError, match="subsample_invalid_sims"):
-        # Nine invalid training rows at weight 0.15 draw one row per epoch.
-        restriction_estimator.train(subsample_invalid_sims=0.15)
+        # Nine training rows, at most one of them valid, draw at most 1.8 rows per
+        # epoch at weight 0.1 for the invalid ones.
+        restriction_estimator.train(subsample_invalid_sims=0.1)
 
 
 def test_restriction_estimator_returns_the_best_epoch_scored_on_all_rows():
@@ -637,3 +638,16 @@ def test_restriction_estimator_never_trains_on_the_calibration_rows():
     calibration = torch.cat(estimator._theta_roundwise)[estimator._calibration_indices]
     trained_rows = torch.cat(trained)
     assert not (calibration[:, None] == trained_rows[None]).all(-1).any()
+
+
+def test_restriction_estimator_labels_rows_with_any_nan_or_inf_invalid():
+    """A row with a NaN or Inf in any entry is invalid, also in a batch without any
+    valid row."""
+    prior = utils.BoxUniform(-ones(2), ones(2))
+    estimator = RestrictionEstimator(prior=prior)
+    x = zeros(3, 2)
+    x[1, 0] = float("nan")
+    x[2, 1] = float("inf")
+    estimator.append_simulations(prior.sample((3,)), x)
+    estimator.append_simulations(prior.sample((2,)), torch.full((2, 2), float("nan")))
+    assert estimator.get_simulations()[2].tolist() == [1, 0, 0, 0, 0]

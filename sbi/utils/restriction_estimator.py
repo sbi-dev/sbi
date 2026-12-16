@@ -23,7 +23,6 @@ from sbi.utils.sbiutils import (
     _split_train_validation,
     build_z_scored_embedding_net,
     get_simulations_since_round,
-    handle_invalid_x,
     log_prob_or_potential,
 )
 from sbi.utils.torchutils import (
@@ -197,7 +196,8 @@ class RestrictionEstimator:
         theta, x = validate_theta_and_x(theta, x, training_device=self._device)
 
         if self._valid_or_invalid_criterion == "nan":
-            label, _, _ = handle_invalid_x(x)
+            # A batch may be all invalid: its rows are negative examples.
+            label = torch.isfinite(x.reshape(len(x), -1)).all(dim=1)
         else:
             assert isinstance(self._valid_or_invalid_criterion, Callable)
             label = self._valid_or_invalid_criterion(x)
@@ -276,6 +276,11 @@ class RestrictionEstimator:
 
         theta: Tensor = torch.cat(self._theta_roundwise)
         label: Tensor = torch.cat(self._label_roundwise)
+        if not label.any():
+            raise ValueError(
+                "None of the simulations is valid, so the classifier has nothing to "
+                "learn. Append simulations with valid outputs before `train()`."
+            )
 
         num_examples = len(theta)
         train_indices, val_indices = _split_train_validation(
