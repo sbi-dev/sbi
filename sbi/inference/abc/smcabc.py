@@ -225,14 +225,12 @@ class SMCABC(ABCBASE):
                 f"{epsilon_decay}."
             )
         assert isinstance(epsilon_decay, float) and epsilon_decay > 0.0
-        assert not (self.distance.requires_iid_data and lra), (
-            "Currently there is no support to run inference "
-            "on multiple observations together with lra."
-        )
-        assert not (self.distance.requires_iid_data and sass), (
-            "Currently there is no support to run inference "
-            "on multiple observations together with sass."
-        )
+        for name, used in (("lra", lra), ("sass", sass)):
+            if self.distance.requires_iid_data and used:
+                raise ValueError(
+                    "Currently there is no support to run inference "
+                    f"on multiple observations together with {name}."
+                )
 
         # Pilot run for SASS.
         if sass:
