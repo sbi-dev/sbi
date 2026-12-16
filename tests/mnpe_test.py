@@ -310,3 +310,31 @@ def test_mnpe_accuracy():
         posterior_ref_samples,
         alg="MNPE",
     )
+
+
+def test_mnpe_rejects_unconstrained_transform_with_log_transform():
+    """The log-transform would hide the support of `x_dist` from the transform."""
+    with pytest.raises(ValueError, match="log_transform_x"):
+        posterior_nn(
+            "mnpe",
+            z_score_theta="transform_to_unconstrained",
+            x_dist=BoxUniform(0.5 * torch.ones(2), torch.ones(2)),
+            log_transform_x=True,
+        )
+
+
+def test_mnpe_rejects_x_dist_of_the_full_mixed_prior():
+    """`x_dist` must cover only the continuous parameters, not the full prior."""
+    prior = MultipleIndependent([
+        BoxUniform(-torch.ones(2), torch.ones(2)),
+        Bernoulli(probs=0.8 * torch.ones(1)),
+    ])
+    theta = prior.sample((20,))
+    density_estimator = posterior_nn(
+        "mnpe", z_score_theta="transform_to_unconstrained", x_dist=prior
+    )
+    trainer = MNPE(density_estimator=density_estimator)
+    with pytest.raises(ValueError, match="continuous columns"):
+        trainer.append_simulations(theta, mixed_simulator(theta)).train(
+            max_num_epochs=1
+        )

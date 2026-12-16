@@ -1092,7 +1092,7 @@ def test_npe_c_mog_loss_with_retrain_from_scratch():
 @pytest.mark.parametrize("npe_method", [NPE_B, NPE_C])
 @pytest.mark.parametrize(
     "density_estimator",
-    ["zuko_maf", "zuko_nsf"],
+    ["zuko_maf", "zuko_nsf", "nsf"],
 )
 def test_density_estimators_unconstrained_space(
     num_dim, npe_method: type, density_estimator
@@ -1140,6 +1140,42 @@ def test_density_estimators_unconstrained_space(
 
     # Compute the c2st and assert it is near chance level of 0.5.
     check_c2st(samples, target_samples, alg=f"npe_{density_estimator}")
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("model", ["maf", "nsf"])
+def test_npe_c_atomic_unconstrained_nflows_has_no_leakage(model):
+    """Two rounds of NPE-C with the atomic loss and an nflows flow trained in
+    unconstrained space: every posterior draw lies inside the box prior, so
+    rejection sampling accepts all of them."""
+    num_dim = 2
+    prior = utils.BoxUniform(-2.0 * ones(num_dim), 2.0 * ones(num_dim))
+    x_o = 1.8 * ones(1, num_dim)  # Mass near the boundary tempts leakage.
+
+    def simulator(theta):
+        return theta + 0.3 * torch.randn_like(theta)
+
+    inference = NPE_C(
+        prior,
+        density_estimator=posterior_nn(
+            model,
+            hidden_features=20,
+            num_transforms=2,
+            z_score_theta="transform_to_unconstrained",
+            x_dist=prior,
+        ),
+        show_progress_bars=False,
+    )
+    proposal = prior
+    for _ in range(2):
+        theta = proposal.sample((300,))
+        inference.append_simulations(theta, simulator(theta), proposal=proposal).train(
+            max_num_epochs=5
+        )
+        proposal = inference.build_posterior().set_default_x(x_o)
+
+    assert not inference.use_non_atomic_loss
+    assert proposal.leakage_correction(x_o, num_rejection_samples=5000) == 1.0
 
 
 @pytest.mark.parametrize(
