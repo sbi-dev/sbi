@@ -516,10 +516,15 @@ def test_conditioned_potential_without_marginal_prior_raises(mnle_with_condition
 
 @pytest.mark.parametrize(
     "x",
-    (torch.randint(0, 3, (20, 1)).float(), torch.randn(20, 1)),
-    ids=("discrete", "continuous"),
+    (
+        torch.randint(0, 3, (20, 1)).float(),
+        torch.randn(20, 1),
+        torch.cat([torch.randint(0, 3, (20, 1)).float(), torch.randn(20, 1)], 1),
+    ),
+    ids=("discrete", "continuous", "discrete_first"),
 )
-def test_mnle_rejects_x_without_continuous_and_discrete_columns(x):
-    """Test that one column of x raises a clear error, not an empty-tensor error."""
+def test_mnle_rejects_x_without_continuous_then_discrete_columns(x):
+    """Test that x without continuous columns followed by discrete ones raises a
+    clear error, not one during training."""
     with pytest.raises(ValueError, match="at least one continuous column"):
         build_mnle(x, torch.randn(20, 2))

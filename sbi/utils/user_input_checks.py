@@ -53,6 +53,17 @@ def check_prior(prior: Any) -> None:
         lists of independent priors."""
 
 
+def _prior_parameter_shape(prior: Distribution) -> torch.Size:
+    """Return the shape of one parameter set of the prior, without batch dimension."""
+    shape = prior.batch_shape + prior.event_shape
+    if shape:
+        return shape
+    # Custom distributions may not declare their shapes, so a sample decides. It
+    # must not advance the user's random state.
+    with torch.random.fork_rng(devices=[]):
+        return prior.sample().shape
+
+
 def reject_scalar_prior(prior: Optional[Distribution]) -> None:
     """Raise if the prior is a scalar distribution, e.g. `Normal(0.0, 1.0)`.
 
@@ -63,13 +74,7 @@ def reject_scalar_prior(prior: Optional[Distribution]) -> None:
         ValueError: If the prior declares no batch or event shape and its samples
             are scalars.
     """
-    # Custom distributions may not declare their shapes, so the sample decides.
-    if (
-        isinstance(prior, Distribution)
-        and prior.batch_shape == torch.Size([])
-        and prior.event_shape == torch.Size([])
-        and prior.sample().dim() == 0
-    ):
+    if isinstance(prior, Distribution) and _prior_parameter_shape(prior) == ():
         raise ValueError(
             "The prior is a scalar distribution. Give its parameters a length-one "
             "axis, e.g. `Normal(zeros(1), ones(1))`."
@@ -845,9 +850,7 @@ def validate_theta_and_x(
         x = x.unsqueeze(-1)
 
     if isinstance(prior, Distribution):
-        # Custom distributions may not declare their shapes, so the sample decides.
-        prior_shape = prior.batch_shape + prior.event_shape
-        num_parameters = prior_shape.numel() if prior_shape else prior.sample().numel()
+        num_parameters = _prior_parameter_shape(prior).numel()
         num_values = theta.shape[1:].numel()
         if num_values != num_parameters:
             raise ValueError(
