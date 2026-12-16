@@ -44,8 +44,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# scikit-learn 1.10 breaks `import tabpfn` (PriorLabs/TabPFN#1486).
-tabpfn = ["tabpfn", "scikit-learn<1.10"]
+tabpfn = ["tabpfn"]
 notebook = ["notebook"]
 # pymc>=5.28.1 on py>=3.12 avoids the pymc/arviz-1.x import break (see PR #1907).
 pymc = ["pymc>=5.0.0", "pymc>=5.28.1; python_version >= '3.12'"]

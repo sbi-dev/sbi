@@ -15,7 +15,7 @@
 * **Alpha VI with `dreg=True` uses the right gradient weights** ([#2273](https://github.com/sbi-dev/sbi/pull/2273) by @Rohan-Dedhia): the gradients were `n_particles` times too large at alpha=0, and biased for alpha other than 0 and 1. `unbiased=True` with `dreg=True` now raises a ValueError. The VI warm-up now ends with a fresh optimizer state, so its Adam moments no longer slow down losses with small gradients, such as IW or alpha=0 VI with `dreg=True`.
 * **`plot_summary` draws into a passed `fig` or `axes` alone, keeps a `label` in `plot_kwargs` and warns about subsampling for every tag** ([#2290](https://github.com/sbi-dev/sbi/pull/2290) by @janfb)
 * **Simulating no longer turns on deterministic cuDNN for the rest of the session** ([#2177](https://github.com/sbi-dev/sbi/pull/2177) by @BHARATH0153): for deterministic convolutions, call `seed_all_backends(seed)` from `sbi.utils.sbiutils`.
-* **`sbi[tabpfn]` pins `scikit-learn<1.10` because scikit-learn 1.10 breaks `import tabpfn`, and `TabPFNFlow` shows the original tabpfn import error** ([#2393](https://github.com/sbi-dev/sbi/pull/2393) by @janfb)
+* **`TabPFNFlow` shows why tabpfn failed to import instead of reporting it as not installed** ([#2393](https://github.com/sbi-dev/sbi/pull/2393) by @janfb)
 
 ## v0.28.0
 
