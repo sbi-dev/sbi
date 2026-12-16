@@ -1094,6 +1094,76 @@ def test_z_scoring_keeps_float32_resolution():
     assert nflows(x_mean[None])[0] == 0 and zuko_t(x_mean[None]) == 0
 
 
+@pytest.mark.parametrize("structured", (False, True))
+def test_z_scoring_standardizes_tiny_scale_data(structured: bool):
+    """Data at a tiny scale (e.g. strain ~1e-22) gets unit std instead of a std
+    floored to an absolute minimum, and constant features still give finite output.
+    """
+    torch.manual_seed(0)
+    x = torch.randn(1000, 3)
+    tiny = 1e-22 * x
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        warn_if_invalid_for_zscoring(tiny)
+        for stats_fn in (z_standardization, _finite_z_score_stats):
+            mean, std = stats_fn(x, structured)
+            mean_tiny, std_tiny = stats_fn(tiny, structured)
+            # Compare rescaled stats, since any absolute tolerance dwarfs 1e-22.
+            assert torch.allclose(mean_tiny / 1e-22, mean, rtol=1e-5, atol=0)
+            assert torch.allclose(std_tiny / 1e-22, std, rtol=1e-5, atol=0)
+        z_nflows = standardizing_transform(tiny, structured)(tiny)[0]
+        z_zuko = standardizing_transform_zuko(tiny, structured)()(tiny)
+        z_net = standardizing_net(tiny, structured)(tiny)
+        for z in (z_nflows, z_zuko, z_net):
+            assert torch.allclose(z.std(), torch.tensor(1.0), atol=0.05)
+        _, _, _, compose_scale = _compute_theta_standardization(tiny, None, True)
+        assert torch.allclose(compose_scale / 1e-22, x.std(0), rtol=1e-5, atol=0)
+
+    # Constant features, also all-zero ones, are flagged and stay finite.
+    with_constant = torch.cat(
+        [tiny, torch.zeros(1000, 1), torch.full((1000, 1), 1e-22)], 1
+    )
+    with pytest.warns(UserWarning, match="constant values"):
+        warn_if_invalid_for_zscoring(with_constant)
+    assert torch.isfinite(
+        standardizing_net(with_constant, structured)(with_constant)
+    ).all()
+    _, std_0 = z_standardization(with_constant, unit_std_for_constant=False)
+    assert (std_0 > 0).all() and std_0[4] < 1e-30  # floored relative to 1e-22
+
+    # Normal-scale data is z-scored as before.
+    mean, std = z_standardization(x, structured)
+    assert torch.allclose(mean, x.mean() if structured else x.mean(0), atol=1e-6)
+    assert torch.allclose(std, x.std() if structured else x.std(0))
+
+
+def test_z_scoring_constant_features_keep_unit_std_and_gradients():
+    """A large constant feature gets std one, not the relative floor, and the
+    statistics stay differentiable."""
+    x = torch.cat([torch.randn(100, 1), torch.full((100, 1), 1e16)], dim=1)
+    for structured in (False, True):
+        constant = torch.full((100, 2), 1e16)
+        assert (z_standardization(constant, structured)[1] == 1).all()
+        assert (_finite_z_score_stats(constant, structured)[1] == 1).all()
+    assert z_standardization(x)[1][1] == 1
+    assert _finite_z_score_stats(x, structured=False)[1][1] == 1
+
+    for stats_fn in (z_standardization, _finite_z_score_stats):
+        x = torch.cat([torch.randn(50, 2), torch.ones(50, 1)], dim=1)
+        x.requires_grad_(True)
+        mean, std = stats_fn(x, False)
+        (mean.sum() + std.sum()).backward()
+        assert x.grad is not None and torch.isfinite(x.grad).all()
+
+
+def test_finite_z_score_stats_of_values_near_float32_max():
+    """Values beyond 2**127 still get their own std, not the constant fallback."""
+    x = torch.tensor([[-2e38], [2e38]])
+    _, std = _finite_z_score_stats(x, structured=False)
+    assert torch.allclose(std, x.double().std(0).float())
+
+
 def test_flows_load_z_scoring_of_older_sbi():
     """State dicts of older sbi, which stored the z-scoring as `x * scale + shift`,
     load and give the same outputs."""

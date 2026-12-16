@@ -194,7 +194,7 @@ def warn_if_invalid_for_zscoring(
     std = x.std(0)
 
     # Check for constant features (zero std)
-    constant_dims = torch.where(std < 1e-14)[0]
+    constant_dims = torch.where(std <= _std_floor(x, 0))[0]
     if len(constant_dims) > 0:
         warnings.warn(
             f"Data has constant values in dimension(s) {constant_dims.tolist()}. "
@@ -212,7 +212,7 @@ def warn_if_invalid_for_zscoring(
     iqr = q3 - q1
 
     # For dimensions with zero IQR (e.g., discrete data), skip outlier check
-    valid_iqr = iqr > 1e-14
+    valid_iqr = iqr > _std_floor(x, 0)
     if not valid_iqr.any():
         return
 
@@ -352,8 +352,9 @@ def standardizing_transform(
         structured_dims: Whether data dimensions are structured (e.g., time-series,
             images), which uses one mean and one std over all values of the batch, or
             independent (default), which z-scores dimensions independently.
-        min_std:  Minimum value of the standard deviation to use when z-scoring to
-            avoid division by zero.
+        min_std: Minimum of the standard deviation, relative to the largest
+            absolute value of the data (absolute for all-zero data), to avoid
+            division by zero.
 
     Returns:
         Affine transform for z-scoring
@@ -374,8 +375,9 @@ def standardizing_transform_zuko(
         structured_dims: Whether data dimensions are structured (e.g., time-series,
             images), which uses one mean and one std over all values of the batch, or
             independent (default), which z-scores dimensions independently.
-        min_std:  Minimum value of the standard deviation to use when z-scoring to
-            avoid division by zero.
+        min_std: Minimum of the standard deviation, relative to the largest
+            absolute value of the data (absolute for all-zero data), to avoid
+            division by zero.
 
     Returns:
         Affine transform for z-scoring
@@ -455,6 +457,22 @@ def biject_transform_zuko(
     )
 
 
+def _std_floor(
+    values: Tensor, dims: Union[int, Tuple[int, ...]], min_std: float = 1e-14
+) -> Tensor:
+    """Smallest std to divide by when z-scoring `values` over `dims`.
+
+    The floor is relative to the largest absolute value, so that data at a tiny
+    scale (e.g. strain ~1e-22) is standardized instead of having its std raised to
+    an absolute floor. All-zero data keeps the absolute floor `min_std`, and the
+    floor is never below the smallest normal float, so it is never zero. It is a
+    constant guard, so it is detached and `values` may be modified in place after.
+    """
+    scale = values.detach().abs().amax(dim=dims)
+    scale = torch.where(scale > 0, scale, torch.ones_like(scale))
+    return (min_std * scale).clamp(min=torch.finfo(values.dtype).tiny)
+
+
 def _is_constant(values: Tensor) -> Tensor:
     """Return whether each feature of `values` (batch, features) has one value."""
     return values.amax(dim=0) == values.amin(dim=0)
@@ -474,8 +492,9 @@ def z_standardization(
         structured_dims: Whether data dimensions are structured (e.g., time-series,
             images), which uses one mean and one std over all values of the batch, or
             independent (default), which z-scores dimensions independently.
-        min_std:  Minimum value of the standard deviation to use when z-scoring to
-            avoid division by zero.
+        min_std: Minimum of the standard deviation, relative to the largest
+            absolute value of the data (absolute for all-zero data), to avoid
+            division by zero.
         unit_std_for_constant: Whether constant features, also those that vary only
             by rounding, get std one, as in scikit-learn's `StandardScaler`, so they
             are centred but not rescaled. If False, they keep their own spread,
@@ -505,6 +524,7 @@ def z_standardization(
         return t_mean, torch.ones_like(t_mean)
 
     equal = _is_constant(values)
+    floor = _std_floor(values, 0, min_std)
     # The float32 mean of equal values is off by rounding, so take the value itself.
     t_mean = torch.where(equal, values[0], t_mean)
     values.sub_(t_mean)  # `valid_t` is a copy of the batch
@@ -514,11 +534,14 @@ def z_standardization(
         # A spread below the float resolution of the mean is rounding, not data.
         rounding = t_std <= torch.finfo(values.dtype).eps * t_mean.abs()
         _warn_if_below_resolution(t_mean, t_std, equal | rounding)
-        t_std = torch.where(equal | rounding, torch.ones_like(t_std), t_std)
+        # Floor before the fallback, so constant features keep std one.
+        t_std = torch.where(
+            equal | rounding, torch.ones_like(t_std), torch.maximum(t_std, floor)
+        )
     else:
         _warn_if_below_resolution(t_mean, t_std, equal)
-        t_std = torch.where(equal, torch.zeros_like(t_std), t_std)
-    return t_mean, t_std.clamp(min=min_std)
+        t_std = torch.maximum(torch.where(equal, torch.zeros_like(t_std), t_std), floor)
+    return t_mean, t_std
 
 
 def _warn_if_below_resolution(mean: Tensor, std: Tensor, skip: Tensor) -> None:
@@ -655,8 +678,9 @@ def standardizing_net(
         structured_dims: Whether data dimensions are structured (e.g., time-series,
             images), which uses one mean and one std over all values of the batch, or
             independent (default), which z-scores dimensions independently.
-        min_std:  Minimum value of the standard deviation to use when z-scoring to
-            avoid division by zero.
+        min_std: Minimum of the standard deviation, relative to the largest
+            absolute value of the data (absolute for all-zero data), to avoid
+            division by zero.
 
     Returns:
         Neural network module for z-scoring

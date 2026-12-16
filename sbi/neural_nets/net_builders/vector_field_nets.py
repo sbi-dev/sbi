@@ -35,6 +35,7 @@ from sbi.neural_nets.net_builders.estimator_configs import (
 )
 from sbi.utils.nn_utils import get_numel
 from sbi.utils.sbiutils import (
+    _std_floor,
     _warn_if_below_resolution,
     build_z_scored_embedding_net,
     z_score_parser,
@@ -66,7 +67,6 @@ def _compute_theta_standardization(
     """Return internal normalization and optional boundary-affine statistics."""
     if compose_standardization:
         shift, scale = z_standardization(batch_x, structured_dims=False)
-        scale = scale.clamp_min(1e-20)
         return torch.zeros_like(shift), torch.ones_like(scale), shift, scale
 
     z_score_x_bool, structured_x = z_score_parser(z_score_x)
@@ -1536,7 +1536,8 @@ def _finite_z_score_stats(
         batch_x: Batch of inputs, shape `(N, *input_shape)`.
         structured: Whether to use one mean and std over all entries ("structured")
             instead of one per entry ("independent").
-        min_std: Lower bound of the returned standard deviation.
+        min_std: Lower bound of the returned standard deviation, relative to the
+            largest absolute finite value (absolute for all-zero data).
 
     Returns:
         Mean and standard deviation, of shape `input_shape` (independent) or
@@ -1562,14 +1563,23 @@ def _finite_z_score_stats(
     centered = torch.where(finite, batch_x - mean, torch.zeros_like(batch_x))
     residual = centered.sum(dim=dims) / count.clamp(min=1)
     centered.sub_(residual).masked_fill_(~finite, 0)
-    var = centered.pow(2).sum(dim=dims) / (count - 1).clamp(min=1)
+    # Square in units of a power of two at most the data's scale: this is exact,
+    # and tiny (e.g. ~1e-22) or huge values do not underflow or overflow when
+    # squared. `largest` is in [2**(e-1), 2**e), and 2**(e-1) is representable.
+    largest = values.abs().amax(dim=dims)
+    unit = torch.ldexp(torch.ones_like(largest), torch.frexp(largest).exponent - 1)
+    var = (centered / unit).pow(2).sum(dim=dims) / (count - 1).clamp(min=1)
     # The float32 mean of equal values is off by rounding, so take the value itself.
     mean = torch.where(constant, highest, mean + residual)
     # A spread below the float resolution of the mean is rounding, not data.
-    rounding = var <= (torch.finfo(batch_x.dtype).eps * mean) ** 2
-    _warn_if_below_resolution(mean, var.sqrt(), constant | rounding | too_few)
-    std = torch.where(constant | rounding | too_few, torch.ones_like(var), var).sqrt()
-    return mean, std.clamp(min=min_std)
+    rounding = var <= (torch.finfo(batch_x.dtype).eps * mean / unit) ** 2
+    fallback = constant | rounding | too_few
+    # Replace the variance before the sqrt, whose gradient at zero is infinite.
+    std = torch.where(fallback, torch.ones_like(var), var).sqrt() * unit
+    _warn_if_below_resolution(mean, std, fallback)
+    # Floor before the fallback, so constant features keep std one.
+    std = torch.maximum(std, _std_floor(values, dims, min_std))
+    return mean, torch.where(fallback, torch.ones_like(std), std)
 
 
 def _simformer_config_from_kwargs(
