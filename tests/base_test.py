@@ -437,3 +437,18 @@ def test_lc2st_requires_a_null_trial():
     samples = torch.zeros(10, 2)
     with pytest.raises(ValueError, match="num_trials_null must be at least 1"):
         LC2ST(samples, samples, samples, num_trials_null=0)
+
+
+def test_npe_without_prior_rejects_a_proposal_before_storing():
+    """The retry with `proposal=None` that the error suggests trains on one batch."""
+    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
+    theta = prior.sample((20,))
+    x = theta + 0.1 * torch.randn_like(theta)
+    trainer = NPE()
+    with pytest.raises(ValueError, match="did not pass a prior"):
+        trainer.append_simulations(theta, x, proposal=prior)
+
+    trainer.append_simulations(theta, x)
+
+    assert trainer._data_round_index == [0]
+    assert trainer.get_simulations()[0].shape[0] == 20

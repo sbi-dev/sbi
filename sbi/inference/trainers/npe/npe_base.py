@@ -275,6 +275,18 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
         else:
             npe_msg_on_invalid_x(num_nans, num_infs, exclude_invalid_x, algorithm)
 
+        no_prior = self._prior is None or isinstance(self._prior, ImproperEmpirical)
+        if no_prior and proposal is not None:
+            raise ValueError(
+                "You did not pass a prior at initialization, but now you "
+                "passed a proposal. If you want to run multi-round NPE, you have "
+                "to specify a prior (set the `.prior` argument or re-initialize "
+                "the object with a prior distribution). If the samples you passed "
+                "to `append_simulations()` were sampled from the prior, you can "
+                "run single-round inference with "
+                "`append_simulations(..., proposal=None)`."
+            )
+
         self._check_proposal(proposal)
 
         self._data_round_index.append(current_round)
@@ -286,17 +298,7 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
 
         self._proposal_roundwise.append(proposal)
 
-        if self._prior is None or isinstance(self._prior, ImproperEmpirical):
-            if proposal is not None:
-                raise ValueError(
-                    "You did not pass a prior at initialization, but now you "
-                    "passed a proposal. If you want to run multi-round NPE, you have "
-                    "to specify a prior (set the `.prior` argument or re-initialize "
-                    "the object with a prior distribution). If the samples you passed "
-                    "to `append_simulations()` were sampled from the prior, you can "
-                    "run single-round inference with "
-                    "`append_simulations(..., proposal=None)`."
-                )
+        if no_prior:
             self._set_improper_prior_from_simulations()
 
         return self
