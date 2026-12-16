@@ -1,6 +1,7 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
+import warnings
 from copy import deepcopy
 from dataclasses import asdict
 from typing import Any, Dict, Literal, Optional, Self, Sequence, Tuple, Union
@@ -325,6 +326,14 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
         else:
             # Like `build_tabpfn_flow`, keep the first `max_context_size` simulations.
             num_context = estimator.max_context_size
+            if full_theta.shape[0] > num_context:
+                warnings.warn(
+                    f"NPE_PFN with sample_with={sample_with!r} uses the first "
+                    f"{num_context} of {full_theta.shape[0]} simulations "
+                    "(TabPFNConfig.max_context_size). 'filtered_direct' picks the "
+                    "nearest simulations to each observation from all of them.",
+                    stacklevel=2,
+                )
             estimator.set_context(full_theta[:num_context], full_x[:num_context])
             self._posterior = self._create_posterior(
                 estimator, prior, sample_with, device, resolved_params
