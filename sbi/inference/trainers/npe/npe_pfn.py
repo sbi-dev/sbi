@@ -18,7 +18,6 @@ from sbi.inference.posteriors.posterior_parameters import (
     ImportanceSamplingPosteriorParameters,
     RejectionPosteriorParameters,
 )
-from sbi.inference.potentials import posterior_estimator_based_potential
 from sbi.inference.potentials.posterior_based_potential import PosteriorBasedPotential
 from sbi.inference.trainers._contracts import LossArgs, StartIndexContext
 from sbi.inference.trainers.base import NeuralInference
@@ -39,7 +38,7 @@ from sbi.utils import (
     validate_theta_and_x,
     warn_if_invalid_for_zscoring,
 )
-from sbi.utils.sbiutils import ImproperEmpirical, mask_sims_from_prior
+from sbi.utils.sbiutils import ImproperEmpirical, mask_sims_from_prior, mcmc_transform
 
 _Sampler = Literal["direct", "filtered_direct", "rejection", "importance"]
 _SAMPLE_WITH: Dict[type, _Sampler] = {
@@ -339,7 +338,11 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
 
         estimator.set_context(full_theta, full_x)
 
-        return super().build_posterior(estimator, prior, sample_with, resolved_params)
+        # With `None`, the posterior takes the trainer's device, like `filtered_direct`
+        # above; the device of the internal TabPFNFlow stays on the CPU.
+        return super().build_posterior(
+            density_estimator, prior, sample_with, resolved_params
+        )
 
     def _get_start_index(self, context: StartIndexContext) -> int:
         """
@@ -371,7 +374,8 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
         into unconstrained space.
 
         The potential is the same as the log-probability of the `posterior_estimator`,
-        but it is set to $-\inf$ outside of the prior bounds.
+        but it is set to $-\inf$ outside of the prior bounds. It lives on the trainer's
+        device, not on the device of `TabPFNFlow`, whose context stays on the CPU.
 
         Args:
             prior: The prior distribution.
@@ -382,10 +386,8 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
             to unconstrained space.
         """
 
-        potential_fn, theta_transform = posterior_estimator_based_potential(
-            posterior_estimator=estimator,
-            prior=prior,
-        )
+        potential_fn = PosteriorBasedPotential(estimator, prior, device=self._device)
+        theta_transform = mcmc_transform(prior, device=self._device)
         return potential_fn, theta_transform
 
     def _get_losses(self, batch: Sequence[Tensor], loss_args: LossArgs) -> Tensor:
