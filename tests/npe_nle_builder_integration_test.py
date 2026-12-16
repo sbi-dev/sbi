@@ -466,6 +466,7 @@ def test_npe_pfn_rejection_sampling():
     assert samples.shape == (5, 1)
 
 
+@pytest.mark.slow
 def test_npe_pfn_map_raises_without_gradients():
     pytest.importorskip("tabpfn")
     prior = BoxUniform(-2 * torch.ones(1), 2 * torch.ones(1))
