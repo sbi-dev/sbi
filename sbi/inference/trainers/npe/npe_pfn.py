@@ -337,7 +337,9 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
                 **asdict(resolved_params),
             )
         else:
-            estimator.set_context(full_theta, full_x)
+            # Like `build_tabpfn_flow`, keep the first `max_context_size` simulations.
+            num_context = estimator.max_context_size
+            estimator.set_context(full_theta[:num_context], full_x[:num_context])
             self._posterior = self._create_posterior(
                 estimator, prior, sample_with, device, resolved_params
             )
