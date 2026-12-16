@@ -9,7 +9,8 @@ Training
 
    24_abstraction_levels.ipynb
    06_choosing_inference_method.ipynb
-   29_npe_pfn.ipynb
+   30_npe_pfn.ipynb
+   29_observation_intervals.ipynb
    02_multiround_inference.ipynb
    07_gpu_training.ipynb
    07_save_and_load.ipynb
