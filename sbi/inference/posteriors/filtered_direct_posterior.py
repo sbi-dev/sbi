@@ -100,7 +100,10 @@ class FilteredDirectPosterior(DirectPosterior):
     def _select_context_indices(self, condition_embedded: Tensor) -> Tensor:
         """Select context indices according to the configured filtering strategy."""
         num_context = self._full_context_condition_embedded.shape[0]
-        k = min(self.filter_size, num_context)
+        # TabPFN takes at most `max_context_size` context points.
+        k = min(
+            self.filter_size, num_context, self.posterior_estimator.max_context_size
+        )
 
         if k >= num_context:
             return torch.arange(num_context, device=self._full_context_input.device)
