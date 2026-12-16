@@ -45,8 +45,10 @@ def _bracket_step_out_budget(width: float, max_width: float, rng):
     return width, num_lower_steps, num_steps - 1 - num_lower_steps
 
 
-def _validate_bracket_arguments(
-    init_width: Union[float, np.ndarray], max_width: float, tuning: int
+def validate_bracket_arguments(
+    init_width: Union[float, np.ndarray] = 0.01,
+    max_width: float = float("inf"),
+    tuning: int = 50,
 ) -> None:
     """Raise a `ValueError` if the slice samplers' bracket arguments are invalid.
 
@@ -56,8 +58,13 @@ def _validate_bracket_arguments(
         max_width: Maximum total width of a bracket, must be positive or `inf`.
         tuning: Number of tuning steps for brackets, must be a non-negative int.
     """
-    init_width_array = np.asarray(init_width)
-    if not np.all((init_width_array > 0) & np.isfinite(init_width_array)):
+    try:
+        init_width_array = np.asarray(init_width, dtype=float)
+    except (TypeError, ValueError):
+        init_width_array = np.array(np.nan)  # Not numeric, so rejected below.
+    if isinstance(init_width, bool) or not np.all(
+        (init_width_array > 0) & np.isfinite(init_width_array)
+    ):
         raise ValueError(f"init_width must be positive and finite, got {init_width!r}.")
     validate_max_width(max_width)
     # A negative `tuning` would leave entries of the sample buffer uninitialized.
@@ -307,7 +314,7 @@ class SliceSamplerSerial:
         self.tuning = tuning
         self.verbose = verbose
 
-        _validate_bracket_arguments(init_width, max_width, tuning)
+        validate_bracket_arguments(init_width, max_width, tuning)
         self.init_width = init_width
         self.max_width = max_width
 
@@ -445,7 +452,7 @@ class SliceSamplerVectorized:
         self.tuning = tuning
         self.verbose = verbose
 
-        _validate_bracket_arguments(init_width, max_width, tuning)
+        validate_bracket_arguments(init_width, max_width, tuning)
         self.init_width = init_width
         self.max_width = max_width
 

@@ -18,6 +18,7 @@ from typing import (
 
 from torch.distributions import Distribution
 
+from sbi.inference.posteriors.mcmc_posterior import _check_method_parameters
 from sbi.inference.posteriors.vi_posterior import VIPosterior
 from sbi.sbi_types import TorchTransform
 from sbi.utils.typechecks import (
@@ -257,9 +258,11 @@ class MCMCPosteriorParameters(PosteriorParameters):
         method_parameters: Dictionary of keyword arguments passed to the sampler
             backend of `method`, e.g. `{"max_width": 5.0}` for `slice_np` and
             `slice_np_vectorized`, `{"max_tree_depth": 8}` for `nuts_pyro`, or
-            `{"max_treedepth": 8}` for `nuts_pymc`. Arguments that `MCMCPosterior`
-            sets itself and keys the backend does not accept raise an error when
-            sampling. See `MCMCPosterior` for details.
+            `{"max_treedepth": 8}` for `nuts_pymc`. Keys and slice values are
+            checked here: the numpy slice samplers accept only `init_width`,
+            `max_width` and `tuning`, and arguments that `MCMCPosterior` sets itself
+            or `target_accept` (use the field above) are rejected. Other Pyro and
+            PyMC keys are checked when the sampler is built. See `MCMCPosterior`.
     """
 
     method: Literal[
@@ -293,10 +296,8 @@ class MCMCPosteriorParameters(PosteriorParameters):
             raise TypeError(
                 "init_strategy_parameters must be either None or of type Dict"
             )
-        if not (
-            self.method_parameters is None or isinstance(self.method_parameters, Dict)
-        ):
-            raise TypeError("method_parameters must be either None or of type Dict")
+        if self.method_parameters is not None:
+            _check_method_parameters(self.method, self.method_parameters)
         if self.thin != -1 and not (1 <= self.thin <= 10):
             raise ValueError("thin must be a value between 1 and 10, or -1.")
         if not is_nonnegative_int(self.warmup_steps):

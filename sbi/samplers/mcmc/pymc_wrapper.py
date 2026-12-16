@@ -146,8 +146,8 @@ class PyMCSampler:
                 with PyMC's `0.65` default in sbi's Gaussian regression test.
                 Ignored for the `"slice"` step.
             step_kwargs: Further keyword arguments of the PyMC step method
-                (`pymc.Slice`, `pymc.HamiltonianMC` or `pymc.NUTS`). For `"hmc"` and
-                `"nuts"`, it may hold `target_accept` instead of the argument above.
+                (`pymc.Slice`, `pymc.HamiltonianMC` or `pymc.NUTS`), except
+                `target_accept`, which has its own argument above.
         """
         self.param_name = param_name
         self._step = step
@@ -160,13 +160,11 @@ class PyMCSampler:
         self._device = device
         self._seed = seed
         self._step_kwargs = dict(step_kwargs or {})
-        if step in ("hmc", "nuts") and "target_accept" in self._step_kwargs:
-            if target_accept is not None:
-                raise ValueError(
-                    "target_accept was passed both directly and in the step "
-                    "keyword arguments; pass it only once."
-                )
-            target_accept = self._step_kwargs.pop("target_accept")
+        if "target_accept" in self._step_kwargs:
+            raise ValueError(
+                "target_accept cannot be set in step_kwargs; pass it as the "
+                "`target_accept` argument instead."
+            )
         validate_target_accept(target_accept)
         self._target_accept = (
             _DEFAULT_HMC_TARGET_ACCEPT
@@ -202,8 +200,8 @@ class PyMCSampler:
                 step = step_class[self._step](**step_kwargs)
             except TypeError as e:
                 raise ValueError(
-                    f"Invalid keyword arguments {step_kwargs} for the PyMC "
-                    f"'{self._step}' step method: {e}"
+                    f"Could not build the PyMC '{self._step}' step method with "
+                    f"step_kwargs={self._step_kwargs}: {e}"
                 ) from e
             inference_data = pymc.sample(
                 step=step,

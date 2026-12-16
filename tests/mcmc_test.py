@@ -3,11 +3,15 @@
 
 from __future__ import annotations
 
+import copy
+import warnings
+
 import numpy as np
 import pytest
 import torch
 from torch import eye, ones, zeros
 
+from sbi.inference.posteriors import mcmc_posterior as mcmc_posterior_module
 from sbi.inference.posteriors.mcmc_posterior import (
     MCMCPosterior,
     build_from_potential,
@@ -404,134 +408,331 @@ def test_mcmc_posterior_passes_method_parameters_to_slice_sampler(method):
     assert posterior._posterior_sampler.init_width == 0.01
 
 
-@pytest.mark.mcmc
-def test_mcmc_posterior_sample_batched_passes_method_parameters():
-    """`sample_batched` forwards init and per-call `method_parameters`."""
-    prior = BoxUniform(-ones(2), ones(2))
-    posterior = MCMCPosterior(
-        lambda theta, x_o: zeros(theta.shape[0]),
-        proposal=prior,
-        warmup_steps=2,
-        num_chains=2,
-        init_strategy="proposal",
-        method_parameters={"max_width": 2.0},
-    )
-    x = zeros(3, 1)
-    posterior.sample_batched((4,), x=x, show_progress_bars=False)
-    assert posterior._posterior_sampler.max_width == 2.0
-    posterior.sample_batched(
-        (4,), x=x, method_parameters={"max_width": 0.5}, show_progress_bars=False
-    )
-    assert posterior._posterior_sampler.max_width == 0.5
+class _StopSampling(Exception):
+    """Raised by `_SamplerSpy` to stop `sample()` once the sampler is built."""
 
 
-@pytest.mark.mcmc
-def test_mcmc_posterior_passes_method_parameters_to_pyro_kernel():
-    """A Pyro kernel argument reaches the kernel (short chain, no accuracy check)."""
-    posterior = _gaussian_potential_posterior()
-    posterior.sample(
-        (2,),
-        method="nuts_pyro",
-        warmup_steps=1,
-        num_chains=1,
-        init_strategy="proposal",
-        method_parameters={"max_tree_depth": 3},
-        show_progress_bars=False,
-    )
-    kernel = posterior._posterior_sampler.kernel
-    assert kernel._max_tree_depth == 3
+class _SamplerSpy:
+    """Stands in for a sampler class: records its keyword arguments, then stops."""
+
+    def __init__(self):
+        self.kwargs = None
+
+    def __call__(self, *args, **kwargs):
+        self.kwargs = kwargs
+        raise _StopSampling
+
+
+def _spy_on(monkeypatch, module, name):
+    spy = _SamplerSpy()
+    monkeypatch.setattr(module, name, spy)
+    return spy
+
+
+def _sample_until_built(posterior, **kwargs):
+    """Run `sample()` until the spied sampler is built."""
+    with pytest.raises(_StopSampling):
+        posterior.sample(
+            (2,), init_strategy="proposal", show_progress_bars=False, **kwargs
+        )
 
 
 @pytest.mark.parametrize(
-    ("method", "method_parameters", "match"),
+    ("method", "sampler_name"),
     [
-        ("slice_np", {"thin": 2}, r"\['thin'\].*'slice_np'.*sets them itself"),
-        ("slice_np_vectorized", {"verbose": True}, "sets them itself"),
-        ("slice_np_vectorized", {"step_size": 0.1}, "'slice_np_vectorized'"),
-        ("slice_np", {"max_width": 0.0}, "max_width"),
-        ("slice_np_vectorized", {"tuning": -1}, "tuning"),
-        ("slice_np", {"tuning": 1.5}, "tuning"),
-        ("slice_np_vectorized", {"init_width": 0.0}, "init_width"),
-        ("nuts_pyro", {"potential_fn": None}, "sets them itself"),
-        ("nuts_pyro", {"model": None}, "sets them itself"),
-        ("hmc_pyro", {"max_tree_depth": 3}, "'hmc_pyro'.*max_tree_depth"),
-        ("nuts_pymc", {"model": None}, "sets them itself"),
+        ("slice_np", "SliceSamplerSerial"),
+        ("slice_np_vectorized", "SliceSamplerVectorized"),
     ],
 )
-def test_mcmc_posterior_rejects_invalid_method_parameters(
-    method, method_parameters, match
-):
-    """Reserved, unknown and invalid `method_parameters` fail before sampling."""
+def test_method_parameters_reach_slice_sampler(monkeypatch, method, sampler_name):
+    """Stored, per-call and cleared `method_parameters` reach the slice sampler."""
+    spy = _spy_on(monkeypatch, mcmc_posterior_module, sampler_name)
     posterior = _gaussian_potential_posterior()
-    with pytest.raises(ValueError, match=match):
+    posterior.set_mcmc_method(method, {"max_width": 2.0, "tuning": 10})
+
+    _sample_until_built(posterior)
+    assert spy.kwargs["max_width"] == 2.0 and spy.kwargs["tuning"] == 10
+
+    # A per-call dict replaces the stored one for this call only; `{}` clears it.
+    _sample_until_built(posterior, method_parameters={"init_width": 0.5})
+    assert spy.kwargs["init_width"] == 0.5 and "max_width" not in spy.kwargs
+    _sample_until_built(posterior, method_parameters={})
+    assert not {"init_width", "max_width", "tuning"} & spy.kwargs.keys()
+    assert posterior.method_parameters == {"max_width": 2.0, "tuning": 10}
+
+
+def test_method_parameters_reach_pyro_kernel(monkeypatch):
+    """Pyro kernel arguments reach the kernel; top-level `target_accept` does not."""
+    pyro_mcmc = pytest.importorskip("pyro.infer.mcmc")
+    spy = _spy_on(monkeypatch, pyro_mcmc, "NUTS")
+    posterior = _gaussian_potential_posterior()
+
+    _sample_until_built(
+        posterior,
+        method="nuts_pyro",
+        method_parameters={"max_tree_depth": 3},
+        target_accept=0.95,
+    )
+    assert set(spy.kwargs) == {"potential_fn", "max_tree_depth"}
+    assert spy.kwargs["max_tree_depth"] == 3
+
+
+@pytest.mark.parametrize(
+    ("method", "step_name", "method_parameters", "target_accept", "expected"),
+    [
+        ("nuts_pymc", "NUTS", {"max_treedepth": 12}, 0.95, {"target_accept": 0.95}),
+        ("slice_pymc", "Slice", {"w": 0.5}, None, {}),
+        ("hmc_pymc", "HamiltonianMC", {}, None, {"target_accept": 0.9}),
+    ],
+)
+def test_method_parameters_reach_pymc_step(
+    monkeypatch, method, step_name, method_parameters, target_accept, expected
+):
+    """PyMC step arguments and the top-level `target_accept` reach the step method."""
+    pytest.importorskip("pymc")
+    from sbi.samplers.mcmc import pymc_wrapper
+
+    spy = _spy_on(monkeypatch, pymc_wrapper.pymc, step_name)
+    posterior = _gaussian_potential_posterior()
+
+    _sample_until_built(
+        posterior,
+        method=method,
+        method_parameters=method_parameters,
+        target_accept=target_accept,
+    )
+    assert spy.kwargs == {**method_parameters, **expected}
+
+
+@pytest.mark.parametrize(
+    ("method", "method_parameters", "error", "match"),
+    [
+        ("slice_np", [("max_width", 2.0)], TypeError, "dict with str keys"),
+        ("nuts_pyro", {1: 2.0}, TypeError, "dict with str keys"),
+        ("slice_np", {"thin": 2}, ValueError, r"\['thin'\].*not supported"),
+        ("slice_np_vectorized", {"step_size": 0.1}, ValueError, "not supported"),
+        ("slice_np", {"max_width": 0.0}, ValueError, "max_width"),
+        ("slice_np_vectorized", {"tuning": -1}, ValueError, "tuning"),
+        ("slice_np", {"init_width": "wide"}, ValueError, "init_width"),
+        ("nuts_pyro", {"potential_fn": None}, ValueError, "sets them itself"),
+        ("hmc_pyro", {"model": None}, ValueError, "sets them itself"),
+        ("nuts_pymc", {"vars": None}, ValueError, "sets them itself"),
+        ("hmc_pymc", {"target_accept": 0.9}, ValueError, "`target_accept` argument"),
+        ("nuts_pyro", {"target_accept": 0.9}, ValueError, "target_accept_prob"),
+    ],
+)
+def test_invalid_method_parameters_fail_early(
+    monkeypatch, method, method_parameters, error, match
+):
+    """Invalid `method_parameters` fail at every entry point, before initialization."""
+    prior = BoxUniform(-ones(2), ones(2))
+    with pytest.raises(error, match=match):
+        MCMCPosterior(
+            lambda theta, x_o: zeros(1),
+            proposal=prior,
+            method=method,
+            method_parameters=method_parameters,
+        )
+    with pytest.raises(error, match=match):
+        MCMCPosteriorParameters(method=method, method_parameters=method_parameters)
+
+    posterior = _gaussian_potential_posterior()
+    posterior.set_mcmc_method("slice_np", {"max_width": 2.0})
+    with pytest.raises(error, match=match):
+        posterior.set_mcmc_method(method, method_parameters)
+    # A failed switch changes nothing.
+    assert posterior.method == "slice_np"
+    assert posterior.method_parameters == {"max_width": 2.0}
+
+    def fail_init(*args, **kwargs):
+        raise AssertionError("Chains were initialized before the check.")
+
+    monkeypatch.setattr(posterior, "_get_initial_params", fail_init)
+    with pytest.raises(error, match=match):
+        posterior.sample((2,), method=method, method_parameters=method_parameters)
+
+
+@pytest.mark.parametrize(
+    ("method", "method_parameters", "backend"),
+    [
+        ("hmc_pyro", {"max_tree_depth": 3}, "pyro"),
+        ("nuts_pymc", {"not_an_argument": 1}, "pymc"),
+    ],
+)
+def test_unknown_backend_method_parameters_fail_when_building(
+    method, method_parameters, backend
+):
+    """Keys the Pyro or PyMC backend rejects raise a chained `ValueError`."""
+    pytest.importorskip(backend)
+    posterior = _gaussian_potential_posterior()
+    with pytest.raises(ValueError, match="Could not build") as error:
         posterior.sample(
             (2,),
             method=method,
-            init_strategy="proposal",
             method_parameters=method_parameters,
+            init_strategy="proposal",
             show_progress_bars=False,
         )
+    assert isinstance(error.value.__cause__, TypeError)
 
 
-@pytest.mark.mcmc
-@pytest.mark.parametrize("step", ("hmc", "nuts"))
-def test_pymc_target_accept_in_step_kwargs(step):
-    """PyMC takes `target_accept` from the step kwargs, but not twice."""
+def test_method_parameters_are_not_used_for_another_sampler(monkeypatch):
+    """Slice options are shared by both slice methods, but not used for NUTS."""
+    pyro_mcmc = pytest.importorskip("pyro.infer.mcmc")
+    nuts_spy = _spy_on(monkeypatch, pyro_mcmc, "NUTS")
+    slice_spy = _spy_on(monkeypatch, mcmc_posterior_module, "SliceSamplerSerial")
+    posterior = _gaussian_potential_posterior()
+    posterior.set_mcmc_method("slice_np_vectorized", {"max_width": 2.0})
+
+    with pytest.warns(UserWarning, match="not used for 'nuts_pyro'"):
+        _sample_until_built(posterior, method="nuts_pyro")
+    assert set(nuts_spy.kwargs) == {"potential_fn"}
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _sample_until_built(posterior, method="slice_np")
+    assert slice_spy.kwargs["max_width"] == 2.0
+    assert not [w for w in caught if "not used for" in str(w.message)]
+    assert posterior.method == "slice_np_vectorized"
+    assert posterior.method_parameters == {"max_width": 2.0}
+
+
+def test_set_mcmc_method_keeps_clears_or_stores_method_parameters():
+    """Switching keeps options within the slice family and clears them otherwise."""
+    posterior = _gaussian_potential_posterior()
+    posterior.set_mcmc_method("slice_np_vectorized", {"max_width": 2.0})
+
+    posterior.set_mcmc_method("slice_np")
+    assert posterior.method_parameters == {"max_width": 2.0}
+
+    with pytest.warns(UserWarning, match="not used for 'nuts_pyro'"):
+        posterior.mcmc_method = "nuts_pyro"
+    assert posterior.method == "nuts_pyro"
+    assert posterior.method_parameters == {}
+
+    options = {"max_tree_depth": 3}
+    posterior.set_mcmc_method("hmc_pyro", {})
+    posterior.set_mcmc_method("nuts_pyro", options)
+    options["max_tree_depth"] = 5  # The posterior keeps its own copy.
+    assert posterior.method_parameters == {"max_tree_depth": 3}
+
+    with pytest.raises(NotImplementedError):
+        posterior.set_mcmc_method("no_such_method")
+    assert posterior.method == "nuts_pyro"
+    assert posterior.method_parameters == {"max_tree_depth": 3}
+
+
+def test_per_call_target_accept_wins_over_stored(monkeypatch):
+    """A per-call `target_accept` overrides the one set at init for PyMC."""
+    pytest.importorskip("pymc")
+    from sbi.samplers.mcmc import pymc_wrapper
+
+    spy = _spy_on(monkeypatch, pymc_wrapper.pymc, "NUTS")
+    prior = BoxUniform(-ones(2), ones(2))
+    posterior = MCMCPosterior(
+        lambda theta, x_o: -0.5 * (theta**2).sum(-1),
+        proposal=prior,
+        method="nuts_pymc",
+        target_accept=0.8,
+        method_parameters={"max_treedepth": 4},
+    )
+    _sample_until_built(posterior, x=zeros(1), target_accept=0.95)
+    assert spy.kwargs == {"max_treedepth": 4, "target_accept": 0.95}
+
+
+def test_pymc_sampler_rejects_target_accept_in_step_kwargs():
+    """`PyMCSampler` takes `target_accept` only as its own argument."""
+    pytest.importorskip("pymc")
     from sbi.samplers.mcmc.pymc_wrapper import PyMCSampler
 
-    def build(**kwargs):
-        return PyMCSampler(
+    with pytest.raises(ValueError, match="`target_accept` argument"):
+        PyMCSampler(
             potential_fn=lambda theta: -0.5 * (theta**2).sum(axis=-1),
             initvals=np.zeros((1, 2)),
-            step=step,
-            draws=1,
-            tune=1,
-            chains=1,
-            **kwargs,
+            step="nuts",
+            step_kwargs={"target_accept": 0.95},
         )
 
-    assert build(step_kwargs={"target_accept": 0.95})._target_accept == 0.95
-    with pytest.raises(ValueError, match="target_accept"):
-        build(target_accept=0.9, step_kwargs={"target_accept": 0.95})
-    with pytest.raises(ValueError, match="target_accept"):
-        build(step_kwargs={"target_accept": 1.5})
+
+def test_sample_batched_method_parameters(monkeypatch):
+    """`sample_batched` inherits or replaces the slice options and checks the method."""
+    spy = _spy_on(monkeypatch, mcmc_posterior_module, "SliceSamplerVectorized")
+    posterior = _gaussian_potential_posterior()
+    posterior.set_mcmc_method("slice_np_vectorized", {"max_width": 2.0})
+    x = zeros(3, 2)
+
+    with pytest.raises(_StopSampling):
+        posterior.sample_batched((2,), x=x, init_strategy="proposal")
+    assert spy.kwargs["max_width"] == 2.0
+    with pytest.raises(_StopSampling):
+        posterior.sample_batched(
+            (2,), x=x, init_strategy="proposal", method_parameters={"tuning": 3}
+        )
+    assert spy.kwargs["tuning"] == 3 and "max_width" not in spy.kwargs
+
+    def fail_init(*args, **kwargs):
+        raise AssertionError("Chains were initialized before the check.")
+
+    monkeypatch.setattr(posterior, "_get_initial_params_batched", fail_init)
+    with pytest.raises(NotImplementedError, match="only supported for method"):
+        posterior.sample_batched((2,), x=x, method="slice_np")
+    with pytest.raises(ValueError, match="max_width"):
+        posterior.sample_batched((2,), x=x, method_parameters={"max_width": -1.0})
+    assert posterior.method == "slice_np_vectorized"
+    assert posterior.method_parameters == {"max_width": 2.0}
 
 
 @pytest.mark.mcmc
-def test_pymc_rejects_unknown_step_kwargs():
-    """Unknown PyMC step arguments fail with an error naming the step method."""
-    from sbi.samplers.mcmc.pymc_wrapper import PyMCSampler
+def test_batched_diagnostics_fall_back_for_non_vectorized_method():
+    """Diagnostics sample per x when the method has no batched sampling."""
+    from sbi.utils.diagnostics_utils import get_posterior_samples_on_batch
 
-    sampler = PyMCSampler(
-        potential_fn=lambda theta: -0.5 * (theta**2).sum(axis=-1),
-        initvals=np.zeros((1, 2)),
-        step="slice",
-        draws=1,
-        tune=1,
-        chains=1,
-        step_kwargs={"target_accept": 0.9},
-    )
-    with pytest.raises(ValueError, match="'slice' step method.*target_accept"):
-        sampler.run()
-
-
-def test_mcmc_posterior_parameters_method_parameters():
-    """`MCMCPosteriorParameters` stores `method_parameters` and checks the type."""
-    assert MCMCPosteriorParameters().method_parameters is None
-    params = MCMCPosteriorParameters(method_parameters={"max_width": 3.0})
-    assert params.method_parameters == {"max_width": 3.0}
-    with pytest.raises(TypeError, match="method_parameters"):
-        MCMCPosteriorParameters(method_parameters=[("max_width", 3.0)])  # type: ignore
-
-
-def test_mcmc_posterior_without_method_parameters_attribute_samples():
-    """Posteriors pickled before `method_parameters` existed still sample."""
     posterior = _gaussian_potential_posterior()
-    del posterior.method_parameters
-    samples = posterior.sample(
-        (2,), warmup_steps=1, init_strategy="proposal", show_progress_bars=False
+    posterior.set_mcmc_method("slice_np").warmup_steps = 1
+    posterior.init_strategy = "proposal"
+    with pytest.warns(UserWarning, match="Falling back"):
+        samples = get_posterior_samples_on_batch(
+            zeros(2, 2), posterior, (2,), use_batched_sampling=True
+        )
+    assert samples.shape == (2, 2, 2)
+
+
+@pytest.mark.mcmc
+def test_method_parameters_survive_pickling_and_old_pickles_sample():
+    """Stored options round-trip; states pickled before they existed still sample."""
+    posterior = _gaussian_potential_posterior()
+    posterior.set_mcmc_method("slice_np_vectorized", {"max_width": 2.0})
+    assert copy.deepcopy(posterior).method_parameters == {"max_width": 2.0}
+
+    state = posterior.__getstate__()
+    del state["method_parameters"]
+    legacy = MCMCPosterior.__new__(MCMCPosterior)
+    legacy.__setstate__(state)
+    sample_kwargs = dict(
+        warmup_steps=1, init_strategy="proposal", show_progress_bars=False
     )
-    assert samples.shape == (2, 2)
+    assert legacy.sample((2,), **sample_kwargs).shape == (2, 2)
+    assert legacy.to("cpu").sample((2,), **sample_kwargs).shape == (2, 2)
+
+
+@pytest.mark.slow
+@pytest.mark.mcmc
+def test_method_parameters_reach_slice_np_workers():
+    """With several workers, `max_width` still bounds the chains' brackets."""
+    prior = BoxUniform(-ones(2), ones(2))
+    posterior = MCMCPosterior(
+        lambda theta, x_o: -0.5 * (theta**2).sum(-1),
+        proposal=prior,
+        method="slice_np",
+        warmup_steps=5,
+        num_chains=2,
+        num_workers=2,
+        init_strategy="proposal",
+        method_parameters={"max_width": 0.5},
+    )
+    samples = posterior.sample((10,), x=zeros(1), show_progress_bars=False)
+    assert torch.isfinite(samples).all()
+    assert posterior.posterior_sampler.max_width == 0.5
 
 
 def _gaussian_potential_posterior():
