@@ -466,6 +466,19 @@ def test_npe_pfn_rejection_sampling():
     assert samples.shape == (5, 1)
 
 
+def test_npe_pfn_map_raises_without_gradients():
+    pytest.importorskip("tabpfn")
+    prior = BoxUniform(-2 * torch.ones(1), 2 * torch.ones(1))
+    trainer = NPE_PFN(prior, show_progress_bars=False)
+    theta = prior.sample((20,))
+    trainer.append_simulations(theta, theta + 0.3 * torch.randn_like(theta))
+
+    posterior = trainer.build_posterior(sample_with="direct")
+    posterior.set_default_x(zeros(1, 1))
+    with pytest.raises(NotImplementedError, match="TabPFN provides no gradients"):
+        posterior.map(init_method=prior.sample((10,)), num_to_optimize=2)
+
+
 @pytest.mark.parametrize("trainer_cls", [MNPE, MNLE], ids=["mnpe", "mnle"])
 def test_mixed_trainer_rejects_plain_density_config(trainer_cls):
     """MNPE/MNLE require the mixed config, not a plain density config."""

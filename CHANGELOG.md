@@ -17,6 +17,7 @@
 * **Simulating no longer turns on deterministic cuDNN for the rest of the session** ([#2177](https://github.com/sbi-dev/sbi/pull/2177) by @BHARATH0153): for deterministic convolutions, call `seed_all_backends(seed)` from `sbi.utils.sbiutils`.
 * **NPE-PFN samples with `sample_with="rejection"`** (by @janfb): TabPFN has no gradients, so the envelope is now the largest ratio among the proposal draws, without gradient ascent.
 * **NPE-PFN on a GPU samples with `direct`, `rejection` and `importance`** (by @janfb): these posteriors and their potential now live on the trainer's device, as `filtered_direct` does, instead of on the CPU. `potential()` of a direct or filtered-direct posterior now follows the posterior's device too.
+* **NPE-PFN raises a clear `NotImplementedError` for gradient-based methods** (by @janfb): `map()` and gradient steps in rejection sampling used to fail with "Can't call numpy() on Tensor that requires grad"; TabPFN provides no gradients.
 
 ## v0.28.0
 
