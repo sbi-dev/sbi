@@ -24,7 +24,6 @@ from sbi.utils.typechecks import (
     is_nonnegative_int,
     is_positive_float,
     is_positive_int,
-    validate_max_width,
     validate_target_accept,
 )
 
@@ -255,14 +254,12 @@ class MCMCPosteriorParameters(PosteriorParameters):
             test, and `nuts_pymc` keeps PyMC's backend default. Ignored by
             `slice_pymc`, the Pyro samplers (`hmc_pyro`, `nuts_pyro`) and the numpy
             slice samplers.
-        max_width: Maximum total width of a bracket in the slice samplers
-            `slice_np` and `slice_np_vectorized`, in the transformed
-            (unconstrained) space that MCMC runs in. Must be positive. A finite
-            value bounds the stepping-out on heavy-tailed or flat potentials:
-            the bracket width is clipped to `max_width` and the stepping-out
-            budget is split at random between both ends, as in Neal (2003), so
-            sampling stays unbiased. The default `inf` does not cap the
-            bracket. Ignored by the other samplers.
+        method_parameters: Dictionary of keyword arguments passed to the sampler
+            backend of `method`, e.g. `{"max_width": 5.0}` for `slice_np` and
+            `slice_np_vectorized`, `{"max_tree_depth": 8}` for `nuts_pyro`, or
+            `{"max_treedepth": 8}` for `nuts_pymc`. Arguments that `MCMCPosterior`
+            sets itself and keys the backend does not accept raise an error when
+            sampling. See `MCMCPosterior` for details.
     """
 
     method: Literal[
@@ -282,13 +279,12 @@ class MCMCPosteriorParameters(PosteriorParameters):
     num_workers: int = 1
     mp_context: Literal["fork", "spawn"] = "spawn"
     target_accept: Optional[float] = None
-    max_width: float = float("inf")
+    method_parameters: Optional[Dict[str, Any]] = None
 
     def validate(self):
         """Validate MCMCPosteriorParameters fields."""
 
         validate_target_accept(self.target_accept)
-        validate_max_width(self.max_width)
 
         if not (
             self.init_strategy_parameters is None
@@ -297,6 +293,10 @@ class MCMCPosteriorParameters(PosteriorParameters):
             raise TypeError(
                 "init_strategy_parameters must be either None or of type Dict"
             )
+        if not (
+            self.method_parameters is None or isinstance(self.method_parameters, Dict)
+        ):
+            raise TypeError("method_parameters must be either None or of type Dict")
         if self.thin != -1 and not (1 <= self.thin <= 10):
             raise ValueError("thin must be a value between 1 and 10, or -1.")
         if not is_nonnegative_int(self.warmup_steps):

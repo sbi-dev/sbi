@@ -4,13 +4,12 @@ import inspect
 import warnings
 from functools import partial
 from math import ceil
-from typing import Any, Callable, Dict, Literal, Optional, Self, Union
+from typing import Any, Callable, Dict, Iterable, Literal, Optional, Self, Union
 from warnings import warn
 
 import torch
 import torch.distributions.transforms as torch_tf
 from joblib import Parallel, delayed
-from numpy import ndarray
 from torch import Tensor
 from torch import multiprocessing as mp
 
@@ -31,7 +30,7 @@ from sbi.utils.potentialutils import pyro_potential_wrapper, transformed_potenti
 from sbi.utils.torchutils import (
     tensor2numpy,
 )
-from sbi.utils.typechecks import validate_max_width, validate_target_accept
+from sbi.utils.typechecks import validate_target_accept
 
 
 class MCMCPosterior(NeuralPosterior):
@@ -65,7 +64,7 @@ class MCMCPosterior(NeuralPosterior):
         device: Optional[Union[str, torch.device]] = None,
         *,
         target_accept: Optional[float] = None,
-        max_width: float = float("inf"),
+        method_parameters: Optional[Dict[str, Any]] = None,
     ):
         """
         Args:
@@ -110,14 +109,30 @@ class MCMCPosterior(NeuralPosterior):
                 the Pyro samplers (`hmc_pyro`, `nuts_pyro`) and the numpy slice
                 samplers. If `None`, `hmc_pymc` uses `0.9` and `nuts_pymc` keeps
                 PyMC's backend default. See `MCMCPosteriorParameters` for details.
-            max_width: Maximum total width of a bracket in the slice samplers
-                `slice_np` and `slice_np_vectorized`, in the transformed
-                (unconstrained) space that MCMC runs in. Must be positive. A finite
-                value bounds the stepping-out on heavy-tailed or flat potentials:
-                the bracket width is clipped to `max_width` and the stepping-out
-                budget is split at random between both ends, as in Neal (2003), so
-                sampling stays unbiased. The default `inf` does not cap the
-                bracket. Ignored by the other samplers.
+            method_parameters: Dictionary of keyword arguments passed to the sampler
+                backend of `method`. Keys must be accepted by that backend, so the
+                dictionary is specific to `method`:
+                `slice_np` and `slice_np_vectorized` take arguments of
+                `SliceSamplerSerial` and `SliceSamplerVectorized`, e.g. `max_width`
+                (maximum total bracket width, see below), `init_width` (initial
+                bracket width, default `0.01`) or `tuning` (number of bracket
+                tuning steps, default `50`);
+                `hmc_pyro` and `nuts_pyro` take arguments of Pyro's `HMC` and `NUTS`
+                kernels, e.g. `step_size`, `target_accept_prob` or `max_tree_depth`;
+                `slice_pymc`, `hmc_pymc` and `nuts_pymc` take arguments of PyMC's
+                `Slice`, `HamiltonianMC` and `NUTS` step methods, e.g. `w`,
+                `path_length` or `max_treedepth`, and `target_accept` for HMC and
+                NUTS (set it either here or as `target_accept`, not both).
+                Arguments that `MCMCPosterior` sets itself, such as `thin`,
+                `num_chains`, `num_workers` or `potential_fn`, are
+                rejected, as are keys the backend does not accept.
+                The slice samplers' `max_width` is measured in the transformed
+                (unconstrained) space that MCMC runs in and must be positive. A
+                finite value bounds the stepping-out on heavy-tailed or flat
+                potentials: the bracket width is clipped to `max_width` and the
+                stepping-out budget is split at random between both ends, as in
+                Neal (2003), so sampling stays unbiased. The default `inf` does not
+                cap the bracket.
         """
         thin = _process_thin_default(thin)
 
@@ -138,8 +153,7 @@ class MCMCPosterior(NeuralPosterior):
         self.mp_context = mp_context
         validate_target_accept(target_accept)
         self.target_accept = target_accept
-        validate_max_width(max_width)
-        self.max_width = max_width
+        self.method_parameters = method_parameters or {}
         self._posterior_sampler = None
         self._mcmc_init_params: Optional[Tensor] = None
 
@@ -244,7 +258,7 @@ class MCMCPosterior(NeuralPosterior):
         mp_context: Optional[str] = None,
         show_progress_bars: bool = True,
         target_accept: Optional[float] = None,
-        max_width: Optional[float] = None,
+        method_parameters: Optional[Dict[str, Any]] = None,
     ) -> Tensor:
         r"""Draw samples from the approximate posterior distribution $p(\theta|x)$.
 
@@ -278,8 +292,8 @@ class MCMCPosterior(NeuralPosterior):
                 samplers `hmc_pymc` and `nuts_pymc`; it is ignored by `slice_pymc`,
                 the Pyro samplers (`hmc_pyro`, `nuts_pyro`) and the numpy slice
                 samplers. If not provided, uses the value specified at initialization.
-            max_width: Maximum total bracket width of the numpy slice
-                samplers, see `__init__`. If not provided, uses the value specified
+            method_parameters: Keyword arguments passed to the sampler backend of
+                `method`, see `__init__`. If not provided, uses the value specified
                 at initialization.
 
         Returns:
@@ -301,7 +315,9 @@ class MCMCPosterior(NeuralPosterior):
             target_accept = self.target_accept  # already validated in `__init__`.
         else:
             validate_target_accept(target_accept)
-        max_width = self._resolve_max_width(max_width)
+        if method_parameters is None:
+            # `getattr`: posteriors unpickled from older sbi versions lack it.
+            method_parameters = getattr(self, "method_parameters", {})
         init_strategy_parameters = (
             self.init_strategy_parameters
             if init_strategy_parameters is None
@@ -331,7 +347,7 @@ class MCMCPosterior(NeuralPosterior):
                     interchangeable_chains=True,
                     num_workers=num_workers,
                     show_progress_bars=show_progress_bars,
-                    max_width=max_width,
+                    method_parameters=method_parameters,
                 )
             elif method in ("hmc_pyro", "nuts_pyro"):
                 transformed_samples = self._pyro_mcmc(
@@ -344,6 +360,7 @@ class MCMCPosterior(NeuralPosterior):
                     num_chains=num_chains,
                     show_progress_bars=show_progress_bars,
                     mp_context=mp_context,
+                    method_parameters=method_parameters,
                 )
             elif method in ("hmc_pymc", "nuts_pymc", "slice_pymc"):
                 transformed_samples = self._pymc_mcmc(
@@ -357,6 +374,7 @@ class MCMCPosterior(NeuralPosterior):
                     show_progress_bars=show_progress_bars,
                     mp_context=mp_context,
                     target_accept=target_accept,
+                    method_parameters=method_parameters,
                 )
             else:
                 raise NameError(f"The sampling method {method} is not implemented!")
@@ -382,7 +400,7 @@ class MCMCPosterior(NeuralPosterior):
         num_workers: Optional[int] = None,
         mp_context: Optional[str] = None,
         show_progress_bars: bool = True,
-        max_width: Optional[float] = None,
+        method_parameters: Optional[Dict[str, Any]] = None,
     ) -> Tensor:
         r"""Draw samples from the posteriors for a batch of different xs.
 
@@ -409,7 +427,7 @@ class MCMCPosterior(NeuralPosterior):
                 parameter generation and mcmc sampling.
             mp_context: Multiprocessing start method, either `"fork"` or `"spawn"`
             show_progress_bars: Whether to show sampling progress monitor.
-            max_width: Maximum total bracket width of the slice sampler, see
+            method_parameters: Keyword arguments passed to the slice sampler, see
                 `__init__`. If not provided, uses the value specified at
                 initialization.
 
@@ -426,7 +444,9 @@ class MCMCPosterior(NeuralPosterior):
         init_strategy = self.init_strategy if init_strategy is None else init_strategy
         num_workers = self.num_workers if num_workers is None else num_workers
         mp_context = self.mp_context if mp_context is None else mp_context
-        max_width = self._resolve_max_width(max_width)
+        if method_parameters is None:
+            # `getattr`: posteriors unpickled from older sbi versions lack it.
+            method_parameters = getattr(self, "method_parameters", {})
         init_strategy_parameters = (
             self.init_strategy_parameters
             if init_strategy_parameters is None
@@ -492,7 +512,7 @@ class MCMCPosterior(NeuralPosterior):
                 num_workers=num_workers,
                 show_progress_bars=show_progress_bars,
                 num_xos=batch_size,
-                max_width=max_width,
+                method_parameters=method_parameters,
             )
 
         # (num_chains_extended, samples_per_chain, *input_shape)
@@ -759,14 +779,6 @@ class MCMCPosterior(NeuralPosterior):
         initial_params = torch.cat(initial_params)
         return initial_params
 
-    def _resolve_max_width(self, max_width: Optional[float]) -> float:
-        """Return the validated `max_width`, falling back to the init value."""
-        if max_width is None:
-            # `getattr`: posteriors unpickled from older sbi versions lack it.
-            return getattr(self, "max_width", float("inf"))
-        validate_max_width(max_width)
-        return max_width
-
     def _slice_np_mcmc(
         self,
         num_samples: int,
@@ -777,10 +789,9 @@ class MCMCPosterior(NeuralPosterior):
         vectorized: bool = False,
         interchangeable_chains=True,
         num_workers: int = 1,
-        init_width: Union[float, ndarray] = 0.01,
         show_progress_bars: bool = True,
         num_xos: int = 1,
-        max_width: float = float("inf"),
+        method_parameters: Optional[Dict[str, Any]] = None,
     ) -> Tensor:
         """Custom implementation of slice sampling using Numpy.
 
@@ -795,13 +806,12 @@ class MCMCPosterior(NeuralPosterior):
             interchangeable_chains: Whether chains are interchangeable, i.e., whether
                 we can mix samples between chains.
             num_workers: Number of CPU cores to use.
-            init_width: Initial width of brackets.
             show_progress_bars: Whether to show a progressbar during sampling;
                 can only be turned off for vectorized sampler.
             num_xos: Number of observations. Chains and samples are split evenly
                 across them.
-            max_width: Maximum total bracket width of the slice sampler, see
-                `__init__`.
+            method_parameters: Further keyword arguments of the slice sampler,
+                e.g. `max_width`, see `__init__`.
 
         Returns:
             Tensor of shape (num_samples, shape_of_single_theta).
@@ -819,15 +829,16 @@ class MCMCPosterior(NeuralPosterior):
             all_potentials = potential_function(params)  # Shape: (num_chains, num_obs)
             return all_potentials.flatten()
 
-        posterior_sampler = SliceSamplerMultiChain(
+        posterior_sampler = _build_sampler(
+            "slice_np_vectorized" if vectorized else "slice_np",
+            SliceSamplerMultiChain,
+            method_parameters or {},
             init_params=tensor2numpy(initial_params),
             log_prob_fn=multi_obs_potential,
             num_chains=num_chains,
             thin=thin,
             verbose=show_progress_bars,
             num_workers=num_workers,
-            init_width=init_width,
-            max_width=max_width,
         )
         warmup_ = warmup_steps * thin
         num_samples_ = ceil((num_samples * thin) / num_chains)
@@ -870,6 +881,7 @@ class MCMCPosterior(NeuralPosterior):
         num_chains: Optional[int] = 1,
         show_progress_bars: bool = True,
         mp_context: str = "spawn",
+        method_parameters: Optional[Dict[str, Any]] = None,
     ) -> Tensor:
         r"""Return samples obtained using Pyro's HMC or NUTS sampler.
 
@@ -885,6 +897,9 @@ class MCMCPosterior(NeuralPosterior):
             warmup_steps: Initial number of samples to discard.
             num_chains: Whether to sample in parallel. If None, use all but one CPU.
             show_progress_bars: Whether to show a progressbar during sampling.
+            mp_context: Multiprocessing start method, `"fork"` or `"spawn"`.
+            method_parameters: Further keyword arguments of the Pyro kernel, e.g.
+                `step_size` or `max_tree_depth`.
 
         Returns:
             Tensor of shape (num_samples, shape_of_single_theta).
@@ -903,9 +918,21 @@ class MCMCPosterior(NeuralPosterior):
         thin = _process_thin_default(thin)
         num_chains = mp.cpu_count() - 1 if num_chains is None else num_chains
         kernels = dict(hmc_pyro=HMC, nuts_pyro=NUTS)
+        method_parameters = method_parameters or {}
+        # These kernel arguments only act together with a Pyro `model`, which
+        # `MCMCPosterior` replaces by `potential_fn`.
+        _check_reserved_method_parameters(
+            mcmc_method, method_parameters, ("model", "transforms", "init_strategy")
+        )
+        kernel = _build_sampler(
+            mcmc_method,
+            kernels[mcmc_method],
+            method_parameters,
+            potential_fn=potential_function,
+        )
 
         sampler = MCMC(
-            kernel=kernels[mcmc_method](potential_fn=potential_function),
+            kernel=kernel,
             num_samples=ceil((thin * num_samples) / num_chains),
             warmup_steps=warmup_steps,
             initial_params={self.param_name: initial_params},
@@ -939,6 +966,7 @@ class MCMCPosterior(NeuralPosterior):
         show_progress_bars: bool = True,
         mp_context: str = "spawn",
         target_accept: Optional[float] = None,
+        method_parameters: Optional[Dict[str, Any]] = None,
     ) -> Tensor:
         r"""Return samples obtained using PyMC's HMC, NUTS or slice samplers.
 
@@ -957,6 +985,8 @@ class MCMCPosterior(NeuralPosterior):
             target_accept: Target acceptance probability for HMC/NUTS. If `None`,
                 HMC uses `0.9` and NUTS keeps PyMC's default. Ignored by the slice
                 sampler.
+            method_parameters: Further keyword arguments of the PyMC step method,
+                e.g. `max_treedepth` for NUTS or `w` for slice sampling.
 
         Returns:
             Tensor of shape (num_samples, shape_of_single_theta).
@@ -974,6 +1004,11 @@ class MCMCPosterior(NeuralPosterior):
         thin = _process_thin_default(thin)
         num_chains = mp.cpu_count() - 1 if num_chains is None else num_chains
         steps = dict(slice_pymc="slice", hmc_pymc="hmc", nuts_pymc="nuts")
+        method_parameters = method_parameters or {}
+        # `PyMCSampler` builds the step method for its own model and start point.
+        _check_reserved_method_parameters(
+            mcmc_method, method_parameters, ("vars", "model", "initial_point")
+        )
 
         sampler = PyMCSampler(
             potential_fn=potential_function,
@@ -987,6 +1022,7 @@ class MCMCPosterior(NeuralPosterior):
             param_name=self.param_name,
             device=self._device,
             target_accept=target_accept,
+            step_kwargs=method_parameters,
         )
         samples = sampler.run()
         samples = torch.from_numpy(samples).to(dtype=torch.float32, device=self._device)
@@ -1113,6 +1149,52 @@ class MCMCPosterior(NeuralPosterior):
         state["_posterior_sampler"] = None
 
         return state
+
+
+def _check_reserved_method_parameters(
+    method: str, method_parameters: Dict[str, Any], reserved: Iterable[str]
+) -> None:
+    """Raise if `method_parameters` sets an argument that `MCMCPosterior` controls.
+
+    Args:
+        method: MCMC method the parameters are passed to, used in the error message.
+        method_parameters: Keyword arguments for the sampler backend.
+        reserved: Names of the backend arguments `MCMCPosterior` controls.
+    """
+    conflicting = sorted(set(reserved) & method_parameters.keys())
+    if conflicting:
+        raise ValueError(
+            f"method_parameters {conflicting} cannot be passed to method "
+            f"'{method}': MCMCPosterior sets them itself. Where available, use "
+            "its own arguments instead (e.g. `thin`, `num_chains`, `num_workers`)."
+        )
+
+
+def _build_sampler(
+    method: str,
+    sampler_class: Callable,
+    method_parameters: Dict[str, Any],
+    **kwargs: Any,
+) -> Any:
+    """Return `sampler_class(**kwargs, **method_parameters)`, with clear errors.
+
+    Args:
+        method: MCMC method the sampler is built for, used in error messages.
+        sampler_class: Sampler or kernel class of the backend.
+        method_parameters: User-provided keyword arguments for the backend.
+        **kwargs: Keyword arguments that `MCMCPosterior` sets itself, which
+            `method_parameters` must not override.
+
+    Returns:
+        The constructed sampler or kernel.
+    """
+    _check_reserved_method_parameters(method, method_parameters, kwargs)
+    try:
+        return sampler_class(**kwargs, **method_parameters)
+    except TypeError as e:
+        raise ValueError(
+            f"Invalid method_parameters {method_parameters} for method '{method}': {e}"
+        ) from e
 
 
 def _process_thin_default(thin: int) -> int:

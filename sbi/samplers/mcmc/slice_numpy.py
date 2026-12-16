@@ -15,6 +15,7 @@ from matplotlib.figure import FigureBase
 
 from sbi.simulators.simutils import tqdm_joblib
 from sbi.utils.pbar import tqdm, trange
+from sbi.utils.typechecks import is_nonnegative_int, validate_max_width
 
 
 def _bracket_step_out_budget(width: float, max_width: float, rng):
@@ -42,6 +43,26 @@ def _bracket_step_out_budget(width: float, max_width: float, rng):
     num_steps = int(max_width // width)
     num_lower_steps = int(num_steps * rng.rand())
     return width, num_lower_steps, num_steps - 1 - num_lower_steps
+
+
+def _validate_bracket_arguments(
+    init_width: Union[float, np.ndarray], max_width: float, tuning: int
+) -> None:
+    """Raise a `ValueError` if the slice samplers' bracket arguments are invalid.
+
+    Args:
+        init_width: Initial width of brackets, must be positive and finite (per
+            dimension).
+        max_width: Maximum total width of a bracket, must be positive or `inf`.
+        tuning: Number of tuning steps for brackets, must be a non-negative int.
+    """
+    init_width_array = np.asarray(init_width)
+    if not np.all((init_width_array > 0) & np.isfinite(init_width_array)):
+        raise ValueError(f"init_width must be positive and finite, got {init_width!r}.")
+    validate_max_width(max_width)
+    # A negative `tuning` would leave entries of the sample buffer uninitialized.
+    if not is_nonnegative_int(tuning):
+        raise ValueError(f"tuning must be a non-negative int, got {tuning!r}.")
 
 
 class MCMCSampler:
@@ -274,8 +295,8 @@ class SliceSamplerSerial:
             tuning: Number of tuning steps for brackets.
             verbose: Show/hide additional info such as progress bars.
             init_width: Initial width of brackets.
-            max_width: Maximum total width of a bracket, see
-                `_bracket_step_out_budget`.
+            max_width: Maximum total width of a bracket, positive and possibly
+                `inf`, see `_bracket_step_out_budget`.
             num_workers: Number of parallel workers to use.
         """
         self._log_prob_fn = log_prob_fn
@@ -286,6 +307,7 @@ class SliceSamplerSerial:
         self.tuning = tuning
         self.verbose = verbose
 
+        _validate_bracket_arguments(init_width, max_width, tuning)
         self.init_width = init_width
         self.max_width = max_width
 
@@ -411,8 +433,8 @@ class SliceSamplerVectorized:
             tuning: Number of tuning steps for brackets.
             verbose: Show/hide additional info such as progress bars.
             init_width: Initial width of brackets.
-            max_width: Maximum total width of a bracket, see
-                `_bracket_step_out_budget`.
+            max_width: Maximum total width of a bracket, positive and possibly
+                `inf`, see `_bracket_step_out_budget`.
             num_workers: Number of parallel workers to use (not implemented.)
         """
         self._log_prob_fn = log_prob_fn
@@ -423,6 +445,7 @@ class SliceSamplerVectorized:
         self.tuning = tuning
         self.verbose = verbose
 
+        _validate_bracket_arguments(init_width, max_width, tuning)
         self.init_width = init_width
         self.max_width = max_width
 

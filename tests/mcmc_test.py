@@ -304,6 +304,29 @@ def test_slice_np_max_width_bounds_bracket(init_width):
         assert chain["ux"] - chain["lx"] <= max_width + 1e-12
 
 
+@pytest.mark.parametrize("slice_sampler", (SliceSamplerVectorized, SliceSamplerSerial))
+@pytest.mark.parametrize(
+    ("argument", "value"),
+    [
+        ("tuning", -1),
+        ("tuning", 2.0),
+        ("init_width", 0.0),
+        ("init_width", -1.0),
+        ("init_width", float("inf")),
+    ],
+)
+def test_slice_np_rejects_invalid_bracket_arguments(slice_sampler, argument, value):
+    """A negative `tuning` used to return uninitialized memory as samples."""
+    with pytest.raises(ValueError, match=argument):
+        slice_sampler(
+            log_prob_fn=lambda theta: np.zeros(len(theta)),
+            init_params=np.zeros((2, 1)),
+            num_chains=2,
+            verbose=False,
+            **{argument: value},
+        )
+
+
 @pytest.mark.mcmc
 @pytest.mark.parametrize(
     "slice_sampler",
@@ -341,8 +364,8 @@ def test_slice_np_binding_max_width_keeps_uniform_target_invariant(slice_sampler
 
 @pytest.mark.mcmc
 @pytest.mark.parametrize("method", ("slice_np", "slice_np_vectorized"))
-def test_mcmc_posterior_passes_max_width_to_slice_sampler(method):
-    """`max_width` reaches the numpy slice samplers and stops endless step-out."""
+def test_mcmc_posterior_passes_method_parameters_to_slice_sampler(method):
+    """`method_parameters` reach the slice samplers; `max_width` stops step-out."""
     num_potential_calls = []
 
     def flat_potential(theta, x_o):
@@ -361,34 +384,154 @@ def test_mcmc_posterior_passes_max_width_to_slice_sampler(method):
         warmup_steps=5,
         num_chains=2,
         init_strategy="proposal",
-        max_width=2.0,
+        method_parameters={"max_width": 2.0, "tuning": 10, "init_width": 0.5},
     )
     samples = posterior.sample((10,), x=zeros(1), show_progress_bars=False)
     assert torch.isfinite(samples).all()
     assert posterior._posterior_sampler.max_width == 2.0
+    assert posterior._posterior_sampler.tuning == 10
+    assert posterior._posterior_sampler.init_width == 0.5
 
-    # A per-call value overrides the one set at init.
-    posterior.sample((10,), x=zeros(1), max_width=0.5, show_progress_bars=False)
+    # A per-call dict replaces the one set at init.
+    posterior.sample(
+        (10,),
+        x=zeros(1),
+        method_parameters={"max_width": 0.5},
+        show_progress_bars=False,
+    )
+    assert posterior._posterior_sampler.max_width == 0.5
+    assert posterior._posterior_sampler.tuning == 50  # the sampler's default
+    assert posterior._posterior_sampler.init_width == 0.01
+
+
+@pytest.mark.mcmc
+def test_mcmc_posterior_sample_batched_passes_method_parameters():
+    """`sample_batched` forwards init and per-call `method_parameters`."""
+    prior = BoxUniform(-ones(2), ones(2))
+    posterior = MCMCPosterior(
+        lambda theta, x_o: zeros(theta.shape[0]),
+        proposal=prior,
+        warmup_steps=2,
+        num_chains=2,
+        init_strategy="proposal",
+        method_parameters={"max_width": 2.0},
+    )
+    x = zeros(3, 1)
+    posterior.sample_batched((4,), x=x, show_progress_bars=False)
+    assert posterior._posterior_sampler.max_width == 2.0
+    posterior.sample_batched(
+        (4,), x=x, method_parameters={"max_width": 0.5}, show_progress_bars=False
+    )
     assert posterior._posterior_sampler.max_width == 0.5
 
 
-@pytest.mark.parametrize("max_width", (0.0, -1.0, float("nan"), "1", True))
-def test_mcmc_max_width_rejects_invalid_values(max_width):
-    """`max_width` must be a positive number at every public boundary."""
-    prior = BoxUniform(-ones(2), ones(2))
-    with pytest.raises(ValueError, match="max_width"):
-        MCMCPosterior(lambda theta, x_o: zeros(1), proposal=prior, max_width=max_width)
-    posterior = MCMCPosterior(lambda theta, x_o: zeros(1), proposal=prior)
-    with pytest.raises(ValueError, match="max_width"):
-        posterior.sample((1,), x=zeros(1), max_width=max_width)
+@pytest.mark.mcmc
+def test_mcmc_posterior_passes_method_parameters_to_pyro_kernel():
+    """A Pyro kernel argument reaches the kernel (short chain, no accuracy check)."""
+    posterior = _gaussian_potential_posterior()
+    posterior.sample(
+        (2,),
+        method="nuts_pyro",
+        warmup_steps=1,
+        num_chains=1,
+        init_strategy="proposal",
+        method_parameters={"max_tree_depth": 3},
+        show_progress_bars=False,
+    )
+    kernel = posterior._posterior_sampler.kernel
+    assert kernel._max_tree_depth == 3
 
 
-def test_mcmc_posterior_parameters_max_width():
-    """`MCMCPosteriorParameters` defaults to an uncapped bracket and validates."""
-    assert MCMCPosteriorParameters().max_width == float("inf")
-    assert MCMCPosteriorParameters(max_width=3).max_width == 3.0
-    with pytest.raises(ValueError, match="max_width"):
-        MCMCPosteriorParameters(max_width=0.0)
+@pytest.mark.parametrize(
+    ("method", "method_parameters", "match"),
+    [
+        ("slice_np", {"thin": 2}, r"\['thin'\].*'slice_np'.*sets them itself"),
+        ("slice_np_vectorized", {"verbose": True}, "sets them itself"),
+        ("slice_np_vectorized", {"step_size": 0.1}, "'slice_np_vectorized'"),
+        ("slice_np", {"max_width": 0.0}, "max_width"),
+        ("slice_np_vectorized", {"tuning": -1}, "tuning"),
+        ("slice_np", {"tuning": 1.5}, "tuning"),
+        ("slice_np_vectorized", {"init_width": 0.0}, "init_width"),
+        ("nuts_pyro", {"potential_fn": None}, "sets them itself"),
+        ("nuts_pyro", {"model": None}, "sets them itself"),
+        ("hmc_pyro", {"max_tree_depth": 3}, "'hmc_pyro'.*max_tree_depth"),
+        ("nuts_pymc", {"model": None}, "sets them itself"),
+    ],
+)
+def test_mcmc_posterior_rejects_invalid_method_parameters(
+    method, method_parameters, match
+):
+    """Reserved, unknown and invalid `method_parameters` fail before sampling."""
+    posterior = _gaussian_potential_posterior()
+    with pytest.raises(ValueError, match=match):
+        posterior.sample(
+            (2,),
+            method=method,
+            init_strategy="proposal",
+            method_parameters=method_parameters,
+            show_progress_bars=False,
+        )
+
+
+@pytest.mark.mcmc
+@pytest.mark.parametrize("step", ("hmc", "nuts"))
+def test_pymc_target_accept_in_step_kwargs(step):
+    """PyMC takes `target_accept` from the step kwargs, but not twice."""
+    from sbi.samplers.mcmc.pymc_wrapper import PyMCSampler
+
+    def build(**kwargs):
+        return PyMCSampler(
+            potential_fn=lambda theta: -0.5 * (theta**2).sum(axis=-1),
+            initvals=np.zeros((1, 2)),
+            step=step,
+            draws=1,
+            tune=1,
+            chains=1,
+            **kwargs,
+        )
+
+    assert build(step_kwargs={"target_accept": 0.95})._target_accept == 0.95
+    with pytest.raises(ValueError, match="target_accept"):
+        build(target_accept=0.9, step_kwargs={"target_accept": 0.95})
+    with pytest.raises(ValueError, match="target_accept"):
+        build(step_kwargs={"target_accept": 1.5})
+
+
+@pytest.mark.mcmc
+def test_pymc_rejects_unknown_step_kwargs():
+    """Unknown PyMC step arguments fail with an error naming the step method."""
+    from sbi.samplers.mcmc.pymc_wrapper import PyMCSampler
+
+    sampler = PyMCSampler(
+        potential_fn=lambda theta: -0.5 * (theta**2).sum(axis=-1),
+        initvals=np.zeros((1, 2)),
+        step="slice",
+        draws=1,
+        tune=1,
+        chains=1,
+        step_kwargs={"target_accept": 0.9},
+    )
+    with pytest.raises(ValueError, match="'slice' step method.*target_accept"):
+        sampler.run()
+
+
+def test_mcmc_posterior_parameters_method_parameters():
+    """`MCMCPosteriorParameters` stores `method_parameters` and checks the type."""
+    assert MCMCPosteriorParameters().method_parameters is None
+    params = MCMCPosteriorParameters(method_parameters={"max_width": 3.0})
+    assert params.method_parameters == {"max_width": 3.0}
+    with pytest.raises(TypeError, match="method_parameters"):
+        MCMCPosteriorParameters(method_parameters=[("max_width", 3.0)])  # type: ignore
+
+
+def test_mcmc_posterior_without_method_parameters_attribute_samples():
+    """Posteriors pickled before `method_parameters` existed still sample."""
+    posterior = _gaussian_potential_posterior()
+    del posterior.method_parameters
+    samples = posterior.sample(
+        (2,), warmup_steps=1, init_strategy="proposal", show_progress_bars=False
+    )
+    assert samples.shape == (2, 2)
 
 
 def _gaussian_potential_posterior():
