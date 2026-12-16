@@ -265,9 +265,57 @@ class TabPFNFlow(ConditionalDensityEstimator):
         return log_prob
 
     def _autoregressive_sample(
+        self,
+        condition_flat: Tensor,
+        with_log_prob: bool = False,
+        eps: float = 1e-15,
+        max_attempts: int = 10,
+    ) -> tuple[Tensor, Optional[Tensor]]:
+        r"""Draw finite autoregressive samples for flattened embedded conditions.
+
+        The bar distribution's tails are unbounded, so a draw can be infinite.
+        Rows with a non-finite draw are redrawn as a whole, which samples exactly
+        from the model conditioned on finite samples.
+
+        Args:
+            condition_flat: Flattened embedded conditions of shape
+                `(batch, condition_embed_numel)`.
+            with_log_prob: Whether to accumulate and return sample log-probabilities.
+            eps: Small positive value used to replace `-inf` log-probabilities.
+            max_attempts: Maximum number of draws for each row.
+
+        Returns:
+            A tuple `(samples_flat, log_probs)` where `samples_flat` has shape
+            `(batch, input_numel)` and `log_probs` is `None` unless
+            `with_log_prob=True`.
+
+        Raises:
+            RuntimeError: If some rows are still non-finite after `max_attempts`.
+        """
+        num_rows = condition_flat.shape[0]
+        samples = torch.empty(num_rows, self._input_numel, dtype=condition_flat.dtype)
+        log_prob = torch.zeros(num_rows) if with_log_prob else None
+        todo = torch.arange(num_rows)
+        for _ in range(max_attempts):
+            drawn, drawn_log_prob = self._autoregressive_draw(
+                condition_flat[todo], with_log_prob=with_log_prob, eps=eps
+            )
+            finite = drawn.isfinite().all(dim=1)
+            samples[todo[finite]] = drawn[finite].to(samples)
+            if log_prob is not None and drawn_log_prob is not None:
+                log_prob[todo[finite]] = drawn_log_prob[finite]
+            todo = todo[~finite]
+            if todo.numel() == 0:
+                return samples, log_prob
+        raise RuntimeError(
+            f"TabPFNFlow drew non-finite samples for {todo.numel()} rows in "
+            f"{max_attempts} attempts."
+        )
+
+    def _autoregressive_draw(
         self, condition_flat: Tensor, with_log_prob: bool = False, eps: float = 1e-15
-    ) -> tuple[Tensor, Tensor]:
-        r"""Draw autoregressive samples for flattened embedded conditions.
+    ) -> tuple[Tensor, Optional[Tensor]]:
+        r"""Draw one autoregressive sample per row; non-finite draws become NaN.
 
         Args:
             condition_flat: Flattened embedded conditions of shape
@@ -300,6 +348,13 @@ class TabPFNFlow(ConditionalDensityEstimator):
             )
 
             sampled_dim = pred_dist["criterion"].sample(pred_dist["logits"])
+            # predict() needs CPU inputs; since tabpfn 9.1, samples keep the
+            # criterion's device and dtype. Convert before the finiteness check,
+            # since a finite draw can overflow in a narrower dtype (e.g. float16).
+            sampled_dim = sampled_dim.to(autoregressive_inputs)
+            # predict() rejects inf features but treats NaN as missing, so later
+            # dims still get a draw; the caller redraws rows containing NaN.
+            sampled_dim = torch.where(sampled_dim.isfinite(), sampled_dim, torch.nan)
 
             if with_log_prob and log_prob is not None:
                 bar_dist = pred_dist["criterion"]
@@ -316,9 +371,6 @@ class TabPFNFlow(ConditionalDensityEstimator):
                 )
                 log_prob += dim_log_prob
 
-            # predict() needs CPU inputs; since tabpfn 9.1, samples keep the
-            # criterion's device and dtype.
-            sampled_dim = sampled_dim.to(autoregressive_inputs)
             autoregressive_inputs = torch.cat(
                 [autoregressive_inputs, sampled_dim[:, None]], dim=1
             )

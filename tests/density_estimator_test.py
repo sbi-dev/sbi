@@ -1046,6 +1046,70 @@ def test_tabpfn_flow_shapes(batch_dim, input_sample_dim):
         estimator.loss(inputs[0], condition=condition)
 
 
+class _BadFirstDrawCriterion:
+    """Bar-distribution stub whose very first draw is `first_value` in row 0."""
+
+    borders = torch.zeros(1)
+
+    def __init__(self, first_value):
+        self.first_value = first_value
+        self.num_draws = 0
+
+    def sample(self, logits):
+        draw = torch.zeros(logits.shape[0])
+        if self.num_draws == 0:
+            draw[0] = self.first_value
+        self.num_draws += 1
+        return draw
+
+    def __call__(self, logits, target):
+        # Negative log-prob that tags each row by its first logit.
+        return -logits[:, 0]
+
+
+class _StubTabPFNRegressor:
+    """Mimics TabPFNRegressor: rejects inf features, accepts NaN as missing."""
+
+    def __init__(self, first_value):
+        self.criterion = _BadFirstDrawCriterion(first_value)
+
+    def fit(self, X, y):
+        pass
+
+    def predict(self, X, output_type, quantiles):
+        assert not X.isinf().any(), "TabPFN rejects infinite features."
+        # Row-identifying logits: the first condition feature.
+        return {"criterion": self.criterion, "logits": X[:, :1].clone()}
+
+
+@pytest.mark.parametrize(
+    "first_value, dtype",
+    [
+        (float("inf"), torch.float32),
+        # Finite in the criterion's float32, but overflows to inf in float16.
+        (7e4, torch.float16),
+    ],
+)
+def test_tabpfn_flow_redraws_non_finite_samples(first_value, dtype):
+    """A draw that is infinite in the input dtype is redrawn, never returned."""
+    pytest.importorskip("tabpfn")
+    estimator = build_tabpfn_flow(
+        batch_x=torch.randn(20, 2), batch_y=torch.randn(20, 2)
+    )
+    estimator._model = _StubTabPFNRegressor(first_value)
+    condition = torch.arange(4.0, dtype=dtype)[:, None].repeat(1, 2)
+
+    samples, log_probs = estimator.sample_and_log_prob((3,), condition=condition)
+
+    assert samples.shape == (3, 4, 2)
+    assert samples.dtype == dtype
+    assert torch.isfinite(samples).all()
+    # Two dims, each with log-prob equal to the row's condition value.
+    assert torch.equal(log_probs, 2 * condition[:, 0].float().expand(3, 4))
+    # The rejected row was drawn again for both dims.
+    assert estimator._model.criterion.num_draws == 4
+
+
 def test_context_spline_map_hidden_layers_have_their_own_weights():
     """Repeating one layer object would make all hidden layers share weights."""
     net = ContextSplineMap(
