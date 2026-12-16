@@ -324,10 +324,11 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
                 )
             resolved_params = replace(resolved_params, num_iter_to_find_max=0)
 
+        # A copy, so that `set_context` below leaves a passed estimator unchanged.
+        estimator = deepcopy(estimator)
         if sample_with == "filtered_direct":
             full_context_input, full_context_condition = full_theta, full_x
             prior = self._resolve_prior(prior, resolved_params)
-            estimator = deepcopy(estimator)
 
             self._posterior = FilteredDirectPosterior(
                 estimator=estimator,
