@@ -2,6 +2,7 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 import logging
+import pickle
 import warnings
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -21,7 +22,11 @@ from sbi.inference import DirectPosterior
 from sbi.inference.posteriors.rejection_posterior import RejectionPosterior
 from sbi.inference.potentials.base_potential import CustomPotentialWrapper
 from sbi.neural_nets import posterior_nn
-from sbi.samplers.rejection import accept_reject_sample, rejection_sample
+from sbi.samplers.rejection import (
+    LowAcceptanceError,
+    accept_reject_sample,
+    rejection_sample,
+)
 from sbi.utils import BoxUniform, RestrictedPrior
 from sbi.utils.sbiutils import log_prob_or_potential, warn_if_outside_prior_support
 
@@ -88,6 +93,7 @@ def test_accept_reject_sample_timeout_blames_only_low_acceptance(
             suggest_sampling_options=suggest_options,
         )
     assert ("low acceptance" in str(error.value)) == blames
+    assert isinstance(error.value, LowAcceptanceError) == blames
     assert ("reject_outside_prior" in str(error.value)) == bypass
 
 
@@ -365,7 +371,9 @@ def test_accept_reject_sample_stops_without_progress():
     def accept_first_observation_only(theta):
         return torch.tensor([True, False]).expand(theta.shape[0], 2)
 
-    with pytest.raises(RuntimeError, match="no sample after 100000[0-9] draws"):
+    with pytest.raises(
+        LowAcceptanceError, match="no sample after 100000[0-9] draws"
+    ) as error:
         accept_reject_sample(
             proposal=lambda shape, **kwargs: torch.randn(shape[0], 2, 1),
             accept_reject_fn=accept_first_observation_only,
@@ -373,6 +381,54 @@ def test_accept_reject_sample_stops_without_progress():
             num_xos=2,
             max_sampling_batch_size=1000,
         )
+    assert not error.value.timed_out
+    assert error.value.num_accepted[1] == 0
+    assert error.value.acceptance_rate[1] == 0.0
+    assert error.value.num_drawn >= 1_000_000
+    assert error.value.num_samples == 1
+
+
+def test_low_acceptance_error_survives_pickling():
+    """Worker processes send errors back pickled, so the attributes must survive."""
+    error = LowAcceptanceError(
+        "no sample accepted",
+        acceptance_rate=torch.tensor([0.0, 0.5]),
+        num_accepted=torch.tensor([0, 3]),
+        num_drawn=6,
+        num_samples=4,
+        timed_out=True,
+    )
+    restored = pickle.loads(pickle.dumps(error))
+
+    assert str(restored) == "no sample accepted"
+    assert torch.equal(restored.acceptance_rate, error.acceptance_rate)
+    assert torch.equal(restored.num_accepted, error.num_accepted)
+    assert (restored.num_drawn, restored.num_samples) == (6, 4)
+    assert restored.timed_out
+
+
+@pytest.mark.parametrize("batched", (False, True))
+def test_leaky_direct_posterior_raises_low_acceptance_error(batched):
+    """A posterior estimate far outside a narrow prior raises the typed error, which
+    old `except RuntimeError` clauses still catch."""
+    prior = BoxUniform(10 * torch.ones(2), 10.001 * torch.ones(2))
+    estimator = posterior_nn("maf", hidden_features=8, num_transforms=1)(
+        torch.randn(10, 2), torch.randn(10, 2)
+    )
+    posterior = DirectPosterior(estimator, prior)
+    x = torch.zeros(3 if batched else 1, 2)
+    sample = posterior.sample_batched if batched else posterior.sample
+
+    with pytest.raises(RuntimeError, match="extremely low acceptance") as error:
+        sample((10,), x=x, max_sampling_time=0.01, show_progress_bars=False)
+
+    assert isinstance(error.value, LowAcceptanceError)
+    assert error.value.timed_out
+    assert error.value.num_samples == 10
+    assert error.value.num_drawn > 0
+    assert error.value.acceptance_rate.shape == (x.shape[0],)
+    assert torch.all(error.value.acceptance_rate == 0.0)
+    assert torch.all(error.value.num_accepted == 0)
 
 
 def test_warn_if_outside_prior_support():

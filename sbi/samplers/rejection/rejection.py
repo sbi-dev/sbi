@@ -18,6 +18,55 @@ from sbi.utils.sbiutils import gradient_ascent, log_prob_or_potential
 logger = logging.getLogger(__name__)
 
 
+class LowAcceptanceError(RuntimeError):
+    """Rejection sampling stopped because too few proposal draws were accepted.
+
+    For posteriors that reject draws outside the prior support, e.g.
+    `DirectPosterior`, this means leakage: most of the posterior estimate lies
+    outside the prior bounds. It subclasses `RuntimeError`, which was raised before,
+    so existing `except RuntimeError` clauses keep catching it.
+
+    Attributes:
+        acceptance_rate: Share of accepted draws so far, one per observation.
+        num_accepted: Number of accepted draws so far, one per observation.
+        num_drawn: Number of draws from the proposal so far, per observation.
+        num_samples: Number of requested samples per observation.
+        timed_out: Whether `max_sampling_time` ran out, rather than no draw being
+            accepted for an observation.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        acceptance_rate: Tensor,
+        num_accepted: Tensor,
+        num_drawn: int,
+        num_samples: int,
+        timed_out: bool,
+    ):
+        super().__init__(message)
+        self.acceptance_rate = acceptance_rate
+        self.num_accepted = num_accepted
+        self.num_drawn = num_drawn
+        self.num_samples = num_samples
+        self.timed_out = timed_out
+
+    def __reduce__(self):
+        # `args` holds only the message, so pickling (e.g. to send the error from a
+        # worker process) must pass the attributes to `__init__` explicitly.
+        return (
+            type(self),
+            (
+                self.args[0],
+                self.acceptance_rate,
+                self.num_accepted,
+                self.num_drawn,
+                self.num_samples,
+                self.timed_out,
+            ),
+        )
+
+
 def _low_acceptance_options(
     suggest_sampling_options: bool,
     alternative_method: Optional[str],
@@ -97,6 +146,12 @@ def rejection_sample(
     Returns:
         Accepted samples and acceptance rate as scalar Tensor. A request with
         `num_samples == 0` returns empty samples and a `nan` acceptance rate.
+    Raises:
+        LowAcceptanceError: If an observation has no accepted draw after
+            `max(100 * max_sampling_batch_size, 1_000_000)` draws, or if
+            `max_sampling_time` runs out while the acceptance rate is below
+            `warn_acceptance`. A timeout at a higher acceptance rate raises a plain
+            `RuntimeError`.
     """
     if num_samples == 0:
         empty = proposal.sample((1,)).reshape(1, -1)[:0]
@@ -243,6 +298,12 @@ def accept_reject_sample(
         `(sample_dim, num_xos, *event_shape)` for several, and acceptance rates for
         each observation. A request with `num_samples == 0` returns empty samples and
         `nan` acceptance rates.
+    Raises:
+        LowAcceptanceError: If an observation has no accepted draw after
+            `max(100 * max_sampling_batch_size, 1_000_000)` draws, or if
+            `max_sampling_time` runs out while the acceptance rate is below
+            `warn_acceptance`. A timeout at a higher acceptance rate raises a plain
+            `RuntimeError`.
     """
     if kwargs:
         logger.warning(
@@ -326,6 +387,14 @@ def accept_reject_sample(
                 msg += _low_acceptance_options(
                     suggest_sampling_options, alternative_method, low_acceptance_hint
                 )
+                raise LowAcceptanceError(
+                    msg,
+                    acceptance_rate=acceptance_rate,
+                    num_accepted=num_sampled_total,
+                    num_drawn=num_samples_possible,
+                    num_samples=num_samples,
+                    timed_out=True,
+                )
             raise RuntimeError(msg)
 
         if (
@@ -341,11 +410,16 @@ def accept_reject_sample(
             )
             if suggest_sampling_options:
                 msg += " Set `max_sampling_time` to sample for longer."
-            raise RuntimeError(
+            raise LowAcceptanceError(
                 msg
                 + _low_acceptance_options(
                     suggest_sampling_options, alternative_method, low_acceptance_hint
-                )
+                ),
+                acceptance_rate=num_sampled_total / num_samples_possible,
+                num_accepted=num_sampled_total,
+                num_drawn=num_samples_possible,
+                num_samples=num_samples,
+                timed_out=False,
             )
 
         # Sample and reject.

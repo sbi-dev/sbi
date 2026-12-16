@@ -13,6 +13,22 @@ consider interrupting (Ctrl-C) and switching to
 the posterior estimate lies outside the prior bounds (leakage). ...
 ```
 
+If sampling stops because of the low acceptance rate (after `max_sampling_time`, or
+when no sample is accepted after a million draws), it raises
+`sbi.samplers.rejection.LowAcceptanceError`, a `RuntimeError` with the attributes
+`acceptance_rate`, `num_accepted`, `num_drawn`, `num_samples` and `timed_out`. Catch it
+to fall back to another sampler, e.g. MCMC:
+
+```python
+from sbi.samplers.rejection import LowAcceptanceError
+
+try:
+    samples = posterior.sample((1000,), x=x_o, max_sampling_time=60)
+except LowAcceptanceError:
+    posterior = inference.build_posterior(sample_with="mcmc")
+    samples = posterior.sample((1000,), x=x_o)
+```
+
 Setting `reject_outside_prior=False` skips the rejection step. Sampling gets faster,
 but the samples are no longer restricted to the prior bounds and can lie outside them.
 
