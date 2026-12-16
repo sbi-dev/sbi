@@ -339,7 +339,7 @@ def accept_reject_sample(
     while num_remaining > 0:
         if (
             max_sampling_time is not None
-            and (time.time() - start_time) > max_sampling_time
+            and (time.time() - start_time) >= max_sampling_time
         ):
             # Check if we have any samples collected
             num_collected = min(
