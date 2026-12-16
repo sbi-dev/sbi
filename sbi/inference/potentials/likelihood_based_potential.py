@@ -16,12 +16,12 @@ from sbi.inference.potentials.base_potential import (
 )
 from sbi.neural_nets.estimators import ConditionalDensityEstimator
 from sbi.neural_nets.estimators.shape_handling import (
-    reshape_to_batch_event,
     reshape_to_sample_batch_event,
 )
 from sbi.sbi_types import TorchTransform
 from sbi.utils.sbiutils import mcmc_transform
 from sbi.utils.torchutils import BoxUniform
+from sbi.utils.user_input_checks import reject_scalar_prior
 from sbi.utils.user_input_checks_utils import (
     MultipleIndependent,
     move_distribution_to_device,
@@ -86,6 +86,7 @@ class LikelihoodBasedPotential(BasePotential):
 
         self.likelihood_estimator = likelihood_estimator
         self.likelihood_estimator.eval()
+        reject_scalar_prior(prior)
         super().__init__(prior, x_o, device)
 
     @property
@@ -138,6 +139,11 @@ class LikelihoodBasedPotential(BasePotential):
         Returns:
             The potential $\log(p(x_o|\theta)p(\theta))$.
         """
+        if theta.dim() != len(self.likelihood_estimator.condition_shape) + 1:
+            raise ValueError(
+                "`theta` must have one batch dimension, `(batch_dim, *theta_shape)`, "
+                f"got shape {tuple(theta.shape)}."
+            )
         with torch.set_grad_enabled(resolve_track_gradients(track_gradients)):
             log_prior = self.prior.log_prob(theta)  # type: ignore
             if self.x_is_iid:
@@ -322,11 +328,6 @@ def _log_likelihoods_over_trials(
     ), f"""device mismatch: estimator, x, theta: \
         {next(estimator.parameters()).device}, {x.device},
         {theta.device}."""
-
-    # Shape of `theta` is (batch_dim, *event_shape). Therefore, the call below should
-    # not change anything, and we just have it as "best practice" before calling
-    # `DensityEstimator.log_prob`.
-    theta = reshape_to_batch_event(theta, event_shape=theta.shape[1:])
 
     # Calculate likelihood in one batch, then sum over trial-log likelihoods.
     return estimator.log_prob(x, condition=theta).sum(0)

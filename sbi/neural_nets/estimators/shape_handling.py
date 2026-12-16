@@ -30,9 +30,10 @@ def reshape_to_sample_batch_event(
     """
     # `2` for image data, `3` for video data, ...
     event_shape_dim = len(event_shape)
+    num_leading_dims = theta_or_x.dim() - event_shape_dim
 
-    trailing_theta_or_x_shape = theta_or_x.shape[-event_shape_dim:]
-    leading_theta_or_x_shape = theta_or_x.shape[:-event_shape_dim]
+    trailing_theta_or_x_shape = theta_or_x.shape[num_leading_dims:]
+    leading_theta_or_x_shape = theta_or_x.shape[:num_leading_dims]
     if trailing_theta_or_x_shape != event_shape:
         raise RuntimeError(
             f"The shape of the input does not match the expected shape. "
@@ -83,9 +84,10 @@ def reshape_to_batch_event(theta_or_x: Tensor, event_shape: torch.Size) -> Tenso
 
     # `2` for image data, `3` for video data, ...
     event_shape_dim = len(event_shape)
+    num_leading_dims = theta_or_x.dim() - event_shape_dim
 
-    trailing_theta_or_x_shape = theta_or_x.shape[-event_shape_dim:]
-    leading_theta_or_x_shape = theta_or_x.shape[:-event_shape_dim]
+    trailing_theta_or_x_shape = theta_or_x.shape[num_leading_dims:]
+    leading_theta_or_x_shape = theta_or_x.shape[:num_leading_dims]
     if trailing_theta_or_x_shape != event_shape:
         raise RuntimeError(
             f"The shape of the input does not match the expected shape. "

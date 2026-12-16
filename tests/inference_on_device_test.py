@@ -1020,15 +1020,17 @@ def test_mdn_device_transform():
 
 
 @pytest.mark.gpu
-def test_zuko_device_transform():
-    """Zuko's unconstraining transform follows accelerator device moves."""
-    from sbi.neural_nets.net_builders.flow import build_zuko_maf
+@pytest.mark.parametrize("builder_name", ["build_zuko_maf", "build_nsf", "build_made"])
+def test_flow_device_transform(builder_name):
+    """Zuko's and nflows' unconstraining transform follows accelerator device moves."""
+    from sbi.neural_nets.net_builders import flow
     from sbi.utils.sbiutils import CallableTransform
 
+    builder = getattr(flow, builder_name)
     device = process_device("gpu")
     prior = BoxUniform(-2 * torch.ones(2), 2 * torch.ones(2))
     bx, by = prior.sample((512,)), torch.randn(512, 3)
-    est = build_zuko_maf(bx, by, z_score_x="transform_to_unconstrained", x_dist=prior)
+    est = builder(bx, by, z_score_x="transform_to_unconstrained", x_dist=prior)
     est.to(device)
 
     wrappers = [
