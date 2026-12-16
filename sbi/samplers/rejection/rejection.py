@@ -17,17 +17,6 @@ from sbi.utils.sbiutils import gradient_ascent, log_prob_or_potential
 
 logger = logging.getLogger(__name__)
 
-# Restarts of rejection sampling with a raised envelope, see `rejection_sample`.
-_MAX_ENVELOPE_RESTARTS = 3
-
-
-class _EnvelopeExceeded(Exception):
-    """A draw of `rejection_sample` lies above its envelope."""
-
-    def __init__(self, log_ratio: float):
-        super().__init__(log_ratio)
-        self.log_ratio = log_ratio
-
 
 def _low_acceptance_options(
     suggest_sampling_options: bool,
@@ -93,9 +82,7 @@ def rejection_sample(
             with the maximum ratio of the `potential_fn / proposal` ratio. A higher
             value will ensure that the samples are indeed from the correct
             distribution, but will increase the fraction of rejected samples and thus
-            computation time. If a draw lies above the envelope, sampling starts
-            again with the envelope raised to that draw times `m`, up to three times.
-            `max_sampling_time` covers all of these attempts together.
+            computation time.
         max_sampling_time: Optional maximum allowed sampling time (in seconds).
             If this time is exceeded, rejection sampling is aborted and a RuntimeError
             is raised (unless `return_partial_on_timeout=True`). This prevents jobs
@@ -160,61 +147,28 @@ def rejection_sample(
             stacklevel=2,
         )
 
-    log_m = math.log(m)
-    envelope = {
-        "log": max_log_ratio.item() + log_m,
-        "restarts_left": _MAX_ENVELOPE_RESTARTS,
-        "exceeded": False,
-    }
+    log_envelope = max_log_ratio + torch.log(torch.as_tensor(m))
 
     def accept_reject_fn(theta: Tensor) -> Tensor:
-        log_ratio = potential_over_proposal(theta, False)
-        # A NaN ratio must not hide a finite one above the envelope.
-        largest = log_ratio.masked_fill(log_ratio.isnan(), -math.inf).max().item()
-        if largest > envelope["log"]:
-            if envelope["restarts_left"] > 0:
-                raise _EnvelopeExceeded(largest)
-            envelope["exceeded"] = True
-        ratio = torch.exp(log_ratio - envelope["log"])
+        ratio = torch.exp(potential_over_proposal(theta, False) - log_envelope)
         return ratio > torch.rand(ratio.shape).to(device)
 
-    deadline = None if max_sampling_time is None else time.time() + max_sampling_time
-    while True:
-        try:
-            samples, acceptance_rate = accept_reject_sample(
-                proposal=lambda sample_shape: proposal.sample(sample_shape).reshape(
-                    sample_shape[0], -1
-                ),
-                accept_reject_fn=accept_reject_fn,
-                num_samples=num_samples,
-                show_progress_bars=show_progress_bars,
-                warn_acceptance=warn_acceptance,
-                max_sampling_batch_size=max_sampling_batch_size,
-                alternative_method="build_posterior(..., sample_with='mcmc')",
-                max_sampling_time=(
-                    None if deadline is None else max(deadline - time.time(), 0.0)
-                ),
-                return_partial_on_timeout=return_partial_on_timeout,
-                low_acceptance_hint=(
-                    "You can set `max_sampling_time` to limit the runtime."
-                ),
-                # `reject_outside_prior=False` would sample the proposal, not the
-                # posterior.
-                suggest_sampling_options=False,
-            )
-            break
-        except _EnvelopeExceeded as exceeded:
-            # The search missed the maximum, so samples accepted under this envelope
-            # would be biased: start again with the envelope raised to that draw.
-            envelope["log"] = exceeded.log_ratio + log_m
-            envelope["restarts_left"] -= 1
-    if envelope["exceeded"]:
-        warnings.warn(
-            "Rejection sampling drew parameters above its envelope after "
-            f"{_MAX_ENVELOPE_RESTARTS} restarts, so the samples can be biased. "
-            "Increase `num_samples_to_find_max` or `m`.",
-            stacklevel=2,
-        )
+    samples, acceptance_rate = accept_reject_sample(
+        proposal=lambda sample_shape: proposal.sample(sample_shape).reshape(
+            sample_shape[0], -1
+        ),
+        accept_reject_fn=accept_reject_fn,
+        num_samples=num_samples,
+        show_progress_bars=show_progress_bars,
+        warn_acceptance=warn_acceptance,
+        max_sampling_batch_size=max_sampling_batch_size,
+        alternative_method="build_posterior(..., sample_with='mcmc')",
+        max_sampling_time=max_sampling_time,
+        return_partial_on_timeout=return_partial_on_timeout,
+        low_acceptance_hint="You can set `max_sampling_time` to limit the runtime.",
+        # `reject_outside_prior=False` would sample the proposal, not the posterior.
+        suggest_sampling_options=False,
+    )
     return samples, acceptance_rate[0]
 
 
@@ -339,7 +293,7 @@ def accept_reject_sample(
     while num_remaining > 0:
         if (
             max_sampling_time is not None
-            and (time.time() - start_time) >= max_sampling_time
+            and (time.time() - start_time) > max_sampling_time
         ):
             # Check if we have any samples collected
             num_collected = min(

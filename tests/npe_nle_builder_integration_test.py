@@ -13,7 +13,6 @@ from sbi.inference.posteriors.filtered_direct_posterior import FilteredDirectPos
 from sbi.inference.posteriors.posterior_parameters import (
     DirectPosteriorParameters,
     FilteredDirectPosteriorParameters,
-    RejectionPosteriorParameters,
 )
 from sbi.neural_nets import likelihood_nn, posterior_nn
 from sbi.neural_nets.estimators import MixedDensityEstimator
@@ -448,22 +447,6 @@ def test_npe_pfn_posterior_parameters_select_the_sampler(
         sample_with=sample_with, posterior_parameters=posterior_parameters
     )
     assert type(posterior) is posterior_cls
-
-
-@pytest.mark.slow
-def test_npe_pfn_rejection_sampling():
-    """TabPFN has no gradients, so the envelope search must not ask for them."""
-    pytest.importorskip("tabpfn")
-    prior = BoxUniform(-2 * torch.ones(1), 2 * torch.ones(1))
-    trainer = NPE_PFN(prior, show_progress_bars=False)
-    theta = prior.sample((20,))
-    trainer.append_simulations(theta, theta + 0.3 * torch.randn_like(theta))
-
-    posterior = trainer.build_posterior(
-        posterior_parameters=RejectionPosteriorParameters(num_samples_to_find_max=50)
-    )
-    samples = posterior.sample((5,), x=zeros(1, 1), show_progress_bars=False)
-    assert samples.shape == (5, 1)
 
 
 @pytest.mark.slow

@@ -2,7 +2,7 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 from copy import deepcopy
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from typing import Any, Dict, Literal, Optional, Self, Sequence, Tuple, Union
 
 from torch import Tensor
@@ -16,7 +16,6 @@ from sbi.inference.posteriors.posterior_parameters import (
     DirectPosteriorParameters,
     FilteredDirectPosteriorParameters,
     ImportanceSamplingPosteriorParameters,
-    RejectionPosteriorParameters,
 )
 from sbi.inference.potentials import posterior_estimator_based_potential
 from sbi.inference.potentials.posterior_based_potential import PosteriorBasedPotential
@@ -43,11 +42,10 @@ from sbi.utils import (
 )
 from sbi.utils.sbiutils import ImproperEmpirical, mask_sims_from_prior
 
-_Sampler = Literal["direct", "filtered_direct", "rejection", "importance"]
+_Sampler = Literal["direct", "filtered_direct", "importance"]
 _SAMPLE_WITH: Dict[type, _Sampler] = {
     DirectPosteriorParameters: "direct",
     FilteredDirectPosteriorParameters: "filtered_direct",
-    RejectionPosteriorParameters: "rejection",
     ImportanceSamplingPosteriorParameters: "importance",
 }
 
@@ -215,18 +213,16 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
         self,
         density_estimator: Optional[TabPFNFlow] = None,
         prior: Optional[Distribution] = None,
-        sample_with: Literal[
-            "direct", "filtered_direct", "rejection", "importance"
-        ] = "filtered_direct",
+        sample_with: Literal["direct", "filtered_direct", "importance"] = (
+            "filtered_direct"
+        ),
         direct_sampling_parameters: Optional[Dict[str, Any]] = None,
         filtered_direct_sampling_parameters: Optional[Dict[str, Any]] = None,
-        rejection_sampling_parameters: Optional[Dict[str, Any]] = None,
         importance_sampling_parameters: Optional[Dict[str, Any]] = None,
         posterior_parameters: Optional[
             Union[
                 DirectPosteriorParameters,
                 FilteredDirectPosteriorParameters,
-                RejectionPosteriorParameters,
                 ImportanceSamplingPosteriorParameters,
             ]
         ] = None,
@@ -243,17 +239,14 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
                 If `None`, use the latest neural density estimator that was trained.
             prior: Prior distribution.
             sample_with: Method used for posterior sampling. One of
-                [`direct`, `filtered_direct`, `rejection`, `importance`].
+                [`direct`, `filtered_direct`, `importance`]. Rejection sampling is not
+                supported: `direct` samples the same posterior faster.
             direct_sampling_parameters: Additional kwargs passed to `DirectPosterior`.
             filtered_direct_sampling_parameters: Additional kwargs passed to
                 `FilteredDirectPosterior`. Context tensors are derived from stored
                 simulations and combined with these overrides. Supported keys include
                 `filter_size` and `filter_type` (`'knn'`, `'first'`, or a callable
                 returning indices).
-            rejection_sampling_parameters: Additional kwargs passed to
-                `RejectionPosterior`. TabPFN has no gradients, so the envelope is
-                found among `num_samples_to_find_max` proposal draws without
-                gradient ascent, and `num_iter_to_find_max` must stay at its default.
             importance_sampling_parameters: Additional kwargs passed to
                 `ImportanceSamplingPosterior`.
             posterior_parameters: Configuration passed to the init method for the
@@ -261,7 +254,6 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
                 - `ImportanceSamplingPosteriorParameters`
                 - `DirectPosteriorParameters`
                 - `FilteredDirectPosteriorParameters`
-                - `RejectionPosteriorParameters`
             discard_prior_samples: Whether to discard samples simulated in round 0 of
                 a multi-round procedure. Should only be `True` in a multi-round setting.
 
@@ -270,6 +262,12 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
             (the returned log-probability is unnormalized).
         """
 
+        if sample_with == "rejection":
+            raise ValueError(
+                "NPE_PFN does not support rejection sampling. For one observation, "
+                "use `filtered_direct` (the default) or `direct`; for several iid "
+                "observations, use `importance`."
+            )
         if len(self._data_round_index) == 0:
             raise RuntimeError(
                 "No simulations found. You must call .append_simulations() "
@@ -309,21 +307,8 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
             posterior_parameters,
             filtered_direct_sampling_parameters=filtered_direct_sampling_parameters,
             direct_sampling_parameters=direct_sampling_parameters,
-            rejection_sampling_parameters=rejection_sampling_parameters,
             importance_sampling_parameters=importance_sampling_parameters,
         )
-        if isinstance(resolved_params, RejectionPosteriorParameters):
-            # TabPFN has no gradients, so the envelope is the largest ratio among
-            # the proposal draws, without gradient ascent.
-            num_iter = resolved_params.num_iter_to_find_max
-            if num_iter not in (0, RejectionPosteriorParameters.num_iter_to_find_max):
-                raise ValueError(
-                    "NPE_PFN cannot run the gradient ascent of rejection sampling "
-                    "because TabPFN provides no gradients. Leave "
-                    f"`num_iter_to_find_max` at its default (got {num_iter})."
-                )
-            resolved_params = replace(resolved_params, num_iter_to_find_max=0)
-
         # A copy, so that `set_context` below leaves a passed estimator unchanged.
         estimator = deepcopy(estimator)
         prior = self._resolve_prior(prior, resolved_params)
