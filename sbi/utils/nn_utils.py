@@ -165,7 +165,7 @@ class MADEMoGWrapper(distributions_.MADEMoG):
         )
 
     def _log_prob(self, inputs, context=None):
-        dummy_input = torch.zeros((inputs.shape[:-1] + (1,)))
+        dummy_input = inputs.new_zeros(inputs.shape[:-1] + (1,))
         concat_inputs = torch.cat((dummy_input, inputs), dim=-1)
 
         outputs = self._made.forward(concat_inputs, context=context)
@@ -202,5 +202,7 @@ class MADEMoGWrapper(distributions_.MADEMoG):
         return log_prob
 
     def _sample(self, num_samples, context=None):
-        samples = self._made.sample(num_samples, context=context)
+        # nflows creates the sampling buffer on the default device.
+        with torch.device(next(self.parameters()).device):
+            samples = self._made.sample(num_samples, context=context)
         return samples[..., 1:]
