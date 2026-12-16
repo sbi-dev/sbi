@@ -14,9 +14,9 @@ try:
     from tabpfn import TabPFNRegressor
     from tabpfn.model_loading import prepend_cache_path
 
-    _TABPFN_AVAILABLE = True
-except ImportError:
-    _TABPFN_AVAILABLE = False
+    _TABPFN_IMPORT_ERROR: Optional[ImportError] = None
+except ImportError as e:
+    _TABPFN_IMPORT_ERROR = e
 
 from sbi.neural_nets.estimators.base import ConditionalDensityEstimator
 from sbi.neural_nets.estimators.shape_handling import reshape_to_batch_event
@@ -56,11 +56,11 @@ class TabPFNFlow(ConditionalDensityEstimator):
                 checkpoint filenames, or ``"auto"`` for the latest version.
             max_context_size: Maximum number of context pairs that can be stored.
         """
-        if not _TABPFN_AVAILABLE:
+        if _TABPFN_IMPORT_ERROR is not None:
             raise ImportError(
-                "TabPFN is required for TabPFNFlow but is not installed. "
-                "Install it with: pip install 'sbi[tabpfn]'"
-            )
+                f"TabPFN is required for TabPFNFlow but could not be imported: "
+                f"{_TABPFN_IMPORT_ERROR}. Install it with: pip install 'sbi[tabpfn]'"
+            ) from _TABPFN_IMPORT_ERROR
         super().__init__(
             net=nn.Identity(),
             input_shape=input_shape,
