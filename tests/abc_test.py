@@ -565,3 +565,28 @@ def test_lra_removes_parameters_outside_bounded_prior(
     assert len(summary[per_sample_key]) == len(samples)
     if method is SMCABC:
         assert torch.isclose(summary["final_weights"].exp().sum(), torch.tensor(1.0))
+
+
+def test_smcabc_accepts_1d_x_o():
+    """SMCABC accepts a 1D observation vector and still rejects 2D iid x_o."""
+    prior = BoxUniform(-ones(3), ones(3))
+    smcabc = SMCABC(lambda theta: theta + 0.05 * torch.randn_like(theta), prior)
+
+    samples = smcabc(
+        zeros(3),
+        num_particles=10,
+        num_initial_pop=30,
+        num_simulations=60,
+        epsilon_decay=0.5,
+    )
+    assert samples.shape == (10, 3)
+    assert smcabc.x_o.shape == (1, 3)
+
+    with pytest.raises(AssertionError, match="iid data-points"):
+        smcabc(
+            zeros(3, 3),
+            num_particles=10,
+            num_initial_pop=30,
+            num_simulations=60,
+            epsilon_decay=0.5,
+        )
