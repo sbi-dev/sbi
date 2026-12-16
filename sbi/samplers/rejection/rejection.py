@@ -21,6 +21,14 @@ logger = logging.getLogger(__name__)
 _MAX_ENVELOPE_RESTARTS = 3
 
 
+class _EnvelopeExceeded(Exception):
+    """A draw of `rejection_sample` lies above its envelope."""
+
+    def __init__(self, log_ratio: float):
+        super().__init__(log_ratio)
+        self.log_ratio = log_ratio
+
+
 def _low_acceptance_options(
     suggest_sampling_options: bool,
     alternative_method: Optional[str],
@@ -87,6 +95,7 @@ def rejection_sample(
             distribution, but will increase the fraction of rejected samples and thus
             computation time. If a draw lies above the envelope, sampling starts
             again with the envelope raised to that draw times `m`, up to three times.
+            `max_sampling_time` covers all of these attempts together.
         max_sampling_time: Optional maximum allowed sampling time (in seconds).
             If this time is exceeded, rejection sampling is aborted and a RuntimeError
             is raised (unless `return_partial_on_timeout=True`). This prevents jobs
@@ -152,40 +161,54 @@ def rejection_sample(
         )
 
     log_m = math.log(m)
-    envelope = {"log": max_log_ratio + log_m, "largest_seen": max_log_ratio}
+    envelope = {
+        "log": max_log_ratio.item() + log_m,
+        "restarts_left": _MAX_ENVELOPE_RESTARTS,
+        "exceeded": False,
+    }
 
     def accept_reject_fn(theta: Tensor) -> Tensor:
         log_ratio = potential_over_proposal(theta, False)
-        envelope["largest_seen"] = torch.fmax(
-            envelope["largest_seen"], log_ratio.max().to(max_log_ratio.device)
-        )
+        # A NaN ratio must not hide a finite one above the envelope.
+        largest = log_ratio.masked_fill(log_ratio.isnan(), -math.inf).max().item()
+        if largest > envelope["log"]:
+            if envelope["restarts_left"] > 0:
+                raise _EnvelopeExceeded(largest)
+            envelope["exceeded"] = True
         ratio = torch.exp(log_ratio - envelope["log"])
         return ratio > torch.rand(ratio.shape).to(device)
 
-    # A draw above the envelope means the search missed the maximum, and the accepted
-    # samples are biased. Sample again with the envelope raised to that draw.
-    for _ in range(_MAX_ENVELOPE_RESTARTS + 1):
-        samples, acceptance_rate = accept_reject_sample(
-            proposal=lambda sample_shape: proposal.sample(sample_shape).reshape(
-                sample_shape[0], -1
-            ),
-            accept_reject_fn=accept_reject_fn,
-            num_samples=num_samples,
-            show_progress_bars=show_progress_bars,
-            warn_acceptance=warn_acceptance,
-            max_sampling_batch_size=max_sampling_batch_size,
-            alternative_method="build_posterior(..., sample_with='mcmc')",
-            max_sampling_time=max_sampling_time,
-            return_partial_on_timeout=return_partial_on_timeout,
-            low_acceptance_hint="You can set `max_sampling_time` to limit the runtime.",
-            # `reject_outside_prior=False` would sample the proposal, not the
-            # posterior.
-            suggest_sampling_options=False,
-        )
-        if envelope["largest_seen"] <= envelope["log"]:
+    deadline = None if max_sampling_time is None else time.time() + max_sampling_time
+    while True:
+        try:
+            samples, acceptance_rate = accept_reject_sample(
+                proposal=lambda sample_shape: proposal.sample(sample_shape).reshape(
+                    sample_shape[0], -1
+                ),
+                accept_reject_fn=accept_reject_fn,
+                num_samples=num_samples,
+                show_progress_bars=show_progress_bars,
+                warn_acceptance=warn_acceptance,
+                max_sampling_batch_size=max_sampling_batch_size,
+                alternative_method="build_posterior(..., sample_with='mcmc')",
+                max_sampling_time=(
+                    None if deadline is None else max(deadline - time.time(), 0.0)
+                ),
+                return_partial_on_timeout=return_partial_on_timeout,
+                low_acceptance_hint=(
+                    "You can set `max_sampling_time` to limit the runtime."
+                ),
+                # `reject_outside_prior=False` would sample the proposal, not the
+                # posterior.
+                suggest_sampling_options=False,
+            )
             break
-        envelope["log"] = envelope["largest_seen"] + log_m
-    else:
+        except _EnvelopeExceeded as exceeded:
+            # The search missed the maximum, so samples accepted under this envelope
+            # would be biased: start again with the envelope raised to that draw.
+            envelope["log"] = exceeded.log_ratio + log_m
+            envelope["restarts_left"] -= 1
+    if envelope["exceeded"]:
         warnings.warn(
             "Rejection sampling drew parameters above its envelope after "
             f"{_MAX_ENVELOPE_RESTARTS} restarts, so the samples can be biased. "

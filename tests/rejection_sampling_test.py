@@ -350,8 +350,15 @@ def test_rejection_sample_recovers_from_a_missed_envelope():
     with probability one: that would widen a narrow target."""
     torch.manual_seed(0)
     target = Normal(torch.tensor([0.3]), torch.tensor([0.02]))
+
+    def potential(theta):
+        # NaN in a corner of the proposal, so that every batch has NaN ratios, which
+        # must not hide the draws above the envelope.
+        log_prob = target.log_prob(theta).sum(-1)
+        return torch.where(theta[:, 0] < -1.9, torch.nan, log_prob)
+
     samples, _ = rejection_sample(
-        lambda theta: target.log_prob(theta).sum(-1),
+        potential,
         BoxUniform(-2 * torch.ones(1), 2 * torch.ones(1)),
         num_samples=2000,
         # Three draws without gradient ascent miss the narrow peak.
