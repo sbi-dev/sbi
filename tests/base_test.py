@@ -17,6 +17,7 @@ from sbi.inference import (
     MCMCPosterior,
     MarginalTrainer,
     RejectionPosterior,
+    Simformer,
     VectorFieldPosterior,
     infer,
 )
@@ -377,6 +378,46 @@ def test_vector_field_converged_resets_between_runs():
     inference._converged(epoch=0, stop_after_epochs=20)
 
     assert inference._best_val_loss == pytest.approx(stale_best + 10.0)
+
+
+@pytest.mark.parametrize("method", (FMPE, NPSE, Simformer))
+@pytest.mark.parametrize("validation_times", (3, torch.tensor([0.2, 0.5, 0.9])))
+def test_vector_field_validation_loss_is_averaged_over_times(
+    monkeypatch, method, validation_times
+):
+    """The validation loss is a mean over samples and validation times.
+
+    With a per-sample loss equal to its time, the validation loss must be the mean
+    of the validation times, not their sum: the training loss is a mean, too.
+    """
+    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
+    theta = prior.sample((100,))
+    if method is Simformer:
+        inference = Simformer(posterior_latent_idx=[0], posterior_observed_idx=[1])
+        inference.append_simulations(theta)
+    else:
+        inference = method(prior=prior, show_progress_bars=False)
+        inference.append_simulations(theta, theta)
+
+    def loss_equal_to_time(times=None, **kwargs):
+        batch = kwargs.get("theta", kwargs.get("inputs"))
+        # Zero-valued, but keeps the loss differentiable for the training step.
+        zero = 0.0 * sum(p.sum() for p in inference._neural_net.parameters())
+        return (torch.zeros(batch.shape[0]) if times is None else times) + zero
+
+    monkeypatch.setattr(inference, "_loss", loss_equal_to_time)
+    inference.train(max_num_epochs=1, validation_times=validation_times)
+
+    if isinstance(validation_times, int):
+        net = inference._neural_net
+        nugget = 0.05  # The default `validation_times_nugget`.
+        validation_times = net.solve_schedule(
+            validation_times, t_min=net.t_min + nugget, t_max=net.t_max - nugget
+        )
+    # The summary's first validation loss is not smoothed by the moving average.
+    assert inference.summary["validation_loss"][0] == pytest.approx(
+        validation_times.mean().item()
+    )
 
 
 @pytest.mark.parametrize(
