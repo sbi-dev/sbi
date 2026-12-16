@@ -23,9 +23,7 @@ from sbi.inference.trainers._contracts import LossArgs, StartIndexContext
 from sbi.inference.trainers.base import NeuralInference
 from sbi.neural_nets.estimators.base import (
     ConditionalDensityEstimator,
-    ConditionalEstimator,
     ConditionalEstimatorBuildFn,
-    MaskedConditionalEstimator,
 )
 from sbi.neural_nets.estimators.tabpfn_flow import TabPFNFlow
 from sbi.neural_nets.net_builders.estimator_configs import (
@@ -262,11 +260,20 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
             (the returned log-probability is unnormalized).
         """
 
-        if sample_with == "rejection":
+        # Like the other trainers, a typed `posterior_parameters` selects the sampler.
+        if posterior_parameters is not None:
+            if type(posterior_parameters) not in _SAMPLE_WITH:
+                supported = ", ".join(cls.__name__ for cls in _SAMPLE_WITH)
+                raise TypeError(
+                    f"NPE_PFN does not support {type(posterior_parameters).__name__}. "
+                    f"Pass one of: {supported}."
+                )
+            sample_with = _SAMPLE_WITH[type(posterior_parameters)]
+        if sample_with not in _SAMPLE_WITH.values():
             raise ValueError(
-                "NPE_PFN does not support rejection sampling. For one observation, "
-                "use `filtered_direct` (the default) or `direct`; for several iid "
-                "observations, use `importance`."
+                f"NPE_PFN does not support sample_with={sample_with!r}. For one "
+                "observation, use 'filtered_direct' (the default) or 'direct'; for "
+                "several iid observations, use 'importance'."
             )
         if len(self._data_round_index) == 0:
             raise RuntimeError(
@@ -286,21 +293,11 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
                 full_theta.to("cpu"), full_x.to("cpu")
             )
 
-        estimator, device = self._resolve_estimator(density_estimator)
+        estimator, _ = self._resolve_estimator(density_estimator)
         if not isinstance(estimator, TabPFNFlow):
             raise TypeError(
                 f"Expected estimator to be TabPFNFlow, got {type(estimator).__name__}."
             )
-
-        # Like the other trainers, a typed `posterior_parameters` selects the sampler.
-        if posterior_parameters is not None:
-            if type(posterior_parameters) not in _SAMPLE_WITH:
-                supported = ", ".join(cls.__name__ for cls in _SAMPLE_WITH)
-                raise TypeError(
-                    f"NPE_PFN does not support {type(posterior_parameters).__name__}. "
-                    f"Pass one of: {supported}."
-                )
-            sample_with = _SAMPLE_WITH[type(posterior_parameters)]
 
         resolved_params = self._resolve_posterior_parameters(
             sample_with,
@@ -312,6 +309,10 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
         # A copy, so that `set_context` below leaves a passed estimator unchanged.
         estimator = deepcopy(estimator)
         prior = self._resolve_prior(prior, resolved_params)
+        # The posterior lives on the trainer's device. The estimator's device says
+        # nothing about it: NPE-PFN never moves the estimator, its context stays on
+        # the CPU.
+        device = self._device
         if sample_with == "filtered_direct":
             self._posterior = FilteredDirectPosterior(
                 estimator=estimator,
@@ -329,17 +330,6 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
                 estimator, prior, sample_with, device, resolved_params
             )
         return self._posterior
-
-    def _resolve_estimator(
-        self, estimator: Optional[ConditionalEstimator | MaskedConditionalEstimator]
-    ) -> Tuple[ConditionalEstimator | MaskedConditionalEstimator, str]:
-        """Resolve the estimator; its posterior lives on the trainer's device.
-
-        The device of a `TabPFNFlow` does not tell where the posterior lives: its
-        context stays on the CPU, and NPE-PFN never moves it.
-        """
-        estimator, _ = super()._resolve_estimator(estimator)
-        return estimator, self._device
 
     def _get_start_index(self, context: StartIndexContext) -> int:
         """
@@ -372,7 +362,7 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
 
         The potential is the same as the log-probability of the `posterior_estimator`,
         but it is set to $-\inf$ outside of the prior bounds. It lives on the trainer's
-        device, like the posterior (see `_resolve_estimator`).
+        device, like the posterior.
 
         Args:
             prior: The prior distribution.
