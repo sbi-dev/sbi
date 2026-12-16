@@ -23,7 +23,9 @@ from sbi.inference.trainers._contracts import LossArgs, StartIndexContext
 from sbi.inference.trainers.base import NeuralInference
 from sbi.neural_nets.estimators.base import (
     ConditionalDensityEstimator,
+    ConditionalEstimator,
     ConditionalEstimatorBuildFn,
+    MaskedConditionalEstimator,
 )
 from sbi.neural_nets.estimators.tabpfn_flow import TabPFNFlow
 from sbi.neural_nets.net_builders.estimator_configs import (
@@ -338,11 +340,18 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
 
         estimator.set_context(full_theta, full_x)
 
-        # With `None`, the posterior takes the trainer's device, like `filtered_direct`
-        # above; the device of the internal TabPFNFlow stays on the CPU.
-        return super().build_posterior(
-            density_estimator, prior, sample_with, resolved_params
-        )
+        return super().build_posterior(estimator, prior, sample_with, resolved_params)
+
+    def _resolve_estimator(
+        self, estimator: Optional[ConditionalEstimator | MaskedConditionalEstimator]
+    ) -> Tuple[ConditionalEstimator | MaskedConditionalEstimator, str]:
+        """Resolve the estimator; its posterior lives on the trainer's device.
+
+        The device of a `TabPFNFlow` does not tell where the posterior lives: its
+        context stays on the CPU, and NPE-PFN never moves it.
+        """
+        estimator, _ = super()._resolve_estimator(estimator)
+        return estimator, self._device
 
     def _get_start_index(self, context: StartIndexContext) -> int:
         """
@@ -375,7 +384,7 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
 
         The potential is the same as the log-probability of the `posterior_estimator`,
         but it is set to $-\inf$ outside of the prior bounds. It lives on the trainer's
-        device, not on the device of `TabPFNFlow`, whose context stays on the CPU.
+        device, like the posterior (see `_resolve_estimator`).
 
         Args:
             prior: The prior distribution.
