@@ -102,8 +102,8 @@ class MCABC(ABCBASE):
             quantile: Upper quantile of smallest distances for which the corresponding
                 parameters are returned, e.g, q=0.01 will return the top 1%. Exactly
                 one of quantile or `eps` have to be passed. Only finite distances
-                are eligible. If there are fewer finite distances than requested,
-                a warning is emitted and fewer parameters are returned.
+                are eligible, and the quantile is computed over those distances.
+                A warning is emitted if any non-finite distances are dropped.
             lra: Whether to run linear regression adjustment as in Beaumont et al. 2002.
                 Adjusted parameters outside the prior support are removed, so fewer
                 samples than accepted can be returned.
@@ -204,22 +204,24 @@ class MCABC(ABCBASE):
 
         # Select based on quantile on sorted distances.
         elif quantile is not None:
-            num_top_samples = int(num_simulations * quantile)
             finite_idx = torch.where(torch.isfinite(distances))[0]
             if len(finite_idx) == 0:
                 raise ValueError("No finite distances for MCABC quantile selection.")
-            if len(finite_idx) < num_top_samples:
+            num_dropped = len(distances) - len(finite_idx)
+            if num_dropped:
                 warnings.warn(
-                    f"Only {len(finite_idx)} finite distances were available for "
-                    f"{num_top_samples} requested samples.",
+                    f"Dropped {num_dropped} non-finite distances before quantile "
+                    "selection.",
                     stacklevel=2,
                 )
+            num_top_samples = int(len(finite_idx) * quantile)
+            if num_top_samples == 0:
+                raise ValueError("No parameters accepted: quantile is too small.")
             accepted_idx = finite_idx[distances[finite_idx].argsort()[:num_top_samples]]
-            if kde and len(finite_idx) < num_top_samples:
+            if kde and num_dropped:
                 sample_weights = kde_kwargs.get("sample_weights")
-                if (
-                    sample_weights is not None
-                    and len(sample_weights) == num_top_samples
+                if sample_weights is not None and len(sample_weights) == int(
+                    num_simulations * quantile
                 ):
                     kde_kwargs = dict(
                         kde_kwargs, sample_weights=sample_weights[: len(accepted_idx)]
