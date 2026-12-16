@@ -128,6 +128,37 @@ class RatioEstimator(ConditionalEstimator):
             *prefix_shape, dim
         )
 
+    def embed_x(self, x: Tensor) -> Tensor:
+        """Return the embedding of a batch of `x`.
+
+        Args:
+            x: data of shape `(batch_dim, *x_shape)`.
+
+        Returns:
+            Embedded `x` of shape `(batch_dim, embedding_dim)`.
+        """
+        self._check_x_shape_suffix(x)
+        return self.embedding_net_x(x.reshape(-1, *self.x_shape))
+
+    def unnormalized_log_ratio_from_embedded_x(
+        self, theta: Tensor, embedded_x: Tensor
+    ) -> Tensor:
+        """Return unnormalized log ratios for `theta` and an already embedded `x`.
+
+        Lets callers embed a fixed `x` once (see `embed_x`) and reuse it.
+
+        Args:
+            theta: parameters of shape `(batch_dim, *theta_shape)`.
+            embedded_x: output of `embed_x`, of shape `(batch_dim, embedding_dim)`.
+
+        Returns:
+            Unnormalized log ratios of shape `(batch_dim,)`.
+        """
+        self._check_theta_shape_suffix(theta)
+        embedded_theta = self.embedding_net_theta(theta.reshape(-1, *self.theta_shape))
+        z = torch.cat([embedded_theta, embedded_x], dim=-1)
+        return self.net(z).squeeze(-1)
+
     def unnormalized_log_ratio(self, theta: Tensor, x: Tensor) -> Tensor:
         r"""Return the unnormalized log ratios of the thetas given an x, or multiple
         (batched) xs.

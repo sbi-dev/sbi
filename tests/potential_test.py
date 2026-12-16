@@ -51,6 +51,7 @@ from sbi.neural_nets import (
     posterior_score_nn,
 )
 from sbi.neural_nets.embedding_nets import FCEmbedding, PermutationInvariantEmbedding
+from sbi.neural_nets.ratio_estimators import RatioEstimator
 from sbi.utils import BoxUniform, RestrictedPrior
 from sbi.utils.conditional_density_utils import ConditionedPotential
 from sbi.utils.sbiutils import ImproperEmpirical
@@ -789,3 +790,174 @@ def test_npe_pfn_without_prior_builds_its_default_posterior():
         posterior = inference.build_posterior()
 
     assert isinstance(posterior, FilteredDirectPosterior)
+
+
+def _ratio_potential_counting_x_embeddings() -> tuple:
+    """Return a ratio potential, its prior, and a list that counts x embeddings."""
+    prior = BoxUniform(-ones(2), ones(2))
+    theta, x = prior.sample((20,)), torch.randn(20, 3)
+    estimator = classifier_nn("mlp", embedding_net_x=FCEmbedding(3, 4))(theta, x)
+    calls = []
+    estimator.embedding_net_x.register_forward_hook(lambda *_: calls.append(1))
+    potential_fn, _ = ratio_estimator_based_potential(estimator, prior)
+    return potential_fn, prior, calls
+
+
+@pytest.mark.parametrize("x_is_iid, num_x", [(True, 1), (True, 3), (False, 1)])
+def test_ratio_potential_embeds_x_o_once(x_is_iid: bool, num_x: int):
+    """The fixed x_o is embedded once and reused, with the same log ratios as when
+    x_o is embedded at every call, and it is embedded again when x_o changes."""
+    potential_fn, prior, calls = _ratio_potential_counting_x_embeddings()
+    x_o = torch.randn(num_x, 3)
+    bound = potential_fn.bind(x_o, x_is_iid=x_is_iid)
+    theta = prior.sample((5,))
+
+    cached = [bound(theta, track_gradients=False) for _ in range(3)]
+    assert len(calls) == 1
+    assert cached[0].shape == (5,)
+
+    # Training mode disables the cache, which gives the reference values.
+    bound.ratio_estimator.train()
+    uncached = bound(theta, track_gradients=False)
+    bound.ratio_estimator.eval()
+    assert len(calls) == 2
+    assert torch.allclose(cached[0], uncached, atol=1e-6)
+
+    with pytest.warns(FutureWarning, match="set_x"):
+        bound.set_x(torch.randn(num_x, 3), x_is_iid=x_is_iid)
+    bound(theta, track_gradients=False)
+    assert len(calls) == 3
+
+
+def test_ratio_potential_reembeds_x_o_on_bind_not_on_weight_change():
+    """The cache is keyed on the bound x_o only: changing the weights of a bound
+    estimator in place keeps the cached embedding until x_o is bound again."""
+    potential_fn, prior, calls = _ratio_potential_counting_x_embeddings()
+    x_o = torch.randn(1, 3)
+    bound = potential_fn.bind(x_o)
+    theta = prior.sample((5,))
+    bound(theta, track_gradients=False)
+
+    with torch.no_grad():
+        for param in bound.ratio_estimator.embedding_net_x.parameters():
+            param.add_(1.0)
+    bound(theta, track_gradients=False)
+    assert len(calls) == 1
+
+    rebound = bound.bind(x_o)
+    rebound(theta, track_gradients=False)
+    assert len(calls) == 2
+
+
+def test_ratio_potential_set_x_refreshes_x_o_changed_in_place():
+    """`set_x` refreshes the cached embedding, also for the same x_o tensor whose
+    data was changed in place."""
+    potential_fn, prior, calls = _ratio_potential_counting_x_embeddings()
+    x_o = torch.randn(2, 3)
+    bound = potential_fn.bind(x_o)
+    theta = prior.sample((5,))
+    bound(theta, track_gradients=False)
+
+    bound.x_o.copy_(torch.randn(2, 3))
+    with pytest.warns(FutureWarning, match="set_x"):
+        bound.set_x(bound.x_o)
+    cached = bound(theta, track_gradients=False)
+    assert len(calls) == 2
+
+    bound.ratio_estimator.train()
+    uncached = bound(theta, track_gradients=False)
+    assert torch.allclose(cached, uncached, atol=1e-6)
+
+
+def test_ratio_potential_with_x_o_from_inference_mode():
+    """An x_o created under `torch.inference_mode()` works with the cache, inside
+    and outside inference mode."""
+    potential_fn, prior, calls = _ratio_potential_counting_x_embeddings()
+    with torch.inference_mode():
+        x_o = torch.randn(2, 3)
+        theta = prior.sample((5,))
+        bound = potential_fn.bind(x_o)
+        inside = bound(theta, track_gradients=False)
+    outside = bound(theta.clone(), track_gradients=False)
+    assert len(calls) == 1
+
+    bound.ratio_estimator.train()
+    uncached = bound(theta.clone(), track_gradients=False)
+    assert torch.allclose(inside, uncached, atol=1e-6)
+    assert torch.allclose(outside, uncached, atol=1e-6)
+
+
+def test_ratio_potential_tracks_gradients_wrt_x_o():
+    """With an x_o that requires gradients, the potential stays differentiable
+    w.r.t. x_o, so x_o is embedded at every call."""
+    potential_fn, prior, calls = _ratio_potential_counting_x_embeddings()
+    x_o = torch.randn(2, 3, requires_grad=True)
+    bound = potential_fn.bind(x_o)
+    theta = prior.sample((5,))
+    for _ in range(2):
+        bound(theta, track_gradients=True).sum().backward()
+    assert x_o.grad is not None
+    assert len(calls) == 2
+
+
+def test_ratio_potential_respects_overridden_log_ratio():
+    """Subclasses that override how log ratios are computed are not cached."""
+
+    class ShiftedRatioEstimator(RatioEstimator):
+        def unnormalized_log_ratio(self, theta: Tensor, x: Tensor) -> Tensor:
+            return super().unnormalized_log_ratio(theta, x) + 1.0
+
+    prior = BoxUniform(-ones(2), ones(2))
+    theta, x = prior.sample((20,)), torch.randn(20, 3)
+    plain = classifier_nn("mlp")(theta, x)
+    shifted = ShiftedRatioEstimator(
+        net=plain.net,
+        theta_shape=plain.theta_shape,
+        x_shape=plain.x_shape,
+        embedding_net_theta=plain.embedding_net_theta,
+        embedding_net_x=plain.embedding_net_x,
+    )
+    x_o, theta_o = torch.randn(1, 3), prior.sample((5,))
+    potentials = [
+        ratio_estimator_based_potential(net, prior)[0].bind(x_o)(
+            theta_o, track_gradients=False
+        )
+        for net in (plain, shifted)
+    ]
+    assert torch.allclose(potentials[1], potentials[0] + 1.0)
+
+
+def test_ratio_potential_keeps_theta_gradients_with_cached_x_o():
+    """Gradients w.r.t. theta are the same with and without the cache, also when
+    the potential is differentiated repeatedly (as by HMC)."""
+    potential_fn, prior, _ = _ratio_potential_counting_x_embeddings()
+    bound = potential_fn.bind(torch.randn(3, 3))
+
+    def theta_grad() -> Tensor:
+        theta = prior.sample((5,)).requires_grad_(True)
+        torch.manual_seed(0)
+        bound(theta, track_gradients=True).sum().backward()
+        assert theta.grad is not None
+        return theta.grad
+
+    torch.manual_seed(1)
+    cached = [theta_grad() for _ in range(2)]
+    bound.ratio_estimator.train()
+    torch.manual_seed(1)
+    uncached = theta_grad()
+    assert torch.allclose(cached[0], uncached)
+
+
+def test_ratio_mcmc_embeds_x_o_once():
+    """MCMC with a ratio estimator embeds the fixed x_o once per `sample` call."""
+    potential_fn, prior, calls = _ratio_potential_counting_x_embeddings()
+    posterior = MCMCPosterior(
+        potential_fn,
+        proposal=prior,
+        method="slice_np_vectorized",
+        num_chains=2,
+        warmup_steps=5,
+        thin=1,
+    )
+    posterior.sample((10,), x=torch.randn(1, 3), show_progress_bars=False)
+    assert len(calls) == 1

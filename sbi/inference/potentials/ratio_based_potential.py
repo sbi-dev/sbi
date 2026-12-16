@@ -1,7 +1,7 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
-from typing import Optional, Tuple, Union
+from typing import Optional, Tuple, TypeGuard, Union
 
 import torch
 from torch import Tensor, nn
@@ -14,6 +14,7 @@ from sbi.inference.potentials.base_potential import (
     resolve_track_gradients,
     unpaired_batch_error,
 )
+from sbi.neural_nets.ratio_estimators import RatioEstimator
 from sbi.sbi_types import TorchTransform
 from sbi.utils.sbiutils import match_theta_and_x_batch_shapes, mcmc_transform
 from sbi.utils.torchutils import atleast_2d
@@ -73,6 +74,8 @@ class RatioBasedPotential(BasePotential):
         """
         self.ratio_estimator = ratio_estimator
         self.ratio_estimator.eval()
+        # (x_o, embedded x_o); see `_embedded_x_o`.
+        self._x_o_embedding: Optional[Tuple[Tensor, Tensor]] = None
         super().__init__(prior, x_o, device)
 
     @property
@@ -111,6 +114,11 @@ class RatioBasedPotential(BasePotential):
         bound._x_is_iid = x_is_iid
         return bound
 
+    def set_x(self, x_o: Optional[Tensor], x_is_iid: Optional[bool] = True):
+        """Deprecated, use `bind()`. Sets `x_o` and clears its cached embedding."""
+        self._x_o_embedding = None
+        super().set_x(x_o, x_is_iid=x_is_iid)
+
     def __call__(self, theta: Tensor, track_gradients: Optional[bool] = None) -> Tensor:
         r"""Returns the potential for likelihood-ratio-based methods.
 
@@ -123,6 +131,12 @@ class RatioBasedPotential(BasePotential):
             The potential.
         """
         with torch.set_grad_enabled(resolve_track_gradients(track_gradients)):
+            embedded_x_o = self._embedded_x_o()
+            if embedded_x_o is not None:
+                log_ratios = self._log_ratios_from_embedded_x_o(
+                    theta.to(self.device), embedded_x_o
+                )
+                return log_ratios + self.prior.log_prob(theta)  # type: ignore
             if self.x_is_iid:
                 # For each theta, calculate likelihood ratio sum over all x in batch.
                 log_ratio_trial_sum = _log_ratios_over_trials(
@@ -143,6 +157,88 @@ class RatioBasedPotential(BasePotential):
                 x = self.x_o.expand(theta_batch_size, *self.x_o.shape[1:])
                 log_ratio_batches = self.ratio_estimator(theta, x).reshape(-1)
                 return log_ratio_batches + self.prior.log_prob(theta)  # type: ignore
+
+    def _embedded_x_o(self) -> Optional[Tensor]:
+        """Return the embedding of `x_o`, computed once and then reused.
+
+        `x_o` is fixed while sampling, so re-embedding it at every potential
+        evaluation (e.g., every MCMC step) wastes the cost of the embedding net. The
+        cache is keyed on the identity of the bound `x_o` tensor (replaced by `to`)
+        and cleared by `set_x`; `bind` returns a new potential with an empty cache.
+        Changing a bound `x_o` in place, or the estimator's weights, is not
+        detected (`build_posterior` deep-copies the estimator): call `set_x` or
+        `bind` again afterwards.
+
+        The embedding is computed without gradients: gradients w.r.t. `theta` are
+        unaffected, but no gradients flow into the parameters of the x-embedding.
+
+        Returns:
+            The embedded `x_o`, or `None` if `x_o` is to be embedded at every call:
+            for estimators that are not a plain `RatioEstimator` (i.e., that
+            override how theta and x are combined), in training mode, or when
+            gradients w.r.t. `x_o` are tracked.
+        """
+        estimator = self.ratio_estimator
+        x_o = self.x_o
+        if (
+            not _supports_embedded_x(estimator)
+            or estimator.training
+            or (x_o.requires_grad and torch.is_grad_enabled())
+        ):
+            return None
+        cached = self._x_o_embedding
+        if cached is not None and cached[0] is x_o:
+            return cached[1]
+        with torch.no_grad():
+            embedded_x_o = estimator.embed_x(x_o)
+        self._x_o_embedding = (x_o, embedded_x_o)
+        return embedded_x_o
+
+    def _log_ratios_from_embedded_x_o(
+        self, theta: Tensor, embedded_x_o: Tensor
+    ) -> Tensor:
+        """Return the log ratios of `theta` given the embedded `x_o`.
+
+        Same semantics as the uncached path in `__call__`: iid trials are summed,
+        otherwise each `theta` pairs with one `x_o` (or a single `x_o` with all).
+
+        Args:
+            theta: parameters of shape `(batch_dim, *theta_shape)`.
+            embedded_x_o: embedded `x_o` of shape `(num_x, embedding_dim)`.
+
+        Returns:
+            Log ratios of shape `(batch_dim,)`.
+        """
+        assert isinstance(self.ratio_estimator, RatioEstimator)
+        theta = atleast_2d(theta)
+        theta_batch_size = theta.shape[0]
+        num_x = embedded_x_o.shape[0]
+        if self.x_is_iid:
+            # Same AABB / ABAB pairing as `match_theta_and_x_batch_shapes`.
+            theta_repeated, x_repeated = match_theta_and_x_batch_shapes(
+                theta=theta, x=embedded_x_o
+            )
+            log_ratios = self.ratio_estimator.unnormalized_log_ratio_from_embedded_x(
+                theta_repeated, x_repeated
+            )
+            return log_ratios.reshape(num_x, -1).sum(0)
+        if num_x not in (1, theta_batch_size):
+            raise unpaired_batch_error(theta_batch_size, num_x)
+        x_expanded = embedded_x_o.expand(theta_batch_size, -1)
+        return self.ratio_estimator.unnormalized_log_ratio_from_embedded_x(
+            theta, x_expanded
+        ).reshape(-1)
+
+
+def _supports_embedded_x(estimator: nn.Module) -> TypeGuard[RatioEstimator]:
+    """Whether `estimator` computes log ratios only via `RatioEstimator`'s own
+    concatenation of embedded theta and x, so `x` can be embedded separately."""
+    if not isinstance(estimator, RatioEstimator):
+        return False
+    return all(
+        getattr(type(estimator), name) is getattr(RatioEstimator, name)
+        for name in ("forward", "unnormalized_log_ratio", "combine_theta_and_x")
+    )
 
 
 def _log_ratios_over_trials(x: Tensor, theta: Tensor, net: nn.Module) -> Tensor:
