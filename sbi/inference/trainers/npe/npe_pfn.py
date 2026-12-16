@@ -329,9 +329,8 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
             if full_theta.shape[0] > num_context:
                 warnings.warn(
                     f"NPE_PFN with sample_with={sample_with!r} uses the first "
-                    f"{num_context} of {full_theta.shape[0]} simulations "
-                    "(TabPFNConfig.max_context_size). 'filtered_direct' picks the "
-                    "nearest simulations to each observation from all of them.",
+                    f"{num_context} of {full_theta.shape[0]} simulations. To use "
+                    "more, raise TabPFNConfig.max_context_size.",
                     stacklevel=2,
                 )
             estimator.set_context(full_theta[:num_context], full_x[:num_context])
