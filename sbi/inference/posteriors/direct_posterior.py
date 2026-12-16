@@ -18,6 +18,7 @@ from sbi.inference.posteriors.base_posterior import (
 from sbi.inference.potentials.posterior_based_potential import (
     posterior_estimator_based_potential,
 )
+from sbi.neural_nets.embedding_cache import _reuses_condition_embeddings
 from sbi.neural_nets.estimators.base import ConditionalDensityEstimator
 from sbi.neural_nets.estimators.shape_handling import (
     reshape_to_batch_event,
@@ -116,6 +117,7 @@ class DirectPosterior(NeuralPosterior):
             "set as one observation."
         )
 
+    @_reuses_condition_embeddings
     def sample(
         self,
         sample_shape: Shape = torch.Size(),
@@ -192,6 +194,7 @@ class DirectPosterior(NeuralPosterior):
         # Remove batch dimension.
         return reshape_to_sample_shape(samples[:, 0], sample_shape)
 
+    @_reuses_condition_embeddings
     def sample_batched(
         self,
         sample_shape: Shape,
@@ -436,6 +439,7 @@ class DirectPosterior(NeuralPosterior):
             mass = self.leakage_correction(x=x, **(leakage_correction_params or {}))
             return _normalize_by_support_mass(masked_log_prob, mass)
 
+    @_reuses_condition_embeddings
     def leakage_correction(
         self,
         x: Tensor,

@@ -18,6 +18,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from sbi.neural_nets.embedding_cache import embed_condition
 from sbi.neural_nets.estimators.base import ConditionalDensityEstimator
 from sbi.neural_nets.estimators.mog import MoG, correct_for_proposal
 from sbi.sbi_types import TorchTransform
@@ -724,7 +725,7 @@ class MixtureDensityEstimator(ConditionalDensityEstimator):
             MoG object containing mixture parameters.
         """
         self._check_condition_shape(condition)
-        embedded_condition = self._embedding_net(condition)
+        embedded_condition = embed_condition(self._embedding_net, condition)
         return self.net.get_mixture_components(embedded_condition)
 
 

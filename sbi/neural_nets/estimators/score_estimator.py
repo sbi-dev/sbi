@@ -8,6 +8,7 @@ from typing import Callable, Literal, Optional, Union
 import torch
 from torch import Tensor, nn
 
+from sbi.neural_nets.embedding_cache import embed_condition
 from sbi.neural_nets.estimators.base import (
     ConditionalVectorFieldEstimator,
     MaskedConditionalVectorFieldEstimator,
@@ -184,7 +185,7 @@ class ConditionalScoreEstimator(ConditionalVectorFieldEstimator):
         )
 
         # embed the conditioning variable
-        condition_emb = self._embedding_net(condition)
+        condition_emb = embed_condition(self._embedding_net, condition)
 
         input = torch.broadcast_to(input, batch_shape + self.input_shape)
         condition_emb = torch.broadcast_to(

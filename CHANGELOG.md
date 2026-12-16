@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### 🔧 Improvements
+
+* **Sampling embeds the observation once per call** ([#2404](https://github.com/sbi-dev/sbi/pull/2404) by @manuelgloeckler): `sample()`, `sample_batched()`, `map()` and `VIPosterior.train()` reuse the embedding of `x_o` at every step instead of recomputing it, which speeds up sampling with expensive embedding nets. Inside these calls, an embedding net in eval mode runs once per observation, without gradients, so an embedding net that is random in eval mode or forward hooks see fewer calls. Switch this off with `with sbi.utils.reuse_condition_embeddings(False): ...`. MCMC chains in worker processes embed as before.
+
 ### 🐛 Bug Fixes
 
 * **Priors and posteriors that hold a Python module work with VI and device moves** ([#2326](https://github.com/sbi-dev/sbi/pull/2326) by @janfb): the tensor walks behind device detection and device moves no longer enter Python modules, so a prior with, e.g., an array namespace `xp = numpy` no longer fails.

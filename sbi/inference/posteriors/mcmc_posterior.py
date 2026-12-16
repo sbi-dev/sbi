@@ -16,6 +16,10 @@ from torch import multiprocessing as mp
 
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.inference.potentials.base_potential import BasePotential
+from sbi.neural_nets.embedding_cache import (
+    _reuses_condition_embeddings,
+    reuse_condition_embeddings,
+)
 from sbi.samplers.mcmc import (
     IterateParameters,
     SliceSamplerSerial,
@@ -219,6 +223,7 @@ class MCMCPosterior(NeuralPosterior):
 
         return self.potential(theta, x=x, track_gradients=track_gradients)
 
+    @_reuses_condition_embeddings
     def sample(
         self,
         sample_shape: Shape = torch.Size(),
@@ -352,6 +357,7 @@ class MCMCPosterior(NeuralPosterior):
 
         return samples
 
+    @_reuses_condition_embeddings
     def sample_batched(
         self,
         sample_shape: Shape,
@@ -624,18 +630,20 @@ class MCMCPosterior(NeuralPosterior):
 
             seeds = torch.randint(high=2**31, size=(num_chains,))
 
-            # Generate initial params parallelized over num_workers.
-            initial_params = list(
-                tqdm(
-                    Parallel(return_as="generator", n_jobs=num_workers)(
-                        delayed(seeded_init_fn)(seed) for seed in seeds
-                    ),
-                    total=len(seeds),
-                    desc=f"Generating {num_chains} MCMC inits via {init_strategy} "
-                    "strategy",
-                    disable=not show_progress_bars,
+            # Generate initial params parallelized over num_workers. Worker
+            # processes embed the condition themselves, without reuse.
+            with reuse_condition_embeddings(False):
+                initial_params = list(
+                    tqdm(
+                        Parallel(return_as="generator", n_jobs=num_workers)(
+                            delayed(seeded_init_fn)(seed) for seed in seeds
+                        ),
+                        total=len(seeds),
+                        desc=f"Generating {num_chains} MCMC inits via "
+                        f"{init_strategy} strategy",
+                        disable=not show_progress_bars,
+                    )
                 )
-            )
             initial_params = torch.cat(initial_params)  # type: ignore
         else:
             initial_params = torch.cat(
@@ -715,18 +723,20 @@ class MCMCPosterior(NeuralPosterior):
 
                 seeds = torch.randint(high=2**31, size=(num_chains_per_x,))
 
-                # Generate initial params parallelized over num_workers.
-                initial_params = initial_params + list(
-                    tqdm(
-                        Parallel(return_as="generator", n_jobs=num_workers)(
-                            delayed(seeded_init_fn)(seed) for seed in seeds
-                        ),
-                        total=len(seeds),
-                        desc=f"Generating {num_chains_per_x} MCMC inits via "
-                        f"{init_strategy} strategy",
-                        disable=not show_progress_bars,
+                # Generate initial params parallelized over num_workers. Worker
+                # processes embed the condition themselves, without reuse.
+                with reuse_condition_embeddings(False):
+                    initial_params = initial_params + list(
+                        tqdm(
+                            Parallel(return_as="generator", n_jobs=num_workers)(
+                                delayed(seeded_init_fn)(seed) for seed in seeds
+                            ),
+                            total=len(seeds),
+                            desc=f"Generating {num_chains_per_x} MCMC inits via "
+                            f"{init_strategy} strategy",
+                            disable=not show_progress_bars,
+                        )
                     )
-                )
 
             else:
                 initial_params = initial_params + [
@@ -803,8 +813,10 @@ class MCMCPosterior(NeuralPosterior):
             num_chains=num_chains // num_xos,
             num_workers=None if vectorized else num_workers,
         )
-        # Run mcmc including warmup
-        samples = posterior_sampler.run(warmup_ + num_samples_, desc=desc)
+        # Run mcmc including warmup. Parallel chains run in worker processes, which
+        # embed the condition themselves, without reuse.
+        with reuse_condition_embeddings(vectorized or num_workers == 1):
+            samples = posterior_sampler.run(warmup_ + num_samples_, desc=desc)
         samples = samples[:, warmup_steps:, :]  # discard warmup steps
         samples = torch.from_numpy(samples)  # chains x samples x dim
 
@@ -879,7 +891,10 @@ class MCMCPosterior(NeuralPosterior):
             disable_progbar=not show_progress_bars or progress_disabled(),
             transforms={},
         )
-        sampler.run()
+        # Several chains run in worker processes, which embed the condition
+        # themselves, without reuse.
+        with reuse_condition_embeddings(num_chains == 1):
+            sampler.run()
         samples = next(iter(sampler.get_samples().values())).reshape(
             -1,
             initial_params.shape[1],  # .shape[1] = dim of theta
@@ -953,7 +968,10 @@ class MCMCPosterior(NeuralPosterior):
             device=self._device,
             target_accept=target_accept,
         )
-        samples = sampler.run()
+        # Several chains may run in worker processes, which embed the condition
+        # themselves, without reuse.
+        with reuse_condition_embeddings(num_chains == 1):
+            samples = sampler.run()
         samples = torch.from_numpy(samples).to(dtype=torch.float32, device=self._device)
         samples = samples.reshape(-1, initial_params.shape[1])
 

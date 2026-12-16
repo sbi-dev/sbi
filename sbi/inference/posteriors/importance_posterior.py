@@ -9,6 +9,7 @@ from torch import Tensor
 
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.inference.potentials.base_potential import BasePotential
+from sbi.neural_nets.embedding_cache import _reuses_condition_embeddings
 from sbi.samplers.importance.importance_sampling import importance_sample
 from sbi.samplers.importance.sir import sampling_importance_resampling
 from sbi.sbi_types import Proposal, Shape, TorchTransform
@@ -188,6 +189,7 @@ class ImportanceSamplingPosterior(NeuralPosterior):
         state_dict.setdefault("_log_normalization_cache", None)
         super().__setstate__(state_dict)
 
+    @_reuses_condition_embeddings
     def sample(
         self,
         sample_shape: Shape = torch.Size(),

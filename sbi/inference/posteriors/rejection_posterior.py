@@ -9,6 +9,7 @@ from torch import Tensor
 
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.inference.potentials.base_potential import BasePotential, CustomPotential
+from sbi.neural_nets.embedding_cache import _reuses_condition_embeddings
 from sbi.samplers.rejection.rejection import rejection_sample
 from sbi.sbi_types import Proposal, Shape, TorchTransform
 from sbi.utils.torchutils import reshape_to_sample_shape
@@ -93,6 +94,7 @@ class RejectionPosterior(NeuralPosterior):
 
         return self.potential(theta, x=x, track_gradients=track_gradients)
 
+    @_reuses_condition_embeddings
     def sample(
         self,
         sample_shape: Shape = torch.Size(),

@@ -25,6 +25,7 @@ from torch.optim import Adam
 from torch.optim.lr_scheduler import ExponentialLR
 
 from sbi.inference.posteriors.base_posterior import _ONE_AT_A_TIME, NeuralPosterior
+from sbi.neural_nets.embedding_cache import _reuses_condition_embeddings
 from sbi.utils.pbar import tqdm
 
 if TYPE_CHECKING:
@@ -890,6 +891,7 @@ class VIPosterior(NeuralPosterior):
             and torch.allclose(x, trained_on, rtol=0, atol=0, equal_nan=True)
         )
 
+    @_reuses_condition_embeddings
     def train(
         self,
         x: Optional[TorchTensor] = None,

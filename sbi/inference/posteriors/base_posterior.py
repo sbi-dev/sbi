@@ -16,6 +16,7 @@ from sbi.inference.potentials.base_potential import (
     CustomPotential,
     CustomPotentialWrapper,
 )
+from sbi.neural_nets.embedding_cache import _reuses_condition_embeddings
 from sbi.sbi_types import Array, Shape, TorchTransform
 from sbi.utils.sbiutils import (
     _apply_to_transform,
@@ -465,6 +466,7 @@ class NeuralPosterior:
             "initial locations as a tensor (for example prior samples)."
         )
 
+    @_reuses_condition_embeddings
     def _calculate_map(
         self,
         num_iter: int = 1_000,
