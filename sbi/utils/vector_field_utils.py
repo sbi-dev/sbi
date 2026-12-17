@@ -614,9 +614,6 @@ def marginalize_multivariate_gaussian(
     mean_0 = p.loc
     cov_0 = p.covariance_matrix
 
-    # Put a batch dimension on `m` and `s` before multiplying by the event-shaped
-    # mean and covariance. A shape (B,) or (B, 1) then broadcasts over the event
-    # dimensions as (B, 1) and (B, 1, 1), not against the trailing event axis.
     m = torch.as_tensor(m, dtype=mean_0.dtype, device=mean_0.device)
     s = torch.as_tensor(s, dtype=mean_0.dtype, device=mean_0.device)
     if m.ndim > 0 and m.shape[-1] == 1:
