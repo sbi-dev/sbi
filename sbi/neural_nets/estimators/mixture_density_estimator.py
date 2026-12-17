@@ -269,6 +269,8 @@ class MultivariateGaussianMDN(nn.Module):
             perturbation: Standard deviation of the noise on the copied weights.
         """
         assert self._num_components == 1
+        # Swap all layers in at the end, so an interrupt leaves the network intact.
+        expanded_layers = {}
         for name in (
             "_logits_layer",
             "_means_layer",
@@ -290,6 +292,8 @@ class MultivariateGaussianMDN(nn.Module):
                 expanded.bias.copy_(layer.bias.repeat(num_components))
                 expanded.weight.add_(torch.randn_like(expanded.weight) * perturbation)
                 expanded.bias.add_(torch.randn_like(expanded.bias) * perturbation)
+            expanded_layers[name] = expanded
+        for name, expanded in expanded_layers.items():
             setattr(self, name, expanded)
         self._num_components = num_components
 
