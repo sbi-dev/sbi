@@ -25,6 +25,7 @@ from sbi.utils.sbiutils import (
     get_simulations_since_round,
     handle_invalid_x,
     log_prob_or_potential,
+    within_support,
 )
 from sbi.utils.torchutils import (
     ensure_theta_batched,
@@ -666,7 +667,8 @@ class AcceptRejectFunction:
 
     def __call__(self, theta: Tensor) -> Tensor:
         classifier_device = infer_module_device(self._classifier, str(theta.device))
-        logits = self._classifier.forward(theta.to(classifier_device))
+        dtype = next(self._classifier.parameters(), theta).dtype
+        logits = self._classifier.forward(theta.to(classifier_device, dtype))
         pred = F.softmax(logits, dim=1)[:, 1]
         if self._reweigh_factor is None:
             # Inclusive: on the quantile path, the threshold is the
@@ -965,6 +967,17 @@ class RestrictedPrior(Distribution):
 
             acceptance = self.prior_acceptance(**(prior_acceptance_params or {}))
             return _normalize_by_support_mass(masked_log_prob, acceptance)
+
+    @torch.no_grad()
+    def _within_restriction(self, theta: Tensor) -> Tensor:
+        """Whether each θ lies in the base prior's support and in the restriction."""
+        flat_theta = theta.reshape(-1, theta.shape[-1])
+        in_support = within_support(self._prior, flat_theta).reshape(-1)
+        candidates = flat_theta[in_support]
+        accepted = in_support.clone()
+        if candidates.shape[0]:
+            accepted[in_support] = self._accept_reject_fn(candidates).bool().reshape(-1)
+        return accepted.reshape(theta.shape[:-1])
 
     @torch.no_grad()
     def prior_acceptance(
