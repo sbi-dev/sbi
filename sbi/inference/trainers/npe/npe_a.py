@@ -326,12 +326,17 @@ class NPE_A(PosteriorEstimatorTrainer):
                 )
 
         # After a failed call, the network may not match the round that
-        # `build_posterior` corrects for. An interrupt (Ctrl-C) does not count:
-        # the network can still resume or build a posterior.
+        # `build_posterior` corrects for. An interrupt (Ctrl-C) counts only
+        # before this call has trained an epoch with its own optimizer.
+        optimizer = getattr(self, "optimizer", None)
         try:
             density_estimator = super().train(**kwargs)
-        except Exception:
-            self._train_failed = True
+        except BaseException as error:
+            trained = getattr(self, "optimizer", None) is not optimizer and (
+                self.epoch > 0
+            )
+            if isinstance(error, Exception) or not (resume_training or trained):
+                self._train_failed = True
             raise
         self._train_failed = False
 
