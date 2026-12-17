@@ -58,9 +58,11 @@ class FilteredDirectPosterior(DirectPosterior):
             device: Device on which posterior computations are performed.
             enable_transform: Whether to use unconstrained-space transforms for MAP.
             filter_type: Context filtering strategy. Either `"knn"`, `"first"`,
-                or a callable returning selected indices. A callable must return the
-                same indices for the same `x`, because the leakage correction factor
-                is saved per `x`.
+                or a callable `(x_embedded, full_theta, full_x_embedded, k)` that
+                returns between two and `k` context indices, with `k` the
+                `filter_size` capped at the estimator's `max_context_size`. A
+                callable must return the same indices for the same `x`, because the
+                leakage correction factor is saved per `x`.
             filter_size: Maximum number of context points retained per observation.
         """
         if filter_size <= 1:
@@ -83,11 +85,10 @@ class FilteredDirectPosterior(DirectPosterior):
     def _validate_filter_indices(self, indices: Tensor, k: int) -> Tensor:
         """Validate and normalize context indices returned by a filter."""
 
-        if indices.numel() < 2:
-            raise ValueError("Filtering function must return at least two indices.")
-
         indices = indices.to(device=self._full_context_input.device, dtype=torch.long)
         unique_indices = torch.unique(indices, sorted=False)
+        if unique_indices.numel() < 2:
+            raise ValueError("Filtering function must return at least two indices.")
         if unique_indices.numel() < indices.numel():
             warnings.warn(
                 "Filtering function returned duplicate indices. Duplicates were "
@@ -137,6 +138,7 @@ class FilteredDirectPosterior(DirectPosterior):
 
     def _set_context_for_x_o(self, x_o: Tensor) -> None:
         """Filter and set estimator context for a single queried observation."""
+        self._check_num_observations(x_o.shape[0])
         condition_embedded = self.posterior_estimator.embed(x_o)
         unique_indices = self._select_context_indices(condition_embedded)
 
