@@ -232,7 +232,10 @@ class NPE_C(PosteriorEstimatorTrainer):
             proposal = self._proposal_roundwise[-1]
             self.use_non_atomic_loss = self._multiround_loss_is_per_row(proposal)
 
-            algorithm = "non-atomic" if self.use_non_atomic_loss else "atomic"
+            if force_first_round_loss:
+                algorithm = "maximum-likelihood"
+            else:
+                algorithm = "non-atomic" if self.use_non_atomic_loss else "atomic"
             print(f"Using {type(self).__name__} with {algorithm} loss")
 
         density_estimator = super().train(**kwargs)
