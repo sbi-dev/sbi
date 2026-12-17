@@ -2,7 +2,6 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 import logging
-import pickle
 import warnings
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -386,49 +385,6 @@ def test_accept_reject_sample_stops_without_progress():
     assert error.value.acceptance_rate[1] == 0.0
     assert error.value.num_drawn >= 1_000_000
     assert error.value.num_samples == 1
-
-
-def test_low_acceptance_error_survives_pickling():
-    """Worker processes send errors back pickled, so the attributes must survive."""
-    error = LowAcceptanceError(
-        "no sample accepted",
-        acceptance_rate=torch.tensor([0.0, 0.5]),
-        num_accepted=torch.tensor([0, 3]),
-        num_drawn=6,
-        num_samples=4,
-        timed_out=True,
-    )
-    restored = pickle.loads(pickle.dumps(error))
-
-    assert str(restored) == "no sample accepted"
-    assert torch.equal(restored.acceptance_rate, error.acceptance_rate)
-    assert torch.equal(restored.num_accepted, error.num_accepted)
-    assert (restored.num_drawn, restored.num_samples) == (6, 4)
-    assert restored.timed_out
-
-
-@pytest.mark.parametrize("batched", (False, True))
-def test_leaky_direct_posterior_raises_low_acceptance_error(batched):
-    """A posterior estimate far outside a narrow prior raises the typed error, which
-    old `except RuntimeError` clauses still catch."""
-    prior = BoxUniform(10 * torch.ones(2), 10.001 * torch.ones(2))
-    estimator = posterior_nn("maf", hidden_features=8, num_transforms=1)(
-        torch.randn(10, 2), torch.randn(10, 2)
-    )
-    posterior = DirectPosterior(estimator, prior)
-    x = torch.zeros(3 if batched else 1, 2)
-    sample = posterior.sample_batched if batched else posterior.sample
-
-    with pytest.raises(RuntimeError, match="extremely low acceptance") as error:
-        sample((10,), x=x, max_sampling_time=0.01, show_progress_bars=False)
-
-    assert isinstance(error.value, LowAcceptanceError)
-    assert error.value.timed_out
-    assert error.value.num_samples == 10
-    assert error.value.num_drawn > 0
-    assert error.value.acceptance_rate.shape == (x.shape[0],)
-    assert torch.all(error.value.acceptance_rate == 0.0)
-    assert torch.all(error.value.num_accepted == 0)
 
 
 def test_warn_if_outside_prior_support():

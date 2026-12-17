@@ -5,7 +5,7 @@ import logging
 import math
 import time
 import warnings
-from typing import Callable, Dict, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 import torch.distributions.transforms as torch_tf
@@ -38,11 +38,12 @@ class LowAcceptanceError(RuntimeError):
     def __init__(
         self,
         message: str,
-        acceptance_rate: Tensor,
-        num_accepted: Tensor,
-        num_drawn: int,
-        num_samples: int,
-        timed_out: bool,
+        *,
+        acceptance_rate: Optional[List[float]] = None,
+        num_accepted: Optional[List[int]] = None,
+        num_drawn: int = 0,
+        num_samples: int = 0,
+        timed_out: bool = False,
     ):
         super().__init__(message)
         self.acceptance_rate = acceptance_rate
@@ -50,21 +51,6 @@ class LowAcceptanceError(RuntimeError):
         self.num_drawn = num_drawn
         self.num_samples = num_samples
         self.timed_out = timed_out
-
-    def __reduce__(self):
-        # `args` holds only the message, so pickling (e.g. to send the error from a
-        # worker process) must pass the attributes to `__init__` explicitly.
-        return (
-            type(self),
-            (
-                self.args[0],
-                self.acceptance_rate,
-                self.num_accepted,
-                self.num_drawn,
-                self.num_samples,
-                self.timed_out,
-            ),
-        )
 
 
 def _low_acceptance_options(
@@ -147,11 +133,11 @@ def rejection_sample(
         Accepted samples and acceptance rate as scalar Tensor. A request with
         `num_samples == 0` returns empty samples and a `nan` acceptance rate.
     Raises:
-        LowAcceptanceError: If an observation has no accepted draw after
-            `max(100 * max_sampling_batch_size, 1_000_000)` draws, or if
-            `max_sampling_time` runs out while the acceptance rate is below
-            `warn_acceptance`. A timeout at a higher acceptance rate raises a plain
-            `RuntimeError`.
+        LowAcceptanceError: Without `max_sampling_time`, if an observation has no
+            accepted draw after `max(100 * max_sampling_batch_size, 1_000_000)`
+            draws. With `max_sampling_time`, if the time runs out while the
+            acceptance rate is below `warn_acceptance`; a timeout at a higher
+            acceptance rate raises a plain `RuntimeError`.
     """
     if num_samples == 0:
         empty = proposal.sample((1,)).reshape(1, -1)[:0]
@@ -299,11 +285,11 @@ def accept_reject_sample(
         each observation. A request with `num_samples == 0` returns empty samples and
         `nan` acceptance rates.
     Raises:
-        LowAcceptanceError: If an observation has no accepted draw after
-            `max(100 * max_sampling_batch_size, 1_000_000)` draws, or if
-            `max_sampling_time` runs out while the acceptance rate is below
-            `warn_acceptance`. A timeout at a higher acceptance rate raises a plain
-            `RuntimeError`.
+        LowAcceptanceError: Without `max_sampling_time`, if an observation has no
+            accepted draw after `max(100 * max_sampling_batch_size, 1_000_000)`
+            draws. With `max_sampling_time`, if the time runs out while the
+            acceptance rate is below `warn_acceptance`; a timeout at a higher
+            acceptance rate raises a plain `RuntimeError`.
     """
     if kwargs:
         logger.warning(
@@ -360,8 +346,8 @@ def accept_reject_sample(
             num_collected = min(
                 sum(s.shape[0] for s in accepted[i]) for i in range(num_xos)
             )
+            pbar.close()
             if return_partial_on_timeout and num_collected > 0:
-                pbar.close()
                 warnings.warn(
                     f"Timeout exceeded after collecting {num_collected}/{num_samples}"
                     f" samples. Returning partial results.",
@@ -389,8 +375,8 @@ def accept_reject_sample(
                 )
                 raise LowAcceptanceError(
                     msg,
-                    acceptance_rate=acceptance_rate,
-                    num_accepted=num_sampled_total,
+                    acceptance_rate=acceptance_rate.tolist(),
+                    num_accepted=num_sampled_total.tolist(),
                     num_drawn=num_samples_possible,
                     num_samples=num_samples,
                     timed_out=True,
@@ -415,8 +401,8 @@ def accept_reject_sample(
                 + _low_acceptance_options(
                     suggest_sampling_options, alternative_method, low_acceptance_hint
                 ),
-                acceptance_rate=num_sampled_total / num_samples_possible,
-                num_accepted=num_sampled_total,
+                acceptance_rate=(num_sampled_total / num_samples_possible).tolist(),
+                num_accepted=num_sampled_total.tolist(),
                 num_drawn=num_samples_possible,
                 num_samples=num_samples,
                 timed_out=False,

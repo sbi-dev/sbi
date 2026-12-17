@@ -152,9 +152,12 @@ class DirectPosterior(NeuralPosterior):
                 (default).
 
         Raises:
-            LowAcceptanceError: If leakage keeps rejection sampling from collecting
-                the samples, see `sbi.samplers.rejection.LowAcceptanceError`. It
-                subclasses `RuntimeError`.
+            LowAcceptanceError: Without `max_sampling_time`, if an observation
+                has no sample within the prior bounds after a million draws. With
+                `max_sampling_time`, if the time runs out while less than 1% of the
+                draws are accepted; a timeout at a higher acceptance rate raises a
+                plain `RuntimeError`. See `sbi.samplers.rejection.LowAcceptanceError`,
+                a subclass of `RuntimeError`.
         """
         num_samples = torch.Size(sample_shape).numel()
         x = self._x_else_default_x(x)
@@ -233,9 +236,12 @@ class DirectPosterior(NeuralPosterior):
                 A warning will be issued. Only applies when `reject_outside_prior=True`.
 
         Raises:
-            LowAcceptanceError: If leakage keeps rejection sampling from collecting
-                the samples, see `sbi.samplers.rejection.LowAcceptanceError`. It
-                subclasses `RuntimeError`.
+            LowAcceptanceError: Without `max_sampling_time`, if an observation
+                has no sample within the prior bounds after a million draws. With
+                `max_sampling_time`, if the time runs out while less than 1% of the
+                draws are accepted; a timeout at a higher acceptance rate raises a
+                plain `RuntimeError`. See `sbi.samplers.rejection.LowAcceptanceError`,
+                a subclass of `RuntimeError`.
 
         Returns:
             Samples from the posteriors of shape (*sample_shape, B, *input_shape)

@@ -13,11 +13,17 @@ consider interrupting (Ctrl-C) and switching to
 the posterior estimate lies outside the prior bounds (leakage). ...
 ```
 
-If sampling stops because of the low acceptance rate (after `max_sampling_time`, or
-when no sample is accepted after a million draws), it raises
-`sbi.samplers.rejection.LowAcceptanceError`, a `RuntimeError` with the attributes
-`acceptance_rate`, `num_accepted`, `num_drawn`, `num_samples` and `timed_out`. Catch it
-to fall back to another sampler, e.g. MCMC:
+Rejection sampling raises `sbi.samplers.rejection.LowAcceptanceError`, a
+`RuntimeError` with the attributes `acceptance_rate`, `num_accepted`, `num_drawn`,
+`num_samples` and `timed_out`, in two cases:
+
+- with `max_sampling_time`, when the time runs out while less than 1% of the draws are
+  accepted. A timeout at a higher acceptance rate, e.g. a slow posterior at 3%
+  acceptance, raises a plain `RuntimeError`.
+- without `max_sampling_time`, when no draw is accepted for an observation after a
+  million draws.
+
+Catch it to fall back to another sampler, e.g. MCMC:
 
 ```python
 from sbi.samplers.rejection import LowAcceptanceError
