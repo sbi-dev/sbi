@@ -1109,8 +1109,8 @@ def build_tabpfn_flow(
         embedding_net: Optional embedding network for y.
         regressor_init_kwargs: Keyword arguments passed to `TabPFNRegressor`.
         max_context_size: Maximum number of context samples stored in the estimator.
-            If `batch_x`/`batch_y` are larger, only the first `max_context_size`
-            samples are used.
+            If `batch_x`/`batch_y` are larger, a random subset of
+            `max_context_size` samples is used (seed it with `torch.manual_seed`).
         **kwargs: Additional keyword arguments passed by higher-level builders and
             ignored for TabPFN.
 
@@ -1135,8 +1135,9 @@ def build_tabpfn_flow(
         max_context_size=max_context_size,
     )
 
-    batch_x = batch_x[:max_context_size]
-    batch_y = batch_y[:max_context_size]
+    if batch_x.shape[0] > max_context_size:
+        keep = torch.randperm(batch_x.shape[0])[:max_context_size]
+        batch_x, batch_y = batch_x[keep], batch_y[keep]
 
     flow.set_context(batch_x, batch_y)
 
