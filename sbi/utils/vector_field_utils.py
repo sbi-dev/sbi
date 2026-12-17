@@ -845,6 +845,8 @@ class UniformNormalConvolution(Distribution):
         width = torch.where(narrow, 1.0, u_hi - u_lo)
         log_near = _log_normal_upper_tail(near)
         log_ratio = torch.where(narrow, -1.0, _log_normal_upper_tail(far) - log_near)
+        # Far out, near and far can round together in float32 just above `narrow`.
+        log_ratio = log_ratio.clamp_max(-torch.finfo(log_ratio.dtype).tiny)
         box = log_near + torch.log(-torch.expm1(log_ratio)) - torch.log(width)
         point = Normal((u_lo + u_hi) / 2, self.noise, validate_args=False)
         return torch.where(narrow, point.log_prob(value), box)
