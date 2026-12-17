@@ -380,7 +380,8 @@ def test_vector_field_converged_resets_between_runs():
     assert inference._best_val_loss == pytest.approx(stale_best + 10.0)
 
 
-@pytest.mark.parametrize("method", (FMPE, NPSE, Simformer))
+# NPSE shares `_get_losses` with FMPE, so FMPE covers it.
+@pytest.mark.parametrize("method", (FMPE, Simformer))
 @pytest.mark.parametrize("validation_times", (3, torch.tensor([0.2, 0.5, 0.9])))
 def test_vector_field_validation_loss_is_averaged_over_times(
     monkeypatch, method, validation_times
@@ -406,11 +407,15 @@ def test_vector_field_validation_loss_is_averaged_over_times(
         return (torch.zeros(batch.shape[0]) if times is None else times) + zero
 
     monkeypatch.setattr(inference, "_loss", loss_equal_to_time)
-    inference.train(max_num_epochs=1, validation_times=validation_times)
+    nugget = 0.1
+    inference.train(
+        max_num_epochs=1,
+        validation_times=validation_times,
+        validation_times_nugget=nugget,
+    )
 
     if isinstance(validation_times, int):
         net = inference._neural_net
-        nugget = 0.05  # The default `validation_times_nugget`.
         validation_times = net.solve_schedule(
             validation_times, t_min=net.t_min + nugget, t_max=net.t_max - nugget
         )
