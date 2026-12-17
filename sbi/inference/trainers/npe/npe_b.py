@@ -181,12 +181,63 @@ class NPE_B(PosteriorEstimatorTrainer):
         log_proposal = torch.logsumexp(log_prop + log_previous_proposals, dim=1)
 
         # Normalized importance weights, in log space: exp() of a log prob underflows
-        # to 0 in float32 for high-dimensional theta
-        importance_weights = torch.softmax(log_prior - log_proposal, dim=0)
+        # to 0 in float32 for high-dimensional theta.
+        # Samples outside the prior support (log_prior == -inf) get weight 0.
+        out_of_support = torch.isneginf(log_prior)
+        if out_of_support.all():
+            zero_loss = sum(
+                (
+                    p.sum() * 0.0
+                    for p in self._neural_net.parameters()
+                    if p.requires_grad
+                ),
+                start=torch.zeros((), device=theta.device, dtype=theta.dtype),
+            )
+            return zero_loss.to(device=theta.device, dtype=theta.dtype).expand(
+                num_theta
+            )
 
-        theta = reshape_to_sample_batch_event(theta, theta.shape[1:])
-        # Reshape the density estimator log probs
-        # from (sample_shape, batch_shape) to (batch_shape)
-        posterior_log_probs = self._neural_net.log_prob(theta, x).squeeze(dim=0)
+        log_weights = torch.where(
+            out_of_support, float("-inf"), log_prior - log_proposal
+        )
+        # Scale by `num_theta` so that the batch `.mean()` in `NPE_Base` computes the
+        # self-normalized importance-weighted average (sum of normalized weights = 1),
+        # independent of mini-batch size.
+        importance_weights = num_theta * torch.softmax(log_weights, dim=0)
+
+        # Evaluate the estimator only on positive-weight rows so zero-weight rows
+        # (which may have -inf MDN log_prob) contribute neither loss nor gradients.
+        positive = importance_weights > 0
+        theta_pos = reshape_to_sample_batch_event(theta[positive], theta.shape[1:])
+        # BatchNorm layers fail on a singleton batch in training mode; temporarily
+        # switch them to eval mode for that single-row forward pass.
+        bn_training = []
+        if theta_pos.shape[1] == 1:
+            for mod in self._neural_net.modules():
+                if (
+                    isinstance(
+                        mod,
+                        (
+                            torch.nn.BatchNorm1d,
+                            torch.nn.BatchNorm2d,
+                            torch.nn.BatchNorm3d,
+                        ),
+                    )
+                    and mod.training
+                ):
+                    mod.eval()
+                    bn_training.append(mod)
+        try:
+            pos_log_probs = self._neural_net.log_prob(theta_pos, x[positive]).squeeze(
+                dim=0
+            )
+        finally:
+            for mod in bn_training:
+                mod.train()
+
+        posterior_log_probs = torch.zeros(
+            num_theta, device=pos_log_probs.device, dtype=pos_log_probs.dtype
+        )
+        posterior_log_probs[positive] = pos_log_probs
 
         return importance_weights * posterior_log_probs

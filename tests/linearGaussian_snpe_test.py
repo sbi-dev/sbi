@@ -1227,3 +1227,119 @@ def test_npe_a_gaussian_proposal_equal_to_prior_keeps_the_density():
         assert torch.allclose(
             estimator.log_prob(theta, x), estimator.net.log_prob(theta, x), atol=1e-3
         )
+
+
+def test_npe_b_all_out_of_prior_batch_returns_zero_without_nan():
+    """All-outside-prior batches must yield backward-safe zero loss without NaNs."""
+    prior = utils.BoxUniform(zeros(2), torch.ones(2))
+    inference = NPE_B(prior, density_estimator=MDNConfig(), show_progress_bars=False)
+    theta0 = prior.sample((20,))
+    inference.append_simulations(theta0, theta0).train(max_num_epochs=1)
+    proposal = inference.build_posterior().set_default_x(zeros(1, 2))
+
+    inference.append_simulations(theta0, theta0, proposal=proposal)
+    inference._round = 1
+    inference._start_idx = 0
+
+    theta_out = torch.full((4, 2), 5.0)
+    x_out = zeros(4, 2)
+    inference._neural_net.zero_grad()
+    lp = inference._log_prob_proposal_posterior(
+        theta_out, x_out, torch.zeros(4, dtype=torch.bool), proposal
+    )
+    assert torch.equal(lp, zeros(4))
+    (-lp).mean().backward()
+    for param in inference._neural_net.parameters():
+        if param.requires_grad:
+            assert param.grad is not None
+            assert torch.equal(param.grad, torch.zeros_like(param))
+
+
+def test_npe_b_zero_weight_with_neginf_log_prob_is_finite():
+    """Zero-weight rows must not send NaN gradients through MDN logsumexp."""
+    prior = utils.BoxUniform(zeros(2), torch.ones(2))
+    inference = NPE_B(prior, density_estimator=MDNConfig(), show_progress_bars=False)
+    theta0 = prior.sample((20,))
+    inference.append_simulations(theta0, theta0).train(max_num_epochs=1)
+    proposal = inference.build_posterior().set_default_x(zeros(1, 2))
+
+    inference.append_simulations(theta0, theta0, proposal=proposal)
+    inference._round = 1
+    inference._start_idx = 0
+
+    # Extreme out-of-prior row (1e25) overflows MDN quadratic terms to -inf.
+    theta = torch.tensor([[1e25, 1e25], [0.5, 0.5]])
+    x = zeros(2, 2)
+    inference._neural_net.zero_grad()
+    lp = inference._log_prob_proposal_posterior(
+        theta, x, torch.zeros(2, dtype=torch.bool), proposal
+    )
+    assert torch.isfinite(lp).all()
+    assert lp[0] == 0.0
+    (-lp).mean().backward()
+    for param in inference._neural_net.parameters():
+        if param.requires_grad:
+            assert param.grad is not None
+            assert torch.isfinite(param.grad).all()
+
+
+def test_npe_b_loss_invariant_to_batch_size():
+    """Self-normalized importance-weighted NLL must not scale with 1 / batch_size."""
+    prior = utils.BoxUniform(zeros(2), torch.ones(2))
+    inference = NPE_B(prior, density_estimator=MDNConfig(), show_progress_bars=False)
+    theta0 = prior.sample((20,))
+    inference.append_simulations(theta0, theta0).train(max_num_epochs=1)
+    proposal = inference.build_posterior().set_default_x(zeros(1, 2))
+
+    inference.append_simulations(theta0, theta0, proposal=proposal)
+    inference._round = 1
+    inference._start_idx = 0
+
+    with torch.no_grad():
+        lp4 = inference._log_prob_proposal_posterior(
+            torch.full((4, 2), 0.5),
+            zeros(4, 2),
+            torch.zeros(4, dtype=torch.bool),
+            proposal,
+        )
+        lp8 = inference._log_prob_proposal_posterior(
+            torch.full((8, 2), 0.5),
+            zeros(8, 2),
+            torch.zeros(8, dtype=torch.bool),
+            proposal,
+        )
+    assert torch.allclose((-lp4).mean(), (-lp8).mean(), atol=1e-6)
+
+
+def test_npe_b_singleton_positive_batch_with_batch_norm():
+    """A single in-prior row with BatchNorm enabled must not raise in train mode."""
+    from sbi.neural_nets import MAFConfig
+
+    prior = utils.BoxUniform(zeros(2), torch.ones(2))
+    inference = NPE_B(
+        prior,
+        density_estimator=MAFConfig(use_batch_norm=True),
+        show_progress_bars=False,
+    )
+    theta0 = prior.sample((20,))
+    inference.append_simulations(theta0, theta0).train(max_num_epochs=1)
+    proposal = inference.build_posterior().set_default_x(zeros(1, 2))
+
+    inference.append_simulations(theta0, theta0, proposal=proposal)
+    inference._round = 1
+    inference._start_idx = 0
+    inference._neural_net.train()
+
+    theta = torch.tensor([[5.0, 5.0], [0.5, 0.5]])
+    x = zeros(2, 2)
+    lp = inference._log_prob_proposal_posterior(
+        theta, x, torch.zeros(2, dtype=torch.bool), proposal
+    )
+    assert torch.isfinite(lp).all()
+    assert lp[0] == 0.0
+    (-lp).mean().backward()
+    assert all(
+        m.training
+        for m in inference._neural_net.modules()
+        if isinstance(m, torch.nn.BatchNorm1d)
+    )
