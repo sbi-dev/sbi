@@ -377,9 +377,16 @@ def denoise_gaussian(p: Normal, m: Tensor, s: Tensor, x_t: Tensor) -> Normal:
     mean_0 = p.loc
     std_0 = p.scale
 
+    while m.dim() > 1 and m.shape[-1] == 1:
+        m = m.squeeze(-1)
+    while s.dim() > 1 and s.shape[-1] == 1:
+        s = s.squeeze(-1)
+
     # Calculate the posterior mean and variance
-    posterior_variance = 1 / (1 / std_0**2 + m**2 / s**2)
-    posterior_mean = posterior_variance * (mean_0 / std_0**2 + m * x_t / s**2)
+    posterior_variance = 1 / (1 / std_0**2 + (m**2 / s**2)[..., None])
+    posterior_mean = posterior_variance * (
+        mean_0 / std_0**2 + (m / s**2)[..., None] * x_t
+    )
     posterior_std = torch.sqrt(posterior_variance)
 
     return Normal(posterior_mean, posterior_std, validate_args=False)
@@ -587,9 +594,14 @@ def marginalize_gaussian(p: Normal, m: Tensor, s: Tensor) -> Normal:
     mean_0 = p.loc
     std_0 = p.scale
 
+    while m.dim() > 1 and m.shape[-1] == 1:
+        m = m.squeeze(-1)
+    while s.dim() > 1 and s.shape[-1] == 1:
+        s = s.squeeze(-1)
+
     # Calculate the marginal mean and variance
-    marginal_mean = m * mean_0
-    marginal_variance = (m * std_0) ** 2 + s**2
+    marginal_mean = (m[..., None]) * mean_0
+    marginal_variance = ((m[..., None]) * std_0) ** 2 + (s[..., None]) ** 2
     marginal_std = torch.sqrt(marginal_variance)
 
     return Normal(marginal_mean, marginal_std, validate_args=False)
