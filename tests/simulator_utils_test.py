@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import random
+
+import numpy as np
 import pytest
 import torch
 from torch import ones, zeros
@@ -10,7 +13,7 @@ from torch import ones, zeros
 from sbi.inference import simulate_for_sbi
 from sbi.simulators.linear_gaussian import diagonal_linear_gaussian
 from sbi.simulators.simutils import simulate_in_batches
-from sbi.utils.sbiutils import seed_all_backends
+from sbi.utils.sbiutils import seed_all_backends, seed_random_states
 from sbi.utils.torchutils import BoxUniform
 
 
@@ -38,6 +41,27 @@ def test_simulate_in_batches(
         assert not torch.equal(x1, x2)
     else:
         assert torch.equal(x1, x2)
+
+
+def test_unseeded_calls_do_not_repeat_draws_and_follow_torch():
+    def draws():
+        torch.manual_seed(42)
+        result = []
+        for _ in range(5000):
+            seed_random_states(None)
+            result.append((torch.rand(1).item(), np.random.rand(), random.random()))
+        return result
+
+    first = draws()
+
+    assert len(set(first)) == 5000
+    assert first == draws()
+
+
+def test_python_and_numpy_draw_different_numbers():
+    seed_random_states(2**40 + 7)
+
+    assert random.random() != np.random.random()
 
 
 @pytest.fixture

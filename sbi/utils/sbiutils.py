@@ -1076,6 +1076,21 @@ def _constraint_is_real(constraint: constraints.Constraint) -> bool:
     return isinstance(constraint, constraints._Real)
 
 
+def has_prior_restriction(prior: Any) -> bool:
+    """Whether a prior is a `RestrictedPrior`, also inside sbi's prior wrappers."""
+    from sbi.utils.restriction_estimator import RestrictedPrior
+    from sbi.utils.user_input_checks_utils import (
+        MultipleIndependent,
+        PytorchReturnTypeWrapper,
+    )
+
+    if isinstance(prior, PytorchReturnTypeWrapper):
+        return has_prior_restriction(prior.prior)
+    if isinstance(prior, MultipleIndependent):
+        return any(has_prior_restriction(dist) for dist in prior.dists)
+    return isinstance(prior, RestrictedPrior)
+
+
 def within_support(distribution: Any, samples: Tensor) -> Tensor:
     """
     Return whether the samples are within the support or not.
@@ -1100,6 +1115,26 @@ def within_support(distribution: Any, samples: Tensor) -> Tensor:
     if distribution is None:
         return torch.ones(samples.shape[:-1], dtype=torch.bool, device=samples.device)
 
+    # Their `support` describes the base prior, for the parameter transforms.
+    if has_prior_restriction(distribution):
+        from sbi.utils.restriction_estimator import RestrictedPrior
+        from sbi.utils.user_input_checks_utils import PytorchReturnTypeWrapper
+
+        if isinstance(distribution, RestrictedPrior):
+            return distribution._within_restriction(samples)
+        if isinstance(distribution, PytorchReturnTypeWrapper):
+            return within_support(distribution.prior, samples)
+        parts = samples.split(distribution.dims_per_dist, dim=-1)
+        masks = [
+            within_support(dist, part).reshape(samples.shape[:-1])
+            for dist, part in zip(distribution.dists, parts, strict=True)
+        ]
+        return torch.stack(masks).all(dim=0)
+    return _within_base_support(distribution, samples)
+
+
+def _within_base_support(distribution: Any, samples: Tensor) -> Tensor:
+    """Like `within_support()`, but ignores the restriction of a `RestrictedPrior`."""
     # Try to check using the support property, use log prob method otherwise.
     # Before torch v1.7.0, `support.check()` returned bools for every element.
     # From v1.8.0 on, it directly considers all dimensions of a sample. E.g.,
@@ -1681,18 +1716,20 @@ def seed_random_states(seed: Optional[Union[int, Tensor]] = None) -> None:
     also requests deterministic algorithms.
 
     Args:
-        seed: Seed for the random states. If None, a seed is drawn from PyTorch's
-            random state, so an upstream `torch.manual_seed` keeps the call
+        seed: Seed in [0, 2**64). PyTorch's CPU generator reads only its lowest 32
+            bits. If None, PyTorch is not reseeded and Python and numpy are seeded
+            from a PyTorch draw, so an upstream `torch.manual_seed` keeps the call
             reproducible.
     """
+    if seed is None:
+        # Reseeding PyTorch from its own draw would make repeated calls cycle.
+        _seed_python_and_numpy(int(torch.randint(2**62, size=(1,))))
+        return
 
     # Cast Tensor to int (required by math.random since Python 3.11)
-    seed = int(torch.randint(1000000, size=(1,))) if seed is None else int(seed)
-
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
+    seed = int(seed)
+    _seed_python_and_numpy(seed)
+    torch.manual_seed(seed)  # Seeds all devices.
 
 
 def seed_all_backends(seed: Optional[Union[int, Tensor]] = None) -> None:
@@ -1702,12 +1739,19 @@ def seed_all_backends(seed: Optional[Union[int, Tensor]] = None) -> None:
     session, which can slow down convolutions on a GPU.
 
     Args:
-        seed: Seed for all random states. If None, it is drawn from PyTorch's.
+        seed: Seed for all random states. If None, see `seed_random_states`.
     """
     seed_random_states(seed)
 
     torch.backends.cudnn.deterministic = True  # type: ignore
     torch.backends.cudnn.benchmark = False  # type: ignore
+
+
+def _seed_python_and_numpy(seed: int) -> None:
+    """Seeds Python's `random` and numpy with all bits of a non-negative seed."""
+    random.seed(seed)
+    # Hashed, as numpy and `random` given the same words draw the same numbers.
+    np.random.seed(np.random.SeedSequence(seed).generate_state(2))
 
 
 def log_prob_or_potential(
