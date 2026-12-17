@@ -1164,13 +1164,23 @@ def build_tabpfn_flow(
         max_context_size=max_context_size,
     )
 
-    if batch_x.shape[0] > max_context_size:
-        keep = torch.randperm(batch_x.shape[0])[:max_context_size]
-        batch_x, batch_y = batch_x[keep], batch_y[keep]
-
-    flow.set_context(batch_x, batch_y)
+    flow.set_context(*random_context_subset(batch_x, batch_y, max_context_size))
 
     return flow
+
+
+def random_context_subset(
+    theta: Tensor, x: Tensor, max_context_size: int
+) -> Tuple[Tensor, Tensor]:
+    """Return a random subset of at most `max_context_size` pairs as TabPFN context.
+
+    The subset follows the global torch RNG, so `torch.manual_seed` makes it
+    reproducible.
+    """
+    if theta.shape[0] <= max_context_size:
+        return theta, x
+    keep = torch.randperm(theta.shape[0])[:max_context_size]
+    return theta[keep], x[keep]
 
 
 def _zuko_hidden_layers(hidden_features: Union[Sequence[int], int]) -> List[int]:

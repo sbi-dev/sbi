@@ -6,7 +6,6 @@ from copy import deepcopy
 from dataclasses import asdict
 from typing import Any, Dict, Literal, Optional, Self, Sequence, Tuple, Union
 
-import torch
 from torch import Tensor
 from torch.distributions import Distribution
 
@@ -32,6 +31,7 @@ from sbi.neural_nets.net_builders.estimator_configs import (
     TabPFNConfig,
     _PerModelConfigBase,
 )
+from sbi.neural_nets.net_builders.flow import random_context_subset
 from sbi.sbi_types import TorchTransform, Tracker
 from sbi.utils import (
     check_estimator_arg,
@@ -325,7 +325,6 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
                 **asdict(resolved_params),
             )
         else:
-            # Like `build_tabpfn_flow`, keep a random subset of `max_context_size`.
             num_context = estimator.max_context_size
             num_simulations = full_theta.shape[0]
             if num_simulations > num_context:
@@ -335,9 +334,9 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
                     "more, raise TabPFNConfig.max_context_size.",
                     stacklevel=2,
                 )
-                keep = torch.randperm(num_simulations)[:num_context]
-                full_theta, full_x = full_theta[keep], full_x[keep]
-            estimator.set_context(full_theta, full_x)
+            estimator.set_context(
+                *random_context_subset(full_theta, full_x, num_context)
+            )
             self._posterior = self._create_posterior(
                 estimator, prior, sample_with, device, resolved_params
             )
