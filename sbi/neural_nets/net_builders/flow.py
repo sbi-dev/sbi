@@ -1138,8 +1138,8 @@ def build_tabpfn_flow(
         embedding_net: Optional embedding network for y.
         regressor_init_kwargs: Keyword arguments passed to `TabPFNRegressor`.
         max_context_size: Maximum number of context samples stored in the estimator.
-            If `batch_x`/`batch_y` are larger, only the first `max_context_size`
-            samples are used.
+            If `batch_x`/`batch_y` are larger, a random subset of
+            `max_context_size` samples is used (seed it with `torch.manual_seed`).
         **kwargs: Additional keyword arguments passed by higher-level builders and
             ignored for TabPFN.
 
@@ -1164,12 +1164,23 @@ def build_tabpfn_flow(
         max_context_size=max_context_size,
     )
 
-    batch_x = batch_x[:max_context_size]
-    batch_y = batch_y[:max_context_size]
-
-    flow.set_context(batch_x, batch_y)
+    flow.set_context(*_random_context_subset(batch_x, batch_y, max_context_size))
 
     return flow
+
+
+def _random_context_subset(
+    theta: Tensor, x: Tensor, max_context_size: int
+) -> Tuple[Tensor, Tensor]:
+    """Return a random subset of at most `max_context_size` pairs as TabPFN context.
+
+    The subset follows the global torch RNG, so `torch.manual_seed` makes it
+    reproducible.
+    """
+    if theta.shape[0] <= max_context_size:
+        return theta, x
+    keep = torch.randperm(theta.shape[0])[:max_context_size]
+    return theta[keep], x[keep]
 
 
 def _zuko_hidden_layers(hidden_features: Union[Sequence[int], int]) -> List[int]:

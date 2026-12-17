@@ -935,7 +935,17 @@ def test_vector_field_methods_degvice_handling(
 @pytest.mark.slow
 @pytest.mark.gpu
 @pytest.mark.parametrize("prior_device", ["cpu", "gpu"])
-def test_npe_pfn_on_device(prior_device):
+@pytest.mark.parametrize(
+    "posterior_parameters",
+    [
+        # A filter smaller than the simulation budget runs the k-NN context filter.
+        FilteredDirectPosteriorParameters(filter_size=10),
+        DirectPosteriorParameters(),
+        ImportanceSamplingPosteriorParameters(),
+    ],
+    ids=["filtered_direct", "direct", "importance"],
+)
+def test_npe_pfn_on_device(prior_device, posterior_parameters):
     """NPE_PFN should work correctly when prior/data come from different devices.
 
     TabPFN always runs on CPU, so the estimator context must remain on CPU
@@ -962,10 +972,7 @@ def test_npe_pfn_on_device(prior_device):
         device=prior_device,
     )
     inferer.append_simulations(theta, x)
-    # A filter smaller than the simulation budget runs the k-NN context filter.
-    posterior = inferer.build_posterior(
-        posterior_parameters=FilteredDirectPosteriorParameters(filter_size=10)
-    )
+    posterior = inferer.build_posterior(posterior_parameters=posterior_parameters)
     posterior.set_default_x(x_o)
 
     expected_device = prior_device.split(":")[0]
@@ -981,16 +988,19 @@ def test_npe_pfn_on_device(prior_device):
     assert log_probs.device.type == expected_device, (
         f"log_prob is on {log_probs.device}, expected {prior_device}."
     )
+    assert posterior.potential(samples).device.type == expected_device
 
-    assert posterior.posterior_estimator._context_input.device.type == "cpu", (
-        "TabPFN context must always remain on CPU."
-    )
+    assert (
+        posterior.potential_fn.posterior_estimator._context_input.device.type == "cpu"
+    ), "TabPFN context must always remain on CPU."
 
     other_device = process_device("gpu") if expected_device == "cpu" else "cpu"
     posterior.to(other_device)
     samples = posterior.sample((5,))
     assert samples.device.type == torch.device(other_device).type
-    assert posterior.posterior_estimator._context_input.device.type == "cpu"
+    assert (
+        posterior.potential_fn.posterior_estimator._context_input.device.type == "cpu"
+    )
 
 
 @pytest.mark.gpu
