@@ -529,10 +529,11 @@ class NPE_A(PosteriorEstimatorTrainer):
         if isinstance(proposal, NPE_A_Posterior):
             if proposal.prior is not self._prior:
                 raise ValueError(
-                    "The proposal posterior uses a different prior than this "
-                    "trainer, so its samples follow that prior's support, which "
-                    "the correction ignores. Build the proposal with "
-                    "`build_posterior()` without `prior=`."
+                    "The proposal posterior uses a different prior object than "
+                    "this trainer, so its samples may follow another support, "
+                    "which the correction ignores. Build the proposal with this "
+                    "trainer's `build_posterior()` without `prior=`; a posterior "
+                    "loaded from disk has its own copy of the prior, so rebuild it."
                 )
             estimator = proposal.posterior_estimator
             if isinstance(estimator, ProposalCorrectedMDN):
