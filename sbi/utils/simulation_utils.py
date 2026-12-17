@@ -357,8 +357,9 @@ def _call_seeds(num_seeds: int, seed: Optional[int]) -> List[int]:
     """Returns one 64-bit seed per call; call i gets the same seed for any `num_seeds`.
 
     The seeds are consecutive, so their lowest 32 bits, all that PyTorch's CPU
-    generator reads, differ between calls. With `seed=None`, the seeds follow the
-    global numpy random state.
+    generator reads, differ between calls. Two runs of n calls each share a shifted
+    block of PyTorch noise when their seed ranges overlap, with probability about
+    2n / 2**32. With `seed=None`, the seeds follow the global numpy random state.
     """
     if seed is None:
         seed = int(np.random.randint(2**63, dtype=np.int64))

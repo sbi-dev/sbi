@@ -58,6 +58,12 @@ def test_unseeded_calls_do_not_repeat_draws_and_follow_torch():
     assert first == draws()
 
 
+def test_python_and_numpy_draw_different_numbers():
+    seed_random_states(2**40 + 7)
+
+    assert random.random() != np.random.random()
+
+
 @pytest.fixture
 def nondefault_cudnn_flags():
     """Set the cuDNN flags to values seeding must not overwrite, then restore them.
