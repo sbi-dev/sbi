@@ -147,6 +147,8 @@ class TransformMADEWrapper(transform_made.MADE):
     def forward(self, inputs: Tensor, context: Optional[Tensor] = None) -> Tensor:
         dummy_input = inputs.new_zeros(inputs.shape[:-1] + (1,))
         outputs = super().forward(torch.cat((dummy_input, inputs), dim=-1), context)
+        # The outputs of each feature sit next to each other, so the first
+        # self.output_multiplier outputs belong to the dummy input.
         return outputs[..., self.output_multiplier :]
 
 
