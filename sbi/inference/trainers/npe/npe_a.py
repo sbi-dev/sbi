@@ -290,8 +290,8 @@ class NPE_A(PosteriorEstimatorTrainer):
         if resume_training and getattr(self, "_train_failed", False):
             raise ValueError(
                 "`resume_training=True` cannot resume after a failed `train()` call. "
-                "Call `train()` without it, with `final_round=True` after a failed "
-                "final round."
+                "Call `train()` without `resume_training`; pass `final_round=True` "
+                "if the failed call was the final round."
             )
 
         if final_round is None:
