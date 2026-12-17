@@ -136,11 +136,7 @@ def test_ncsf_rejects_a_z_score_in_both_builders(z_score_x: str):
 
 
 def test_marginal_trainer_exhausted_epoch_budget_returns_the_best_weights():
-    """A run that hits `max_num_epochs` must warn and end on its best weights.
-
-    The trainer has its own training loop, whose condition short-circuits like the
-    shared one in `NeuralInference`: `_converged` never scores the final epoch.
-    """
+    """A run that hits `max_num_epochs` must warn and end on its best weights."""
     torch.manual_seed(0)
     x = torch.randn(200, 2)
 
@@ -149,7 +145,9 @@ def test_marginal_trainer_exhausted_epoch_budget_returns_the_best_weights():
     with pytest.warns(UserWarning, match="max_num_epochs"):
         trainer.train(max_num_epochs=2, stop_after_epochs=50)
 
-    assert trainer.epoch > 2, "the budget must run out for this to test anything"
+    assert trainer.epoch == 2, "the budget must have run out exactly"
+    assert trainer._summary["epochs_trained"] == [2]
+    assert len(trainer._summary["training_loss"]) == 2
     final = trainer._neural_net.state_dict()
     assert all(
         torch.equal(final[k], v) for k, v in trainer._best_model_state_dict.items()
