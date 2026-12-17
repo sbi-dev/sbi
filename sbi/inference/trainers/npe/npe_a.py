@@ -513,7 +513,8 @@ class NPE_A(PosteriorEstimatorTrainer):
 
         Raises:
             ValueError: If the proposal is a mixture, e.g. a final-round posterior,
-                or a `RestrictedPrior` other than the trainer's prior.
+                a `RestrictedPrior` other than the trainer's prior, or a posterior
+                built with a different prior.
         """
         if proposal is not None and proposal is self._prior:
             return
@@ -526,6 +527,13 @@ class NPE_A(PosteriorEstimatorTrainer):
         if not isinstance(proposal, MultivariateNormal):
             super()._check_proposal(proposal)
         if isinstance(proposal, NPE_A_Posterior):
+            if proposal.prior is not self._prior:
+                raise ValueError(
+                    "The proposal posterior uses a different prior than this "
+                    "trainer, so its samples follow that prior's support, which "
+                    "the correction ignores. Build the proposal with "
+                    "`build_posterior()` without `prior=`."
+                )
             estimator = proposal.posterior_estimator
             if isinstance(estimator, ProposalCorrectedMDN):
                 estimator = estimator.net
