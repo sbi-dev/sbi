@@ -589,7 +589,7 @@ def build_zuko_nsf(
     ] = "independent",
     z_score_y: Literal["none", "independent", "structured"] = "independent",
     hidden_features: Union[Sequence[int], int] = 50,
-    num_transforms: int = 5,
+    num_transforms: int = 3,
     embedding_net: nn.Module = nn.Identity(),
     num_bins: int = 10,
     randperm: bool = False,
@@ -623,7 +623,7 @@ def build_zuko_nsf(
         z_score_y: Whether to z-score ys passing into the network, same options as
             z_score_x.
         hidden_features: Hidden-layer widths (an int gives two layers). Defaults to 50.
-        num_transforms: The number of transformations in the flow. Defaults to 5.
+        num_transforms: The number of transformations in the flow. Defaults to 3.
         embedding_net: The embedding network to use. Defaults to nn.Identity().
         num_bins: The number of bins in the spline transformations. Defaults to 10.
         randperm: Whether to use random permutations in the flow. Defaults to False.
