@@ -336,8 +336,9 @@ class NPE_A(PosteriorEstimatorTrainer):
             trained = new_optimizer not in (None, optimizer) and bool(
                 new_optimizer.state
             )
-            if isinstance(error, Exception) or not (resume_training or trained):
-                self._train_failed = True
+            self._train_failed = isinstance(error, Exception) or not (
+                resume_training or trained
+            )
             raise
         self._train_failed = False
 
