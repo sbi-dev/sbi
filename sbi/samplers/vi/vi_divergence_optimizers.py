@@ -37,6 +37,7 @@ from sbi.samplers.vi.vi_utils import (
     filter_kwargs_for_func,
 )
 from sbi.sbi_types import Array
+from sbi.utils.sbiutils import has_prior_restriction
 from sbi.utils.torchutils import set_validate_args
 from sbi.utils.user_input_checks import check_prior
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
@@ -51,12 +52,18 @@ VariationalDistribution = Union[
 _VI_method = {}
 
 
-def raise_if_outside_support(log_potential: Tensor, vi_method: str) -> None:
-    """Raise if a VI particle has zero target density."""
-    if torch.isneginf(log_potential).any():
+def raise_if_outside_support(
+    log_potential: Tensor, vi_method: str, prior: Optional[Distribution]
+) -> None:
+    """Raise if a VI particle has zero target density under a `RestrictedPrior`.
+
+    Without a restriction, such a particle comes from a link that rounds onto the
+    support's boundary, and the step is rolled back instead.
+    """
+    if has_prior_restriction(prior) and torch.isneginf(log_potential).any():
         raise ValueError(
             f"VI with {vi_method} drew a parameter where the potential is -inf, for "
-            "example outside the restriction of a `RestrictedPrior`. q has mass "
+            "example outside the restriction of the `RestrictedPrior`. q has mass "
             f"there, so {vi_method} is infinite. Use `posterior.set_vi_method()` with "
             "'IW', 'fKL' or 'alpha' (alpha < 1) and single-x `train()`, which leave "
             "out such parameters, or sample with MCMC or rejection sampling."
@@ -519,7 +526,7 @@ class ElboOptimizer(DivergenceOptimizer):
     def _compute_elbo_loss(self, x_o: Tensor) -> Tuple[Tensor, Tensor]:
         """Computes the ELBO"""
         elbo_particles = self.generate_elbo_particles(x_o)
-        raise_if_outside_support(elbo_particles, "the reverse KL (rKL)")
+        raise_if_outside_support(elbo_particles, "the reverse KL (rKL)", self.prior)
         loss = -elbo_particles.mean()
         return loss, loss.clone().detach()
 
@@ -831,7 +838,9 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
         """Rényi variational bound (RVB)."""
         elbo_particles = self.generate_elbo_particles(x_o)
         if self.alpha >= 1:
-            raise_if_outside_support(elbo_particles, f"alpha = {self.alpha}")
+            raise_if_outside_support(
+                elbo_particles, f"alpha = {self.alpha}", self.prior
+            )
         weights, mean_log_weights = self.get_importance_weight(
             elbo_particles.clone().detach()
         )

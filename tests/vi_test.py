@@ -1155,8 +1155,11 @@ def test_rolled_back_step_does_not_end_training(monkeypatch, surrogate: str):
 
 def _loss_and_grads(monkeypatch, optimizer_class, kwargs, noise, outside_value):
     """Gradient loss and its gradients for fixed reparameterized particles, under a
-    target whose log density is `outside_value` for theta < -1.5."""
-    prior = MultivariateNormal(zeros(1), eye(1))
+    target whose log density is `outside_value` for theta < -1.5, a restriction of
+    the prior."""
+    prior = RestrictedPrior(
+        MultivariateNormal(zeros(1), eye(1)), lambda theta: theta[..., 0] >= -1.5
+    )
     shifted = MultivariateNormal(ones(1), 0.25 * eye(1))
 
     def target_log_prob(theta):
@@ -1739,18 +1742,10 @@ def _fast_amortized_posterior():
     return posterior, prior
 
 
-@pytest.mark.parametrize(
-    "invalid, error, match",
-    [
-        (-torch.inf, ValueError, "potential is -inf"),
-        (torch.inf, RuntimeError, "validation loss was not finite"),
-    ],
-)
-def test_failed_amortized_fit_raises_and_keeps_the_trained_q(
-    monkeypatch, invalid, error, match
-):
-    """A fit that fails during validation must raise, and leave the trained q and
-    its weights as they were."""
+@pytest.mark.parametrize("invalid", [-torch.inf, torch.inf])
+def test_failed_amortized_fit_raises_and_keeps_the_trained_q(monkeypatch, invalid):
+    """A fit whose validation loss is never finite has no weights to keep: it must
+    raise, and leave the trained q and its weights as they were."""
     posterior, prior = _fast_amortized_posterior()
     trained_q = posterior._amortized_q
     trained_weights = deepcopy(trained_q.state_dict())
@@ -1763,7 +1758,7 @@ def test_failed_amortized_fit_raises_and_keeps_the_trained_q(
 
     monkeypatch.setattr(FakePotential, "__call__", finite_only_with_grad)
     theta = prior.sample((100,))
-    with pytest.raises(error, match=match):
+    with pytest.raises(RuntimeError, match="validation loss was not finite"):
         posterior.train_amortized(theta, theta, max_num_iters=3)
     assert posterior._amortized_q is trained_q
     for name, weights in trained_q.state_dict().items():

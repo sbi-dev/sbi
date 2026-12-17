@@ -1062,7 +1062,7 @@ class VIPosterior(NeuralPosterior):
                 scheduler: A PyTorch learning rate scheduler. See
                     `DivergenceOptimizer` for details.
                 alpha: Only used if vi_method=`alpha`. Determines the alpha divergence.
-                    Use alpha < 1 if q can draw where the potential is -inf.
+                    Use alpha < 1 with a `RestrictedPrior`.
                 K: Only used if vi_method=`IW`. Determines the number of importance
                     weighted particles.
                 stick_the_landing: If one should use the STL estimator (only for rKL,
@@ -1075,7 +1075,8 @@ class VIPosterior(NeuralPosterior):
 
         Raises:
             ValueError: If hyperparameters are invalid, or if, for `rKL` or `alpha`
-                with alpha >= 1, q draws a parameter where the potential is -inf.
+                with alpha >= 1, q draws a parameter outside a `RestrictedPrior`'s
+                restriction.
         """
         # Validate hyperparameters
         if n_particles <= 0:
@@ -1362,7 +1363,8 @@ class VIPosterior(NeuralPosterior):
             NotImplementedError: If the VI method is not `"rKL"`: `params.vi_method`
                 when given, else the posterior's `vi_method`. `params.vi_method`
                 applies to this call only.
-            ValueError: If q draws a parameter where the potential is -inf.
+            ValueError: If q draws a parameter outside a `RestrictedPrior`'s
+                restriction.
         """
         vi_method = self.vi_method
         if params is not None and params.vi_method is not None:
@@ -1642,7 +1644,9 @@ class VIPosterior(NeuralPosterior):
 
         # Reshape: (n_particles * batch_size,) -> (n_particles, batch_size)
         log_potential = log_potential_flat.reshape(n_particles, batch_size)
-        raise_if_outside_support(log_potential, "amortized reverse KL (rKL)")
+        raise_if_outside_support(
+            log_potential, "amortized reverse KL (rKL)", self._prior
+        )
 
         # ELBO = E_q[log p(θ|x) - log q(θ|x)]
         elbo = (log_potential - log_q).mean()
