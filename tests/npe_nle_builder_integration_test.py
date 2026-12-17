@@ -449,6 +449,21 @@ def test_npe_pfn_posterior_parameters_select_the_sampler(
     assert type(posterior) is posterior_cls
 
 
+@pytest.mark.parametrize("sample_with", ["direct", "importance"])
+def test_npe_pfn_warns_when_it_leaves_simulations_out(sample_with):
+    prior = MultivariateNormal(zeros(2), eye(2))
+    trainer = NPE_PFN(
+        prior,
+        density_estimator=TabPFNConfig(max_context_size=10),
+        show_progress_bars=False,
+    )
+    theta = prior.sample((20,))
+    trainer.append_simulations(theta, theta + torch.randn_like(theta))
+
+    with pytest.warns(UserWarning, match="random subset of 10 of 20 simulations"):
+        trainer.build_posterior(sample_with=sample_with)
+
+
 @pytest.mark.slow
 def test_npe_pfn_map_raises_without_gradients():
     pytest.importorskip("tabpfn")
