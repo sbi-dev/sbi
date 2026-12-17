@@ -1139,9 +1139,8 @@ class VIPosterior(NeuralPosterior):
         bound_potential = self._bind_iid(x, check_num_observations=False)
 
         already_trained = self._is_trained_on(x)
-        if not already_trained:
-            # Until training ends, q is fit to neither the old nor the new x.
-            self._trained_on = None
+        # Until training ends, q is fit to no x: a failed run may have changed it.
+        self._trained_on = None
 
         # Optimize
         optimizer = self._optimizer

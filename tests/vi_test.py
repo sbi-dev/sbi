@@ -688,10 +688,10 @@ def test_samples_and_log_prob_respect_a_restricted_prior():
         log_prob[1:], normal.log_prob(theta[1:]) + np.log(2), atol=0.03
     )
 
-    # A failed rKL run on another x leaves q fit to neither x.
+    # A failed rKL run, even on the same x, leaves q fit to no x.
     posterior.set_vi_method("rKL")
     with pytest.raises(ValueError, match="potential is -inf"):
-        posterior.train(2 * ones(1, 1), warm_up_rounds=0, show_progress_bar=False)
+        posterior.train(warm_up_rounds=0, show_progress_bar=False)
     with pytest.raises(ValueError, match="not fit on"):
         posterior.sample((1,), x=zeros(1, 1))
 
