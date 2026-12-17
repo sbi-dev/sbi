@@ -80,7 +80,8 @@ def test_factory_warns_on_unknown_kwargs(factory_fn, factory_args, bad_kwarg):
     "factory_fn,model,kwarg",
     [
         (posterior_nn, "mdn", {"num_bins": 20}),
-        (posterior_nn, "mdn", {"num_transforms": 3}),
+        (posterior_nn, "mdn", {"num_transforms": 5}),
+        (likelihood_nn, "mnle", {"flow_model": "mdn", "num_transforms": 5}),
         (likelihood_nn, "made", {"num_components": 5}),
         (posterior_nn, "maf", {"num_bins": 20}),
         (classifier_nn, "linear", {"hidden_features": 64}),
@@ -97,6 +98,7 @@ def test_factory_warns_on_unknown_kwargs(factory_fn, factory_args, bad_kwarg):
     ids=[
         "mdn-bins",
         "mdn-transforms",
+        "mnle-mdn-transforms",
         "made-components",
         "maf-bins",
         "linear-width",
@@ -330,6 +332,35 @@ def test_mixed_treats_another_models_field_set_to_none_as_unset(flow_model, name
     explicit_none = build_mnle(mixed, theta, flow_model=flow_model, **{name: None})
 
     _assert_same_net(omitted, explicit_none)
+
+
+@pytest.mark.parametrize(
+    "factory_fn,model",
+    [(posterior_nn, "mnpe"), (likelihood_nn, "mnle")],
+    ids=["posterior", "likelihood"],
+)
+@pytest.mark.parametrize("num_transforms", [None, 5])
+def test_num_transforms_reaches_the_mixed_zuko_nsf_when_set(
+    factory_fn, model, num_transforms
+):
+    """The mixed route builds its continuous part apart from the plain one."""
+    mixed, theta = _mixed_batches()
+    factory_args = (mixed, X) if factory_fn is posterior_nn else (theta, mixed)
+    config_args = (mixed, X) if factory_fn is posterior_nn else (mixed, theta)
+    continuous = (
+        ZukoNSFConfig()
+        if num_transforms is None
+        else ZukoNSFConfig(num_transforms=num_transforms)
+    )
+
+    estimator = factory_fn(model, flow_model="zuko_nsf", num_transforms=num_transforms)(
+        *factory_args
+    )
+    expected = MixedConfig(continuous=continuous).build(*config_args)
+
+    assert sum(p.numel() for p in estimator.parameters()) == sum(
+        p.numel() for p in expected.parameters()
+    )
 
 
 @pytest.mark.parametrize(
