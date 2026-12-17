@@ -735,7 +735,7 @@ class ZukoUNAFConfig(_ZukoDensityConfigBase):
 
 
 @dataclass(frozen=True, eq=False, repr=False)
-class _NFlowsFlowConfigBase(DensityConfigBase):
+class _NFlowsFlowConfigBase(_UnconstrainedCapableConfigBase):
     """Base for the nflows-based autoregressive flows.
 
     Args:
@@ -804,7 +804,7 @@ class NSFConfig(_NFlowsFlowConfigBase):
 
 
 @dataclass(frozen=True, eq=False, repr=False)
-class MADEConfig(DensityConfigBase):
+class MADEConfig(_UnconstrainedCapableConfigBase):
     """Masked autoencoder for distribution estimation, with a mixture output.
 
     Args:
@@ -1009,7 +1009,9 @@ class MixedConfig(_PerModelConfigBase):
     `z_score_condition` here applies to the conditioning variable.
 
     Args:
-        continuous: Config of the model for the continuous variables.
+        continuous: Config of the model for the continuous variables.  With
+            `z_score_input="transform_to_unconstrained"`, its `x_dist` must
+            cover only the continuous columns.
         z_score_condition: Whether to z-score the conditioning variable, one of
             `none`, `independent`, or `structured`.
         num_categories_per_variable: Number of categories of each discrete
@@ -1073,6 +1075,16 @@ class MixedConfig(_PerModelConfigBase):
                 "are replaced when its mixed condition is built. Configure them "
                 "with `MixedConfig.z_score_condition`, `embedding_net`, and "
                 "`combined_embedding_net` instead."
+            )
+        if (
+            self.log_transform_x
+            and self.continuous.z_score_input == "transform_to_unconstrained"
+        ):
+            raise ValueError(
+                "`log_transform_x=True` cannot be combined with "
+                "`z_score_input='transform_to_unconstrained'`: the transform would "
+                "act on the log of the continuous variables, not on the support "
+                "of `x_dist`."
             )
         if self.extra_kwargs:
             raise ValueError(
