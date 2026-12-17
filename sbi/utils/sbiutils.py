@@ -1119,6 +1119,28 @@ def within_support(distribution: Any, samples: Tensor) -> Tensor:
         return torch.isfinite(distribution.log_prob(samples))
 
 
+def log_prob_within_support(distribution: Any, samples: Tensor) -> Tensor:
+    r"""Return one log probability per sample, $-\infty$ outside of the support.
+
+    sbi turns off the argument validation of priors. Without it, the `log_prob()` of
+    some PyTorch distributions (e.g., `Exponential` or `Weibull`) is finite outside of
+    the support, and that of others (e.g., `LogNormal`) is NaN.
+
+    Args:
+        distribution: Distribution under which to evaluate the `samples`.
+        samples: Samples of shape `(batch_dim, event_dim)`.
+
+    Returns:
+        Log probabilities of shape `(batch_dim,)`.
+    """
+    log_probs = distribution.log_prob(samples)
+    # Distributions with batch_shape [1] return one log prob per dimension.
+    if log_probs.dim() > 1:
+        log_probs = log_probs.sum(-1)
+    in_support = within_support(distribution, samples).to(log_probs.device)
+    return log_probs.masked_fill(~in_support.reshape(log_probs.shape), float("-inf"))
+
+
 def warn_if_outside_prior_support(
     prior: Any,
     samples: Tensor,

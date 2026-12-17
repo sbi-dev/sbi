@@ -15,7 +15,11 @@ from sbi.inference.potentials.base_potential import (
     unpaired_batch_error,
 )
 from sbi.sbi_types import TorchTransform
-from sbi.utils.sbiutils import match_theta_and_x_batch_shapes, mcmc_transform
+from sbi.utils.sbiutils import (
+    log_prob_within_support,
+    match_theta_and_x_batch_shapes,
+    mcmc_transform,
+)
 from sbi.utils.torchutils import atleast_2d
 from sbi.utils.user_input_checks import reject_scalar_prior
 
@@ -134,7 +138,7 @@ class RatioBasedPotential(BasePotential):
                 )
 
                 # Move to cpu for comparison with prior.
-                return log_ratio_trial_sum + self.prior.log_prob(theta)  # type: ignore
+                return log_ratio_trial_sum + log_prob_within_support(self.prior, theta)
             else:
                 # Calculate likelihood ratio for each (theta,x) pair separately. A
                 # single x pairs with every theta.
@@ -144,7 +148,7 @@ class RatioBasedPotential(BasePotential):
                     raise unpaired_batch_error(theta_batch_size, x_batch_size)
                 x = self.x_o.expand(theta_batch_size, *self.x_o.shape[1:])
                 log_ratio_batches = self.ratio_estimator(theta, x).reshape(-1)
-                return log_ratio_batches + self.prior.log_prob(theta)  # type: ignore
+                return log_ratio_batches + log_prob_within_support(self.prior, theta)
 
 
 def _log_ratios_over_trials(x: Tensor, theta: Tensor, net: nn.Module) -> Tensor:
