@@ -464,6 +464,24 @@ def test_npe_pfn_warns_when_it_leaves_simulations_out(sample_with):
         trainer.build_posterior(sample_with=sample_with)
 
 
+def test_filtered_direct_raises_when_filter_returns_too_many_indices():
+    prior = MultivariateNormal(zeros(2), eye(2))
+    trainer = NPE_PFN(prior, show_progress_bars=False)
+    theta = prior.sample((20,))
+    trainer.append_simulations(theta, theta + torch.randn_like(theta))
+
+    def too_many(x_embedded, full_theta, full_x_embedded, k):
+        return torch.arange(k + 1)
+
+    posterior = trainer.build_posterior(
+        posterior_parameters=FilteredDirectPosteriorParameters(
+            filter_size=5, filter_type=too_many
+        )
+    )
+    with pytest.raises(ValueError, match="too_many returned 6 indices"):
+        posterior.sample((1,), x=zeros(1, 2))
+
+
 @pytest.mark.slow
 def test_npe_pfn_map_raises_without_gradients():
     pytest.importorskip("tabpfn")
