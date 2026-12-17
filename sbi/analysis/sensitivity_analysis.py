@@ -36,9 +36,8 @@ def destandardizing_net(batch_t: Tensor, min_std: float = 1e-7) -> nn.Module:
     Args:
         batch_t: Batched tensor from which mean and std deviation (across
             first dimension) are computed.
-        min_std: Minimum of the standard deviation, relative to the largest
-            absolute value of the data (absolute for all-zero data), to avoid
-            division by zero.
+        min_std:  Minimum value of the standard deviation to use when z-scoring to
+            avoid division by zero.
 
     Returns:
         Neural network module for z-scoring

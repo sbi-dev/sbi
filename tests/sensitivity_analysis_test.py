@@ -101,10 +101,10 @@ def test_destandardize_and_destandardizing_net_forward() -> None:
 
     min_std = 0.5
     net = destandardizing_net(batch, min_std=min_std)
-    # Expected mean and std, floored relative to the largest absolute value
+    # Expected mean and clamped std
     mean = batch.mean(dim=0)
-    std = batch.std(dim=0).clamp(min=min_std * batch.abs().amax(dim=0))
-    assert std[1] > batch[:, 1].std()  # the floor is active in dim 1
+    std = batch.std(dim=0)
+    std = torch.where(std < min_std, torch.full_like(std, min_std), std)
 
     # Check that zero maps to mean, ones maps to mean + std
     out0 = net(torch.zeros(1, d))

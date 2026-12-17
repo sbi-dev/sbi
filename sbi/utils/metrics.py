@@ -15,7 +15,7 @@ from sklearn.model_selection import KFold, cross_val_score
 from sklearn.neural_network import MLPClassifier
 from torch import Tensor
 
-from sbi.utils.sbiutils import _std_floor
+from sbi.utils.sbiutils import _is_constant
 
 
 class MLPClassifierModule(nn.Module):
@@ -197,8 +197,8 @@ def c2st(
     if z_score:
         X_mean = torch.mean(X, dim=0)
         X_std = torch.std(X, dim=0)
-        # Set std to 1 if it is negligible relative to the data's scale.
-        X_std[X_std <= _std_floor(X, 0)] = 1
+        # Set std to 1 for constant features, and where the std underflows.
+        X_std[_is_constant(X) | (X_std == 0)] = 1
         assert not torch.any(torch.isnan(X_mean)), "X_mean contains NaNs"
         assert not torch.any(torch.isnan(X_std)), "X_std contains NaNs"
         X = (X - X_mean) / X_std

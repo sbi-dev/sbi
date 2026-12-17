@@ -35,8 +35,7 @@ from sbi.neural_nets.net_builders.estimator_configs import (
 )
 from sbi.utils.nn_utils import get_numel
 from sbi.utils.sbiutils import (
-    _std_floor,
-    _warn_if_below_resolution,
+    _z_score_std,
     build_z_scored_embedding_net,
     z_score_parser,
     z_standardization,
@@ -1524,7 +1523,7 @@ _MASKED_BUILDER_MANAGED_ARGS = frozenset({
 
 
 def _finite_z_score_stats(
-    batch_x: Tensor, structured: bool, min_std: float = 1e-14
+    batch_x: Tensor, structured: bool, min_std: Optional[float] = None
 ) -> tuple[Tensor, Tensor]:
     """Mean and standard deviation for z-scoring, from the finite entries only.
 
@@ -1536,8 +1535,8 @@ def _finite_z_score_stats(
         batch_x: Batch of inputs, shape `(N, *input_shape)`.
         structured: Whether to use one mean and std over all entries ("structured")
             instead of one per entry ("independent").
-        min_std: Lower bound of the returned standard deviation, relative to the
-            largest absolute finite value (absolute for all-zero data).
+        min_std: Lower bound of the returned standard deviation. If None, 1e-14
+            times the largest absolute finite value.
 
     Returns:
         Mean and standard deviation, of shape `input_shape` (independent) or
@@ -1563,23 +1562,13 @@ def _finite_z_score_stats(
     centered = torch.where(finite, batch_x - mean, torch.zeros_like(batch_x))
     residual = centered.sum(dim=dims) / count.clamp(min=1)
     centered.sub_(residual).masked_fill_(~finite, 0)
-    # Square in units of a power of two at most the data's scale: this is exact,
-    # and tiny (e.g. ~1e-22) or huge values do not underflow or overflow when
-    # squared. `largest` is in [2**(e-1), 2**e), and 2**(e-1) is representable.
-    largest = values.abs().amax(dim=dims)
-    unit = torch.ldexp(torch.ones_like(largest), torch.frexp(largest).exponent - 1)
-    var = (centered / unit).pow(2).sum(dim=dims) / (count - 1).clamp(min=1)
     # The float32 mean of equal values is off by rounding, so take the value itself.
     mean = torch.where(constant, highest, mean + residual)
-    # A spread below the float resolution of the mean is rounding, not data.
-    rounding = var <= (torch.finfo(batch_x.dtype).eps * mean / unit) ** 2
-    fallback = constant | rounding | too_few
-    # Replace the variance before the sqrt, whose gradient at zero is infinite.
-    std = torch.where(fallback, torch.ones_like(var), var).sqrt() * unit
-    _warn_if_below_resolution(mean, std, fallback)
-    # Floor before the fallback, so constant features keep std one.
-    std = torch.maximum(std, _std_floor(values, dims, min_std))
-    return mean, torch.where(fallback, torch.ones_like(std), std)
+    largest = values.abs().amax(dim=dims)
+    std = _z_score_std(
+        centered, mean, dims, count, largest, constant | too_few, min_std
+    )
+    return mean, std
 
 
 def _simformer_config_from_kwargs(
