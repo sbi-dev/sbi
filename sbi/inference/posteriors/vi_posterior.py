@@ -1075,8 +1075,8 @@ class VIPosterior(NeuralPosterior):
 
         Raises:
             ValueError: If hyperparameters are invalid, or if, for `rKL` or `alpha`
-                with alpha >= 1, q draws a parameter outside a `RestrictedPrior`'s
-                restriction.
+                with alpha >= 1 and a `RestrictedPrior`, q draws a parameter where the
+                potential is -inf.
         """
         # Validate hyperparameters
         if n_particles <= 0:
@@ -1362,8 +1362,8 @@ class VIPosterior(NeuralPosterior):
             NotImplementedError: If the VI method is not `"rKL"`: `params.vi_method`
                 when given, else the posterior's `vi_method`. `params.vi_method`
                 applies to this call only.
-            ValueError: If q draws a parameter outside a `RestrictedPrior`'s
-                restriction.
+            ValueError: If, with a `RestrictedPrior`, q draws a parameter where the
+                potential is -inf.
         """
         vi_method = self.vi_method
         if params is not None and params.vi_method is not None:
