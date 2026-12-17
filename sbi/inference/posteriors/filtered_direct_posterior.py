@@ -80,7 +80,7 @@ class FilteredDirectPosterior(DirectPosterior):
         self._full_context_condition = full_context_condition
         self._full_context_condition_embedded = estimator.embed(full_context_condition)
 
-    def _validate_filter_indices(self, indices: Tensor, num_context: int) -> Tensor:
+    def _validate_filter_indices(self, indices: Tensor, k: int) -> Tensor:
         """Validate and normalize context indices returned by a filter."""
 
         if indices.numel() < 2:
@@ -93,6 +93,13 @@ class FilteredDirectPosterior(DirectPosterior):
                 "Filtering function returned duplicate indices. Duplicates were "
                 "removed before setting context.",
                 stacklevel=2,
+            )
+        if unique_indices.numel() > k:
+            name = getattr(self.filtering, "__name__", repr(self.filtering))
+            raise ValueError(
+                f"Filtering function {name} returned {unique_indices.numel()} "
+                f"indices, but at most {k} are allowed (filter_size, capped at "
+                "max_context_size)."
             )
 
         return unique_indices
@@ -118,7 +125,7 @@ class FilteredDirectPosterior(DirectPosterior):
             else:
                 raise RuntimeError(f"Unsupported filtering mode: {self.filtering}")
 
-            return self._validate_filter_indices(indices, num_context)
+            return self._validate_filter_indices(indices, k)
 
         indices = self.filtering(
             condition_embedded,
@@ -126,7 +133,7 @@ class FilteredDirectPosterior(DirectPosterior):
             self._full_context_condition_embedded,
             k,
         )
-        return self._validate_filter_indices(indices, num_context)
+        return self._validate_filter_indices(indices, k)
 
     def _set_context_for_x_o(self, x_o: Tensor) -> None:
         """Filter and set estimator context for a single queried observation."""
