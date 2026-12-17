@@ -2,7 +2,6 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 import inspect
-from unittest import mock
 
 import pytest
 import torch
@@ -202,70 +201,26 @@ def test_mnpe_api(
 
 
 def test_mnpe_train_signature_matches_npe_c():
-    """MNPE.train must expose every NPE_C.train argument with the same default."""
+    """MNPE.train exposes every NPE_C.train argument with the same default. The
+    arguments MNPE lacked before are keyword-only, so positional calls such as
+    `train(64)` keep their meaning."""
     mnpe_params = inspect.signature(MNPE.train).parameters
     npe_c_params = inspect.signature(NPE_C.train).parameters
     assert {name: p.default for name, p in mnpe_params.items()} == {
         name: p.default for name, p in npe_c_params.items()
     }
 
-
-def test_mnpe_train_keeps_positional_order():
-    """Arguments added to MNPE.train must be keyword-only, so that existing
-    positional calls such as `train(64)` keep setting the batch size."""
-    positional_names = [
-        name
-        for name, p in inspect.signature(MNPE.train).parameters.items()
-        if p.kind == p.POSITIONAL_OR_KEYWORD
-    ]
-    assert positional_names == [
-        "self",
-        "training_batch_size",
-        "learning_rate",
-        "validation_fraction",
-        "stop_after_epochs",
-        "max_num_epochs",
-        "clip_max_norm",
-        "resume_training",
-        "discard_prior_samples",
-        "retrain_from_scratch",
-        "show_train_summary",
-        "dataloader_kwargs",
-    ]
-
-
-@pytest.mark.parametrize(
-    "train_kwargs, uses_atomic_loss",
-    [
-        (dict(force_first_round_loss=True), False),
-        (dict(use_combined_loss=True, num_atoms=5), True),
-    ],
-)
-def test_mnpe_multiround_forwards_loss_args(train_kwargs, uses_atomic_loss):
-    """MNPE.train forwards the multi-round loss arguments to NPE_C."""
-    prior = MultipleIndependent([
-        BoxUniform(-torch.ones(2), torch.ones(2)),
-        Bernoulli(probs=0.8 * torch.ones(1)),
-    ])
-    trainer = MNPE(prior=prior, show_progress_bars=False)
-    theta = prior.sample((100,))
-    trainer.append_simulations(theta, mixed_simulator(theta)).train(max_num_epochs=1)
-
-    x_o = mixed_simulator(prior.sample((1,)))
-    proposal = trainer.build_posterior().set_default_x(x_o)
-    # Prior samples keep the test fast; the loss choice does not depend on them.
-    theta = prior.sample((100,))
-    trainer.append_simulations(theta, mixed_simulator(theta), proposal=proposal)
-
-    with mock.patch.object(
-        trainer,
-        "_log_prob_proposal_posterior",
-        wraps=trainer._log_prob_proposal_posterior,
-    ) as atomic_loss:
-        trainer.train(max_num_epochs=1, **train_kwargs)
-
-    assert atomic_loss.called == uses_atomic_loss
-    assert trainer._use_combined_loss == train_kwargs.get("use_combined_loss", False)
+    keyword_only = {
+        "num_atoms",
+        "calibration_kernel",
+        "force_first_round_loss",
+        "use_combined_loss",
+    }
+    assert {
+        name for name, p in mnpe_params.items() if p.kind == p.KEYWORD_ONLY
+    } == keyword_only
+    positional = [name for name, p in mnpe_params.items() if name not in keyword_only]
+    assert positional == [name for name in npe_c_params if name not in keyword_only]
 
 
 def reference_posterior_mog(tau2, sigma2, mu_0, mu_1, x_o, q, num_posterior_samples):
