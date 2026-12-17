@@ -793,3 +793,13 @@ def test_langevin_corrector_batched_t0():
     out_nonzero = corrector(theta, t0=torch.full((4,), 0.3), t1=torch.full((4,), 0.5))
     assert out_nonzero.shape == theta.shape
     assert len(queried_times) == 1
+
+    # Mixed batched t0 excludes zero-time rows from gradient and leaves them unchanged.
+    queried_times.clear()
+    t0_mixed = torch.tensor([0.0, 0.3, 0.0, 0.5])
+    out_mixed = corrector(theta, t0=t0_mixed, t1=torch.full((4,), 0.5))
+    assert out_mixed.shape == theta.shape
+    assert len(queried_times) == 1
+    assert torch.all(queried_times[0] != 0)
+    assert torch.equal(out_mixed[0], theta[0])
+    assert torch.equal(out_mixed[2], theta[2])

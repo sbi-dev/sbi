@@ -127,6 +127,17 @@ class LangevinCorrector(Corrector):
         """
         if torch.all(t0 == 0):
             return theta
+        if t0.ndim > 0 and torch.any(t0 == 0):
+            nonzero_mask = t0 != 0
+            theta_out = theta.clone()
+            theta_active = theta[nonzero_mask]
+            t0_active = t0[nonzero_mask]
+            for _ in range(self.num_steps):
+                score = self.predictor.potential_fn.gradient(theta_active, t0_active)
+                eps = self.std * torch.randn_like(theta_active, device=self.device)
+                theta_active = theta_active + self.step_size * score + eps
+            theta_out[nonzero_mask] = theta_active
+            return theta_out
         for _ in range(self.num_steps):
             score = self.predictor.potential_fn.gradient(theta, t0)
             eps = self.std * torch.randn_like(theta, device=self.device)
