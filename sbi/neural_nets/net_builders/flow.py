@@ -1164,12 +1164,12 @@ def build_tabpfn_flow(
         max_context_size=max_context_size,
     )
 
-    flow.set_context(*random_context_subset(batch_x, batch_y, max_context_size))
+    flow.set_context(*_random_context_subset(batch_x, batch_y, max_context_size))
 
     return flow
 
 
-def random_context_subset(
+def _random_context_subset(
     theta: Tensor, x: Tensor, max_context_size: int
 ) -> Tuple[Tensor, Tensor]:
     """Return a random subset of at most `max_context_size` pairs as TabPFN context.

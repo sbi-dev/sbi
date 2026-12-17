@@ -31,7 +31,7 @@ from sbi.neural_nets.net_builders.estimator_configs import (
     TabPFNConfig,
     _PerModelConfigBase,
 )
-from sbi.neural_nets.net_builders.flow import random_context_subset
+from sbi.neural_nets.net_builders.flow import _random_context_subset
 from sbi.sbi_types import TorchTransform, Tracker
 from sbi.utils import (
     check_estimator_arg,
@@ -335,7 +335,7 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
                     stacklevel=2,
                 )
             estimator.set_context(
-                *random_context_subset(full_theta, full_x, num_context)
+                *_random_context_subset(full_theta, full_x, num_context)
             )
             self._posterior = self._create_posterior(
                 estimator, prior, sample_with, device, resolved_params
