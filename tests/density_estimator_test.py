@@ -9,7 +9,14 @@ from typing import Callable, Dict, Tuple
 import pytest
 import torch
 from torch import Tensor, eye, zeros
-from torch.distributions import HalfNormal, MultivariateNormal
+from torch.distributions import (
+    HalfNormal,
+    Independent,
+    LogNormal,
+    MultivariateNormal,
+    Normal,
+    Uniform,
+)
 
 from sbi.inference import NLE, NPE, NRE
 from sbi.inference.trainers.base import NeuralInference
@@ -17,8 +24,11 @@ from sbi.inference.trainers.vfpe.fmpe import FMPE
 from sbi.inference.trainers.vfpe.npse import NPSE
 from sbi.neural_nets import FlowMatchingConfig, VEScoreConfig
 from sbi.neural_nets.embedding_nets import CNNEmbedding
-from sbi.neural_nets.estimators import UnconditionalDensityEstimator
-from sbi.neural_nets.estimators.shape_handling import reshape_to_sample_batch_event
+from sbi.neural_nets.estimators import CategoricalMADE, UnconditionalDensityEstimator
+from sbi.neural_nets.estimators.shape_handling import (
+    reshape_to_batch_event,
+    reshape_to_sample_batch_event,
+)
 from sbi.neural_nets.estimators.zuko_flow import ZukoFlow
 from sbi.neural_nets.net_builders import (
     build_categoricalmassestimator,
@@ -47,6 +57,7 @@ from sbi.neural_nets.net_builders.flow import (
 )
 from sbi.neural_nets.ratio_estimators import RatioEstimator
 from sbi.utils.torchutils import BoxUniform
+from sbi.utils.user_input_checks_utils import MultipleIndependent
 
 # List of all density estimator builders for testing.
 model_builders = [
@@ -125,6 +136,10 @@ def get_batch_context(nsamples: int, condition_shape: tuple[int, ...]) -> torch.
         pytest.param((1, 2, 3), (1, 2, 3), (1, 3), False, marks=pytest.mark.xfail),
         pytest.param((1, 2, 3), (2, 1, 3), (3), False, marks=pytest.mark.xfail),
         pytest.param((1, 2, 3), (2, 1, 3), (3), True, marks=pytest.mark.xfail),
+        ((), (1, 1), (), False),
+        ((3,), (1, 3), (), False),
+        ((3,), (3, 1), (), True),
+        ((2, 3), (2, 3), (), True),
     ),
 )
 def test_shape_handling_utility_for_density_estimator(
@@ -142,6 +157,12 @@ def test_shape_handling_utility_for_density_estimator(
         f"Shapes of Output ({output.shape}) and target shape ({target_shape}) do not "
         f"match."
     )
+
+
+def test_reshape_to_batch_event_scalar_event():
+    """Test that a scalar event shape keeps the batch and batches a 0-D input."""
+    assert reshape_to_batch_event(torch.ones(3), torch.Size([])).shape == (3,)
+    assert reshape_to_batch_event(torch.tensor(2.5), torch.Size([])).shape == (1,)
 
 
 @pytest.mark.parametrize(
@@ -528,9 +549,12 @@ def _build_density_estimator_and_tensors(
         # Add MNPE test cases (note: x and y roles are swapped)
         (build_mnpe, 1, (2,), (7,), 1),
         (build_mnpe, 1, (2,), (7,), 10),
+        # Single observation with a 2D condition.
+        [build_mnpe, 1, (2,), (7, 7), 1],
         [build_mnpe, 1, (2,), (7, 7), 10],
         [build_mnpe, 1, (2,), (2, 7), 10],
         [build_mnpe, 1, (2,), (7, 2), 10],
+        [build_categoricalmassestimator, 1, (1,), (7, 7), 1],
         [build_categoricalmassestimator, 1, (1,), (7, 7), 10],
         [build_categoricalmassestimator, 2, (1,), (7, 7), 10],
         pytest.param(
@@ -551,16 +575,6 @@ def _build_density_estimator_and_tensors(
             10,
             marks=pytest.mark.xfail(
                 reason="Sample dim > 1 not supported for Mixed Density Estimation"
-            ),
-        ),
-        pytest.param(
-            build_categoricalmassestimator,
-            1,
-            (4,),
-            (7,),
-            10,
-            marks=pytest.mark.xfail(
-                reason="Event shape > 1 not supported for categorical"
             ),
         ),
     ),
@@ -630,6 +644,41 @@ def test_categorical_mass_estimator_log_prob_of_own_samples():
     assert torch.isfinite(estimator.log_prob(samples, condition=condition)).all()
 
 
+def test_categorical_estimator_rejects_incomplete_category_values():
+    """A declared category that the training data lacks must not be sampled silently."""
+    estimator = build_categoricalmassestimator(
+        torch.ones(20, 1),
+        torch.randn(20, 2),
+        num_categories_per_variable=torch.tensor([3]),
+    )
+    with pytest.raises(ValueError, match="categories"):
+        estimator.sample(torch.Size([5]), condition=torch.randn(1, 2))
+
+
+@pytest.mark.parametrize("use_batch_norm", [False, True])
+def test_categorical_made_samples_follow_their_own_condition(use_batch_norm: bool):
+    """Samples for each observation follow that observation's probabilities."""
+    torch.manual_seed(0)
+    net = CategoricalMADE(
+        num_categories=torch.tensor([2, 3]),
+        num_hidden_features=16,
+        num_context_features=4,
+        use_batch_norm=use_batch_norm,
+    )
+    net.eval()
+
+    # Opposite conditions, so that swapped observations change the probabilities.
+    context = torch.stack([torch.full((4,), 3.0), torch.full((4,), -3.0)])
+    num_samples = 4000
+    samples = net.sample(torch.Size([num_samples]), context=context)
+
+    grid = torch.tensor([[i, j] for i in range(2) for j in range(3)]).float()
+    for b in range(2):
+        exact_probs = net.log_prob(grid, condition=context[b].expand(6, -1)).exp()
+        empirical_probs = (samples[:, b].unsqueeze(1) == grid).all(-1).float().mean(0)
+        assert torch.allclose(empirical_probs, exact_probs, atol=0.04)
+
+
 @pytest.mark.parametrize(
     "x_dist",
     [
@@ -671,6 +720,150 @@ def test_build_zuko_flow_missing_x_dist_raises_error():
             z_score_x="transform_to_unconstrained",
             x_dist=None,  # No distribution provided
         )
+
+
+# maf, maf_rqs and nsf build their input layers the same way, MADE differently.
+NFLOWS_BUILDERS = [build_made, build_nsf]
+
+
+def _build_unconstrained_nflows(builder, prior, batch_x=None):
+    if batch_x is None:
+        batch_x = prior.sample((100,))
+    return builder(
+        batch_x,
+        torch.randn(len(batch_x), 3),
+        z_score_x="transform_to_unconstrained",
+        x_dist=prior,
+        hidden_features=10,
+        num_transforms=2,
+    )
+
+
+@pytest.mark.parametrize("builder", NFLOWS_BUILDERS)
+@pytest.mark.parametrize(
+    "prior",
+    [
+        Independent(LogNormal(5 * torch.ones(2), 0.5 * torch.ones(2)), 1),
+        MultipleIndependent([
+            Uniform(torch.zeros(1), torch.ones(1)),
+            Normal(1000 * torch.ones(1), 100 * torch.ones(1)),
+        ]),
+    ],
+    ids=["lognormal", "uniform_and_wide_normal"],
+)
+def test_unconstrained_nflows_z_scores_in_unconstrained_space(builder, prior):
+    """The flow sees the training batch with zero mean and unit std after the map
+    to unconstrained space and the z-score that follows it."""
+    batch_x = prior.sample((500,))
+    estimator = _build_unconstrained_nflows(builder, prior, batch_x)
+    unconstrain, standardize = list(estimator.net._transform._transforms)[:2]
+
+    with torch.no_grad():
+        flow_input, _ = standardize(unconstrain(batch_x)[0])
+
+    assert torch.allclose(flow_input.mean(0), torch.zeros(2), atol=1e-4)
+    assert torch.allclose(flow_input.std(0), torch.ones(2), atol=1e-4)
+
+
+def test_unconstrained_transform_with_float64_prior_and_float32_data():
+    """A float64 prior is cast to the dtype of the float32 training data."""
+    prior = Independent(Normal(torch.zeros(2).double(), torch.ones(2).double()), 1)
+    batch_x = prior.sample((100,)).float()
+    estimator = _build_unconstrained_nflows(build_nsf, prior, batch_x)
+    condition = torch.randn(1, 3)
+
+    log_prob = estimator.log_prob(batch_x[:5].unsqueeze(1), condition=condition)
+    samples = estimator.sample((5,), condition=condition)
+
+    assert log_prob.dtype == samples.dtype == torch.float32
+    assert torch.isfinite(log_prob).all()
+
+
+@pytest.mark.parametrize("builder", NFLOWS_BUILDERS)
+def test_unconstrained_nflows_samples_stay_in_prior_support(builder):
+    """With `transform_to_unconstrained`, every sample lies in the box, so rejection
+    against the prior accepts all of them.
+
+    In float32 the sigmoid of a large output of an untrained flow can round onto
+    the bound, which the closed support of the prior still contains.
+    """
+    from sbi.utils.sbiutils import within_support
+
+    prior = BoxUniform(-2 * torch.ones(2), torch.tensor([1.0, 3.0]))
+    estimator = _build_unconstrained_nflows(builder, prior)
+
+    condition = torch.randn(4, 3)
+    samples = estimator.sample((2000,), condition)
+
+    assert samples.shape == (2000, 4, 2)
+    assert within_support(prior, samples.reshape(-1, 2)).all()
+
+    # The inverse log-det must agree with the forward one. Draws next to the bound
+    # lose float32 precision on the way back through the sigmoid, so skip them.
+    samples, log_probs = estimator.sample_and_log_prob((100,), condition)
+    low, high = prior.base_dist.low + 1e-3, prior.base_dist.high - 1e-3
+    interior = ((samples > low) & (samples < high)).all(-1)
+    assert torch.allclose(
+        log_probs[interior],
+        estimator.log_prob(samples, condition)[interior],
+        atol=1e-3,
+    )
+
+
+def test_unconstrained_nflows_log_prob_is_normalized_on_the_box():
+    """The density integrates to one over the box, so the Jacobian sign is right."""
+    prior = BoxUniform(-2 * torch.ones(2), torch.tensor([1.0, 3.0]))
+    estimator = _build_unconstrained_nflows(build_nsf, prior)
+    grid_0 = torch.linspace(-2, 1, 401)[1:-1]
+    grid_1 = torch.linspace(-2, 3, 401)[1:-1]
+    theta = torch.cartesian_prod(grid_0, grid_1)
+
+    with torch.no_grad():
+        log_prob = estimator.log_prob(theta.unsqueeze(1), torch.randn(1, 3))
+    mass = log_prob.exp().sum() * (grid_0[1] - grid_0[0]) * (grid_1[1] - grid_1[0])
+
+    assert torch.isclose(mass, torch.tensor(1.0), atol=1e-2)
+
+
+def test_unconstrained_nflows_missing_x_dist_raises_error():
+    with pytest.raises(ValueError, match=r"distribution.*x_dist"):
+        build_maf(
+            torch.randn(10, 2),
+            torch.randn(10, 3),
+            z_score_x="transform_to_unconstrained",
+        )
+
+
+def test_unconstrained_x_dist_with_wrong_shape_raises_error():
+    """E.g. the full prior of mixed data passed to MNPE instead of its continuous
+    part."""
+    prior = BoxUniform(torch.zeros(3), torch.ones(3))
+    with pytest.raises(ValueError, match="continuous columns"):
+        _build_unconstrained_nflows(build_nsf, prior, prior.sample((10,))[:, :2])
+
+
+def test_unconstrained_nflows_z_score_ignores_rows_on_the_bound():
+    """A value on a bound maps to about -87 in float32. It must not enter the
+    z-score, or one such row in 100 would inflate the std about fivefold."""
+    prior = BoxUniform(torch.zeros(2), torch.ones(2))
+    batch_x = prior.sample((99,))
+    with_bound_row = torch.cat([batch_x, torch.tensor([[0.0, 0.5]])])
+    batch_y = torch.randn(100, 3)
+    theta, condition = prior.sample((5,)).unsqueeze(1), torch.randn(1, 3)
+
+    log_probs = []
+    for x in (batch_x, with_bound_row):
+        torch.manual_seed(0)
+        estimator = build_nsf(
+            x,
+            batch_y[: len(x)],
+            z_score_x="transform_to_unconstrained",
+            z_score_y="none",
+            x_dist=prior,
+        )
+        log_probs.append(estimator.log_prob(theta, condition))
+
+    assert torch.allclose(*log_probs)
 
 
 def build_classifier(theta, x):
@@ -921,6 +1114,54 @@ def test_tabpfn_classifier_path_matches_regressor_version():
     )
     assert Path(quantiles).name == v2_5.default_filename
     assert TabPFNFlow._classifier_path_for("auto") == "auto"
+    # v3.5 checkpoints hold both heads, so the regressor's file is reused.
+    v3_5_fast = ModelSource.get_v3_5_fast().default_filename
+    assert TabPFNFlow._classifier_path_for(f"/cache/{v3_5_fast}") == (
+        f"/cache/{v3_5_fast}"
+    )
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("constant_dim", [0, 1], ids=["continuous", "discrete"])
+def test_tabpfn_flow_constant_dim_is_point_mass(constant_dim):
+    """A dimension that is constant in the context is a point mass at that value."""
+    pytest.importorskip("tabpfn")
+    context_condition = torch.randn(50, 1)
+    context_input = torch.stack(
+        [torch.randn(50), torch.randint(0, 3, (50,)).float()], dim=1
+    )
+    context_input[:, constant_dim] = 0.5 if constant_dim == 0 else 2.0
+    estimator = build_tabpfn_flow(
+        batch_x=context_input, batch_y=context_condition, discrete_dims=[1]
+    )
+    constant = context_input[0, constant_dim]
+    condition = torch.randn(2, 1)
+
+    samples = estimator.sample((3,), condition=condition)
+    assert (samples[..., constant_dim] == constant).all()
+    samples, log_probs = estimator.sample_and_log_prob((3,), condition=condition)
+    assert (samples[..., constant_dim] == constant).all()
+    assert log_probs.isfinite().all()
+
+    off = samples.clone()
+    off[..., constant_dim] += 1.0
+    assert (estimator.log_prob(off, condition=condition) < -30).all()
+
+
+@pytest.mark.slow
+def test_tabpfn_flow_keeps_float64_discrete_values():
+    """Float64 classes are not merged or shifted by a float32 condition."""
+    pytest.importorskip("tabpfn")
+    context_condition = torch.randn(60, 1)
+    classes = torch.tensor([0.1, 0.1 + 1e-12, 0.3], dtype=torch.float64)
+    context_input = classes[torch.arange(60) % 3][:, None]
+    estimator = build_tabpfn_flow(
+        batch_x=context_input, batch_y=context_condition, discrete_dims=[0]
+    )
+
+    _, log_probs = estimator.sample_and_log_prob((20,), condition=torch.zeros(1, 1))
+    # Every sampled value is a context class, so none gets the `eps` floor.
+    assert (log_probs > -30).all()
 
 
 def test_infer_tabpfn_discrete_dims():
@@ -936,6 +1177,83 @@ def test_infer_tabpfn_discrete_dims():
         dim=1,
     )
     assert _infer_tabpfn_discrete_dims(batch_x) == [1]
+
+
+def test_build_tabpfn_flow_infers_discrete_dims_on_all_simulations():
+    """`filtered_direct` picks contexts from all simulations, not the stored prefix."""
+    pytest.importorskip("tabpfn")
+    # The first 20 rows hold 2 values, all 200 rows hold 20: too many classes.
+    batch_x = torch.cat([torch.arange(20) % 2, torch.arange(180) % 20]).float()
+    estimator = build_tabpfn_flow(
+        batch_x=batch_x[:, None], batch_y=torch.randn(200, 1), max_context_size=20
+    )
+    assert estimator.discrete_dims == []
+    assert estimator._context_input is not None
+    assert estimator._context_input.shape[0] == 20
+
+
+class _BadFirstDrawCriterion:
+    """Bar-distribution stub whose very first draw is `first_value` in row 0."""
+
+    borders = torch.zeros(1)
+
+    def __init__(self, first_value):
+        self.first_value = first_value
+        self.num_draws = 0
+
+    def sample(self, logits):
+        draw = torch.zeros(logits.shape[0])
+        if self.num_draws == 0:
+            draw[0] = self.first_value
+        self.num_draws += 1
+        return draw
+
+    def __call__(self, logits, target):
+        # Negative log-prob that tags each row by its first logit.
+        return -logits[:, 0]
+
+
+class _StubTabPFNRegressor:
+    """Mimics TabPFNRegressor: rejects inf features, accepts NaN as missing."""
+
+    def __init__(self, first_value):
+        self.criterion = _BadFirstDrawCriterion(first_value)
+
+    def fit(self, X, y):
+        pass
+
+    def predict(self, X, output_type, quantiles):
+        assert not X.isinf().any(), "TabPFN rejects infinite features."
+        # Row-identifying logits: the first condition feature.
+        return {"criterion": self.criterion, "logits": X[:, :1].clone()}
+
+
+@pytest.mark.parametrize(
+    "first_value, dtype",
+    [
+        (float("inf"), torch.float32),
+        # Finite in the criterion's float32, but overflows to inf in float16.
+        (7e4, torch.float16),
+    ],
+)
+def test_tabpfn_flow_redraws_non_finite_samples(first_value, dtype):
+    """A draw that is infinite in the input dtype is redrawn, never returned."""
+    pytest.importorskip("tabpfn")
+    estimator = build_tabpfn_flow(
+        batch_x=torch.randn(20, 2), batch_y=torch.randn(20, 2)
+    )
+    estimator._model = _StubTabPFNRegressor(first_value)
+    condition = torch.arange(4.0, dtype=dtype)[:, None].repeat(1, 2)
+
+    samples, log_probs = estimator.sample_and_log_prob((3,), condition=condition)
+
+    assert samples.shape == (3, 4, 2)
+    assert samples.dtype == dtype
+    assert torch.isfinite(samples).all()
+    # Two dims, each with log-prob equal to the row's condition value.
+    assert torch.equal(log_probs, 2 * condition[:, 0].float().expand(3, 4))
+    # The rejected row was drawn again for both dims.
+    assert estimator._model.criterion.num_draws == 4
 
 
 def test_context_spline_map_hidden_layers_have_their_own_weights():
@@ -966,3 +1284,28 @@ def test_inverse_transform_maps_samples_to_the_base_distribution(build_fn):
 
     assert torch.allclose(noise.mean(0), torch.zeros(2), atol=0.15)
     assert torch.allclose(noise.std(0), torch.ones(2), atol=0.15)
+
+
+@pytest.mark.parametrize("build_fn", [build_maf, build_zuko_maf])
+def test_inverse_transform_with_embedding_net_broadcasts_condition_batch_shapes(
+    build_fn,
+):
+    """Unbatched and 2D-batched conditions give the noise of the paired batch."""
+    theta = torch.randn(6, 2)
+    images = torch.randn(6, 3, 16, 16)
+    embedding = CNNEmbedding(input_shape=(16, 16), in_channels=3, output_dim=4)
+    estimator = build_fn(theta, images, embedding_net=embedding, z_score_y="none")
+    estimator.eval()
+
+    with torch.no_grad():
+        noise_unbatched = estimator.inverse_transform(theta, images[0])
+        noise_batched = estimator.inverse_transform(theta, images[:1])
+        # Input batch (3,) broadcasts against a (2, 3) grid of distinct conditions.
+        noise_2d = estimator.inverse_transform(
+            theta[:3], images.reshape(2, 3, 3, 16, 16)
+        )
+        noise_paired = estimator.inverse_transform(theta[:3].repeat(2, 1), images)
+
+    assert torch.allclose(noise_unbatched, noise_batched, atol=1e-6)
+    assert noise_2d.shape == (2, 3, 2)
+    assert torch.allclose(noise_2d.reshape(6, 2), noise_paired, atol=1e-6)

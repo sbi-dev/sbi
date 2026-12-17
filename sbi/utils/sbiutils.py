@@ -319,7 +319,7 @@ def assert_transform_to_unconstrained_supported(
 
     The ``transform_to_unconstrained`` z-scoring option derives a bijection from the
     prior's support (rather than batch statistics). It is implemented for the
-    conditional Zuko builders and for ``build_mdn``. For the other builders,
+    conditional Zuko and nflows builders and for ``build_mdn``. For the other builders,
     ``z_score_parser`` returns ``(False, False)`` for this flag, which would otherwise
     make the option a silent no-op (the model is built with no reparametrization at
     all). This guard turns that silent no-op into a clear error.
@@ -608,6 +608,34 @@ class StandardizingTransform(_MeanStdBuffers, nflows_tf.Transform):
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         _shift_scale_to_mean_std(state_dict, prefix, "_shift", "_scale")
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+
+class NFlowsTorchTransform(nflows_tf.Transform):
+    """nflows wrapper of a PyTorch bijection, e.g. the map to unconstrained space.
+
+    The bijection is owned by a `CallableTransform`, so it follows `.to()`, dtype
+    casts and pickling. As with `CallableTransform`, its tensors are not in
+    `state_dict`: rebuild the estimator from the same distribution before loading
+    weights.
+    """
+
+    def __init__(self, transform: TorchTransform):
+        super().__init__()
+        self._callable_transform = CallableTransform(transform)
+
+    def forward(
+        self, inputs: Tensor, context: Optional[Tensor] = None
+    ) -> Tuple[Tensor, Tensor]:
+        transform = self._callable_transform.transform
+        outputs = transform(inputs)
+        return outputs, transform.log_abs_det_jacobian(inputs, outputs)
+
+    def inverse(
+        self, inputs: Tensor, context: Optional[Tensor] = None
+    ) -> Tuple[Tensor, Tensor]:
+        transform = self._callable_transform.transform
+        outputs = transform.inv(inputs)
+        return outputs, -transform.log_abs_det_jacobian(outputs, inputs)
 
 
 class ZukoStandardizingTransform(_MeanStdBuffers, zuko.lazy.LazyTransform):
@@ -1248,7 +1276,19 @@ def mcmc_transform(
                     "estimated from prior samples for z-scoring.",
                     stacklevel=2,
                 )
-                theta = prior.sample(torch.Size((num_prior_samples_for_zscoring,)))
+                # A fixed seed gives the same transform on every build, so saved
+                # weights still fit after a rebuild; the fork keeps the global RNG.
+                # Uninitialized CUDA means a CPU prior, so only the CPU RNG is seeded.
+                cuda_devices = (
+                    list(range(torch.cuda.device_count()))
+                    if torch.cuda.is_initialized()
+                    else []
+                )
+                with torch.random.fork_rng(devices=cuda_devices):
+                    torch.default_generator.manual_seed(0)
+                    if cuda_devices:
+                        torch.cuda.manual_seed_all(0)
+                    theta = prior.sample(torch.Size((num_prior_samples_for_zscoring,)))
                 prior_mean = theta.mean(dim=0)
                 prior_std = theta.std(dim=0)
             prior_mean, prior_std = prior_mean.detach(), prior_std.detach()
@@ -1634,14 +1674,16 @@ def gradient_ascent(
     return argmax_, max_val  # type: ignore
 
 
-def seed_all_backends(seed: Optional[Union[int, Tensor]] = None) -> None:
+def seed_random_states(seed: Optional[Union[int, Tensor]] = None) -> None:
     """Seeds the global random states of Python, numpy and PyTorch.
 
-    It also makes cuDNN use deterministic convolution algorithms for the rest of the
-    session, which can slow down convolutions on a GPU.
+    The cuDNN flags are left untouched, see `seed_all_backends` for the variant that
+    also requests deterministic algorithms.
 
     Args:
-        seed: Seed for all random states. If None, it is drawn from PyTorch's.
+        seed: Seed for the random states. If None, a seed is drawn from PyTorch's
+            random state, so an upstream `torch.manual_seed` keeps the call
+            reproducible.
     """
 
     # Cast Tensor to int (required by math.random since Python 3.11)
@@ -1651,6 +1693,19 @@ def seed_all_backends(seed: Optional[Union[int, Tensor]] = None) -> None:
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
+
+
+def seed_all_backends(seed: Optional[Union[int, Tensor]] = None) -> None:
+    """Seeds the global random states of Python, numpy and PyTorch.
+
+    It also makes cuDNN use deterministic convolution algorithms for the rest of the
+    session, which can slow down convolutions on a GPU.
+
+    Args:
+        seed: Seed for all random states. If None, it is drawn from PyTorch's.
+    """
+    seed_random_states(seed)
+
     torch.backends.cudnn.deterministic = True  # type: ignore
     torch.backends.cudnn.benchmark = False  # type: ignore
 

@@ -154,3 +154,19 @@ def test_marginal_trainer_exhausted_epoch_budget_returns_the_best_weights():
     assert all(
         torch.equal(final[k], v) for k, v in trainer._best_model_state_dict.items()
     )
+
+
+@pytest.mark.parametrize("x_shape", [(100,), (100, 2, 3)])
+def test_marginal_trainer_flattens_each_row(x_shape):
+    """Test that marginal flows train on flat rows and score one value per row."""
+    x = torch.randn(x_shape)
+    num_features = x[0].numel()
+    trainer = MarginalTrainer(show_progress_bars=False)
+    with pytest.warns(UserWarning, match="max_num_epochs"):
+        est = trainer.append_samples(x).train(max_num_epochs=1)
+    assert est.input_shape == torch.Size([num_features])
+    assert est.log_prob(x[:10].reshape(10, -1)).shape == (10,)
+    assert est.sample((10,)).shape == (10, num_features)
+    if num_features == 1:
+        with pytest.raises(ValueError, match="does not match"):
+            est.log_prob(x[:10])
