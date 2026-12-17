@@ -238,8 +238,8 @@ def likelihood_nn(
         hidden_features: Number of hidden features. Zuko flows also take a list of
             hidden-layer widths; an int gives them two layers of that width.
         num_transforms: Number of transforms when a flow is used. Defaults to the
-            chosen model's own default. Setting it raises if the model does not
-            use it.
+            chosen model's own default: 3 for `zuko_nsf`, 5 for the other flows.
+            Setting it raises if the model does not use it.
         num_bins: Number of bins used for spline models. A non-default value raises
             if the chosen model does not use it.
         embedding_net: Optional embedding network for parameters $\theta$.
@@ -325,8 +325,8 @@ def posterior_nn(
         hidden_features: Number of hidden features. Zuko flows also take a list of
             hidden-layer widths; an int gives them two layers of that width.
         num_transforms: Number of transforms when a flow is used. Defaults to the
-            chosen model's own default. Setting it raises if the model does not
-            use it.
+            chosen model's own default: 3 for `zuko_nsf`, 5 for the other flows.
+            Setting it raises if the model does not use it.
         num_bins: Number of bins used for spline models. A non-default value raises
             if the chosen model does not use it.
         embedding_net: Optional embedding network for simulation outputs $x$. This
@@ -792,7 +792,7 @@ def marginal_nn(
         hidden_features: Number of hidden features. Zuko flows also take a list of
             hidden-layer widths; an int gives them two layers of that width.
         num_transforms: Number of transforms when a flow is used. Defaults to the
-            chosen model's own default.
+            chosen model's own default: 3 for `nsf`, 5 for the other flows.
         num_bins: Number of bins used for the splines in `nsf` and `ncsf`.
         **kwargs: Additional estimator arguments.  Valid keys are the fields of
             the chosen model's marginal config (e.g. `randperm` for `maf`); a key
