@@ -63,26 +63,37 @@ def build_input_layer(
 
 
 def _split_each_class(
-    label: Tensor, validation_fraction: float
+    label: Tensor, validation_fraction: float, held_out: Optional[Tensor] = None
 ) -> Tuple[Tensor, Tensor]:
     """Return random training and validation indices, split within each class.
 
-    A class with two or more rows keeps at least one row in each split, so the
-    validation rows hold a valid simulation whenever two or more exist.
+    The rows in `held_out` always go to validation and count towards
+    `validation_fraction`. Of the other rows, a class keeps at least one in
+    training, and without `held_out`, a class with two or more rows also keeps one
+    in validation. So the validation rows hold a valid simulation whenever two or
+    more exist.
     """
     if not 0 < validation_fraction < 1:
         raise ValueError(
             "`validation_fraction` must be strictly between 0 and 1, got "
             f"{validation_fraction}."
         )
+    is_held = torch.zeros(len(label), dtype=torch.bool)
+    if held_out is not None:
+        is_held[held_out] = True
     train_indices, val_indices = [], []
     for value in (0, 1):
-        indices = torch.nonzero(label == value).squeeze(1)
-        indices = indices[torch.randperm(len(indices))]
-        num_val = len(indices) - int((1 - validation_fraction) * len(indices))
-        num_val = max(0, min(num_val, len(indices) - 1))
-        val_indices.append(indices[:num_val])
-        train_indices.append(indices[num_val:])
+        in_class = label == value
+        num_class = int(in_class.sum())
+        free = torch.nonzero(in_class & ~is_held).squeeze(1)
+        free = free[torch.randperm(len(free))]
+        num_val = num_class - int((1 - validation_fraction) * num_class)
+        num_val -= num_class - len(free)
+        num_val = max(0, min(num_val, len(free) - 1))
+        val_indices.append(free[:num_val])
+        train_indices.append(free[num_val:])
+    if held_out is not None:
+        val_indices.append(held_out)
     return torch.cat(train_indices), torch.cat(val_indices)
 
 
@@ -300,7 +311,10 @@ class RestrictionEstimator:
             training_batch_size: Training batch size.
             learning_rate: Learning rate for Adam optimizer.
             validation_fraction: The fraction of valid and of invalid simulations to
-                use for validation.
+                use for validation. From the second call on, this includes the
+                simulations that the first call held out to tune the threshold of
+                `restrict_prior()`. They also decide early stopping, but are never
+                trained on.
             stop_after_epochs: The number of epochs to wait for improvement on the
                 validation set before terminating training.
             max_num_epochs: Maximum number of epochs to run. If reached, we stop
@@ -333,18 +347,10 @@ class RestrictionEstimator:
             )
 
         num_examples = len(theta)
-        if self._calibration_indices is None:
-            train_indices, val_indices = _split_each_class(label, validation_fraction)
-        else:
-            # Rows that tune the threshold must never be trained on.
-            is_free = torch.ones(num_examples, dtype=torch.bool)
-            is_free[self._calibration_indices] = False
-            free_indices = torch.nonzero(is_free).squeeze(1)
-            train_free, val_free = _split_each_class(
-                label[free_indices], validation_fraction
-            )
-            train_indices = free_indices[train_free]
-            val_indices = torch.cat([free_indices[val_free], self._calibration_indices])
+        # Rows that tune the threshold must never be trained on.
+        train_indices, val_indices = _split_each_class(
+            label, validation_fraction, self._calibration_indices
+        )
         num_validation_examples = len(val_indices)
         if num_validation_examples == 0:
             raise ValueError(
