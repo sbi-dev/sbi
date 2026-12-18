@@ -20,6 +20,7 @@ from torch import Tensor, float32, nn
 from torch.distributions import Distribution, Independent, Uniform
 
 from sbi.sbi_types import Array, CustomPrior
+from sbi.utils.nn_utils import probe_module
 from sbi.utils.sbiutils import within_support
 from sbi.utils.torchutils import (
     BoxUniform,
@@ -853,7 +854,7 @@ def test_posterior_net_for_multi_d_x(net, theta: Tensor, x: Tensor) -> None:
         if hasattr(net, "log_prob"):
             # This only is checked for density estimators, not for classifiers and
             # others
-            net.log_prob(theta[:, :2], condition=x[:2])
+            probe_module(net, theta[:, :2], x[:2], method="log_prob")
 
     except RuntimeError as rte:
         ndims = x.ndim

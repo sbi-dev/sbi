@@ -15,6 +15,37 @@ from torch import Tensor, nn
 from sbi.utils.torchutils import canonical_device
 
 
+@torch.no_grad()
+def probe_module(
+    module: nn.Module, *inputs: Tensor, method: Optional[str] = None
+) -> Tensor:
+    """Run one probe call of a module in eval mode.
+
+    Probes check shapes before training. In eval mode, batch norm layers neither
+    fail on a batch of one nor update their running statistics, and dropout is off.
+    The training modes of all submodules and the RNG state are restored afterwards.
+
+    Args:
+        module: Module to probe. It is moved to the device of the first input.
+        *inputs: Inputs to the call.
+        method: Name of the method to call, e.g. `"log_prob"`. Defaults to calling
+            the module itself.
+
+    Returns:
+        The output of the call.
+    """
+    training_modes = {child: child.training for child in module.modules()}
+    devices = [inputs[0].device] if inputs[0].is_cuda else []
+    try:
+        module.to(inputs[0].device).eval()
+        call = module if method is None else getattr(module, method)
+        with torch.random.fork_rng(devices=devices):
+            return call(*inputs)
+    finally:
+        for child, training in training_modes.items():
+            child.training = training
+
+
 def get_numel(
     batch_input: Tensor,
     embedding_net: Optional[nn.Module] = None,
@@ -24,9 +55,7 @@ def get_numel(
     Return number of elements from an embedded batch of inputs.
 
     Offers option to warn if the embedded input is one-dimensional. The embedding
-    runs on a single sample in eval mode, so batch norm layers neither fail on a
-    batch of one nor update their running statistics. The training modes of all
-    submodules are restored afterwards.
+    runs on a single sample through `probe_module`, i.e., in eval mode.
 
     Args:
         batch_input: Batch of inputs.
@@ -40,14 +69,7 @@ def get_numel(
     if embedding_net is None:
         embedding_net = nn.Identity()
 
-    training_modes = {module: module.training for module in embedding_net.modules()}
-    try:
-        # Make sure the embedding_net is on the same device as the data.
-        embedding_net.to(batch_input.device).eval()
-        numel = embedding_net(batch_input[:1]).numel()
-    finally:
-        for module, training in training_modes.items():
-            module.training = training
+    numel = probe_module(embedding_net, batch_input[:1]).numel()
     if numel == 1 and warn_on_1d:
         warn(
             "In one-dimensional output space, this flow is limited to Gaussians",

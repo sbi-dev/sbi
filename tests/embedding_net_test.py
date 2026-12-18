@@ -43,6 +43,9 @@ from sbi.utils.user_input_checks import (
     process_prior,
     process_simulator,
 )
+from sbi.utils.user_input_checks import (
+    test_posterior_net_for_multi_d_x as check_posterior_net,
+)
 
 
 @pytest.mark.parametrize(
@@ -326,9 +329,8 @@ def test_cnn_embedding_rejects_single_value_norm_groups(
         )
 
 
-def test_npe_builds_with_batch_norm_cnn_of_spatial_size_one():
-    """Building NPE probes the embedding with one sample; batch norm must not fail."""
-    embedding_net = CNNEmbedding(
+def _batch_norm_cnn_of_spatial_size_one():
+    return CNNEmbedding(
         (1,),
         out_channels_per_layer=[6],
         num_conv_layers=1,
@@ -336,17 +338,38 @@ def test_npe_builds_with_batch_norm_cnn_of_spatial_size_one():
         pool_kernel_size=1,
         normalization="batch",
     )
+
+
+def _assert_probe_left_batch_norm_untouched(embedding_net, running_mean):
     batch_norm = embedding_net.cnn_subnet[1]
-    running_mean = batch_norm.running_mean.clone()
-
-    posterior_nn("maf", embedding_net=embedding_net)(
-        torch.randn(10, 2), torch.randn(10, 1)
-    )
-
-    # The probe restores train mode and leaves the running statistics untouched.
     assert embedding_net.training and batch_norm.training
     assert torch.equal(batch_norm.running_mean, running_mean)
     assert batch_norm.num_batches_tracked == 0
+
+
+@pytest.mark.parametrize("model", ["maf", "mdn"])
+def test_npe_builds_with_batch_norm_cnn_of_spatial_size_one(model):
+    """Building NPE probes the embedding with one sample; batch norm must not fail."""
+    embedding_net = _batch_norm_cnn_of_spatial_size_one()
+    running_mean = embedding_net.cnn_subnet[1].running_mean.clone()
+
+    posterior_nn(model, embedding_net=embedding_net)(
+        torch.randn(10, 2), torch.randn(10, 1)
+    )
+
+    _assert_probe_left_batch_norm_untouched(embedding_net, running_mean)
+
+
+def test_posterior_net_shape_check_leaves_batch_norm_untouched():
+    """The trainer's shape check runs before the split; it must not train stats."""
+    theta, x = torch.randn(10, 2), torch.randn(10, 1)
+    embedding_net = _batch_norm_cnn_of_spatial_size_one()
+    estimator = posterior_nn("maf", embedding_net=embedding_net)(theta, x)
+    running_mean = embedding_net.cnn_subnet[1].running_mean.clone()
+
+    check_posterior_net(estimator, theta.unsqueeze(0), x)
+
+    _assert_probe_left_batch_norm_untouched(embedding_net, running_mean)
 
 
 def test_causal_cnn_embedding_rejects_dilation_list_longer_than_layers():

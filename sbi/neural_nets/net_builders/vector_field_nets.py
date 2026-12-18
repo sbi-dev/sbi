@@ -33,7 +33,7 @@ from sbi.neural_nets.net_builders.estimator_configs import (
     _VALID_VF_MODELS,
     _PerModelConfigBase,
 )
-from sbi.utils.nn_utils import get_numel
+from sbi.utils.nn_utils import get_numel, probe_module
 from sbi.utils.sbiutils import (
     _warn_if_below_resolution,
     build_z_scored_embedding_net,
@@ -42,20 +42,6 @@ from sbi.utils.sbiutils import (
 )
 from sbi.utils.user_input_checks import check_data_device
 from sbi.utils.vector_field_utils import MaskedVectorFieldNet, VectorFieldNet
-
-
-@torch.no_grad()
-def _probe_module(module: nn.Module, *inputs: Tensor) -> Tensor:
-    """Run one forward pass in eval mode, restoring training modes and RNG state."""
-    training_modes = {child: child.training for child in module.modules()}
-    devices = [inputs[0].device] if inputs[0].is_cuda else []
-    try:
-        module.to(inputs[0].device).eval()
-        with torch.random.fork_rng(devices=devices):
-            return module(*inputs)
-    finally:
-        for child, training in training_modes.items():
-            child.training = training
 
 
 def _compute_theta_standardization(
@@ -1911,17 +1897,17 @@ class VectorFieldConfigBase(_PerModelConfigBase):
         check_data_device(batch_input, batch_condition)
 
         if isinstance(self.net, VectorFieldNetConfigBase):
-            embedded_condition = _probe_module(self.embedding_net, batch_condition[:1])
+            embedded_condition = probe_module(self.embedding_net, batch_condition[:1])
             vectorfield_net = self.net.build(batch_input, embedded_condition)
         else:
             vectorfield_net = self.net
             probe_size = min(2, len(batch_input), len(batch_condition))
-            embedded_condition = _probe_module(
+            embedded_condition = probe_module(
                 self.embedding_net, batch_condition[:probe_size]
             )
             probe_input = batch_input[:probe_size]
             try:
-                output = _probe_module(
+                output = probe_module(
                     vectorfield_net,
                     probe_input,
                     embedded_condition,
