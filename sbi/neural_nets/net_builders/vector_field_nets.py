@@ -33,28 +33,15 @@ from sbi.neural_nets.net_builders.estimator_configs import (
     _VALID_VF_MODELS,
     _PerModelConfigBase,
 )
-from sbi.utils.nn_utils import get_numel
+from sbi.utils.nn_utils import get_numel, probe_module
 from sbi.utils.sbiutils import (
+    _z_score_std,
     build_z_scored_embedding_net,
     z_score_parser,
     z_standardization,
 )
 from sbi.utils.user_input_checks import check_data_device
 from sbi.utils.vector_field_utils import MaskedVectorFieldNet, VectorFieldNet
-
-
-@torch.no_grad()
-def _probe_module(module: nn.Module, *inputs: Tensor) -> Tensor:
-    """Run one forward pass in eval mode, restoring training modes and RNG state."""
-    training_modes = {child: child.training for child in module.modules()}
-    devices = [inputs[0].device] if inputs[0].is_cuda else []
-    try:
-        module.to(inputs[0].device).eval()
-        with torch.random.fork_rng(devices=devices):
-            return module(*inputs)
-    finally:
-        for child, training in training_modes.items():
-            child.training = training
 
 
 def _compute_theta_standardization(
@@ -65,12 +52,15 @@ def _compute_theta_standardization(
     """Return internal normalization and optional boundary-affine statistics."""
     if compose_standardization:
         shift, scale = z_standardization(batch_x, structured_dims=False)
-        scale = scale.clamp_min(1e-20)
         return torch.zeros_like(shift), torch.ones_like(scale), shift, scale
 
     z_score_x_bool, structured_x = z_score_parser(z_score_x)
     if z_score_x_bool:
-        mean_0, std_0 = z_standardization(batch_x, structured_x)
+        # std_0 is also the data spread of the Gaussian baseline, so a constant
+        # parameter keeps its near-zero spread.
+        mean_0, std_0 = z_standardization(
+            batch_x, structured_x, unit_std_for_constant=False
+        )
     else:
         mean_0, std_0 = 0, 1
     return mean_0, std_0, None, None
@@ -1519,7 +1509,7 @@ _MASKED_BUILDER_MANAGED_ARGS = frozenset({
 
 
 def _finite_z_score_stats(
-    batch_x: Tensor, structured: bool, min_std: float = 1e-14
+    batch_x: Tensor, structured: bool, min_std: Optional[float] = None
 ) -> tuple[Tensor, Tensor]:
     """Mean and standard deviation for z-scoring, from the finite entries only.
 
@@ -1531,11 +1521,14 @@ def _finite_z_score_stats(
         batch_x: Batch of inputs, shape `(N, *input_shape)`.
         structured: Whether to use one mean and std over all entries ("structured")
             instead of one per entry ("independent").
-        min_std: Lower bound of the returned standard deviation.
+        min_std: Lower bound of the returned standard deviation. If None, 1e-14
+            times the largest absolute finite value.
 
     Returns:
         Mean and standard deviation, of shape `input_shape` (independent) or
-        scalars (structured).
+        scalars (structured). Entries whose finite values are all equal or vary
+        only by rounding, or that have fewer than two finite values, get std one,
+        as in `z_standardization`.
     """
     batch_x = batch_x.float()
     finite = torch.isfinite(batch_x)
@@ -1543,6 +1536,8 @@ def _finite_z_score_stats(
     dims = tuple(range(batch_x.dim())) if structured else (0,)
     count = finite.sum(dim=dims)
     too_few = count < 2
+    highest = torch.where(finite, batch_x, -torch.inf).amax(dim=dims)
+    constant = highest == torch.where(finite, batch_x, torch.inf).amin(dim=dims)
     if too_few.any():
         warnings.warn(
             "Some entries have fewer than two finite values in the data used for "
@@ -1551,8 +1546,15 @@ def _finite_z_score_stats(
         )
     mean = values.sum(dim=dims) / count.clamp(min=1)
     centered = torch.where(finite, batch_x - mean, torch.zeros_like(batch_x))
-    std = (centered.pow(2).sum(dim=dims) / (count - 1).clamp(min=1)).sqrt()
-    std = torch.where(too_few, torch.ones_like(std), std.clamp(min=min_std))
+    residual = centered.sum(dim=dims) / count.clamp(min=1)
+    centered.sub_(residual).masked_fill_(~finite, 0)
+    # The float32 mean of equal values is off by rounding, so take the value itself.
+    mean = torch.where(constant, highest, mean + residual)
+    # From the extremes, without a copy of the data as `values.abs()` would make.
+    largest = torch.maximum(values.amax(dim=dims), -values.amin(dim=dims))
+    std = _z_score_std(
+        centered, mean, dims, count, largest, constant | too_few, min_std
+    )
     return mean, std
 
 
@@ -1895,19 +1897,17 @@ class VectorFieldConfigBase(_PerModelConfigBase):
         check_data_device(batch_input, batch_condition)
 
         if isinstance(self.net, VectorFieldNetConfigBase):
-            embedded_condition = self.embedding_net.to(batch_condition.device)(
-                batch_condition[:1]
-            )
+            embedded_condition = probe_module(self.embedding_net, batch_condition[:1])
             vectorfield_net = self.net.build(batch_input, embedded_condition)
         else:
             vectorfield_net = self.net
             probe_size = min(2, len(batch_input), len(batch_condition))
-            embedded_condition = _probe_module(
+            embedded_condition = probe_module(
                 self.embedding_net, batch_condition[:probe_size]
             )
             probe_input = batch_input[:probe_size]
             try:
-                output = _probe_module(
+                output = probe_module(
                     vectorfield_net,
                     probe_input,
                     embedded_condition,
@@ -1931,7 +1931,6 @@ class VectorFieldConfigBase(_PerModelConfigBase):
             batch_condition, self.z_score_condition, self.embedding_net
         )
 
-        self._warn_unknown_extra_kwargs(self._ESTIMATOR_CLS.__init__)
         return self._ESTIMATOR_CLS(
             net=vectorfield_net,
             input_shape=batch_input[0].shape,
@@ -2196,7 +2195,6 @@ class SimformerConfigBase(_PerModelConfigBase):
             if z_score_bool
             else (0.0, 1.0)
         )
-        self._warn_unknown_extra_kwargs(self._ESTIMATOR_CLS.__init__)
         return self._ESTIMATOR_CLS(
             net=vectorfield_net,  # type: ignore[arg-type]
             input_shape=batch_inputs[0].shape,

@@ -935,7 +935,17 @@ def test_vector_field_methods_degvice_handling(
 @pytest.mark.slow
 @pytest.mark.gpu
 @pytest.mark.parametrize("prior_device", ["cpu", "gpu"])
-def test_npe_pfn_on_device(prior_device):
+@pytest.mark.parametrize(
+    "posterior_parameters",
+    [
+        # A filter smaller than the simulation budget runs the k-NN context filter.
+        FilteredDirectPosteriorParameters(filter_size=10),
+        DirectPosteriorParameters(),
+        ImportanceSamplingPosteriorParameters(),
+    ],
+    ids=["filtered_direct", "direct", "importance"],
+)
+def test_npe_pfn_on_device(prior_device, posterior_parameters):
     """NPE_PFN should work correctly when prior/data come from different devices.
 
     TabPFN always runs on CPU, so the estimator context must remain on CPU
@@ -962,10 +972,7 @@ def test_npe_pfn_on_device(prior_device):
         device=prior_device,
     )
     inferer.append_simulations(theta, x)
-    # A filter smaller than the simulation budget runs the k-NN context filter.
-    posterior = inferer.build_posterior(
-        posterior_parameters=FilteredDirectPosteriorParameters(filter_size=10)
-    )
+    posterior = inferer.build_posterior(posterior_parameters=posterior_parameters)
     posterior.set_default_x(x_o)
 
     expected_device = prior_device.split(":")[0]
@@ -981,16 +988,19 @@ def test_npe_pfn_on_device(prior_device):
     assert log_probs.device.type == expected_device, (
         f"log_prob is on {log_probs.device}, expected {prior_device}."
     )
+    assert posterior.potential(samples).device.type == expected_device
 
-    assert posterior.posterior_estimator._context_input.device.type == "cpu", (
-        "TabPFN context must always remain on CPU."
-    )
+    assert (
+        posterior.potential_fn.posterior_estimator._context_input.device.type == "cpu"
+    ), "TabPFN context must always remain on CPU."
 
     other_device = process_device("gpu") if expected_device == "cpu" else "cpu"
     posterior.to(other_device)
     samples = posterior.sample((5,))
     assert samples.device.type == torch.device(other_device).type
-    assert posterior.posterior_estimator._context_input.device.type == "cpu"
+    assert (
+        posterior.potential_fn.posterior_estimator._context_input.device.type == "cpu"
+    )
 
 
 @pytest.mark.gpu
@@ -1020,15 +1030,17 @@ def test_mdn_device_transform():
 
 
 @pytest.mark.gpu
-def test_zuko_device_transform():
-    """Zuko's unconstraining transform follows accelerator device moves."""
-    from sbi.neural_nets.net_builders.flow import build_zuko_maf
+@pytest.mark.parametrize("builder_name", ["build_zuko_maf", "build_nsf", "build_made"])
+def test_flow_device_transform(builder_name):
+    """Zuko's and nflows' unconstraining transform follows accelerator device moves."""
+    from sbi.neural_nets.net_builders import flow
     from sbi.utils.sbiutils import CallableTransform
 
+    builder = getattr(flow, builder_name)
     device = process_device("gpu")
     prior = BoxUniform(-2 * torch.ones(2), 2 * torch.ones(2))
     bx, by = prior.sample((512,)), torch.randn(512, 3)
-    est = build_zuko_maf(bx, by, z_score_x="transform_to_unconstrained", x_dist=prior)
+    est = builder(bx, by, z_score_x="transform_to_unconstrained", x_dist=prior)
     est.to(device)
 
     wrappers = [
@@ -1128,6 +1140,22 @@ def test_restricted_prior_on_gpu():
 
     restricted_prior.to("cpu")
     assert restricted_prior.sample((10,)).device.type == "cpu"
+
+
+@pytest.mark.gpu
+def test_restricted_prior_with_density_thresholder_moves_with_to():
+    """`to()` also moves the distribution of a `get_density_thresholder`."""
+    device = process_device("gpu")
+    thresholder = utils.get_density_thresholder(
+        MultivariateNormal(zeros(2), eye(2)), num_samples_to_estimate_support=1_000
+    )
+    restricted_prior = utils.RestrictedPrior(
+        BoxUniform(-2 * ones(2), 2 * ones(2)), thresholder
+    )
+
+    restricted_prior.to(device)
+    samples = restricted_prior.sample((10,))
+    assert samples.device.type == torch.device(device).type
 
 
 @pytest.mark.gpu

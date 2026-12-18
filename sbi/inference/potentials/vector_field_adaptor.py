@@ -15,9 +15,11 @@ from torch import Tensor
 from torch.distributions import Distribution
 
 from sbi.neural_nets.estimators import ConditionalVectorFieldEstimator
+from sbi.utils.sbiutils import ImproperEmpirical
 from sbi.utils.torchutils import ensure_theta_batched
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
 from sbi.utils.vector_field_utils import (
+    _EigenvalueMap,
     add_diag_or_dense,
     denoise,
     fit_gmm_ratio,
@@ -231,10 +233,10 @@ class AffineClassifierFreeGuidance(ScoreAdaptation):
             device: The device on which to evaluate the potential.
         """
 
-        if prior is None:
+        if prior is None or isinstance(prior, ImproperEmpirical):
             raise ValueError(
-                "Prior is required for classifier-free guidance, please"
-                " provide at least an improper empirical prior."
+                "Classifier-free guidance needs the prior that the parameters were "
+                "simulated from."
             )
 
         self.prior_scale = torch.tensor(config.prior_scale, device=device)
@@ -942,8 +944,10 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
         Returns:
             Estimated marginal posterior precision.
         """
-        del inputs
-        precisions_posteriors = self.posterior_precision_est_fn(conditions)
+        # A preset precision may be float64 while the score is float32.
+        precisions_posteriors = self.posterior_precision_est_fn(conditions).to(
+            inputs.dtype
+        )
 
         # Denoising posterior via Bayes rule
         m = self.vector_field_estimator.mean_t_fn(time)
@@ -1484,6 +1488,9 @@ def ensure_lam_positive_definite(
 
     dense = d > 1 and Lam.ndim == 4
     if dense:
+        # A nonfinite Lam makes only its own score NaN; eigh would fail the batch.
+        finite = Lam.isfinite().all(-1).all(-1)[..., None, None]
+        Lam = torch.where(finite, Lam, torch.eye(d, dtype=Lam.dtype, device=Lam.device))
         eigenvalues, eigenvectors = torch.linalg.eigh(Lam)
         eigenvalue_scale = eigenvalues.abs().amax(-1, keepdim=True)
         posterior_scale = denoising_posterior_precision.flatten(1).abs().amax(-1)
@@ -1502,15 +1509,18 @@ def ensure_lam_positive_definite(
     nugget = torch.maximum(
         max(precision_nugget, finfo.eps) * posterior_scale, tolerance / N
     )
+    corrected = eigenvalues <= tolerance
     correction = torch.where(
-        eigenvalues <= tolerance,
+        corrected,
         eigenvalues.abs() / (N - 1) + nugget.clamp(min=finfo.tiny),
         torch.zeros_like(eigenvalues),
     )
     if dense:
-        correction = torch.einsum(
-            '...ij,...j,...kj->...ik', eigenvectors, correction, eigenvectors
+        slopes = torch.where(corrected, eigenvalues.sign() / (N - 1), 0.0)
+        correction = _EigenvalueMap.apply(
+            Lam, eigenvalues, eigenvectors, correction, slopes, corrected
         )
+        correction = torch.where(finite, correction, torch.nan)
     denoising_posterior_precision = add_diag_or_dense(
         denoising_posterior_precision, correction, batch_dims=2
     )

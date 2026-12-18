@@ -3,15 +3,15 @@
 
 import warnings
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 from functools import partial
 from typing import Any, Callable, Dict, Literal, Optional, Union
 
 from torch import Tensor
 from torch.distributions import Distribution, MultivariateNormal
-from torch.utils.tensorboard.writer import SummaryWriter
 
 from sbi.inference.posteriors.npe_a_posterior import NPE_A_Posterior
+from sbi.inference.posteriors.posterior_parameters import DirectPosteriorParameters
 from sbi.inference.trainers.npe.npe_base import (
     PosteriorEstimatorTrainer,
     _z_scored_prior_mog,
@@ -28,6 +28,7 @@ from sbi.neural_nets.estimators.mixture_density_estimator import (
 from sbi.neural_nets.estimators.mog import MoG, _check_single_gaussian_proposal
 from sbi.neural_nets.net_builders.estimator_configs import MDNConfig
 from sbi.sbi_types import Tracker
+from sbi.utils import RestrictedPrior
 from sbi.utils.sbiutils import del_entries
 
 _MDN_DEFAULT_COMPONENTS = MDNConfig().num_components
@@ -103,8 +104,9 @@ class NPE_A(PosteriorEstimatorTrainer):
         ] = None,
         num_components: int = 10,
         device: str = "cpu",
-        logging_level: Union[int, str] = "WARNING",
-        summary_writer: Optional[SummaryWriter] = None,
+        logging_level: Optional[Union[int, str]] = None,
+        *,
+        summary_writer: None = None,
         tracker: Optional[Tracker] = None,
         show_progress_bars: bool = True,
     ):
@@ -130,10 +132,10 @@ class NPE_A(PosteriorEstimatorTrainer):
             num_components: Number of mixture components in the final round. All
                 other rounds train a single Gaussian.
             device: Training device, e.g., "cpu", "cuda" or "cuda:{0, 1, ...}".
-            logging_level: Minimum severity of messages to log. One of the strings
-                INFO, WARNING, DEBUG, ERROR and CRITICAL.
-            summary_writer: Deprecated alias for the TensorBoard summary writer.
-                Use ``tracker`` instead.
+            logging_level: Deprecated, it has no effect and goes in sbi v0.29.0.
+                Use `logging.getLogger("sbi").setLevel(...)` instead.
+            summary_writer: Removed in sbi v0.28.0; passing it raises a `TypeError`.
+                Use `tracker=TensorBoardTracker(summary_writer)` instead.
             tracker: Tracking adapter used to log training metrics. If None, a
                 TensorBoard tracker is used with a default log directory.
             show_progress_bars: Whether to show a progressbar during training.
@@ -161,7 +163,8 @@ class NPE_A(PosteriorEstimatorTrainer):
                     "MDNConfig, a callable, or the string 'mdn_snpe_a'!"
                 )
             warnings.warn(
-                "Passing a string for `density_estimator` is deprecated. "
+                "Passing a string for `density_estimator` is deprecated and will be "
+                "removed in sbi v0.30.0. "
                 "Use MDNConfig() instead, e.g. "
                 "`from sbi.neural_nets import MDNConfig`.",
                 FutureWarning,
@@ -284,7 +287,12 @@ class NPE_A(PosteriorEstimatorTrainer):
                 "before calling .train()."
             )
 
-        self._round = max(self._data_round_index)
+        if resume_training and getattr(self, "_train_failed", False):
+            raise ValueError(
+                "`resume_training=True` cannot resume after a failed `train()` call. "
+                "Call `train()` without `resume_training`; pass `final_round=True` "
+                "if the failed call was the final round."
+            )
 
         if final_round is None:
             if resume_training and self._neural_net is not None:
@@ -293,7 +301,7 @@ class NPE_A(PosteriorEstimatorTrainer):
                 assert isinstance(mdn, MultivariateGaussianMDN)
                 final_round = mdn.num_components > 1
             else:
-                final_round = self._round == 0
+                final_round = max(self._data_round_index) == 0
         num_components = self._num_components if final_round else 1
         if self._neural_net is None:
             self._build_neural_net = partial(
@@ -311,11 +319,28 @@ class NPE_A(PosteriorEstimatorTrainer):
                 mdn.expand_components(num_components, component_perturbation)
             elif num_components == 1 and mdn.num_components > 1:
                 raise ValueError(
-                    "A final round has already trained the mixture. Pass "
-                    "`final_round=False` in the first round of a multi-round run."
+                    "The network is already a mixture, from an earlier final round "
+                    "or from a final round that failed after expanding it. Pass "
+                    "`final_round=True` to train the mixture, or `final_round=False` "
+                    "in the first round of a multi-round run."
                 )
 
-        density_estimator = super().train(**kwargs)
+        # After a failed call, the network may not match the round that
+        # `build_posterior` corrects for. An interrupt (Ctrl-C) counts only
+        # before this call's own optimizer has taken a step.
+        optimizer = getattr(self, "optimizer", None)
+        try:
+            density_estimator = super().train(**kwargs)
+        except BaseException as error:
+            new_optimizer = getattr(self, "optimizer", None)
+            trained = new_optimizer not in (None, optimizer) and bool(
+                new_optimizer.state
+            )
+            self._train_failed = isinstance(error, Exception) or not (
+                resume_training or trained
+            )
+            raise
+        self._train_failed = False
 
         return density_estimator
 
@@ -386,6 +411,7 @@ class NPE_A(PosteriorEstimatorTrainer):
         density_estimator: Optional[ConditionalDensityEstimator] = None,
         prior: Optional[Distribution] = None,
         sample_with: Literal["direct"] = "direct",
+        posterior_parameters: Optional[DirectPosteriorParameters] = None,
         **kwargs,
     ) -> NPE_A_Posterior:
         r"""Build posterior from the neural density estimator.
@@ -402,8 +428,13 @@ class NPE_A(PosteriorEstimatorTrainer):
         Args:
             density_estimator: The density estimator that the posterior is based on.
                 If `None`, use the latest neural density estimator that was trained.
-            prior: Prior distribution.
+                A passed estimator is corrected for the proposal of the round this
+                trainer last trained, and the posterior uses its device.
+            prior: Prior distribution. It sets the support of the posterior. The
+                proposal correction always uses the prior passed at initialization.
             sample_with: Must be "direct". Other sampling methods are not supported.
+            posterior_parameters: Configuration passed to NPE_A_Posterior. Must be
+                `DirectPosteriorParameters`.
             **kwargs: Additional arguments passed to NPE_A_Posterior.
 
         Returns:
@@ -411,7 +442,14 @@ class NPE_A(PosteriorEstimatorTrainer):
 
         Raises:
             ValueError: If sample_with is not "direct".
+            TypeError: If posterior_parameters is not `DirectPosteriorParameters`.
+            RuntimeError: If the last `train()` call failed.
         """
+        if getattr(self, "_train_failed", False):
+            raise RuntimeError(
+                "The last `train()` call failed, so the network may not match the "
+                "round to correct for. Call `train()` again before `build_posterior()`."
+            )
         if sample_with != "direct":
             raise ValueError(
                 f"NPE_A only supports sample_with='direct', got '{sample_with}'. "
@@ -420,33 +458,38 @@ class NPE_A(PosteriorEstimatorTrainer):
                 "importance sampling do not provide benefits over direct MoG sampling."
             )
 
-        if prior is None:
-            assert self._prior is not None, (
-                "You did not pass a prior. You have to pass the prior either at "
-                "initialization `inference = NPE_A(prior)` or to "
-                "`.build_posterior(prior=prior)`."
+        prior = self._resolve_prior(prior, DirectPosteriorParameters())
+
+        parameter_kwargs = {}
+        if posterior_parameters is not None:
+            if not isinstance(posterior_parameters, DirectPosteriorParameters):
+                raise TypeError(
+                    "NPE_A only supports DirectPosteriorParameters, got "
+                    f"{type(posterior_parameters).__name__}."
+                )
+            self._resolve_posterior_parameters(
+                sample_with, posterior_parameters, **kwargs
             )
-            prior = self._prior
+            parameter_kwargs = asdict(posterior_parameters)
 
-        # Resolve and validate density estimator
-        if density_estimator is None:
-            density_estimator = deepcopy(self._neural_net)
-
-        if not isinstance(density_estimator, MixtureDensityEstimator):
+        estimator, device = self._resolve_estimator(density_estimator)
+        if not isinstance(estimator, MixtureDensityEstimator):
             raise TypeError(
                 "NPE_A requires MixtureDensityEstimator, "
-                f"got {type(density_estimator).__name__}. "
+                f"got {type(estimator).__name__}. "
                 "Use density_estimator=MDNConfig() when initializing NPE_A."
             )
+        density_estimator = deepcopy(estimator)
 
         # Compute correction parameters
-        proposal = self._proposal_roundwise[-1]
-        is_first_round = proposal is self._prior or proposal is None
-
-        if is_first_round:
+        if self._round == 0:
             proposal_mog = None
             prior_mog = None
         else:
+            # The proposal of the round the estimator was last trained on.
+            proposal = self._proposal_roundwise[
+                self._data_round_index.index(self._round)
+            ]
             proposal_mog = self._get_proposal_mog(proposal, density_estimator)
             prior_mog = _z_scored_prior_mog(self._prior, density_estimator)
 
@@ -456,7 +499,8 @@ class NPE_A(PosteriorEstimatorTrainer):
             prior=prior,
             proposal_mog=proposal_mog,
             prior_mog=prior_mog,
-            device=self._device,
+            device=device,
+            **parameter_kwargs,
             **kwargs,
         )
 
@@ -469,11 +513,29 @@ class NPE_A(PosteriorEstimatorTrainer):
             proposal: The proposal passed to `append_simulations()`.
 
         Raises:
-            ValueError: If the proposal is a mixture, e.g. a final-round posterior.
+            ValueError: If the proposal is a mixture, e.g. a final-round posterior,
+                a `RestrictedPrior` other than the trainer's prior, or a posterior
+                built with a different prior.
         """
+        if proposal is not None and proposal is self._prior:
+            return
+        if isinstance(proposal, RestrictedPrior):
+            raise ValueError(
+                "NPE_A does not support a RestrictedPrior proposal. Truncated "
+                "proposals (TSNPE) work with NPE, trained with "
+                "`force_first_round_loss=True`."
+            )
         if not isinstance(proposal, MultivariateNormal):
             super()._check_proposal(proposal)
         if isinstance(proposal, NPE_A_Posterior):
+            if proposal.prior is not self._prior:
+                raise ValueError(
+                    "The proposal posterior uses a different prior object than "
+                    "this trainer, so its samples may follow another support, "
+                    "which the correction ignores. Build the proposal with this "
+                    "trainer's `build_posterior()` without `prior=`; a posterior "
+                    "loaded from disk has its own copy of the prior, so rebuild it."
+                )
             estimator = proposal.posterior_estimator
             if isinstance(estimator, ProposalCorrectedMDN):
                 estimator = estimator.net

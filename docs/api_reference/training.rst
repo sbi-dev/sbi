@@ -19,6 +19,7 @@ Training
    sbi.inference.NPE_A
    sbi.inference.NPE_B
    sbi.inference.NPE_C
+   sbi.inference.NPE_PFN
    sbi.inference.NPSE
    sbi.inference.NRE_A
    sbi.inference.NRE_B

@@ -58,7 +58,8 @@ def get_posterior_samples_on_batch(
         def sample_fun(
             posterior: NeuralPosterior, sample_shape: Shape, x: Tensor, seed: int = 0
         ) -> Tensor:
-            if isinstance(posterior, VIPosterior):
+            # An amortized q covers every x; training would replace it.
+            if isinstance(posterior, VIPosterior) and posterior._mode != "amortized":
                 posterior.set_default_x(x)
                 posterior.train()
             torch.manual_seed(seed)

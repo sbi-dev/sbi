@@ -17,9 +17,6 @@ from torch.utils.data.sampler import SubsetRandomSampler
 from torch.utils.tensorboard.writer import SummaryWriter
 
 from sbi.neural_nets.estimators import UnconditionalDensityEstimator
-from sbi.neural_nets.estimators.shape_handling import (
-    reshape_to_batch_event,
-)
 from sbi.neural_nets.factory import ZukoFlowType
 from sbi.neural_nets.net_builders.estimator_configs import (
     MARGINAL_MODELS,
@@ -31,9 +28,10 @@ from sbi.neural_nets.net_builders.estimator_configs import (
 from sbi.sbi_types import Tracker
 from sbi.utils import check_estimator_arg, get_log_root
 from sbi.utils.pbar import end_progress_line, print_progress
-from sbi.utils.sbiutils import _stacklevel_to_caller
+from sbi.utils.sbiutils import _split_train_validation, _stacklevel_to_caller
 from sbi.utils.torchutils import assert_all_finite, process_device
 from sbi.utils.tracking import TensorBoardTracker
+from sbi.utils.typechecks import validate_positive_int
 
 DensityEstimatorType = Union[
     MarginalConfigBase,
@@ -77,7 +75,8 @@ class MarginalTrainer:
         self,
         density_estimator: Optional[DensityEstimatorType] = None,
         device: str = "cpu",
-        summary_writer: Optional[SummaryWriter] = None,
+        *,
+        summary_writer: None = None,
         tracker: Optional[Tracker] = None,
         show_progress_bars: bool = True,
     ):
@@ -92,8 +91,8 @@ class MarginalTrainer:
                 that model. Alternatively, a function that takes a batch of $x$
                 and returns an `UnconditionalDensityEstimator` can be provided.
             device: Device to use for training. Can be "cpu" or "cuda".
-            summary_writer: Deprecated alias for the TensorBoard summary writer.
-                Use ``tracker`` instead.
+            summary_writer: Removed in sbi v0.28.0; passing it raises a `TypeError`.
+                Use `tracker=TensorBoardTracker(summary_writer)` instead.
             tracker: Tracking adapter used to log training progress. If None,
                 a TensorBoard tracker is created.
             show_progress_bars: Whether to show progress bars during training.
@@ -106,14 +105,11 @@ class MarginalTrainer:
         self._val_loss = float("Inf")
 
         if summary_writer is not None:
-            warn(
-                "summary_writer is deprecated. Use tracker instead.",
-                FutureWarning,
-                stacklevel=2,
+            raise TypeError(
+                "`summary_writer` was removed in sbi v0.28.0. Pass "
+                "`tracker=TensorBoardTracker(summary_writer)` instead, with "
+                "`from sbi.utils.tracking import TensorBoardTracker`."
             )
-            if tracker is not None:
-                raise ValueError("Pass only one of summary_writer or tracker.")
-            tracker = TensorBoardTracker(summary_writer)
 
         self._tracker = self._default_tracker() if tracker is None else tracker
 
@@ -149,8 +145,9 @@ class MarginalTrainer:
             )
         elif isinstance(density_estimator, ZukoFlowType):
             warn(
-                "Passing a ZukoFlowType is deprecated. Use a marginal config "
-                "instead, e.g. `from sbi.neural_nets import MarginalNSFConfig`.",
+                "Passing a ZukoFlowType is deprecated and will be removed in sbi "
+                "v0.29.0. Use a marginal config instead, e.g. "
+                "`from sbi.neural_nets import MarginalNSFConfig`.",
                 FutureWarning,
                 stacklevel=2,
             )
@@ -160,8 +157,8 @@ class MarginalTrainer:
             ).build
         elif isinstance(density_estimator, str):
             warn(
-                "Passing a string for `density_estimator` is deprecated. Use a "
-                "marginal config instead, e.g. "
+                "Passing a string for `density_estimator` is deprecated and will be "
+                "removed in sbi v0.30.0. Use a marginal config instead, e.g. "
                 "`from sbi.neural_nets import MarginalNSFConfig`.",
                 FutureWarning,
                 stacklevel=2,
@@ -192,16 +189,11 @@ class MarginalTrainer:
 
         # Get total number of training examples.
         num_examples = x.size(0)
-        # Select random train and validation splits from (theta, x) pairs.
-        num_training_examples = int((1 - validation_fraction) * num_examples)
-        num_validation_examples = num_examples - num_training_examples
-
-        # Separate indices for training and validation
-        permuted_indices = torch.randperm(num_examples)
-        self.train_indices, self.val_indices = (
-            permuted_indices[:num_training_examples],
-            permuted_indices[num_training_examples:],
+        self.train_indices, self.val_indices = _split_train_validation(
+            num_examples, validation_fraction, "append_samples"
         )
+        num_training_examples = len(self.train_indices)
+        num_validation_examples = len(self.val_indices)
 
         train_loader_kwargs = {
             "batch_size": min(training_batch_size, num_training_examples),
@@ -224,6 +216,11 @@ class MarginalTrainer:
         return train_loader, val_loader
 
     def append_samples(self, x) -> "MarginalTrainer":
+        if not isinstance(x, Tensor) or x.dtype != torch.float32:
+            raise ValueError(
+                "x must be a torch.Tensor of dtype float32, got "
+                f"{type(x).__name__} of dtype {getattr(x, 'dtype', None)}."
+            )
         self._x = x
         return self
 
@@ -243,7 +240,8 @@ class MarginalTrainer:
                 "Neural network has not been initialized. Please call `train` first."
             )
         else:
-            x = reshape_to_batch_event(x, event_shape=self._neural_net.input_shape)
+            # Built-in flows take flat rows; `reshape` raises on a size mismatch.
+            x = x.reshape(x.shape[0], *self._neural_net.input_shape)
         loss = self._neural_net.loss(x)
         assert_all_finite(loss, "loss")
         return loss
@@ -278,6 +276,8 @@ class MarginalTrainer:
             Density estimator that approximates the distribution $p(x)$.
         """
 
+        validate_positive_int(max_num_epochs, "max_num_epochs")
+
         # fake round setting just for compatibility with NeuralInference
         self._round = 0
 
@@ -298,11 +298,13 @@ class MarginalTrainer:
 
         self.optimizer = Adam(list(self._neural_net.parameters()), lr=learning_rate)
         self.epoch, self._val_loss = 0, float("Inf")
+        self._best_val_loss = float("Inf")
+        self._epochs_since_last_improvement = 0
+        self._best_model_state_dict = None
 
         self._neural_net.to(self._device)
-        while self.epoch <= max_num_epochs and not self._converged(
-            self.epoch, stop_after_epochs
-        ):
+        converged = False
+        while not converged and self.epoch < max_num_epochs:
             # Train for a single epoch.
             self._neural_net.train()
             train_loss_sum = 0
@@ -351,14 +353,11 @@ class MarginalTrainer:
 
             self._maybe_show_progress(self._show_progress_bars, self.epoch)
 
+            converged = self._converged(stop_after_epochs)
+
         end_progress_line()
-        if self.epoch > max_num_epochs:
-            # The `and` above short-circuits on the last check, so `_converged` never
-            # saw the final epoch. Score it here before choosing the weights to keep.
-            if self._val_loss < self._best_val_loss:
-                self._best_val_loss = self._val_loss
-                self._best_model_state_dict = deepcopy(self._neural_net.state_dict())
-            elif self._best_model_state_dict is not None:
+        if not converged:
+            if self._best_model_state_dict is not None:
                 self._neural_net.load_state_dict(self._best_model_state_dict)
             warn(
                 f"Maximum number of epochs `max_num_epochs={max_num_epochs}` reached, "
@@ -388,13 +387,12 @@ class MarginalTrainer:
         )
         return TensorBoardTracker(SummaryWriter(logdir))
 
-    def _converged(self, epoch: int, stop_after_epochs: int) -> bool:
+    def _converged(self, stop_after_epochs: int) -> bool:
         """Return whether the training converged yet and save best model state so far.
 
         Checks for improvement in validation performance over previous epochs.
 
         Args:
-            epoch: Current epoch in training.
             stop_after_epochs: How many fruitless epochs to let pass before stopping.
 
         Returns:
@@ -405,8 +403,8 @@ class MarginalTrainer:
         assert self._neural_net is not None
         neural_net = self._neural_net
 
-        # (Re)-start the epoch count with the first epoch or any improvement.
-        if epoch == 0 or self._val_loss < self._best_val_loss:
+        # (Re)-start the epoch count with any improvement.
+        if self._val_loss < self._best_val_loss:
             self._best_val_loss = self._val_loss
             self._epochs_since_last_improvement = 0
             self._best_model_state_dict = deepcopy(neural_net.state_dict())
@@ -415,7 +413,8 @@ class MarginalTrainer:
 
         # If no validation improvement over many epochs, stop training.
         if self._epochs_since_last_improvement > stop_after_epochs - 1:
-            neural_net.load_state_dict(self._best_model_state_dict)
+            if self._best_model_state_dict is not None:
+                neural_net.load_state_dict(self._best_model_state_dict)
             converged = True
 
         return converged

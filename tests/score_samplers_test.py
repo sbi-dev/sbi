@@ -407,6 +407,32 @@ def test_ensure_lam_positive_definite_keeps_well_conditioned_tall_data():
     assert torch.allclose(corrected, posterior_precision, rtol=1e-6)
 
 
+def test_ensure_lam_positive_definite_gradient():
+    """At a repeated eigenvalue of a mixed-sign `Lam`, the gradient of the correction
+    matches central differences along a random symmetric perturbation (issue #2197).
+    """
+    num_trials, dtype = 3, torch.float64
+    basis = torch.linalg.qr(torch.randn(3, 3, dtype=dtype)).Q
+    lam = basis @ torch.diag(torch.tensor([-0.25, -0.25, 2.0], dtype=dtype)) @ basis.mT
+    perturbation = torch.randn(3, 3, dtype=dtype)
+    perturbation = perturbation + perturbation.mT
+    prior_precision = torch.eye(3, dtype=dtype).expand(1, 1, 3, 3)
+
+    def correction(step: float | Tensor) -> Tensor:
+        # Such that (1 - N) * prior + sum(posterior) = lam + step * perturbation.
+        posterior_sum = lam + step * perturbation + (num_trials - 1) * prior_precision
+        posterior_precision = (posterior_sum / num_trials).expand(1, num_trials, 3, 3)
+        _, corrected = ensure_lam_positive_definite(
+            prior_precision, posterior_precision, num_trials
+        )
+        return ((corrected - posterior_precision) * perturbation).sum()
+
+    step = torch.zeros((), dtype=dtype, requires_grad=True)
+    (derivative,) = torch.autograd.grad(correction(step), step)
+    finite_difference = (correction(1e-5) - correction(-1e-5)) / 2e-5
+    assert torch.allclose(derivative, finite_difference, rtol=1e-6)
+
+
 @pytest.mark.parametrize("sde_type", ["vp", "ve", "subvp"])
 @pytest.mark.parametrize("iid_method", ["gauss", "jac_gauss"])
 def test_iid_score_is_exact_for_linear_gaussian(sde_type, iid_method):
@@ -586,6 +612,26 @@ def test_fnpe_divergence_error_names_cause():
 
     with pytest.raises(RuntimeError, match=r"No finite sample.*\(1000 here\)"):
         posterior.sample((100,), x=torch.ones((1000, 1)), steps=100)
+
+
+def test_sample_returns_partial_results_flat(monkeypatch):
+    """A short rejection batch must not be reshaped to the requested count."""
+    estimator = _build_gaussian_score_estimator(
+        "vp", (2,), torch.ones(2), torch.ones(2)
+    ).vector_field_estimator
+    prior = Independent(Normal(torch.zeros(2), torch.ones(2)), 1)
+    posterior = VectorFieldPosterior(estimator, prior, sample_with="ode")
+
+    def partial_sample(**kwargs):
+        return torch.randn(3, 1, 2), torch.tensor(0.5)
+
+    monkeypatch.setattr(
+        "sbi.inference.posteriors.vector_field_posterior.rejection.accept_reject_sample",
+        partial_sample,
+    )
+
+    samples = posterior.sample((10,), x=torch.ones(1), return_partial_on_timeout=True)
+    assert samples.shape == (3, 2)
 
 
 @pytest.mark.parametrize(

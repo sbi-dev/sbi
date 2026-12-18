@@ -748,6 +748,26 @@ class UniformNormalPosterior(Distribution):
         return self._variance
 
 
+def _log_normal_upper_tail(z: Tensor) -> Tensor:
+    """log(1 - Phi(z)), with the asymptotic series (Abramowitz and Stegun 7.1.23)
+    where erfc would underflow or its second derivative overflow in float32.
+
+    Unlike torch.special.log_ndtr, it runs on MPS.
+    """
+    use_direct = z < 8.0
+    z_direct = torch.where(use_direct, z, 8.0)
+    z_series = torch.where(use_direct, 8.0, z)
+    direct = torch.log(0.5 * torch.erfc(z_direct / math.sqrt(2)))
+    inv_sq = z_series.pow(-2)
+    series = (
+        -0.5 * z_series.pow(2)
+        - torch.log(z_series)
+        - 0.5 * math.log(2 * math.pi)
+        + torch.log1p(inv_sq * (-1 + inv_sq * (3 + inv_sq * (-15 + 105 * inv_sq))))
+    )
+    return torch.where(use_direct, direct, series)
+
+
 class UniformNormalConvolution(Distribution):
     """Convolution of a uniform distribution with a normal distribution.
 
@@ -814,18 +834,20 @@ class UniformNormalConvolution(Distribution):
         u_hi = torch.maximum(self.scale * self.low, self.scale * self.high)
         z_lo = (value - u_lo) / self.noise
         z_hi = (value - u_hi) / self.noise
-        # Take the CDF difference from the small tail probabilities on value's side
-        # of the box, so it does not round to zero (and lose its gradient) there.
+        # The mass Phi(-near) - Phi(-far) from the tail probabilities on value's side
+        # of the box, in log space, so it keeps its slope far outside the box.
         right = z_lo + z_hi > 0
         near = torch.where(right, z_hi, -z_lo)
         far = torch.where(right, z_lo, -z_hi)
-        mass = 0.5 * (torch.erfc(near / math.sqrt(2)) - torch.erfc(far / math.sqrt(2)))
-        tiny = torch.finfo(mass.dtype).tiny
         # A box much narrower than the noise is a Gaussian up to O(width^2 / noise^2),
-        # where the CDF difference above would cancel.
+        # where the CDF difference would cancel.
         narrow = u_hi - u_lo < 1e-3 * self.noise
         width = torch.where(narrow, 1.0, u_hi - u_lo)
-        box = torch.log(mass.clamp_min(tiny)) - torch.log(width)
+        log_near = _log_normal_upper_tail(near)
+        log_ratio = torch.where(narrow, -1.0, _log_normal_upper_tail(far) - log_near)
+        # Far out, near and far can round together in float32 just above `narrow`.
+        log_ratio = log_ratio.clamp_max(-torch.finfo(log_ratio.dtype).tiny)
+        box = log_near + torch.log(-torch.expm1(log_ratio)) - torch.log(width)
         point = Normal((u_lo + u_hi) / 2, self.noise, validate_args=False)
         return torch.where(narrow, point.log_prob(value), box)
 
@@ -947,3 +969,55 @@ def add_diag_or_dense(
         return torch.diag_embed(A_diag_or_dense) + B_diag_or_dense
     else:
         raise ValueError("Incompatible dimensions for addition")
+
+
+class _EigenvalueMap(torch.autograd.Function):
+    r"""Computes :math:`V \operatorname{diag}(\text{values}) V^T`, where `values` map
+    the `eigenvalues` of `matrix`, with eigenvectors `V`.
+
+    The map is piecewise linear: two eigenvalues lie on the same linear piece when
+    their `slopes` agree and the boolean mask `pieces`, which separates parts with a
+    jump between them, agrees. The backward of `torch.linalg.eigh` divides by
+    eigenvalue gaps and is NaN at repeated eigenvalues. This backward uses the divided
+    differences of the map instead (Daleckii-Krein): the slope within a piece, which
+    is finite.
+    """
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(
+        matrix: Tensor,
+        eigenvalues: Tensor,
+        eigenvectors: Tensor,
+        values: Tensor,
+        slopes: Tensor,
+        pieces: Tensor,
+    ) -> Tensor:
+        return (eigenvectors * values[..., None, :]) @ eigenvectors.mT
+
+    @staticmethod
+    def setup_context(ctx, inputs, output) -> None:
+        ctx.save_for_backward(*inputs[1:])
+
+    @staticmethod
+    def backward(ctx, grad_output: Tensor) -> Tuple[Optional[Tensor], ...]:
+        eigenvalues, eigenvectors, values, slopes, pieces = ctx.saved_tensors
+        grad_output = grad_output.to(eigenvectors.dtype)  # autocast in the forward
+        rotated = eigenvectors.mT @ grad_output @ eigenvectors
+        slope = slopes[..., :, None]
+        same_piece = (slope == slopes[..., None, :]) & (
+            pieces[..., :, None] == pieces[..., None, :]
+        )
+        gaps = eigenvalues[..., :, None] - eigenvalues[..., None, :]
+        rises = values[..., :, None] - values[..., None, :]
+        divided_differences = torch.where(
+            same_piece, slope, rises / torch.where(same_piece, 1.0, gaps)
+        )
+        # The diagonal, along the eigenvalues, flows through `values`.
+        divided_differences = divided_differences * (
+            1 - torch.eye(values.shape[-1]).to(values)
+        )
+        symmetric = (rotated + rotated.mT) / 2
+        grad_matrix = eigenvectors @ (divided_differences * symmetric) @ eigenvectors.mT
+        return grad_matrix, None, None, rotated.diagonal(dim1=-2, dim2=-1), None, None

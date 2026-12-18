@@ -22,7 +22,6 @@ import torch
 from torch import Tensor, ones
 from torch.distributions import Distribution
 from torch.utils import data
-from torch.utils.tensorboard.writer import SummaryWriter
 
 from sbi import utils as utils
 from sbi.inference import MaskedNeuralInference, NeuralInference
@@ -77,7 +76,7 @@ from sbi.utils.user_input_checks import validate_inputs
 # TODO: Maybe a mixin could be a good idea for functions which are shared among the two?
 
 
-def _converged_on_noisy_loss(self, epoch: int, stop_after_epochs: int) -> bool:
+def _converged_on_noisy_loss(self, stop_after_epochs: int) -> bool:
     """Return whether the training converged yet and save best model state so far.
 
     Diffusion or flow matching objectives are inherently more stochastic than MLE
@@ -91,7 +90,6 @@ def _converged_on_noisy_loss(self, epoch: int, stop_after_epochs: int) -> bool:
         fashion over the most recent 2 × stop_after_epochs loss values.
 
     Args:
-        epoch: Current epoch in training.
         stop_after_epochs: How many fruitless epochs to let pass before stopping.
 
     Returns:
@@ -101,12 +99,6 @@ def _converged_on_noisy_loss(self, epoch: int, stop_after_epochs: int) -> bool:
 
     assert self._neural_net is not None, "Initialize self._neural_net."
     neural_net = self._neural_net
-
-    # A stale best-val-loss would stop this run early on the earlier run's weights.
-    if epoch == 0:
-        self._best_val_loss = float("inf")
-        self._epochs_since_last_improvement = 0
-        self._best_model_state_dict = None
 
     # Check if we have a new best loss
     if self._val_loss < self._best_val_loss:
@@ -179,6 +171,23 @@ class _VectorFieldTrainingMixin:
         ]
         batch_size = next(t for t in tensors if t is not None).shape[0]
         return repeated, validation_times.repeat_interleave(batch_size, dim=0)
+
+    @staticmethod
+    def _mean_over_validation_times(losses: Tensor, validation_times: Tensor) -> Tensor:
+        """Average the losses of a repeated validation batch over the times.
+
+        Without this, the validation loss of each sample would be summed over the
+        validation times and not be on the scale of the training loss.
+
+        Args:
+            losses: Losses `(num_times * batch_size,)` of a batch repeated with
+                `_repeat_for_validation_times`.
+            validation_times: Times `(num_times,)` at which the loss was evaluated.
+
+        Returns:
+            The losses `(batch_size,)` of each sample, averaged over the times.
+        """
+        return losses.reshape(validation_times.shape[0], -1).mean(dim=0)
 
     def _train_epoch(
         self,
@@ -278,8 +287,9 @@ class VectorFieldTrainer(
             None,
         ] = None,
         device: str = "cpu",
-        logging_level: Union[int, str] = "WARNING",
-        summary_writer: Optional[SummaryWriter] = None,
+        logging_level: Optional[Union[int, str]] = None,
+        *,
+        summary_writer: None = None,
         tracker: Optional[Tracker] = None,
         show_progress_bars: bool = True,
     ):
@@ -301,8 +311,8 @@ class VectorFieldTrainer(
                 transformer_cross_attn). Alternatively, a function that
                 builds a custom neural network can be provided.
             device: Device to run the training on.
-            logging_level: Logging level for the training. Can be an integer or a
-                string.
+            logging_level: Deprecated, it has no effect and goes in sbi v0.29.0.
+                Use `logging.getLogger("sbi").setLevel(...)` instead.
             tracker: Tracking adapter used to log training metrics. If None, a
                 TensorBoard tracker is used with a default log directory.
             show_progress_bars: Whether to show progress bars during training.
@@ -412,6 +422,7 @@ class VectorFieldTrainer(
             num_infs,
             exclude_invalid_x,
             algorithm=f"Single-round {inference_name}",
+            nan_padding=self._nan_tolerant_x_embedding() is not None,
         )
 
         self._data_round_index.append(current_round)
@@ -424,10 +435,7 @@ class VectorFieldTrainer(
         self._proposal_roundwise.append(proposal)
 
         if self._prior is None or isinstance(self._prior, ImproperEmpirical):
-            theta_prior = self.get_simulations()[0].to(self._device)
-            self._prior = ImproperEmpirical(
-                theta_prior, ones(theta_prior.shape[0], device=self._device)
-            )
+            self._set_improper_prior_from_simulations()
 
         return self
 
@@ -701,6 +709,9 @@ class VectorFieldTrainer(
             **loss_args_to_kwargs(loss_args),
         )
 
+        if validation_times is not None:
+            losses = self._mean_over_validation_times(losses, validation_times)
+
         return losses
 
     def _get_start_index(self, context: StartIndexContext) -> int:
@@ -792,8 +803,9 @@ class MaskedVectorFieldTrainer(
         posterior_observed_idx: Optional[list | Tensor] = None,
         prior: Optional[Distribution] = None,
         device: str = "cpu",
-        logging_level: Union[int, str] = "WARNING",
-        summary_writer: Optional[SummaryWriter] = None,
+        logging_level: Optional[Union[int, str]] = None,
+        *,
+        summary_writer: None = None,
         tracker: Optional[Tracker] = None,
         show_progress_bars: bool = True,
     ):
@@ -816,10 +828,10 @@ class MaskedVectorFieldTrainer(
                 the default prior of `build_posterior` (rejection of samples outside
                 its support, iid sampling). Training does not use it.
             device: Device to run the training on.
-            logging_level: Logging level for the training. Can be an integer or a
-                string.
-            summary_writer: Deprecated alias for the TensorBoard summary writer.
-                Use ``tracker`` instead.
+            logging_level: Deprecated, it has no effect and goes in sbi v0.29.0.
+                Use `logging.getLogger("sbi").setLevel(...)` instead.
+            summary_writer: Removed in sbi v0.28.0; passing it raises a `TypeError`.
+                Use `tracker=TensorBoardTracker(summary_writer)` instead.
             tracker: Tracking adapter used to log training metrics. If None, a
                 TensorBoard tracker is used with a default log directory.
             show_progress_bars: Whether to show progress bars during training.
@@ -1344,6 +1356,9 @@ class MaskedVectorFieldTrainer(
             loss_mask=valid_batch,
             **loss_args_to_kwargs(loss_args),
         )
+
+        if validation_times is not None:
+            losses = self._mean_over_validation_times(losses, validation_times)
 
         return losses
 
