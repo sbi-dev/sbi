@@ -15,6 +15,7 @@ from sbi.inference import NLE_A, NPE_C, NRE_A
 from sbi.inference.posteriors import (
     DirectPosterior,
     EnsemblePosterior,
+    ImportanceSamplingPosterior,
     MCMCPosterior,
 )
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
@@ -531,6 +532,58 @@ def test_ensemble_zero_samples(method: str):
     samples = getattr(ensemble, method)((0, 5), x=x)
 
     assert samples.shape == (0, 5, *getattr(ensemble, method)((1,), x=x).shape[1:])
+
+
+class _BatchedTractablePosterior(TractablePosterior):
+    def sample_batched(self, sample_shape, x, **kwargs):
+        return self.potential_fn.posterior.sample((*sample_shape, x.shape[0]))
+
+
+class _UnusablePosterior(TractablePosterior):
+    """Raises on every call that a posterior of weight zero must not get."""
+
+    def sample(self, *args, **kwargs):
+        raise RuntimeError("sample() called")
+
+    def sample_batched(self, *args, **kwargs):
+        raise RuntimeError("sample_batched() called")
+
+    def log_prob(self, *args, **kwargs):
+        raise RuntimeError("log_prob() called")
+
+    def log_prob_batched(self, *args, **kwargs):
+        raise RuntimeError("log_prob_batched() called")
+
+
+def test_ensemble_never_calls_a_posterior_of_weight_zero():
+    gaussian = MultivariateNormal(zeros(2), eye(2))
+    potential = PosteriorPotential(gaussian, gaussian)
+    ensemble = EnsemblePosterior(
+        [_BatchedTractablePosterior(potential), _UnusablePosterior(potential)],
+        weights=[1.0, 0.0],
+    )
+    x, theta = zeros(1, 2), torch.randn(4, 2)
+
+    assert ensemble.sample((5,), x=x).shape == (5, 2)
+    assert ensemble.sample_batched((5,), x=zeros(3, 2)).shape == (5, 3, 2)
+    assert_close(ensemble.log_prob(theta, x=x), gaussian.log_prob(theta))
+
+
+def test_ensemble_rejects_importance_weighted_samples():
+    """Raw importance samples come with weights, which the ensemble cannot mix. It
+    says so before sampling, also when a posterior would draw zero samples."""
+    gaussian = MultivariateNormal(zeros(2), eye(2))
+    potential = PosteriorPotential(gaussian, gaussian)
+    sir = ImportanceSamplingPosterior(potential, gaussian)
+    raw = ImportanceSamplingPosterior(potential, gaussian, method="importance")
+
+    with pytest.raises(ValueError, match="method='sir'"):
+        EnsemblePosterior([sir, raw]).sample((1,), x=zeros(1, 2))
+    with pytest.raises(ValueError, match="method='sir'"):
+        EnsemblePosterior([sir, sir]).sample((1,), x=zeros(1, 2), method="importance")
+    # Without weight, the raw posterior is never asked.
+    ensemble = EnsemblePosterior([sir, raw], weights=[1.0, 0.0])
+    assert ensemble.sample((3,), x=zeros(1, 2)).shape == (3, 2)
 
 
 def test_ensemble_inherits_only_known_members_of_neural_posterior():

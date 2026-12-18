@@ -8,6 +8,7 @@ from torch import Tensor
 from torch.distributions import Distribution
 
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
+from sbi.inference.posteriors.importance_posterior import ImportanceSamplingPosterior
 from sbi.sbi_types import Shape, TorchTransform
 from sbi.utils.sbiutils import _apply_to_transform, gradient_ascent, mcmc_transform
 from sbi.utils.torchutils import process_device
@@ -281,14 +282,23 @@ class EnsemblePosterior(NeuralPosterior):
             shape
         )
 
+    def _active(self) -> List[int]:
+        """Indices of the posteriors with a positive weight.
+
+        A posterior of weight zero is never drawn and adds nothing to the density,
+        so it is never called: it may not even be able to answer, e.g., a VI
+        posterior trained on another `x`.
+        """
+        return self._weights.nonzero().flatten().tolist()
+
     def sample(
         self, sample_shape: Shape = torch.Size(), x: Optional[Tensor] = None, **kwargs
     ) -> Tensor:
         r"""Return samples from posterior ensemble.
 
         All posteriors check `x` before any of them samples. The posterior of each
-        sample is drawn according to the weights, and every posterior is asked for
-        its number of samples, also when it is zero.
+        sample is drawn according to the weights, and every posterior with a positive
+        weight is asked for its number of samples, also when it is zero.
 
         All kwargs are passed directly through to `posterior.sample()`.
 
@@ -303,21 +313,32 @@ class EnsemblePosterior(NeuralPosterior):
             Samples drawn from the ensemble distribution.
 
         Raises:
-            ValueError: If any posterior cannot take `x`, or if a posterior returns
+            ValueError: If any posterior cannot take `x`, if an importance sampling
+                posterior uses `method='importance'`, or if a posterior returns
                 fewer samples than requested, e.g., with
                 `return_partial_on_timeout=True`.
         """
         sample_shape = torch.Size(sample_shape)
         x = self._x_else_default_x(x)
         self._check_x(x, **kwargs)
+        for k in self._active():
+            posterior = self.posteriors[k]
+            if (
+                isinstance(posterior, ImportanceSamplingPosterior)
+                and kwargs.get("method", posterior.method) == "importance"
+            ):
+                raise ValueError(
+                    "Importance sampling with method='importance' returns weighted "
+                    "samples, which the ensemble cannot mix. Use method='sir'."
+                )
         counts = torch.bincount(
             self._draw_posteriors((sample_shape.numel(),)),
             minlength=self.num_components,
         ).tolist()
         samples = []
-        for posterior, count in zip(self.posteriors, counts, strict=True):
-            samples.append(posterior.sample((count,), x=x, **kwargs))
-            _require_all_samples(samples[-1].shape[0], count)
+        for k in self._active():
+            samples.append(self.posteriors[k].sample((counts[k],), x=x, **kwargs))
+            _require_all_samples(samples[-1].shape[0], counts[k])
         samples = torch.cat(samples)
         # The samples are sorted by posterior, so any slice would be biased.
         samples = samples[torch.randperm(samples.shape[0], device=samples.device)]
@@ -332,7 +353,8 @@ class EnsemblePosterior(NeuralPosterior):
         r"""Return samples from the posterior ensemble for a batch of observations.
 
         The posterior of each sample is drawn for every observation separately. Each
-        posterior is asked once: for the observations that need samples from it, and
+        posterior with a positive weight is asked once: for the observations that
+        need samples from it, and
         for the largest number of samples that one of them needs.
 
         All kwargs are passed directly through to `posterior.sample_batched()`.
@@ -354,7 +376,8 @@ class EnsemblePosterior(NeuralPosterior):
         # same order.
         index = self._draw_posteriors((num_obs, num_samples))
         samples = []
-        for k, posterior in enumerate(self.posteriors):
+        for k in self._active():
+            posterior = self.posteriors[k]
             counts = (index == k).sum(dim=1)
             num_draws = int(counts.max())
             # Without any draw, the posterior gets a request for zero samples.
@@ -437,13 +460,16 @@ class EnsemblePosterior(NeuralPosterior):
         if not individually:
             self._require_normalized(x.shape[0], **kwargs)
 
-        log_probs = [
-            posterior.log_prob(theta, x=x, **kwargs) for posterior in self.posteriors
-        ]
         if individually:
+            log_probs = [
+                posterior.log_prob(theta, x=x, **kwargs)
+                for posterior in self.posteriors
+            ]
             log_weights = torch.log(self.weights).reshape(-1, *[1] * log_probs[0].ndim)
             return log_weights, torch.stack(log_probs)
-        return self._mix(log_probs)
+        return self._mix([
+            self.posteriors[k].log_prob(theta, x=x, **kwargs) for k in self._active()
+        ])
 
     def log_prob_batched(self, theta: Tensor, x: Tensor, **kwargs) -> Tensor:
         r"""Returns the log-probability of the ensemble for a batch of observations.
@@ -465,18 +491,18 @@ class EnsemblePosterior(NeuralPosterior):
         """
         self._require_normalized(1, **kwargs)
         return self._mix([
-            posterior.log_prob_batched(theta, x=x, **kwargs)
-            for posterior in self.posteriors
+            self.posteriors[k].log_prob_batched(theta, x=x, **kwargs)
+            for k in self._active()
         ])
 
     def _mix(self, log_probs: List[Tensor]) -> Tensor:
-        """Return the log of the weighted sum of the posteriors' densities."""
+        """Return the log of the weighted sum of the densities of the posteriors with
+        a positive weight, given in the order of `_active()`."""
         # A posterior with weight zero stays out of the sum and of its gradient: its
         # density can be +inf, and the gradient of its density NaN.
-        active = self._weights.nonzero().flatten().tolist()
-        log_weights = torch.log(self.weights[active])
+        log_weights = torch.log(self.weights[self._active()])
         return torch.logsumexp(
-            torch.stack([log_weights[i] + log_probs[k] for i, k in enumerate(active)]),
+            torch.stack([w + lp for w, lp in zip(log_weights, log_probs, strict=True)]),
             dim=0,
         )
 
