@@ -11,7 +11,12 @@ from torch.distributions import MultivariateNormal
 
 from sbi.inference import DirectPosterior, VectorFieldPosterior
 from sbi.inference.posteriors.npe_a_posterior import NPE_A_Posterior
-from sbi.neural_nets import posterior_flow_nn, posterior_nn, posterior_score_nn
+from sbi.neural_nets import (
+    FlowMatchingConfig,
+    posterior_flow_nn,
+    posterior_nn,
+    posterior_score_nn,
+)
 from sbi.samplers.rejection.rejection import count_accepted
 from sbi.utils import BoxUniform, RestrictedPrior
 from sbi.utils.torchutils import process_device
@@ -321,3 +326,50 @@ def test_vector_field_log_prob_batched_pairs_theta_with_observations(
     torch.testing.assert_close(unnormalized, expected, rtol=1e-3, atol=1e-3)
     torch.testing.assert_close(one_row_each, expected[:1], rtol=1e-3, atol=1e-3)
     torch.testing.assert_close(normalized, unnormalized - mass.log())
+
+
+@pytest.mark.parametrize("estimator_type", ["flow", "score", "compose"])
+def test_vector_field_sample_and_log_prob_matches_log_prob(estimator_type):
+    """One ODE solve must give the same samples' density as `log_prob()`, inside a
+    box that cuts off part of the mass."""
+    torch.manual_seed(0)
+    prior = BoxUniform(-torch.ones(2), torch.ones(2))
+    if estimator_type == "compose":
+        theta = torch.randn(200, 2)
+        estimator = FlowMatchingConfig(compose_standardization=True).build(
+            theta, theta + 0.1 * torch.randn_like(theta)
+        )
+        estimator._theta_scale.copy_(torch.tensor([[2.0, 3.0]]))
+        posterior = VectorFieldPosterior(estimator, prior)
+    else:
+        posterior = _posterior(estimator_type, prior)
+    x_o = torch.zeros(1, 2)
+
+    samples, log_probs = posterior.sample_and_log_prob((5, 4), x=x_o)
+
+    assert samples.shape == (5, 4, 2)
+    assert log_probs.shape == (5, 4)
+    assert (samples.abs() <= 1).all()
+    expected = posterior.log_prob(samples.reshape(-1, 2), x=x_o).reshape(5, 4)
+    assert torch.allclose(log_probs, expected, atol=1e-3)
+
+
+def test_vector_field_sample_and_log_prob_without_rejection():
+    torch.manual_seed(0)
+    prior = BoxUniform(-0.5 * torch.ones(2), 0.5 * torch.ones(2))
+    posterior = _posterior("flow", prior)
+
+    samples, log_probs = posterior.sample_and_log_prob(
+        (200,), x=torch.zeros(1, 2), reject_outside_prior=False
+    )
+
+    outside = (samples.abs() > 0.5).any(-1)
+    assert outside.any() and not outside.all()
+    assert torch.isneginf(log_probs[outside]).all()
+    assert torch.isfinite(log_probs[~outside]).all()
+
+
+def test_vector_field_sample_and_log_prob_rejects_iid_x():
+    posterior = _posterior("flow", BoxUniform(-torch.ones(2), torch.ones(2)))
+    with pytest.raises(ValueError, match="single observation"):
+        posterior.sample_and_log_prob((3,), x=torch.zeros(2, 2))
