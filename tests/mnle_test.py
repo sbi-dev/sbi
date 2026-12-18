@@ -29,6 +29,7 @@ from sbi.inference.potentials.likelihood_based_potential import (
 )
 from sbi.neural_nets import likelihood_nn
 from sbi.neural_nets.embedding_nets import FCEmbedding
+from sbi.neural_nets.net_builders import build_mnle
 from sbi.utils import BoxUniform, mcmc_transform
 from sbi.utils.metrics import check_c2st
 from sbi.utils.sbiutils import seed_all_backends
@@ -528,3 +529,19 @@ def test_conditioned_potential_without_marginal_prior_raises(mnle_with_condition
     )
     with pytest.raises(ValueError, match="Pass `prior`"):
         potential_fn.condition_on_theta(theta_o[:, 2:], [0, 1])
+
+
+@pytest.mark.parametrize(
+    "x",
+    (
+        torch.randint(0, 3, (20, 1)).float(),
+        torch.randn(20, 1),
+        torch.cat([torch.randint(0, 3, (20, 1)).float(), torch.randn(20, 1)], 1),
+    ),
+    ids=("discrete", "continuous", "discrete_first"),
+)
+def test_mnle_rejects_x_without_continuous_then_discrete_columns(x):
+    """Test that x without continuous columns followed by discrete ones raises a
+    clear error, not one during training."""
+    with pytest.raises(ValueError, match="at least one continuous column"):
+        build_mnle(x, torch.randn(20, 2))

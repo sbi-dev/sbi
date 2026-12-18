@@ -99,6 +99,7 @@ from sbi.utils.user_input_checks import (
     check_sbi_inputs,
     process_prior,
     process_simulator,
+    reject_scalar_prior,
 )
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
 
@@ -1467,6 +1468,18 @@ class NeuralInference(
             NeuralInference object (returned so that this function is chainable).
         """
 
+        # NLE and NRE posteriors reject a scalar prior: say so before training.
+        reject_scalar_prior(self._prior)
+        if data_device is None:
+            data_device = self._device
+        theta, x = validate_theta_and_x(
+            theta,
+            x,
+            data_device=data_device,
+            training_device=self._device,
+            prior=self._prior,
+        )
+
         is_valid_x, num_nans, num_infs = handle_invalid_x(x, exclude_invalid_x)
 
         x = x[is_valid_x]
@@ -1476,12 +1489,6 @@ class NeuralInference(
         warn_if_invalid_for_zscoring(x)
         nle_nre_apt_msg_on_invalid_x(
             num_nans, num_infs, exclude_invalid_x, algorithm or type(self).__name__
-        )
-
-        if data_device is None:
-            data_device = self._device
-        theta, x = validate_theta_and_x(
-            theta, x, data_device=data_device, training_device=self._device
         )
 
         prior_masks = mask_sims_from_prior(int(from_round), theta.size(0))

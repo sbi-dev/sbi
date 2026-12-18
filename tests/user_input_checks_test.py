@@ -26,7 +26,7 @@ from torch.distributions import (
 from torch.testing import assert_close
 
 from sbi.analysis import conditional_potential
-from sbi.inference import NPE_A, NPE_C, simulate_for_sbi
+from sbi.inference import FMPE, NLE_A, NPE_A, NPE_C, NRE_B, simulate_for_sbi
 from sbi.inference.posteriors import EnsemblePosterior
 from sbi.inference.posteriors.direct_posterior import DirectPosterior
 from sbi.inference.posteriors.mcmc_posterior import MCMCPosterior
@@ -59,6 +59,7 @@ from sbi.utils.user_input_checks import (
     process_prior,
     process_simulator,
     process_x,
+    validate_theta_and_x,
 )
 from sbi.utils.user_input_checks_utils import (
     CustomPriorWrapper,
@@ -414,6 +415,43 @@ def test_process_x(x, x_shape):
 def test_process_x_rejects_empty_batch(x_event_shape):
     with pytest.raises(ValueError, match="batch dimension is empty"):
         process_x(torch.empty(0, 3), x_event_shape)
+
+
+@pytest.mark.parametrize(
+    "theta_shape, x_shape, theta_out, x_out",
+    (
+        ((5,), (5, 3), (5, 1), (5, 3)),
+        ((5, 2), (5,), (5, 2), (5, 1)),
+        ((), (), (1, 1), (1, 1)),
+    ),
+)
+def test_validate_theta_and_x_gives_each_input_a_column(
+    theta_shape, x_shape, theta_out, x_out
+):
+    """Test that flat or 0-d theta and x each get a column, independently."""
+    theta, x = validate_theta_and_x(torch.zeros(theta_shape), torch.zeros(x_shape))
+    assert theta.shape == theta_out
+    assert x.shape == x_out
+
+
+@pytest.mark.parametrize("trainer", (NPE_C, NLE_A, NRE_B, FMPE))
+def test_append_simulations_rejects_theta_narrower_than_prior(trainer):
+    """Test that flat theta for a two-parameter prior raises instead of training a
+    one-parameter posterior."""
+    inference = trainer(prior=BoxUniform(-ones(2), ones(2)))
+    with pytest.raises(ValueError, match="prior has 2 parameter"):
+        inference.append_simulations(torch.zeros(10), torch.zeros(10, 3))
+
+
+def test_npe_append_refused_for_missing_prior_stores_nothing():
+    """Test that NPE without a prior refuses a proposal before storing the batch, so a
+    retry does not train on the refused simulations twice."""
+    inference = NPE_C()
+    theta, x = torch.zeros(10, 2), torch.zeros(10, 3)
+    with pytest.raises(ValueError, match="did not pass a prior"):
+        inference.append_simulations(theta, x, proposal=BoxUniform(-ones(2), ones(2)))
+    inference.append_simulations(theta, x)
+    assert inference.get_simulations()[0].shape[0] == 10
 
 
 @pytest.fixture(scope="module")

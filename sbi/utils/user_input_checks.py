@@ -53,6 +53,17 @@ def check_prior(prior: Any) -> None:
         lists of independent priors."""
 
 
+def _prior_parameter_shape(prior: Distribution) -> torch.Size:
+    """Return the shape of one parameter set of the prior, without batch dimension."""
+    shape = prior.batch_shape + prior.event_shape
+    if shape:
+        return shape
+    # Custom distributions may not declare their shapes, so a sample decides. It
+    # must not advance the user's random state.
+    with torch.random.fork_rng(devices=[]):
+        return prior.sample().shape
+
+
 def reject_scalar_prior(prior: Optional[Distribution]) -> None:
     """Raise if the prior is a scalar distribution, e.g. `Normal(0.0, 1.0)`.
 
@@ -63,13 +74,7 @@ def reject_scalar_prior(prior: Optional[Distribution]) -> None:
         ValueError: If the prior declares no batch or event shape and its samples
             are scalars.
     """
-    # Custom distributions may not declare their shapes, so the sample decides.
-    if (
-        isinstance(prior, Distribution)
-        and prior.batch_shape == torch.Size([])
-        and prior.event_shape == torch.Size([])
-        and prior.sample().dim() == 0
-    ):
+    if isinstance(prior, Distribution) and _prior_parameter_shape(prior) == ():
         raise ValueError(
             "The prior is a scalar distribution. Give its parameters a length-one "
             "axis, e.g. `Normal(zeros(1), ones(1))`."
@@ -761,18 +766,15 @@ def _validate_tensor_properties_and_device(
     name: str,
     data_device: str,
     training_device: str,
-    expected_dtype: Union[torch.dtype, Tuple[torch.dtype, ...]],
+    expected_dtype: torch.dtype,
 ) -> Tensor:
     """Helper to validate a single tensor's type and dtype,
     and move it to the data_device."""
-    assert isinstance(tensor, Tensor), f"{name} must be a `torch.Tensor`."
+    if not isinstance(tensor, Tensor):
+        raise TypeError(f"{name} must be a `torch.Tensor`, but got {type(tensor)}.")
 
-    if isinstance(expected_dtype, tuple):
-        assert tensor.dtype in expected_dtype, (
-            f"Type of {name} must be one of {expected_dtype}, but got {tensor.dtype}."
-        )
-    else:
-        assert tensor.dtype == expected_dtype, (
+    if tensor.dtype != expected_dtype:
+        raise TypeError(
             f"Type of {name} must be {expected_dtype}, but got {tensor.dtype}."
         )
 
@@ -788,7 +790,11 @@ def _validate_tensor_properties_and_device(
 
 
 def validate_theta_and_x(
-    theta: Any, x: Any, data_device: str = "cpu", training_device: str = "cpu"
+    theta: Any,
+    x: Any,
+    data_device: str = "cpu",
+    training_device: str = "cpu",
+    prior: Optional[Distribution] = None,
 ) -> Tuple[Tensor, Tensor]:
     r"""
     Checks if the passed $(\theta, x)$ are valid.
@@ -798,19 +804,26 @@ def validate_theta_and_x(
     2) If they have the same batchsize.
     3) If they are of `dtype=float32`.
 
+    A one-dimensional theta or x, passed as shape `(num_simulations,)`, gets a
+    column: `(num_simulations, 1)`. A zero-dimensional theta or x is one simulation:
+    `(1, 1)`. theta and x are handled independently.
+
     Additionally, We move the data to the specified `data_device`. This is where the
     data is stored and can be separate from `training_device`, where the
     computations for training are performed.
 
     Raises:
-        AssertionError: If theta or x are not torch.Tensor-like,
-        do not yield the same batchsize and do not have dtype==float32.
+        TypeError: If theta or x is not a float32 `torch.Tensor`.
+        ValueError: If theta and x have different numbers of rows, or if one row of
+            theta does not hold one value per parameter of the prior.
 
     Args:
         theta: Parameters.
         x: Simulation outputs.
         data_device: Device where data is stored.
         training_device: Training device for net.
+        prior: Prior to check the number of parameters per row of theta against.
+            If None, the number is not checked.
     """
     theta = _validate_tensor_properties_and_device(
         theta, "theta", data_device, training_device, torch.float32
@@ -819,10 +832,32 @@ def validate_theta_and_x(
         x, "x", data_device, training_device, torch.float32
     )
 
-    assert theta.shape[0] == x.shape[0], (
-        f"Number of parameter sets (={theta.shape[0]}) must match the number of "
-        f"simulation outputs (={x.shape[0]})"
-    )
+    # A zero-dimensional tensor is one simulation of one parameter or feature.
+    if theta.ndim == 0:
+        theta = theta.reshape(1)
+    if x.ndim == 0:
+        x = x.reshape(1)
+
+    if theta.shape[0] != x.shape[0]:
+        raise ValueError(
+            f"Number of parameter sets (={theta.shape[0]}) must match the number of "
+            f"simulation outputs (={x.shape[0]})."
+        )
+
+    if theta.ndim == 1:
+        theta = theta.unsqueeze(-1)
+    if x.ndim == 1:
+        x = x.unsqueeze(-1)
+
+    if isinstance(prior, Distribution):
+        num_parameters = _prior_parameter_shape(prior).numel()
+        num_values = theta.shape[1:].numel()
+        if num_values != num_parameters:
+            raise ValueError(
+                f"Each simulation in theta holds {num_values} value(s), but the prior "
+                f"has {num_parameters} parameter(s). Pass theta of shape "
+                f"(num_simulations, {num_parameters})."
+            )
 
     return theta, x
 
@@ -847,6 +882,7 @@ def validate_inputs(
         The validated inputs on `data_device`.
 
     Raises:
+        TypeError: If `inputs` is not a float32 `torch.Tensor`.
         ValueError: If `inputs` does not have 2 or 3 dimensions.
     """
     inputs = _validate_tensor_properties_and_device(
