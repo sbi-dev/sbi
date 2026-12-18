@@ -443,6 +443,17 @@ def test_append_simulations_rejects_theta_narrower_than_prior(trainer):
         inference.append_simulations(torch.zeros(10), torch.zeros(10, 3))
 
 
+def test_npe_append_refused_for_missing_prior_stores_nothing():
+    """Test that NPE without a prior refuses a proposal before storing the batch, so a
+    retry does not train on the refused simulations twice."""
+    inference = NPE_C()
+    theta, x = torch.zeros(10, 2), torch.zeros(10, 3)
+    with pytest.raises(ValueError, match="did not pass a prior"):
+        inference.append_simulations(theta, x, proposal=BoxUniform(-ones(2), ones(2)))
+    inference.append_simulations(theta, x)
+    assert inference.get_simulations()[0].shape[0] == 10
+
+
 @pytest.fixture(scope="module")
 def trained_npe():
     """A minimally trained NPE, shared by the non-finite `x_o` tests."""
