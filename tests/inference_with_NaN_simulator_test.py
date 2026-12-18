@@ -582,8 +582,7 @@ def test_restriction_estimator_rejects_fewer_than_two_draws():
     )
     restriction_estimator.append_simulations(theta, theta.clone())
     with pytest.raises(ValueError, match="subsample_invalid_sims"):
-        # Nine training rows, at most one of them valid, draw at most 1.8 rows per
-        # epoch at weight 0.1 for the invalid ones.
+        # One valid and eight invalid training rows at weight 0.1 draw 1.8 rows.
         restriction_estimator.train(subsample_invalid_sims=0.1)
 
 

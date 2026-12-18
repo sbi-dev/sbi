@@ -20,7 +20,6 @@ from torch.utils.data.sampler import WeightedRandomSampler
 from sbi.sbi_types import Shape
 from sbi.utils.pbar import end_progress_line, print_progress
 from sbi.utils.sbiutils import (
-    _split_train_validation,
     build_z_scored_embedding_net,
     get_simulations_since_round,
     log_prob_or_potential,
@@ -61,6 +60,37 @@ def build_input_layer(
         Input layer with optional embedding net and z-scoring.
     """
     return build_z_scored_embedding_net(batch_theta, z_score_theta, embedding_net_theta)
+
+
+def _split_each_class(
+    label: Tensor, validation_fraction: float
+) -> Tuple[Tensor, Tensor]:
+    """Return random training and validation indices, split within each class.
+
+    A class with two or more rows keeps at least one row in each split, so the
+    validation rows hold a valid simulation whenever two or more exist.
+    """
+    if not 0 < validation_fraction < 1:
+        raise ValueError(
+            "`validation_fraction` must be strictly between 0 and 1, got "
+            f"{validation_fraction}."
+        )
+    train_indices, val_indices = [], []
+    for value in (0, 1):
+        indices = torch.nonzero(label == value).squeeze(1)
+        indices = indices[torch.randperm(len(indices))]
+        num_val = len(indices) - int((1 - validation_fraction) * len(indices))
+        num_val = max(0, min(num_val, len(indices) - 1))
+        val_indices.append(indices[:num_val])
+        train_indices.append(indices[num_val:])
+    val = torch.cat(val_indices)
+    if len(val) == 0:
+        raise ValueError(
+            f"Splitting {len(label)} simulations with "
+            f"validation_fraction={validation_fraction} gives no validation rows. "
+            "Add more simulations with `append_simulations`."
+        )
+    return torch.cat(train_indices), val
 
 
 class RestrictionEstimator:
@@ -258,7 +288,8 @@ class RestrictionEstimator:
         Args:
             training_batch_size: Training batch size.
             learning_rate: Learning rate for Adam optimizer.
-            validation_fraction: The fraction of data to use for validation.
+            validation_fraction: The fraction of valid and of invalid simulations to
+                use for validation.
             stop_after_epochs: The number of epochs to wait for improvement on the
                 validation set before terminating training.
             max_num_epochs: Maximum number of epochs to run. If reached, we stop
@@ -291,9 +322,7 @@ class RestrictionEstimator:
             )
 
         num_examples = len(theta)
-        train_indices, val_indices = _split_train_validation(
-            num_examples, validation_fraction, "append_simulations"
-        )
+        train_indices, val_indices = _split_each_class(label, validation_fraction)
         if self._calibration_indices is not None:
             # Rows that tune the threshold must never be trained on.
             in_val = torch.zeros(num_examples, dtype=torch.bool)
@@ -679,8 +708,8 @@ class AcceptRejectFunction:
                 "The validation data hold no valid simulation, so the threshold for "
                 "`allowed_false_negatives` cannot be tuned. With "
                 "`RestrictionEstimator`, the first `train()` holds out these "
-                "simulations: start again with more simulations or a larger "
-                "`validation_fraction`, or pass `reweigh_factor`."
+                "simulations for good: create a new `RestrictionEstimator` with at "
+                "least two valid simulations, or pass `reweigh_factor`."
             )
         classifier_device = infer_module_device(classifier, str(valid_val_theta.device))
         with torch.no_grad():
