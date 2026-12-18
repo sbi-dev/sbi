@@ -468,6 +468,7 @@ def _z_score_std(
 
     Args:
         centered: Deviations from the mean, zero where a value is missing.
+            Overwritten, to save memory.
         mean: Mean of each feature, to detect spreads that are only rounding.
         dims: Dimensions to reduce over.
         count: Number of values per feature.
@@ -487,7 +488,9 @@ def _z_score_std(
     # All-zero data, or a unit that underflows for subnormal data.
     unit = unit.clamp(min=torch.finfo(wide).tiny)
     num_minus_one = torch.as_tensor(count, device=unit.device) - 1
-    var = (centered.to(wide) / unit).pow(2).sum(dim=dims) / num_minus_one.clamp(min=1)
+    # In place: both callers own `centered`, which is as large as the data.
+    var = centered.to(wide).div_(unit).pow_(2).sum(dim=dims)
+    var = var / num_minus_one.clamp(min=1)
     if min_std is None:
         floor = 1e-14 * torch.where(largest > 0, largest, torch.ones_like(largest))
     else:
@@ -526,7 +529,9 @@ def z_standardization(
             independent (default), which z-scores dimensions independently.
         min_std: Minimum of the standard deviation, to avoid division by zero. If
             None, 1e-14 times the data's largest absolute value, so that data at a
-            tiny scale (e.g. ~1e-22) is standardized too.
+            tiny scale (e.g. ~1e-22) is standardized too. With
+            `unit_std_for_constant`, constant features get std one even if
+            `min_std` is larger.
         unit_std_for_constant: Whether constant features, also those that vary only
             by rounding, get std one, as in scikit-learn's `StandardScaler`, so they
             are centred but not rescaled. If False, they keep their own spread,
@@ -555,8 +560,10 @@ def z_standardization(
         )
         return t_mean, torch.ones_like(t_mean)
 
-    equal = _is_constant(values)
-    largest = values.abs().amax(dim=0)
+    # From the extremes, without a copy of the data as `values.abs()` would make.
+    highest, lowest = values.amax(dim=0), values.amin(dim=0)
+    equal = highest == lowest
+    largest = torch.maximum(highest.abs(), lowest.abs())
     # The float32 mean of equal values is off by rounding, so take the value itself.
     t_mean = torch.where(equal, values[0], t_mean)
     values.sub_(t_mean)  # `valid_t` is a copy of the batch
