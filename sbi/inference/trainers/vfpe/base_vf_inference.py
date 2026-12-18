@@ -76,7 +76,7 @@ from sbi.utils.user_input_checks import validate_inputs
 # TODO: Maybe a mixin could be a good idea for functions which are shared among the two?
 
 
-def _converged_on_noisy_loss(self, epoch: int, stop_after_epochs: int) -> bool:
+def _converged_on_noisy_loss(self, stop_after_epochs: int) -> bool:
     """Return whether the training converged yet and save best model state so far.
 
     Diffusion or flow matching objectives are inherently more stochastic than MLE
@@ -90,7 +90,6 @@ def _converged_on_noisy_loss(self, epoch: int, stop_after_epochs: int) -> bool:
         fashion over the most recent 2 × stop_after_epochs loss values.
 
     Args:
-        epoch: Current epoch in training.
         stop_after_epochs: How many fruitless epochs to let pass before stopping.
 
     Returns:
@@ -100,12 +99,6 @@ def _converged_on_noisy_loss(self, epoch: int, stop_after_epochs: int) -> bool:
 
     assert self._neural_net is not None, "Initialize self._neural_net."
     neural_net = self._neural_net
-
-    # A stale best-val-loss would stop this run early on the earlier run's weights.
-    if epoch == 0:
-        self._best_val_loss = float("inf")
-        self._epochs_since_last_improvement = 0
-        self._best_model_state_dict = None
 
     # Check if we have a new best loss
     if self._val_loss < self._best_val_loss:
