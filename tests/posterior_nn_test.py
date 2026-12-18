@@ -872,10 +872,13 @@ def test_posterior_based_potential_iid_log_prob(iid_batch_size: int):
     approx_prob = potential_fn(posterior_samples, track_gradients=False)
 
     assert approx_prob.shape == true_prob.shape
-    diff = torch.abs(true_prob - approx_prob)
-    assert diff.mean() < 0.5 * iid_batch_size, (
-        f"Mean log-prob diff {diff.mean():.4f} too large for "
-        f"iid_batch_size={iid_batch_size}"
+    # The iid potential is unnormalized: it matches the true log posterior only up
+    # to a constant that depends on x_o, so compare after removing that offset.
+    diff = true_prob - approx_prob
+    centered_diff = torch.abs(diff - diff.mean())
+    assert centered_diff.mean() < 0.25 * iid_batch_size, (
+        f"Mean log-prob diff {centered_diff.mean():.4f} (after removing the "
+        f"offset {diff.mean():.4f}) too large for iid_batch_size={iid_batch_size}"
     )
 
 
