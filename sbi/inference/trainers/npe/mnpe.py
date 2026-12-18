@@ -4,6 +4,7 @@
 import warnings
 from typing import Any, Callable, ClassVar, Dict, Literal, Optional, Tuple, Union
 
+from torch import Tensor
 from torch.distributions import Distribution
 
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
@@ -15,14 +16,22 @@ from sbi.inference.posteriors.posterior_parameters import (
     VIPosteriorParameters,
 )
 from sbi.inference.trainers.npe.npe_c import NPE_C
+from sbi.inference.trainers.vfpe.base_vf_inference import (
+    _converged_on_noisy_loss,
+    _ema_losses,
+)
 from sbi.neural_nets import posterior_nn
 from sbi.neural_nets.estimators import MixedDensityEstimator
 from sbi.neural_nets.estimators.base import ConditionalEstimatorBuildFn
+from sbi.neural_nets.estimators.mixed_density_estimator import _VectorFieldDensity
 from sbi.neural_nets.net_builders.estimator_configs import (
     MixedConfig,
 )
 from sbi.sbi_types import Tracker
 from sbi.utils.sbiutils import del_entries
+
+# The vector field trainers' default weight of the current epoch's loss.
+_EMA_LOSS_DECAY = 0.1
 
 
 class MNPE(NPE_C):
@@ -199,6 +208,68 @@ class MNPE(NPE_C):
         ), f"""Internal net must be of type
             MixedDensityEstimator but is {type(density_estimator)}."""
         return density_estimator
+
+    @property
+    def _continuous_is_vector_field(self) -> bool:
+        """Whether the continuous part is a flow or score matching estimator."""
+        net = self._neural_net
+        return isinstance(net, MixedDensityEstimator) and isinstance(
+            net.continuous_net, _VectorFieldDensity
+        )
+
+    def _loss(
+        self,
+        theta: Tensor,
+        x: Tensor,
+        masks: Tensor,
+        proposal: Optional[Any],
+        calibration_kernel: Callable,
+        force_first_round_loss: bool = False,
+    ) -> Tensor:
+        """Return the NPE loss; reject proposal-corrected losses for a vector field
+        continuous part, which would solve an ODE for every atom."""
+        if (
+            self._round > 0
+            and not force_first_round_loss
+            and self._continuous_is_vector_field
+        ):
+            raise NotImplementedError(
+                "Multi-round MNPE is not implemented for a flow or score matching "
+                "continuous part. If the new simulations come from the prior, pass "
+                "`force_first_round_loss=True` to `train()`."
+            )
+        return super()._loss(
+            theta,
+            x,
+            masks,
+            proposal,
+            calibration_kernel,
+            force_first_round_loss=force_first_round_loss,
+        )
+
+    def _summarize_epoch(
+        self,
+        train_loss: float,
+        val_loss: float,
+        epoch_start_time: float,
+        summarization_kwargs: Dict[str, Any],
+    ) -> None:
+        """Log moving averages of the losses for a vector field continuous part,
+        as the vector field trainers do."""
+        if self._continuous_is_vector_field:
+            train_loss, val_loss = _ema_losses(
+                self._summary, train_loss, val_loss, _EMA_LOSS_DECAY
+            )
+        super()._summarize_epoch(
+            train_loss, val_loss, epoch_start_time, summarization_kwargs
+        )
+
+    def _converged(self, stop_after_epochs: int) -> bool:
+        """Stop on the vector field trainers' rule for noisy losses when the
+        continuous part is a vector field."""
+        if self._continuous_is_vector_field:
+            return _converged_on_noisy_loss(self, stop_after_epochs)
+        return super()._converged(stop_after_epochs)
 
     def build_posterior(
         self,

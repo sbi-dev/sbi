@@ -11,8 +11,13 @@ from torch.distributions import Bernoulli, Normal
 from sbi.inference import MNPE, NPE_C
 from sbi.inference.posteriors.rejection_posterior import RejectionPosterior
 from sbi.inference.posteriors.vi_posterior import VIPosterior
-from sbi.neural_nets import posterior_nn
+from sbi.neural_nets import MixedConfig, posterior_nn
 from sbi.neural_nets.embedding_nets import FCEmbedding
+from sbi.neural_nets.estimators.mixed_density_estimator import _VectorFieldDensity
+from sbi.neural_nets.net_builders.vector_field_nets import (
+    FlowMatchingConfig,
+    VEScoreConfig,
+)
 from sbi.utils import BoxUniform
 from sbi.utils.metrics import check_c2st
 from sbi.utils.torchutils import process_device
@@ -113,7 +118,12 @@ def test_mnpe_indices(
     assert samples[:, dim_theta_continuous:].min() >= discrete_low
 
 
-def test_batched_sampling(num_simulations: int = 100):
+@pytest.mark.parametrize(
+    "continuous",
+    (None, FlowMatchingConfig(), VEScoreConfig()),
+    ids=("nsf", "flow_matching", "ve_score"),
+)
+def test_batched_sampling(continuous, num_simulations: int = 100):
     """Test MNPE API with batched sampling."""
     batch_size = 5
     num_samples = 10
@@ -137,7 +147,8 @@ def test_batched_sampling(num_simulations: int = 100):
     theta = prior.sample((num_simulations,))
     x = mixed_simulator(theta)
 
-    trainer = MNPE(prior=prior)
+    config = MixedConfig() if continuous is None else MixedConfig(continuous=continuous)
+    trainer = MNPE(prior=prior, density_estimator=config)
     trainer.append_simulations(theta, x).train(max_num_epochs=1)
 
     # Test batched sampling
@@ -286,8 +297,13 @@ def reference_posterior_mog(tau2, sigma2, mu_0, mu_1, x_o, q, num_posterior_samp
 
 
 @pytest.mark.slow
-def test_mnpe_accuracy():
-    """Test MNPE accuracy."""
+@pytest.mark.parametrize(
+    "continuous",
+    (None, FlowMatchingConfig(), VEScoreConfig()),
+    ids=("nsf", "flow_matching", "ve_score"),
+)
+def test_mnpe_accuracy(continuous):
+    """Test MNPE accuracy, with a density or a vector field continuous part."""
     num_simulations = 1000
     num_posterior_samples = 1000
 
@@ -321,7 +337,8 @@ def test_mnpe_accuracy():
     theta = prior.sample((num_simulations,))
     x = mixed_simulator(theta, sigma2)
 
-    trainer = MNPE()
+    config = MixedConfig() if continuous is None else MixedConfig(continuous=continuous)
+    trainer = MNPE(density_estimator=config)
     trainer.append_simulations(theta, x).train()
 
     posterior_mnpe = trainer.build_posterior(prior=prior)
@@ -335,6 +352,71 @@ def test_mnpe_accuracy():
         posterior_ref_samples,
         alg="MNPE",
     )
+    # C2ST misses a wrong width, so also check the discrete marginal and the
+    # spread of the mean that the more likely class makes active.
+    z, z_ref = posterior_mnpe_samples[:, 2], posterior_ref_samples[:, 2]
+    assert abs(z.mean() - z_ref.mean()) < 0.05
+    k = int(z_ref.mean() > 0.5)
+    std = posterior_mnpe_samples[z == k, k].std()
+    std_ref = posterior_ref_samples[z_ref == k, k].std()
+    assert 0.8 < std / std_ref < 1.25
+
+
+@pytest.mark.parametrize("log_transform_x", (False, True))
+def test_mixed_loss_is_negative_log_prob_for_density_continuous_part(
+    log_transform_x,
+):
+    """With a density estimator as continuous part, the loss stays the negative
+    joint log probability, including the log-transform's Jacobian."""
+    theta = torch.cat(
+        (torch.rand(50, 2) + 0.1, torch.randint(0, 2, (50, 1)).float()), dim=1
+    )
+    x = torch.randn(50, 3)
+    estimator = MixedConfig(log_transform_x=log_transform_x).build(theta, x)
+    estimator.eval()
+
+    loss = estimator.loss(theta, x)
+    log_prob = estimator.log_prob(theta.unsqueeze(0), x)[0]
+    assert torch.allclose(loss, -log_prob, atol=1e-5)
+
+
+class _ZeroVectorField(nn.Module):
+    """Network part of a vector field estimator that always outputs zero. The
+    output stays in the input's graph, which the ODE's exact trace needs."""
+
+    def forward(self, input, condition, time):
+        return 0.0 * input
+
+
+@pytest.mark.parametrize("config", ("gaussian_baseline", "compose_standardization"))
+def test_vector_field_density_matches_closed_form_gaussian(config):
+    """The ODE density and samples of the mixed continuous part match a Gaussian.
+
+    With a zero network, the Gaussian baseline velocity moves the base N(0, 1) to
+    N(mean_0, std_0^2); with composed standardization the flow is the identity in
+    standardized coordinates, so the original coordinates are
+    N(compose_shift, compose_scale^2).
+    """
+    theta = 3.0 + 2.0 * torch.randn(500, 2)
+    condition = torch.randn(500, 3)
+    estimator = FlowMatchingConfig(**{config: True}).build(theta, condition)
+    estimator.net = _ZeroVectorField()
+    if config == "gaussian_baseline":
+        loc, scale = estimator.mean_0, estimator.std_0
+    else:
+        loc, scale = estimator._theta_shift[0], estimator._theta_scale[0]
+    expected = Normal(loc.reshape(2), scale.reshape(2))
+    density = _VectorFieldDensity(estimator)
+
+    inputs = expected.sample((20, 4))
+    log_probs = density.log_prob(inputs, condition[:4])
+    assert log_probs.shape == (20, 4)
+    assert torch.allclose(log_probs, expected.log_prob(inputs).sum(-1), atol=1e-3)
+
+    samples = density.sample((2000,), condition[:3])
+    assert samples.shape == (2000, 3, 2)
+    assert torch.allclose(samples.mean((0, 1)), expected.mean, atol=0.1)
+    assert torch.allclose(samples.std((0, 1)), expected.stddev, rtol=0.05)
 
 
 def test_mnpe_rejects_unconstrained_transform_with_log_transform():
