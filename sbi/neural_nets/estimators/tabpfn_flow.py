@@ -457,8 +457,18 @@ class TabPFNFlow(ConditionalDensityEstimator):
 
         Returns:
             Tensor of shape `(sample_dim, batch_dim)`.
+
+        Raises:
+            NotImplementedError: If gradients are tracked for `input` or `condition`.
+                TabPFN provides none, so gradient-based methods such as `map()` are
+                not supported.
         """
 
+        if torch.is_grad_enabled() and (input.requires_grad or condition.requires_grad):
+            raise NotImplementedError(
+                "TabPFN provides no gradients, so gradient-based methods such as "
+                "`map()` are not supported for NPE-PFN."
+            )
         self._check_input_shape(input)
         condition_flat = self._embed_condition(condition)
 
