@@ -432,6 +432,32 @@ def test_potential_with_1d_prior_gives_one_value_per_theta():
     assert torch.allclose(values, reference(test_theta))
 
 
+class ColumnLogProbPrior:
+    """Custom prior returning log probabilities with a trailing singleton dim."""
+
+    def sample(self, sample_shape=torch.Size()):
+        return torch.rand(*sample_shape, 2)
+
+    def log_prob(self, theta):
+        return -theta.square().sum(dim=-1, keepdim=True)
+
+
+def test_potential_with_custom_prior_gives_one_value_per_theta():
+    """Test that custom priors with an extra log-prob dimension are normalized."""
+    theta, x = torch.randn(20, 2), torch.randn(20, 2)
+    estimator = likelihood_nn("mdn")(theta, x)
+
+    prior, _, _ = process_prior(ColumnLogProbPrior())
+    x_o = zeros(1, 2)
+
+    potential = LikelihoodBasedPotential(estimator, prior).bind(x_o)
+
+    test_theta = torch.randn(3, 2)
+    values = potential(test_theta)
+
+    assert values.shape == (3,)
+
+
 @pytest.mark.parametrize(
     "build_net, build_potential",
     [
