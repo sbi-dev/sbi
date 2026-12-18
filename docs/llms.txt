@@ -34,6 +34,7 @@ otherwise make up most of the output.
 - [Estimator Configs](https://sbi.readthedocs.io/en/latest/how_to_guide/27_estimator_configs.html): Per-model configs, z-scoring, embeddings, and migration from factories
 - [Embedding Networks](https://sbi.readthedocs.io/en/latest/how_to_guide/04_embedding_networks.html): FCEmbedding, CNNEmbedding, custom nn.Module
 - [Choosing Inference Method](https://sbi.readthedocs.io/en/latest/how_to_guide/06_choosing_inference_method.html): NPE vs NLE vs NRE decision guide
+- [NPE-PFN](https://sbi.readthedocs.io/en/latest/how_to_guide/30_npe_pfn.html): Training-free NPE with TabPFN for small simulation budgets: when it fits, a minimal example, choosing its sampler, limits
 - [Observation Intervals](https://sbi.readthedocs.io/en/latest/how_to_guide/29_observation_intervals.html): posterior given x in an interval or box: rejection, NPE on the binary outcome, NPE with uniform noise, posterior-predictive check
 - [Sampler Interface](https://sbi.readthedocs.io/en/latest/how_to_guide/09_sampler_interface.html): Choosing MCMC, rejection, VI or importance sampling for NLE/NRE posteriors
 - [Variational Inference](https://sbi.readthedocs.io/en/latest/how_to_guide/26_variational_inference.html): Fixed-observation and amortized VI, quality checks, SIR refinement
