@@ -225,7 +225,7 @@ class LikelihoodBasedPotential(BasePotential):
                         "condition_on_theta does not support sample shape for theta."
                     )
                     theta = theta.squeeze(0)
-                global_theta = theta[:, dims_global_theta].to(self.device)
+                global_theta = theta.to(self.device)
                 x_o = x_o if x_o is not None else self.x_o
                 # x needs shape (sample_dim (iid), batch_dim (xs), *event_shape)
                 if x_o.dim() < 3:
@@ -238,6 +238,7 @@ class LikelihoodBasedPotential(BasePotential):
                     global_theta=global_theta,
                     local_theta=local_theta.to(self.device),
                     estimator=self.likelihood_estimator,
+                    dims_global_theta=dims_global_theta,
                 )
                 # Follow the device of this potential, also after `.to()`.
                 if global_prior_device != self.device:
@@ -338,6 +339,7 @@ def _log_likelihood_over_iid_trials_and_local_theta(
     global_theta: Tensor,
     local_theta: Tensor,
     estimator: ConditionalDensityEstimator,
+    dims_global_theta: Optional[List[int]] = None,
 ) -> Tensor:
     """Returns $\\prod_{i=1}^N \\log(p(x_i|\theta, local_theta_i)$.
 
@@ -392,6 +394,26 @@ def _log_likelihood_over_iid_trials_and_local_theta(
         ],
         dim=-1,
     )
+    if dims_global_theta is not None:
+        total_dim = global_theta.shape[1] + local_theta.shape[1]
+        dims_local_theta = [d for d in range(total_dim) if d not in dims_global_theta]
+        if (
+            len(dims_global_theta) != global_theta.shape[1]
+            or len(dims_local_theta) != local_theta.shape[1]
+            or any(not 0 <= d < total_dim for d in dims_global_theta)
+        ):
+            raise ValueError(
+                f"`dims_global_theta` must contain {global_theta.shape[1]} unique "
+                f"indices in [0, {total_dim}), got {dims_global_theta}."
+            )
+        perm = torch.empty(total_dim, dtype=torch.long, device=global_theta.device)
+        perm[dims_global_theta] = torch.arange(
+            global_theta.shape[1], device=global_theta.device
+        )
+        perm[dims_local_theta] = torch.arange(
+            global_theta.shape[1], total_dim, device=global_theta.device
+        )
+        theta_with_condition = theta_with_condition[:, perm]
 
     # Calculate likelihood in one batch. Returns (1, num_trials * num_theta)
     log_likelihood_trial_batch = estimator.log_prob(

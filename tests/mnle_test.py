@@ -511,3 +511,38 @@ def test_conditioned_potential_without_marginal_prior_raises(mnle_with_condition
     )
     with pytest.raises(ValueError, match="Pass `prior`"):
         potential_fn.condition_on_theta(theta_o[:, 2:], [0, 1])
+
+
+@pytest.mark.parametrize("dims_global_theta", [[1], [2], [0, 2], [1, 2]])
+def test_conditioned_potential_non_prefix_dims_global_theta(
+    mnle_with_conditions, dims_global_theta
+):
+    """condition_on_theta works and places columns right for non-prefix global dims."""
+    proposal, estimator, theta_o, x_o = mnle_with_conditions
+    box = BoxUniform(torch.zeros(3), 50 * torch.ones(3))
+    expected_prior = BoxUniform(box.low[dims_global_theta], box.high[dims_global_theta])
+
+    potential_fn, _ = likelihood_estimator_based_potential(estimator, box)
+    local_dims = [d for d in range(3) if d not in dims_global_theta]
+    local_theta = theta_o[:, local_dims]
+    conditioned_potential_fn = potential_fn.bind(x_o).condition_on_theta(
+        local_theta, dims_global_theta
+    )
+
+    global_theta = proposal.sample((6,))[:, dims_global_theta]
+    actual = conditioned_potential_fn(global_theta)
+
+    # Reference: assemble full theta with global/local in their true column positions
+    # and sum estimator.log_prob over iid trials.
+    num_trials = x_o.shape[0]
+    num_thetas = global_theta.shape[0]
+    ll_ref = torch.zeros(num_thetas)
+    for i in range(num_trials):
+        full_theta = torch.empty((num_thetas, 3), dtype=global_theta.dtype)
+        full_theta[:, dims_global_theta] = global_theta
+        full_theta[:, local_dims] = local_theta[i].expand(num_thetas, -1)
+        x_i = x_o[i].reshape(1, 1, -1).expand(1, num_thetas, -1)
+        ll_ref += estimator.log_prob(input=x_i, condition=full_theta).squeeze(0)
+
+    expected = ll_ref + expected_prior.log_prob(global_theta)
+    assert torch.allclose(actual, expected, atol=1e-5)
