@@ -803,3 +803,11 @@ def test_langevin_corrector_batched_t0():
     assert torch.all(queried_times[0] != 0)
     assert torch.equal(out_mixed[0], theta[0])
     assert torch.equal(out_mixed[2], theta[2])
+
+    # Mixed batched t0 with shape (batch, 1) also works without IndexError.
+    out_mixed_2d = corrector(
+        theta, t0=t0_mixed.unsqueeze(-1), t1=torch.full((4, 1), 0.5)
+    )
+    assert out_mixed_2d.shape == theta.shape
+    assert torch.equal(out_mixed_2d[0], theta[0])
+    assert torch.equal(out_mixed_2d[2], theta[2])
