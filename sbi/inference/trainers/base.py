@@ -1068,29 +1068,38 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
 
         assert self._neural_net is not None, "Initialize self._neural_net."
 
-        train_loss_sum = 0
+        train_loss_sum = 0.0
+        num_samples = 0
+
         for batch in train_loader:
             self.optimizer.zero_grad()
+
             if loss_args is None:
                 train_losses = self._get_losses(batch=batch)
             else:
                 train_losses = self._get_losses(batch=batch, loss_args=loss_args)
+
             train_loss = torch.mean(train_losses)
-            train_loss_sum += train_losses.sum().item()
+            batch_size = batch[0].shape[0]
+
+            if train_losses.ndim == 0:
+                train_loss_sum += train_losses.item() * batch_size
+            else:
+                train_loss_sum += train_losses.sum().item()
+
+            num_samples += batch_size
 
             train_loss.backward()
+
             if clip_max_norm is not None:
                 clip_grad_norm_(
                     self._neural_net.parameters(),
                     max_norm=clip_max_norm,
                 )
+
             self.optimizer.step()
 
-        train_loss_average = train_loss_sum / (
-            len(train_loader) * train_loader.batch_size  # type: ignore
-        )
-
-        return train_loss_average
+        return train_loss_sum / num_samples
 
     @abstractmethod
     def _get_losses(self, batch: Sequence[Tensor], loss_args=None) -> Tensor:
@@ -1112,21 +1121,26 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
             The average validation loss over all samples in the epoch.
         """
 
-        val_loss_sum = 0
+        val_loss_sum = 0.0
+        num_samples = 0
+
         with torch.no_grad():
             for batch in val_loader:
                 if loss_args is None:
                     val_losses = self._get_losses(batch=batch)
                 else:
                     val_losses = self._get_losses(batch=batch, loss_args=loss_args)
-                val_loss_sum += val_losses.sum().item()
 
-        # Take mean over all validation samples.
-        val_loss = val_loss_sum / (
-            len(val_loader) * val_loader.batch_size  # type: ignore
-        )
+                batch_size = batch[0].shape[0]
 
-        return val_loss
+                if val_losses.ndim == 0:
+                    val_loss_sum += val_losses.item() * batch_size
+                else:
+                    val_loss_sum += val_losses.sum().item()
+
+                num_samples += batch_size
+
+        return val_loss_sum / num_samples
 
     def _summarize_epoch(
         self,
