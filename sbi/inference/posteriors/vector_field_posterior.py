@@ -29,6 +29,8 @@ from sbi.sbi_types import Shape
 from sbi.utils import check_prior
 from sbi.utils.sbiutils import (
     gradient_ascent,
+    has_prior_restriction,
+    prior_support_is_bounded,
     warn_if_outside_prior_support,
     within_support,
 )
@@ -570,10 +572,13 @@ class VectorFieldPosterior(NeuralPosterior):
     ) -> Tuple[Tensor, Tensor]:
         r"""Return samples from the probability flow ODE and their log-probability.
 
-        One ODE solve gives both: it integrates the divergence of the vector field
-        alongside the samples. This is cheaper than `sample()` followed by
-        `log_prob()`, which solves the ODE twice. The samples always come from the
-        probability flow ODE, also for a posterior built with `sample_with="sde"`.
+        If no sample can be rejected, i.e. for a prior with unbounded support or
+        with `reject_outside_prior=False`, one ODE solve gives both: it integrates
+        the divergence of the vector field alongside the samples. Otherwise, as
+        `sample()` followed by `log_prob()`, the samples are drawn and rejected with
+        the cheaper solve without the divergence, and only the accepted ones get a
+        log-probability. The samples always come from the probability flow ODE,
+        also for a posterior built with `sample_with="sde"`.
 
         Args:
             sample_shape: Shape of the samples to be drawn.
@@ -589,7 +594,8 @@ class VectorFieldPosterior(NeuralPosterior):
                 default values of `leakage_correction()`.
             max_sampling_batch_size: Maximum batch size for sampling. If not
                 provided, uses the value specified at initialization.
-            show_progress_bars: Whether to show a progress bar during sampling.
+            show_progress_bars: Whether to show a progress bar during rejection
+                sampling.
 
         Returns:
             Samples of shape `(*sample_shape, *input_shape)` and their log posterior
@@ -612,44 +618,56 @@ class VectorFieldPosterior(NeuralPosterior):
                 torch.empty((*sample_shape, *input_shape), device=self._device),
                 torch.empty(sample_shape, device=self._device),
             )
+        batch_size = max_sampling_batch_size or self.max_sampling_batch_size
+        log_prob_kwargs = dict(
+            x=x,
+            ode_kwargs=ode_kwargs or None,
+            norm_posterior=norm_posterior,
+            leakage_correction_params=leakage_correction_params,
+        )
 
-        def draw(sample_shape: Shape) -> Tensor:
+        can_reject = reject_outside_prior and (
+            prior_support_is_bounded(self.prior) is not False
+            or has_prior_restriction(self.prior)
+        )
+        if can_reject:
+            # The solve with the divergence costs several times the one without, so
+            # rejected samples must not get it.
+            theta, _ = rejection.accept_reject_sample(
+                proposal=self.sample_via_ode,
+                accept_reject_fn=lambda theta: within_support(self.prior, theta),
+                num_samples=num_samples,
+                show_progress_bars=show_progress_bars,
+                max_sampling_batch_size=batch_size,
+                proposal_sampling_kwargs=ode_kwargs,
+                low_acceptance_hint=_LEAKAGE_HINT,
+            )
+            theta = theta[:, 0]
+            log_prob = self.log_prob(theta, **log_prob_kwargs)
+        else:
             flow = self.potential_fn.neural_ode(self.potential_fn.x_o, **ode_kwargs)
-            with torch.no_grad():
-                theta, log_prob = flow.rsample_and_log_prob(sample_shape)
+            thetas, log_probs = [], []
+            for start in range(0, num_samples, batch_size):
+                batch_shape = torch.Size([min(batch_size, num_samples - start)])
+                with torch.no_grad():
+                    theta, log_prob = flow.rsample_and_log_prob(batch_shape)
+                thetas.append(theta[:, 0])
+                log_probs.append(log_prob[:, 0])
+            theta, log_prob = torch.cat(thetas), torch.cat(log_probs)
             if estimator.compose_enabled:
                 theta = estimator.from_z(theta)
                 log_prob = log_prob - estimator.log_abs_det()
-            # Samples and log-probs travel as one tensor, so that rejection sampling
-            # keeps them paired: `(num_samples, 1, input_numel + 1)`.
-            return torch.cat([theta.flatten(2), log_prob.unsqueeze(-1)], dim=-1)
-
-        def unpack(draws: Tensor) -> Tuple[Tensor, Tensor]:
-            theta = draws[..., :-1].reshape(*draws.shape[:-1], *input_shape)
-            return theta, draws[..., -1]
-
-        if reject_outside_prior:
-            draws, _ = rejection.accept_reject_sample(
-                proposal=draw,
-                accept_reject_fn=lambda d: within_support(self.prior, unpack(d)[0]),
-                num_samples=num_samples,
-                show_progress_bars=show_progress_bars,
-                max_sampling_batch_size=(
-                    max_sampling_batch_size or self.max_sampling_batch_size
-                ),
-                low_acceptance_hint=_LEAKAGE_HINT,
+            log_prob = log_prob.masked_fill(
+                ~within_support(self.prior, theta), -math.inf
             )
-        else:
-            draws = draw(torch.Size([num_samples]))
+            if norm_posterior:
+                mass = self.leakage_correction(
+                    x=x,
+                    ode_kwargs=ode_kwargs or None,
+                    **(leakage_correction_params or {}),
+                )
+                log_prob = _normalize_by_support_mass(log_prob, mass)
 
-        theta, log_prob = unpack(draws[:, 0])
-        outside = ~within_support(self.prior, theta)
-        log_prob = log_prob.masked_fill(outside, -math.inf)
-        if norm_posterior:
-            mass = self.leakage_correction(
-                x=x, ode_kwargs=ode_kwargs or None, **(leakage_correction_params or {})
-            )
-            log_prob = _normalize_by_support_mass(log_prob, mass)
         theta = theta.reshape(*sample_shape, *input_shape)
         return theta, log_prob.reshape(sample_shape)
 
