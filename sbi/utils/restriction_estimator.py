@@ -23,6 +23,7 @@ from sbi.utils.sbiutils import (
     build_z_scored_embedding_net,
     get_simulations_since_round,
     log_prob_or_potential,
+    within_support,
 )
 from sbi.utils.torchutils import (
     ensure_theta_batched,
@@ -31,6 +32,7 @@ from sbi.utils.torchutils import (
     move_tensors,
     process_device,
 )
+from sbi.utils.typechecks import validate_positive_int
 from sbi.utils.user_input_checks import validate_theta_and_x
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
 
@@ -338,6 +340,9 @@ class RestrictionEstimator:
                 are the majority, which reduces the imbalance.
         """
 
+        max_num_epochs = 2**31 - 1 if max_num_epochs is None else max_num_epochs
+        validate_positive_int(max_num_epochs, "max_num_epochs")
+
         theta: Tensor = torch.cat(self._theta_roundwise)
         label: Tensor = torch.cat(self._label_roundwise)
         if not label.any():
@@ -436,9 +441,12 @@ class RestrictionEstimator:
             _class_weights(label, loss_importance_weights), reduction="none"
         )
 
-        max_num_epochs = 2**31 - 1 if max_num_epochs is None else max_num_epochs
         epoch, self._val_log_prob = 0, float("-Inf")
-        while epoch <= max_num_epochs and not self._converged(epoch, stop_after_epochs):
+        self._best_val_log_prob = float("-Inf")
+        self._epochs_since_last_improvement = 0
+        self._best_model_state_dict = None
+        converged = False
+        while not converged and epoch < max_num_epochs:
             self._classifier.train()
             for parameters, observations in train_loader:
                 optimizer.zero_grad()
@@ -469,16 +477,11 @@ class RestrictionEstimator:
 
             print_progress(f"Training neural network. Epochs trained: {epoch}")
 
-        if epoch > max_num_epochs:
-            # The loop condition short-circuits, so `_converged` never scored the
-            # last epoch.
-            if self._val_log_prob > self._best_val_log_prob:
-                self._best_val_log_prob = self._val_log_prob
-                self._best_model_state_dict = deepcopy(self._classifier.state_dict())
-            else:
-                self._classifier.load_state_dict(self._best_model_state_dict)
+            converged = self._converged(stop_after_epochs)
 
         end_progress_line()
+        if not converged and self._best_model_state_dict is not None:
+            self._classifier.load_state_dict(self._best_model_state_dict)
         return deepcopy(self._classifier)
 
     def restrict_prior(
@@ -549,14 +552,13 @@ class RestrictionEstimator:
 
         return RestrictedPrior(self._prior, accept_reject_fn)
 
-    def _converged(self, epoch: int, stop_after_epochs: int) -> bool:
+    def _converged(self, stop_after_epochs: int) -> bool:
         r"""
         Return whether the training converged yet and save best model state so far.
 
         Checks for improvement in validation performance over previous epochs.
 
         Args:
-            epoch: Current epoch in training.
             stop_after_epochs: How many fruitless epochs to let pass before stopping.
 
         Returns:
@@ -567,8 +569,8 @@ class RestrictionEstimator:
         assert self._classifier is not None, "Classifier must be trained first."
         posterior_nn = self._classifier
 
-        # (Re)-start the epoch count with the first epoch or any improvement.
-        if epoch == 0 or self._val_log_prob > self._best_val_log_prob:
+        # (Re)-start the epoch count with any improvement.
+        if self._val_log_prob > self._best_val_log_prob:
             self._best_val_log_prob = self._val_log_prob
             self._epochs_since_last_improvement = 0
             self._best_model_state_dict = deepcopy(posterior_nn.state_dict())
@@ -577,7 +579,8 @@ class RestrictionEstimator:
 
         # If no validation improvement over many epochs, stop training.
         if self._epochs_since_last_improvement > stop_after_epochs - 1:
-            posterior_nn.load_state_dict(self._best_model_state_dict)
+            if self._best_model_state_dict is not None:
+                posterior_nn.load_state_dict(self._best_model_state_dict)
             converged = True
 
         return converged
@@ -761,7 +764,8 @@ class AcceptRejectFunction:
 
     def __call__(self, theta: Tensor) -> Tensor:
         classifier_device = infer_module_device(self._classifier, str(theta.device))
-        logits = self._classifier.forward(theta.to(classifier_device))
+        dtype = next(self._classifier.parameters(), theta).dtype
+        logits = self._classifier.forward(theta.to(classifier_device, dtype))
         pred = F.softmax(logits, dim=1)[:, 1]
         if self._reweigh_factor is None:
             # Inclusive: on the quantile path, the threshold is the
@@ -1060,6 +1064,17 @@ class RestrictedPrior(Distribution):
 
             acceptance = self.prior_acceptance(**(prior_acceptance_params or {}))
             return _normalize_by_support_mass(masked_log_prob, acceptance)
+
+    @torch.no_grad()
+    def _within_restriction(self, theta: Tensor) -> Tensor:
+        """Whether each θ lies in the base prior's support and in the restriction."""
+        flat_theta = theta.reshape(-1, theta.shape[-1])
+        in_support = within_support(self._prior, flat_theta).reshape(-1)
+        candidates = flat_theta[in_support]
+        accepted = in_support.clone()
+        if candidates.shape[0]:
+            accepted[in_support] = self._accept_reject_fn(candidates).bool().reshape(-1)
+        return accepted.reshape(theta.shape[:-1])
 
     @torch.no_grad()
     def prior_acceptance(

@@ -14,6 +14,7 @@ from sbi.inference.potentials.base_potential import (
     BasePotential,
     _DeprecatedXo,
     resolve_track_gradients,
+    unpaired_batch_error,
 )
 from sbi.inference.potentials.vector_field_adaptor import (
     CombinedIIDScore,
@@ -213,8 +214,12 @@ class VectorFieldBasedPotential(BasePotential):
         """Create new potential with x bound, without mutable state.
 
         With a single observation, `x_is_iid=True` is the same as `False`.
+        Without `iid_params`, the configured ones are kept unless `iid_method`
+        switches to another method, which then runs with its defaults.
         """
         x_o = self._prepare_x_o(x_o)
+        if iid_params is None and iid_method in (None, self.iid_method):
+            iid_params = self.iid_params
         if x_o is not None and x_o.shape[0] == 1:
             x_is_iid = False
         improper_prior = isinstance(self.prior, ImproperEmpirical)
@@ -273,7 +278,8 @@ class VectorFieldBasedPotential(BasePotential):
         Return the potential (posterior log prob) via probability flow ODE.
 
         Args:
-            theta: The parameters at which to evaluate the potential.
+            theta: The parameters at which to evaluate the potential. Without iid
+                `x_o`, the second to last axis pairs with the observations.
             track_gradients: Whether to track gradients. `None` keeps the caller's
                 grad mode.
 
@@ -289,9 +295,15 @@ class VectorFieldBasedPotential(BasePotential):
 
         with torch.set_grad_enabled(resolve_track_gradients(track_gradients)):
             theta = ensure_theta_batched(torch.as_tensor(theta))
-            theta_density_estimator = reshape_to_sample_batch_event(
-                theta, theta.shape[1:], leading_is_sample=True
-            )
+            if self.x_is_iid:
+                theta_density_estimator = reshape_to_sample_batch_event(
+                    theta, theta.shape[1:], leading_is_sample=True
+                )
+            else:
+                # theta `(*sample_shape, num_observations, d)` pairs rows with x_o.
+                if x_o.shape[0] != 1 and theta.shape[-2] != x_o.shape[0]:
+                    raise unpaired_batch_error(theta.shape[-2], x_o.shape[0])
+                theta_density_estimator = theta
             self.vector_field_estimator.eval()
 
             compose = self.vector_field_estimator.compose_enabled
@@ -322,7 +334,7 @@ class VectorFieldBasedPotential(BasePotential):
                     theta_density_estimator
                 ).squeeze(-1)
             else:
-                log_probs = self.flow.log_prob(flow_input).squeeze(-1)
+                log_probs = self.flow.log_prob(flow_input)
                 if compose:
                     log_probs = log_probs - log_abs_det
             # Force probability to be zero outside prior support.

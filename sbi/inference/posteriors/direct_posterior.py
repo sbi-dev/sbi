@@ -89,6 +89,7 @@ class DirectPosterior(NeuralPosterior):
             posterior_estimator,
             prior,
             enable_transform=enable_transform,
+            device=device,
         )
 
         super().__init__(
@@ -150,6 +151,14 @@ class DirectPosterior(NeuralPosterior):
                 return the samples collected so far instead of raising a RuntimeError.
                 A warning will be issued. Only applies when `reject_outside_prior=True`
                 (default).
+
+        Raises:
+            LowAcceptanceError: Without `max_sampling_time`, if an observation
+                has no sample within the prior bounds after a million draws. With
+                `max_sampling_time`, if the time runs out while less than 1% of the
+                draws are accepted; a timeout at a higher acceptance rate raises a
+                plain `RuntimeError`. See `sbi.samplers.rejection.LowAcceptanceError`,
+                a subclass of `RuntimeError`.
         """
         num_samples = torch.Size(sample_shape).numel()
         x = self._x_else_default_x(x)
@@ -226,6 +235,14 @@ class DirectPosterior(NeuralPosterior):
             return_partial_on_timeout: If True and `max_sampling_time` is exceeded,
                 return the samples collected so far instead of raising a RuntimeError.
                 A warning will be issued. Only applies when `reject_outside_prior=True`.
+
+        Raises:
+            LowAcceptanceError: Without `max_sampling_time`, if an observation
+                has no sample within the prior bounds after a million draws. With
+                `max_sampling_time`, if the time runs out while less than 1% of the
+                draws are accepted; a timeout at a higher acceptance rate raises a
+                plain `RuntimeError`. See `sbi.samplers.rejection.LowAcceptanceError`,
+                a subclass of `RuntimeError`.
 
         Returns:
             Samples from the posteriors of shape (*sample_shape, B, *input_shape)
@@ -452,7 +469,8 @@ class DirectPosterior(NeuralPosterior):
         `max_num_draws` draws are made. Without any draw inside, the factor is 0, with
         a warning, and `log_prob()` is NaN inside the prior support. The factor is
         saved for the last `x` and re-estimated whenever `x`, `num_rejection_samples`
-        or `max_num_draws` changes. It is 1 for unbounded priors.
+        or `max_num_draws` changes. It is 1 for unbounded priors without a
+        `RestrictedPrior` restriction.
 
         Arguments:
             x: Observation at which to estimate the factor.

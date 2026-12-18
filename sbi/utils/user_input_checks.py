@@ -53,6 +53,29 @@ def check_prior(prior: Any) -> None:
         lists of independent priors."""
 
 
+def reject_scalar_prior(prior: Optional[Distribution]) -> None:
+    """Raise if the prior is a scalar distribution, e.g. `Normal(0.0, 1.0)`.
+
+    Its log prob has shape (N, 1) for parameters of shape (N, 1). Added to a log
+    likelihood of shape (N,), it would broadcast to (N, N).
+
+    Raises:
+        ValueError: If the prior declares no batch or event shape and its samples
+            are scalars.
+    """
+    # Custom distributions may not declare their shapes, so the sample decides.
+    if (
+        isinstance(prior, Distribution)
+        and prior.batch_shape == torch.Size([])
+        and prior.event_shape == torch.Size([])
+        and prior.sample().dim() == 0
+    ):
+        raise ValueError(
+            "The prior is a scalar distribution. Give its parameters a length-one "
+            "axis, e.g. `Normal(zeros(1), ones(1))`."
+        )
+
+
 def maybe_wrap_batched_1d_prior(
     prior: Optional[Distribution],
 ) -> Optional[Distribution]:
