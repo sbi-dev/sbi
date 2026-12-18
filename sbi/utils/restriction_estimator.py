@@ -722,31 +722,37 @@ class AcceptRejectFunction:
                 "simulations for good: create a new `RestrictionEstimator` with at "
                 "least two valid simulations, or pass `reweigh_factor`."
             )
-        classifier_device = infer_module_device(classifier, str(valid_val_theta.device))
-        with torch.no_grad():
-            logits = classifier.forward(valid_val_theta.to(classifier_device))
-            clf_probs = F.softmax(logits, dim=1)[:, 1]
-
         if reweigh_factor is not None:
+            # A fixed threshold needs no scores, and the classifier may not accept
+            # an empty batch.
             self._classifier_thr = None
-        elif allowed_false_negatives == 0.0:
-            if safety_margin is None:
-                self._classifier_thr = torch.min(clf_probs)
-            elif isinstance(safety_margin, float):
-                self._classifier_thr = torch.min(clf_probs) - safety_margin
-            elif safety_margin == "frequentist":
-                # We seek the minimum classifier output, not the maximum, as it usually
-                # is in the `German Tank Problem`. Hence, we transform the outputs with
-                # (1-output), apply the estimator, and then transform back.
-                tf_min_val = torch.max(1.0 - clf_probs)
-                tf_estimate = tf_min_val + tf_min_val / num_valid
-                self._classifier_thr = 1.0 - tf_estimate
-            else:
-                raise NameError(f"`safety_margin` {safety_margin} not supported.")
         else:
-            assert allowed_false_negatives is not None
-            quantile_index = floor(num_valid * allowed_false_negatives)
-            self._classifier_thr, _ = torch.kthvalue(clf_probs, quantile_index + 1)
+            classifier_device = infer_module_device(
+                classifier, str(valid_val_theta.device)
+            )
+            with torch.no_grad():
+                logits = classifier.forward(valid_val_theta.to(classifier_device))
+                clf_probs = F.softmax(logits, dim=1)[:, 1]
+
+            if allowed_false_negatives == 0.0:
+                if safety_margin is None:
+                    self._classifier_thr = torch.min(clf_probs)
+                elif isinstance(safety_margin, float):
+                    self._classifier_thr = torch.min(clf_probs) - safety_margin
+                elif safety_margin == "frequentist":
+                    # We seek the minimum classifier output, not the maximum, as it
+                    # usually is in the `German Tank Problem`. Hence, we transform the
+                    # outputs with (1-output), apply the estimator, and then transform
+                    # back.
+                    tf_min_val = torch.max(1.0 - clf_probs)
+                    tf_estimate = tf_min_val + tf_min_val / num_valid
+                    self._classifier_thr = 1.0 - tf_estimate
+                else:
+                    raise NameError(f"`safety_margin` {safety_margin} not supported.")
+            else:
+                assert allowed_false_negatives is not None
+                quantile_index = floor(num_valid * allowed_false_negatives)
+                self._classifier_thr, _ = torch.kthvalue(clf_probs, quantile_index + 1)
 
         if self._print_fp_rate:
             self.print_false_positive_rate(
