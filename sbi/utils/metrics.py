@@ -15,6 +15,8 @@ from sklearn.model_selection import KFold, cross_val_score
 from sklearn.neural_network import MLPClassifier
 from torch import Tensor
 
+from sbi.utils.sbiutils import _is_constant
+
 
 class MLPClassifierModule(nn.Module):
     """PyTorch implementation of a fully-connected multilayer perceptron (MLP)"""
@@ -195,8 +197,8 @@ def c2st(
     if z_score:
         X_mean = torch.mean(X, dim=0)
         X_std = torch.std(X, dim=0)
-        # Set std to 1 if it is close to zero.
-        X_std[X_std < 1e-14] = 1
+        # Set std to 1 for constant features, and where the std underflows.
+        X_std[_is_constant(X) | (X_std == 0)] = 1
         assert not torch.any(torch.isnan(X_mean)), "X_mean contains NaNs"
         assert not torch.any(torch.isnan(X_std)), "X_std contains NaNs"
         X = (X - X_mean) / X_std
@@ -621,12 +623,13 @@ def posterior_zscore(
     if len(post_samples) == 0:
         raise ValueError("Input samples are empty")
 
-    if not isinstance(true_theta, torch.Tensor):
-        true_theta = torch.tensor(true_theta, dtype=torch.float32)
     if not isinstance(post_samples, torch.Tensor):
         post_samples = torch.tensor(post_samples, dtype=torch.float32)
-
-    true_theta = np.atleast_1d(true_theta)
+    # Keep `true_theta` in torch and on the device of the samples: converting it
+    # to numpy fails for tensors on a GPU or tensors that require grad.
+    true_theta = torch.atleast_1d(
+        torch.as_tensor(true_theta, device=post_samples.device)
+    )
     if post_samples.ndim == 1:
         post_samples = post_samples[:, None]
 

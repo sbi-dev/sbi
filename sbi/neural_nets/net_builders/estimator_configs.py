@@ -397,10 +397,12 @@ class MarginalNSFConfig(MarginalConfigBase):
     """Marginal neural spline flow.
 
     Args:
+        num_transforms: Number of transforms in the flow.
         bins: Number of bins of the spline transforms.
         randperm: Whether features are randomly permuted between transforms.
     """
 
+    num_transforms: int = 3
     bins: int = 10
     randperm: bool = False
 
@@ -687,10 +689,12 @@ class ZukoNSFConfig(_ZukoDensityConfigBase):
     """Conditional neural spline flow.
 
     Args:
+        num_transforms: Number of transforms in the flow.
         num_bins: Number of bins of the spline transforms.
         randperm: Whether features are randomly permuted between transforms.
     """
 
+    num_transforms: int = 3
     num_bins: int = 10
     randperm: bool = False
 
@@ -731,7 +735,7 @@ class ZukoUNAFConfig(_ZukoDensityConfigBase):
 
 
 @dataclass(frozen=True, eq=False, repr=False)
-class _NFlowsFlowConfigBase(DensityConfigBase):
+class _NFlowsFlowConfigBase(_UnconstrainedCapableConfigBase):
     """Base for the nflows-based autoregressive flows.
 
     Args:
@@ -800,7 +804,7 @@ class NSFConfig(_NFlowsFlowConfigBase):
 
 
 @dataclass(frozen=True, eq=False, repr=False)
-class MADEConfig(DensityConfigBase):
+class MADEConfig(_UnconstrainedCapableConfigBase):
     """Masked autoencoder for distribution estimation, with a mixture output.
 
     Args:
@@ -839,12 +843,20 @@ class TabPFNConfig(PretrainedConfigBase):
     Args:
         regressor_init_kwargs: Keyword arguments passed to `TabPFNRegressor`.
         max_context_size: Maximum number of context samples to store.
+        discrete_dims: Indices of the (flattened) input dimensions modeled with
+            `TabPFNClassifier` instead of `TabPFNRegressor`. If `None`, every
+            integer-valued dimension with at most 10 distinct values (the
+            classifier's class limit) is treated as discrete. Pass `()` to model
+            all dimensions as continuous.
+        classifier_init_kwargs: Keyword arguments passed to `TabPFNClassifier`.
     """
 
     z_score_input: Literal["none"] = "none"
     z_score_condition: Literal["none", "independent", "structured"] = "none"
     regressor_init_kwargs: Optional[dict] = None
     max_context_size: int = 10_000
+    discrete_dims: Optional[Sequence[int]] = None
+    classifier_init_kwargs: Optional[dict] = None
 
     _BUILD_FN: ClassVar[Callable] = staticmethod(build_tabpfn_flow)
     _REJECTION_HINT: ClassVar[str] = (
@@ -1005,7 +1017,9 @@ class MixedConfig(_PerModelConfigBase):
     `z_score_condition` here applies to the conditioning variable.
 
     Args:
-        continuous: Config of the model for the continuous variables.
+        continuous: Config of the model for the continuous variables.  With
+            `z_score_input="transform_to_unconstrained"`, its `x_dist` must
+            cover only the continuous columns.
         z_score_condition: Whether to z-score the conditioning variable, one of
             `none`, `independent`, or `structured`.
         num_categories_per_variable: Number of categories of each discrete
@@ -1069,6 +1083,16 @@ class MixedConfig(_PerModelConfigBase):
                 "are replaced when its mixed condition is built. Configure them "
                 "with `MixedConfig.z_score_condition`, `embedding_net`, and "
                 "`combined_embedding_net` instead."
+            )
+        if (
+            self.log_transform_x
+            and self.continuous.z_score_input == "transform_to_unconstrained"
+        ):
+            raise ValueError(
+                "`log_transform_x=True` cannot be combined with "
+                "`z_score_input='transform_to_unconstrained'`: the transform would "
+                "act on the log of the continuous variables, not on the support "
+                "of `x_dist`."
             )
         if self.extra_kwargs:
             raise ValueError(
