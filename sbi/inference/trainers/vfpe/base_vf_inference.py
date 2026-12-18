@@ -76,7 +76,7 @@ from sbi.utils.user_input_checks import validate_inputs
 # TODO: Maybe a mixin could be a good idea for functions which are shared among the two?
 
 
-def _converged_on_noisy_loss(self, epoch: int, stop_after_epochs: int) -> bool:
+def _converged_on_noisy_loss(self, stop_after_epochs: int) -> bool:
     """Return whether the training converged yet and save best model state so far.
 
     Diffusion or flow matching objectives are inherently more stochastic than MLE
@@ -90,7 +90,6 @@ def _converged_on_noisy_loss(self, epoch: int, stop_after_epochs: int) -> bool:
         fashion over the most recent 2 × stop_after_epochs loss values.
 
     Args:
-        epoch: Number of epochs trained so far, including the one to score.
         stop_after_epochs: How many fruitless epochs to let pass before stopping.
 
     Returns:

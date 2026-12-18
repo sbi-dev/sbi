@@ -232,10 +232,10 @@ def test_train_runs_max_num_epochs_and_keeps_the_best_weights(
     scores, snapshots = iter([-2.0, -1.0, -3.0]), []
     converged = a._converged
 
-    def scripted_converged(epoch, stop_after_epochs):
+    def scripted_converged(stop_after_epochs):
         a._val_log_prob = next(scores, -3.0)
         snapshots.append(deepcopy(a._regression_net.state_dict()))
-        return converged(epoch, stop_after_epochs)
+        return converged(stop_after_epochs)
 
     a._converged = scripted_converged
     # `stop_after_epochs` is large so the run cannot converge early.

@@ -314,20 +314,19 @@ class ActiveSubspace:
 
             print_progress(f"Training neural network. Epochs trained: {epoch}")
 
-            converged = self._converged(epoch, stop_after_epochs)
+            converged = self._converged(stop_after_epochs)
 
         end_progress_line()
         if not converged and self._best_model_state_dict is not None:
             self._regression_net.load_state_dict(self._best_model_state_dict)
         return deepcopy(self._regression_net)
 
-    def _converged(self, epoch: int, stop_after_epochs: int) -> bool:
+    def _converged(self, stop_after_epochs: int) -> bool:
         r"""Return whether the training converged yet and save best model state so far.
 
         Checks for improvement in validation performance over previous epochs.
 
         Args:
-            epoch: Number of epochs trained so far, including the one to score.
             stop_after_epochs: How many fruitless epochs to let pass before stopping.
         Returns:
             Whether the training has stopped improving, i.e. has converged.

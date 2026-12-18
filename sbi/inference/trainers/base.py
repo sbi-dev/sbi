@@ -1022,7 +1022,7 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
             self.epoch += 1
             self._maybe_show_progress(self._show_progress_bars, self.epoch)
 
-            converged = self._converged(self.epoch, train_config.stop_after_epochs)
+            converged = self._converged(train_config.stop_after_epochs)
 
         if not converged and self._best_model_state_dict is not None:
             self._neural_net.load_state_dict(self._best_model_state_dict)
@@ -1157,13 +1157,12 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         self._summary["validation_loss"].append(val_loss)
         self._summary["epoch_durations_sec"].append(time.time() - epoch_start_time)
 
-    def _converged(self, epoch: int, stop_after_epochs: int) -> bool:
+    def _converged(self, stop_after_epochs: int) -> bool:
         """Return whether the training converged yet and save best model state so far.
 
         Checks for improvement in validation performance over previous epochs.
 
         Args:
-            epoch: Number of epochs trained so far, including the one to score.
             stop_after_epochs: How many fruitless epochs to let pass before stopping.
 
         Returns:

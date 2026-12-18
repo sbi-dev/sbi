@@ -350,7 +350,7 @@ class MarginalTrainer:
 
             self._maybe_show_progress(self._show_progress_bars, self.epoch)
 
-            converged = self._converged(self.epoch, stop_after_epochs)
+            converged = self._converged(stop_after_epochs)
 
         end_progress_line()
         if not converged:
@@ -384,13 +384,12 @@ class MarginalTrainer:
         )
         return TensorBoardTracker(SummaryWriter(logdir))
 
-    def _converged(self, epoch: int, stop_after_epochs: int) -> bool:
+    def _converged(self, stop_after_epochs: int) -> bool:
         """Return whether the training converged yet and save best model state so far.
 
         Checks for improvement in validation performance over previous epochs.
 
         Args:
-            epoch: Number of epochs trained so far, including the one to score.
             stop_after_epochs: How many fruitless epochs to let pass before stopping.
 
         Returns:
