@@ -422,6 +422,7 @@ class VectorFieldTrainer(
             num_infs,
             exclude_invalid_x,
             algorithm=f"Single-round {inference_name}",
+            nan_padding=self._nan_tolerant_x_embedding() is not None,
         )
 
         self._data_round_index.append(current_round)

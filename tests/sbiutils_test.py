@@ -476,6 +476,55 @@ def test_build_z_scored_embedding_net(z_score):
         torch.testing.assert_close(net[0](batch), expected(batch))
 
 
+def _padded_trials(num_sims=300, max_trials=6, num_dim=2, min_trials=2):
+    """Trials with mean 3 and std 2 per feature, NaN-padded after a random count
+    between `min_trials` and `max_trials - 1`, so no simulation is complete."""
+    x = 3.0 + 2.0 * torch.randn(num_sims, max_trials, num_dim)
+    num_trials = torch.randint(min_trials, max_trials, (num_sims,))
+    x[torch.arange(max_trials)[None, :] >= num_trials[:, None]] = float("nan")
+    return x
+
+
+def _trial_embedding(num_dim=2):
+    from sbi.neural_nets.embedding_nets import (
+        FCEmbedding,
+        PermutationInvariantEmbedding,
+    )
+
+    return PermutationInvariantEmbedding(
+        FCEmbedding(num_dim, 8), trial_net_output_dim=8, output_dim=4
+    )
+
+
+@pytest.mark.parametrize("wrapped", (False, True))
+@pytest.mark.parametrize("z_score", ("independent", "structured"))
+def test_z_scored_trial_embedding_ignores_trial_order_and_count(z_score, wrapped):
+    """With z-scoring built from padded trials without a complete simulation, the
+    statistics come from the real trials, and the trial embedding stays invariant
+    to the order of the trials and accepts another number of trials than in
+    training, also inside an `nn.Sequential`."""
+    from sbi.utils.sbiutils import build_z_scored_embedding_net
+
+    torch.manual_seed(0)
+    embedding = _trial_embedding()
+    if wrapped:
+        embedding = torch.nn.Sequential(embedding, torch.nn.Identity())
+    x = _padded_trials()
+    net = build_z_scored_embedding_net(x, z_score, embedding)
+    trials = x.flatten(0, 1)
+    trials = trials[~trials.isnan().any(-1)]
+    real = trials.flatten() if z_score == "structured" else trials
+    torch.testing.assert_close(net[0].mean.squeeze(), real.mean(0))
+    torch.testing.assert_close(net[0].std.squeeze(), real.std(0))
+
+    x_o = 3.0 + 2.0 * torch.randn(1, 6, 2)
+    x_o[:, 4:] = float("nan")
+
+    shuffled = x_o[:, torch.tensor([5, 0, 4, 1, 2, 3])]
+    torch.testing.assert_close(net(shuffled), net(x_o))
+    assert net(3.0 + 2.0 * torch.randn(1, 15, 2)).shape == (1, 4)
+
+
 def test_z_scored_embedding_net_old_import_paths():
     """The classifier and restriction-estimator names keep working."""
     from sbi.neural_nets.net_builders.classifier import (

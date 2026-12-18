@@ -738,7 +738,6 @@ def test_npe_with_with_iid_embedding_varying_num_trials(trial_factor=50):
     density_estimator = posterior_nn(
         model="mdn",
         embedding_net=embedding_net,
-        z_score_x="none",  # turn off z-scoring because of NaN encodings.
         z_score_theta="independent",
     )
     inference = NPE(prior, density_estimator=density_estimator)
