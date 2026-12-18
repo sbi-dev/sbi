@@ -868,17 +868,24 @@ def test_posterior_based_potential_iid_log_prob(iid_batch_size: int):
     potential_fn = potential_fn.bind(x_o, x_is_iid=True)
 
     posterior_samples = true_posterior.sample((num_posterior_samples,))
-    true_prob = true_posterior.log_prob(posterior_samples)
     approx_prob = potential_fn(posterior_samples, track_gradients=False)
 
-    assert approx_prob.shape == true_prob.shape
-    # The iid potential is unnormalized: it matches the true log posterior only up
-    # to a constant that depends on x_o, so compare after removing that offset.
-    diff = true_prob - approx_prob
-    centered_diff = torch.abs(diff - diff.mean())
-    assert centered_diff.mean() < 0.25 * iid_batch_size, (
-        f"Mean log-prob diff {centered_diff.mean():.4f} (after removing the "
-        f"offset {diff.mean():.4f}) too large for iid_batch_size={iid_batch_size}"
+    # The iid potential sum_i log q(theta|x_i) - (n-1) log p(theta) is unnormalized.
+    # Build the same expression from the exact per-trial posteriors. By Bayes' rule
+    # it equals the true iid log posterior plus sum_i log p(x_i) - log p(x_1..n),
+    # the constant that the potential also carries, so no offset needs removing.
+    reference = sum(
+        true_posterior_linear_gaussian_mvn_prior(
+            x_i, likelihood_shift, likelihood_cov, prior_mean, prior_cov
+        ).log_prob(posterior_samples)
+        for x_i in x_o
+    ) - (iid_batch_size - 1) * prior.log_prob(posterior_samples)
+
+    assert approx_prob.shape == reference.shape
+    diff = torch.abs(reference - approx_prob)
+    assert diff.mean() < max(0.5, 0.25 * iid_batch_size), (
+        f"Mean log-prob diff {diff.mean():.4f} too large for "
+        f"iid_batch_size={iid_batch_size}"
     )
 
 
