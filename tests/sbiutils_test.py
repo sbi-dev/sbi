@@ -1094,6 +1094,53 @@ def test_z_scoring_keeps_float32_resolution():
     assert nflows(x_mean[None])[0] == 0 and zuko_t(x_mean[None]) == 0
 
 
+@pytest.mark.parametrize("structured", (False, True))
+def test_z_scoring_standardizes_tiny_scale_data(structured: bool):
+    """Data at a tiny scale (e.g. strain ~1e-22) gets its own std, not a floor."""
+    torch.manual_seed(0)
+    x = torch.randn(1000, 3)
+    tiny = 1e-22 * x
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        warn_if_invalid_for_zscoring(tiny)
+        for stats_fn in (z_standardization, _finite_z_score_stats):
+            mean, std = stats_fn(x, structured)
+            mean_tiny, std_tiny = stats_fn(tiny, structured)
+            # Compare rescaled stats, since any absolute tolerance dwarfs 1e-22.
+            assert torch.allclose(mean_tiny / 1e-22, mean, rtol=1e-5, atol=0)
+            assert torch.allclose(std_tiny / 1e-22, std, rtol=1e-5, atol=0)
+
+
+def test_z_scoring_large_constant_feature_keeps_unit_std():
+    """A large constant feature gets std one, not the relative floor."""
+    x = torch.cat([torch.randn(100, 1), torch.full((100, 1), 1e16)], dim=1)
+    assert z_standardization(x)[1][1] == 1
+    assert _finite_z_score_stats(x, structured=False)[1][1] == 1
+
+
+def test_z_scoring_explicit_min_std_is_absolute():
+    """An explicit `min_std` floors the std absolutely, as before."""
+    x = 10 + 0.1 * torch.randn(100, 2)
+    assert (z_standardization(x, min_std=0.5)[1] == 0.5).all()
+
+
+def test_warn_if_invalid_for_zscoring_flags_tiny_constant():
+    """A tiny constant feature is flagged, although rounding gives it a nonzero
+    std."""
+    x = torch.cat([torch.randn(10, 1), torch.full((10, 1), 3.3333e-22)], dim=1)
+    with pytest.warns(UserWarning, match="constant values"):
+        warn_if_invalid_for_zscoring(x)
+
+
+def test_warn_if_invalid_for_zscoring_flags_huge_outlier():
+    """One huge outlier is flagged; it must not switch off its own check."""
+    torch.manual_seed(0)
+    x = torch.randn(100, 2)
+    x[0, 0] = 1e15
+    with pytest.warns(UserWarning, match="outlier"):
+        warn_if_invalid_for_zscoring(x)
+
+
 def test_flows_load_z_scoring_of_older_sbi():
     """State dicts of older sbi, which stored the z-scoring as `x * scale + shift`,
     load and give the same outputs."""

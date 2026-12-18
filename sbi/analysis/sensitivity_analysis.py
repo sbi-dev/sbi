@@ -30,14 +30,15 @@ class Destandardize(_MeanStdBuffers):
         return tensor * self._std + self._mean
 
 
-def destandardizing_net(batch_t: Tensor, min_std: float = 1e-7) -> nn.Module:
+def destandardizing_net(batch_t: Tensor, min_std: Optional[float] = None) -> nn.Module:
     """Net that de-standardizes the output so the NN can learn the standardized target.
 
     Args:
         batch_t: Batched tensor from which mean and std deviation (across
             first dimension) are computed.
-        min_std:  Minimum value of the standard deviation to use when z-scoring to
-            avoid division by zero.
+        min_std: Minimum of the standard deviation, to avoid division by zero. If
+            None, 1e-14 times the data's largest absolute value, so that data at a
+            tiny scale (e.g. ~1e-22) is standardized too.
 
     Returns:
         Neural network module for z-scoring
