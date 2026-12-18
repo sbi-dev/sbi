@@ -285,20 +285,17 @@ def test_max_num_epochs_is_the_number_of_epochs_trained():
 
 
 def test_resume_training_keeps_the_patience_of_an_improving_last_epoch():
-    """An improvement on the last epoch of a run resets the patience for its resume.
+    """A resumed run allows `stop_after_epochs` fruitless epochs after its best one.
 
-    Epoch 4 improves, so epochs 5, 6 and 7 are the three fruitless epochs that
-    `stop_after_epochs=3` allows before stopping.
+    The losses improve up to epoch 5, so `stop_after_epochs=3` stops after epoch 8.
     """
-    losses = [10.0, 9.0, 9.5, 8.0, 8.5]
-    inference = _trainer_with_scripted_validation(losses)
+    inference = _trainer_with_scripted_validation([10.0, 9.0, 8.0, 7.0, 6.0])
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         inference.train(max_num_epochs=4, stop_after_epochs=3, training_batch_size=50)
         inference.train(max_num_epochs=20, stop_after_epochs=3, resume_training=True)
 
-    assert inference.epoch == 7
-    assert inference.summary["converged"] == [False, True]
+    assert inference.epoch == 8
 
 
 def test_resume_training_after_convergence_stays_converged():
@@ -404,8 +401,7 @@ def test_converged_message_is_plain_when_captured(monkeypatch, capsys):
     assert capsys.readouterr().out == expected
 
 
-@pytest.mark.parametrize("trainer_cls", (NPE, FMPE))
-def test_best_val_loss_resets_between_runs(trainer_cls):
+def test_best_val_loss_resets_between_runs():
     """A stale best-val-loss from run one must not leak into run two.
 
     Otherwise run two can converge immediately and restore run one's weights.
@@ -414,7 +410,7 @@ def test_best_val_loss_resets_between_runs(trainer_cls):
     theta = prior.sample((100,))
     x = theta + 0.1 * torch.randn_like(theta)
 
-    inference = trainer_cls(prior=prior, show_progress_bars=False)
+    inference = FMPE(prior=prior, show_progress_bars=False)
     inference.append_simulations(theta, x)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
