@@ -48,10 +48,12 @@ from sbi.utils.vector_field_utils import MaskedVectorFieldNet, VectorFieldNet
 def _probe_module(module: nn.Module, *inputs: Tensor) -> Tensor:
     """Run one forward pass in eval mode, restoring training modes and RNG state."""
     training_modes = {child: child.training for child in module.modules()}
-    devices = [inputs[0].device] if inputs[0].is_cuda else []
+    device = inputs[0].device
+    # Fork the generator of the input's accelerator (CUDA, MPS, ...) besides the CPU.
+    devices = [] if device.type == "cpu" else [device]
     try:
-        module.to(inputs[0].device).eval()
-        with torch.random.fork_rng(devices=devices):
+        module.to(device).eval()
+        with torch.random.fork_rng(devices=devices, device_type=device.type):
             return module(*inputs)
     finally:
         for child, training in training_modes.items():
