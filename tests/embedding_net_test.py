@@ -37,6 +37,7 @@ from sbi.simulators.linear_gaussian import (
     true_posterior_linear_gaussian_mvn_prior,
 )
 from sbi.utils.metrics import check_c2st
+from sbi.utils.nn_utils import get_numel
 from sbi.utils.torchutils import process_device
 from sbi.utils.user_input_checks import (
     check_sbi_inputs,
@@ -370,6 +371,15 @@ def test_posterior_net_shape_check_leaves_batch_norm_untouched():
     check_posterior_net(estimator, theta.unsqueeze(0), x)
 
     _assert_probe_left_batch_norm_untouched(embedding_net, running_mean)
+
+
+def test_shape_probe_draws_fresh_weights_for_lazy_layers():
+    """Two lazy embeddings probed in a row must not get identical weights."""
+    x = torch.randn(4, 3)
+    first, second = nn.LazyLinear(5), nn.LazyLinear(5)
+    get_numel(x, first)
+    get_numel(x, second)
+    assert not torch.equal(first.weight, second.weight)
 
 
 def test_causal_cnn_embedding_rejects_dilation_list_longer_than_layers():

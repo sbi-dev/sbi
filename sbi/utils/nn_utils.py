@@ -24,7 +24,8 @@ def probe_module(
 
     Probes check shapes before training. In eval mode, batch norm layers neither
     fail on a batch of one nor update their running statistics, and dropout is off.
-    The training modes of all submodules and the RNG state are restored afterwards.
+    The training modes of all submodules are restored afterwards. The RNG is not
+    rewound, so lazy layers initialized by the probe draw fresh random weights.
 
     Args:
         module: Module to probe. It is moved to the device of the first input.
@@ -36,12 +37,10 @@ def probe_module(
         The output of the call.
     """
     training_modes = {child: child.training for child in module.modules()}
-    devices = [inputs[0].device] if inputs[0].is_cuda else []
     try:
         module.to(inputs[0].device).eval()
         call = module if method is None else getattr(module, method)
-        with torch.random.fork_rng(devices=devices):
-            return call(*inputs)
+        return call(*inputs)
     finally:
         for child, training in training_modes.items():
             child.training = training
