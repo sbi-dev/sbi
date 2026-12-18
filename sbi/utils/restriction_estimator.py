@@ -144,8 +144,11 @@ class RestrictionEstimator:
         self._label_roundwise = []
         self._data_round_index = []
         self._validation_log_probs = []
-        # Indices into all simulations of the rows that tune the classifier threshold.
+        # The rows that tune the classifier threshold, and their indices into all
+        # simulations.
         self._calibration_indices: Optional[Tensor] = None
+        self._first_round_validation_theta: Optional[Tensor] = None
+        self._first_round_validation_label: Optional[Tensor] = None
 
     def build_resnet(self, theta) -> nn.Module:
         classifier = nets.ResidualNet(
@@ -359,7 +362,11 @@ class RestrictionEstimator:
         )
 
         if self._calibration_indices is None:
+            # The false-negative guarantee of `restrict_prior()` needs prior samples
+            # that no `train()` call trains on, so the first call fixes this holdout.
             self._calibration_indices = val_indices
+            self._first_round_validation_theta = theta[val_indices]
+            self._first_round_validation_label = label[val_indices]
 
         if self._classifier is None:
             self._classifier = self._build_nn(theta[train_indices])
@@ -476,6 +483,13 @@ class RestrictionEstimator:
             Restricted prior with `.sample()` and `.predict()` methods.
 
         """
+        theta_cal = self._first_round_validation_theta
+        label_cal = self._first_round_validation_label
+        if theta_cal is None or label_cal is None:
+            raise ValueError(
+                "`restrict_prior()` tunes the classifier threshold on simulations that "
+                "the first `train()` holds out. Call `train()` first."
+            )
         if classifier is None:
             assert self._classifier is not None, "Classifier must be trained first."
             classifier_ = self._classifier
@@ -487,8 +501,8 @@ class RestrictionEstimator:
 
         accept_reject_fn = AcceptRejectFunction(
             classifier_,
-            torch.cat(self._theta_roundwise)[self._calibration_indices],
-            torch.cat(self._label_roundwise)[self._calibration_indices],
+            theta_cal,
+            label_cal,
             allowed_false_negatives=allowed_false_negatives,
             reweigh_factor=reweigh_factor,
         )
