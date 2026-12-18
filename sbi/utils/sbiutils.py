@@ -667,8 +667,8 @@ def standardizing_net(
     nan_in_stats = torch.logical_or(torch.isnan(t_mean).any(), torch.isnan(t_std).any())
     assert not nan_in_stats, """Training data mean or std for standardizing net must not
                             contain NaNs. In case you are encoding missing trials with
-                            NaNs, consider setting z_score_x='none' to disable
-                            z-scoring."""
+                            NaNs, use a `PermutationInvariantEmbedding`, which z-scores
+                            over the real trials, or set z_score_x='none'."""
 
     return Standardize(t_mean, t_std)
 
@@ -690,9 +690,9 @@ def build_z_scored_embedding_net(
             over the entire batch, instead of per-dimension. Should be used when each
             sample is, for example, a time series or an image.
             For a `PermutationInvariantEmbedding`, the statistics come from all real
-            trials pooled over its `aggregation_dim`, and padded trials (all features
-            NaN) are left out. The z-scoring then does not depend on the order or
-            the number of the trials.
+            trials pooled over the trial axis, and trials with NaN or Inf, e.g.,
+            padded trials, are left out. The z-scoring then does not depend on
+            the order or the number of the trials.
         embedding_net: Embedding net that receives the (z-scored) inputs.
 
     Returns:
@@ -713,43 +713,36 @@ def build_z_scored_embedding_net(
         )
     z_score_bool, structured = z_score_parser(z_score)
     if z_score_bool:
-        trial_dim = _trial_aggregation_dim(embedding_net)
-        if trial_dim is None:
-            standardize = standardizing_net(batch, structured)
+        if _receives_trials(embedding_net):
+            standardize = _trial_standardizing_net(batch, structured)
         else:
-            standardize = _trial_standardizing_net(batch, structured, trial_dim)
+            standardize = standardizing_net(batch, structured)
         embedding_net = nn.Sequential(standardize, embedding_net)
     return embedding_net
 
 
-def _trial_aggregation_dim(embedding_net: nn.Module) -> Optional[int]:
-    """Return the trial axis of a `PermutationInvariantEmbedding`, else None."""
+def _receives_trials(embedding_net: nn.Module) -> bool:
+    """Return whether a `PermutationInvariantEmbedding` receives the raw input,
+    also inside an `nn.Sequential`."""
     # Imported here: the embedding nets import this module.
     from sbi.neural_nets.embedding_nets import PermutationInvariantEmbedding
 
-    if isinstance(embedding_net, PermutationInvariantEmbedding):
-        return embedding_net.aggregation_dim
-    return None
+    net = nan_tolerant_input_net(embedding_net)
+    return isinstance(net, PermutationInvariantEmbedding)
 
 
-def _trial_standardizing_net(
-    batch: Tensor, structured_dims: bool, trial_dim: int
-) -> Standardize:
-    """Z-scoring layer for iid trials along `trial_dim` of `batch`.
+def _trial_standardizing_net(batch: Tensor, structured_dims: bool) -> Standardize:
+    """Z-scoring layer for iid trials along axis 1 of `batch`.
 
     The statistics come from all real trials pooled over the trial axis, so they
-    broadcast over any number and order of trials. Padded trials, with NaN, are
-    left out, so the statistics also exist when no simulation is complete.
+    broadcast over any number and order of trials. Trials with NaN or Inf, e.g.,
+    padded trials, are left out, so the statistics also exist when no simulation
+    is complete.
     """
-    trial_dim = trial_dim % batch.dim()
-    trials = batch.movedim(trial_dim, 1).flatten(0, 1)
-    is_real = torch.isfinite(trials).flatten(1).all(1)
-    standardize = standardizing_net(trials[is_real], structured_dims)
-    t_mean, t_std = standardize.mean, standardize.std
+    t_mean, t_std = z_standardization(batch.flatten(0, 1), structured_dims)
     if not structured_dims:
-        # Put back the trial axis (minus the batch axis) to broadcast over trials.
-        t_mean = t_mean.unsqueeze(trial_dim - 1)
-        t_std = t_std.unsqueeze(trial_dim - 1)
+        # Add the trial axis to broadcast over the trials.
+        t_mean, t_std = t_mean.unsqueeze(0), t_std.unsqueeze(0)
     return Standardize(t_mean, t_std)
 
 
@@ -784,8 +777,8 @@ def handle_invalid_x(
     assert (
         is_valid_x.sum() > 0
     ), """No valid data entries left after excluding NaNs and Infs. In case you are
-        encoding missing trials with NaNs consider setting exclude_invalid_x=False and
-        z_score_x = 'none' to disable z-scoring."""
+        encoding missing trials with NaNs, set exclude_invalid_x=False and use a
+        `PermutationInvariantEmbedding`, which z-scores over the real trials."""
 
     return is_valid_x, num_nans, num_infs
 

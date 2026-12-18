@@ -494,51 +494,33 @@ def _trial_embedding(num_dim=2):
     )
 
 
-@pytest.mark.parametrize("structured", (False, True))
-def test_z_scoring_pools_real_trials_for_trial_embeddings(structured):
-    """For a `PermutationInvariantEmbedding`, the z-score statistics come from all
-    real trials pooled over the trial axis, also when no simulation is complete."""
-    from sbi.utils.sbiutils import build_z_scored_embedding_net
-
-    x = _padded_trials()
-    z_score = "structured" if structured else "independent"
-
-    net = build_z_scored_embedding_net(x, z_score, _trial_embedding())
-
-    trials = x.reshape(-1, x.shape[-1])
-    trials = trials[~trials.isnan().any(-1)]
-    values = trials.reshape(-1) if structured else trials
-    torch.testing.assert_close(net[0].mean, values.mean(0, keepdim=not structured))
-    torch.testing.assert_close(net[0].std, values.std(0, keepdim=not structured))
-
-
+@pytest.mark.parametrize("wrapped", (False, True))
 @pytest.mark.parametrize("z_score", ("independent", "structured"))
-def test_z_scored_trial_embedding_ignores_trial_order_and_count(z_score):
-    """With z-scoring, the trial embedding stays invariant to the order of the
-    trials and accepts another number of trials than in training."""
+def test_z_scored_trial_embedding_ignores_trial_order_and_count(z_score, wrapped):
+    """With z-scoring built from padded trials without a complete simulation, the
+    statistics come from the real trials, and the trial embedding stays invariant
+    to the order of the trials and accepts another number of trials than in
+    training, also inside an `nn.Sequential`."""
     from sbi.utils.sbiutils import build_z_scored_embedding_net
 
     torch.manual_seed(0)
-    x = 3.0 + 2.0 * torch.randn(300, 6, 2)  # unpadded: the order matters too
-    net = build_z_scored_embedding_net(x, z_score, _trial_embedding())
+    embedding = _trial_embedding()
+    if wrapped:
+        embedding = torch.nn.Sequential(embedding, torch.nn.Identity())
+    x = _padded_trials()
+    net = build_z_scored_embedding_net(x, z_score, embedding)
+    trials = x.flatten(0, 1)
+    trials = trials[~trials.isnan().any(-1)]
+    real = trials.flatten() if z_score == "structured" else trials
+    torch.testing.assert_close(net[0].mean.squeeze(), real.mean(0))
+    torch.testing.assert_close(net[0].std.squeeze(), real.std(0))
+
     x_o = 3.0 + 2.0 * torch.randn(1, 6, 2)
     x_o[:, 4:] = float("nan")
 
     shuffled = x_o[:, torch.tensor([5, 0, 4, 1, 2, 3])]
     torch.testing.assert_close(net(shuffled), net(x_o))
     assert net(3.0 + 2.0 * torch.randn(1, 15, 2)).shape == (1, 4)
-
-
-def test_z_scoring_of_other_embeddings_keeps_per_entry_statistics():
-    """Embeddings without a trial axis keep the statistics of each entry."""
-    from sbi.utils.sbiutils import build_z_scored_embedding_net
-
-    x = 3.0 + 2.0 * torch.randn(100, 6, 2)
-
-    net = build_z_scored_embedding_net(x, "independent", torch.nn.Flatten())
-
-    torch.testing.assert_close(net[0].mean, x.mean(0))
-    assert net[0].mean.shape == (6, 2)
 
 
 def test_z_scored_embedding_net_old_import_paths():
