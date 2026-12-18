@@ -64,6 +64,15 @@ def run_sbc(
             that ranks stay uniform under calibration (Smith 1985). Such ranks vary
             between calls unless the torch seed is fixed.
         dap_samples: Samples from the data-averaged posterior.
+
+    Example:
+        >>> from sbi.diagnostics import check_sbc, run_sbc
+        >>> thetas = prior.sample((200,))  # new simulations, not the training data
+        >>> xs = simulator(thetas)
+        >>> ranks, dap_samples = run_sbc(
+        ...     thetas, xs, posterior, num_posterior_samples=1000
+        ... )
+        >>> checks = check_sbc(ranks, thetas, dap_samples, num_posterior_samples=1000)
     """
     # Remove NaNs and infinities from the input data.
     thetas, xs = remove_nans_and_infs_in_x(thetas, xs)
@@ -309,6 +318,15 @@ def check_sbc(
           one for each dim_parameters.
         - c2st_dap: C2ST accuracy between prior and DAP samples,
           one for each dim_parameters.
+
+    Example:
+        >>> from sbi.diagnostics import check_sbc, run_sbc
+        >>> ranks, dap_samples = run_sbc(
+        ...     thetas, xs, posterior, num_posterior_samples=1000
+        ... )
+        >>> checks = check_sbc(ranks, thetas, dap_samples, num_posterior_samples=1000)
+        >>> ks_pvals = checks["ks_pvals"]  # values below 0.05 suggest miscalibration
+        >>> c2st_dap = checks["c2st_dap"]  # values near 0.5 are good
     """
     if ranks.shape[0] < 100:
         warnings.warn(
