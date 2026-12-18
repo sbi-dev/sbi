@@ -109,19 +109,31 @@ def WaveNetSRLikeAggregator(
         stride_sizes = [stride_sizes] * len(kernel_sizes)
 
     non_causal_layers = []
+    is_strided = any(stride > 1 for stride in stride_sizes)
     for ll in range(len(kernel_sizes)):
+        kernel_size, stride = kernel_sizes[ll], stride_sizes[ll]
+        if stride > 1:
+            left_padding = (kernel_size - 1) // 2
+            non_causal_layers.append(
+                nn.ConstantPad1d((left_padding, kernel_size - 1 - left_padding), 0.0)
+            )
         conv_layer = nn.Conv1d(
             in_channels=in_channels if ll == 0 else intermediate_channel_sizes[ll - 1],
             out_channels=intermediate_channel_sizes[ll],
-            kernel_size=kernel_sizes[ll],
-            stride=stride_sizes[ll],
-            padding='same',
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=0 if stride > 1 else 'same',
         )
-        maxpool = nn.MaxPool1d(kernel_size=2 if aggregator_out_shape[-1] > 2 else 1)
+        conv_out_timepoints = aggregator_out_shape[-1]
+        if is_strided:
+            conv_out_timepoints = (conv_out_timepoints - 1) // stride + 1
+        pool_kernel_size = 2 if conv_out_timepoints > 2 else 1
+        maxpool = nn.MaxPool1d(kernel_size=pool_kernel_size)
         non_causal_layers += [conv_layer, activation, maxpool]
-        aggregator_out_shape = (
-            intermediate_channel_sizes[ll],
-            int(
+        if is_strided:
+            pooled_timepoints = conv_out_timepoints // pool_kernel_size
+        else:
+            pooled_timepoints = int(
                 calculate_filter_output_size(
                     aggregator_out_shape[-1],
                     (kernel_sizes[ll] - 1) / 2,
@@ -130,8 +142,8 @@ def WaveNetSRLikeAggregator(
                     stride_sizes[ll],
                 )
                 / 2
-            ),
-        )
+            )
+        aggregator_out_shape = (intermediate_channel_sizes[ll], pooled_timepoints)
     aggregator = nn.Sequential(*non_causal_layers, nn.AdaptiveAvgPool1d(1))
     return aggregator
 

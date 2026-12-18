@@ -30,6 +30,7 @@ from sbi.neural_nets.embedding_nets import (
     SpectralConvEmbedding,
     TransformerEmbedding,
 )
+from sbi.neural_nets.embedding_nets.causal_cnn import WaveNetSRLikeAggregator
 from sbi.neural_nets.embedding_nets.lru import LRU, _SCAN_SUPPORTED, LRUBlock
 from sbi.neural_nets.net_builders.mixed_nets import build_mnle
 from sbi.simulators.linear_gaussian import (
@@ -224,6 +225,52 @@ def test_cnn_embedding_rejects_kernel_larger_than_input():
     """In 2D, two negative output sizes have a positive product; still raise."""
     with pytest.raises(ValueError, match="smaller kernel_size"):
         CNNEmbedding((4, 4), kernel_size=9)
+
+
+@pytest.mark.parametrize(
+    "num_timepoints, kernel_sizes, intermediate_channel_sizes, stride_sizes",
+    [
+        (32, None, None, 2),
+        (18, None, None, 3),
+        (3, None, None, 3),
+        (10, [2, 1], [4], [1, 2]),
+    ],
+)
+def test_wavenet_aggregator_supports_strided_convolutions(
+    num_timepoints, kernel_sizes, intermediate_channel_sizes, stride_sizes
+):
+    """Strides above one are documented, but only work with a causal padding."""
+    aggregator = WaveNetSRLikeAggregator(
+        in_channels=16,
+        num_timepoints=num_timepoints,
+        output_dim=20,
+        kernel_sizes=kernel_sizes,
+        intermediate_channel_sizes=intermediate_channel_sizes,
+        stride_sizes=stride_sizes,
+    )
+
+    assert aggregator(torch.randn(2, 16, num_timepoints)).shape == (2, 20, 1)
+
+
+def test_wavenet_aggregator_stride_one_keeps_saved_network():
+    """Stride-one models keep their layers, pooling kernels and output."""
+    torch.manual_seed(0)
+    aggregator = WaveNetSRLikeAggregator(in_channels=2, num_timepoints=6, output_dim=4)
+    x = torch.arange(12, dtype=torch.float32).reshape(1, 2, 6) / 12
+
+    assert [type(layer) for layer in aggregator] == [
+        nn.Conv1d,
+        nn.LeakyReLU,
+        nn.MaxPool1d,
+        nn.Conv1d,
+        nn.LeakyReLU,
+        nn.MaxPool1d,
+        nn.AdaptiveAvgPool1d,
+    ]
+    torch.testing.assert_close(
+        aggregator(x).flatten(),
+        torch.tensor([-0.00140293, -0.00168537, 0.15113218, -0.00069283]),
+    )
 
 
 def test_causal_cnn_embedding_rejects_dilation_list_longer_than_layers():
