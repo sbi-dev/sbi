@@ -287,12 +287,13 @@ def test_max_num_epochs_is_the_number_of_epochs_trained():
 def test_resume_training_keeps_the_patience_of_an_improving_last_epoch():
     """A resumed run allows `stop_after_epochs` fruitless epochs after its best one.
 
-    The losses improve up to epoch 5, so `stop_after_epochs=3` stops after epoch 8.
+    The first run ends on its best epoch, 5, so `stop_after_epochs=3` stops the
+    resumed run after epoch 8.
     """
     inference = _trainer_with_scripted_validation([10.0, 9.0, 8.0, 7.0, 6.0])
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        inference.train(max_num_epochs=4, stop_after_epochs=3, training_batch_size=50)
+        inference.train(max_num_epochs=5, stop_after_epochs=3, training_batch_size=50)
         inference.train(max_num_epochs=20, stop_after_epochs=3, resume_training=True)
 
     assert inference.epoch == 8
