@@ -66,14 +66,18 @@ from sbi.simulators.linear_gaussian import (
     true_posterior_linear_gaussian_mvn_prior,
 )
 from sbi.utils import BoxUniform, MultipleIndependent, RestrictedPrior, mcmc_transform
-from sbi.utils.metrics import c2st, check_c2st
+from sbi.utils.metrics import check_c2st
 from sbi.utils.sbiutils import (
     CallableTransform,
     _apply_to_transform,
     within_support,
 )
 from sbi.utils.user_input_checks import process_x
-from tests.test_utils import zuko_hidden_layer_widths
+from tests.test_utils import (
+    ExactLinearGaussianLikelihood,
+    exact_linear_gaussian_ratio_estimator,
+    zuko_hidden_layer_widths,
+)
 
 # Supported variational families for VI
 FLOWS = ["maf", "nsf", "naf", "unaf", "nice", "sospf", "gaussian", "gaussian_diag"]
@@ -132,19 +136,21 @@ def make_tractable_potential(target_distribution, prior):
 # =============================================================================
 
 
-def _build_linear_gaussian_setup(trainer_type: str = "nle"):
-    """Helper to build linear Gaussian setup with specified trainer type.
+def _build_linear_gaussian_setup(estimator_type: str = "likelihood"):
+    """Helper to build a linear Gaussian setup with an exact estimator.
+
+    The estimator computes the true likelihood, so tests measure VI, not training.
 
     Args:
-        trainer_type: Either "nle" or "nre".
+        estimator_type: Either "likelihood" or "ratio".
 
     Returns a dict with:
     - prior: MultivariateNormal prior
-    - potential_fn: Trained potential function (NLE or NRE based)
+    - potential_fn: Potential function of the exact estimator
     - theta, x: Simulation data
     - likelihood_shift, likelihood_cov: Likelihood parameters
     - num_dim: Dimensionality
-    - trainer_type: The trainer type used
+    - estimator_type: The estimator type used
     """
     torch.manual_seed(42)
 
@@ -152,34 +158,25 @@ def _build_linear_gaussian_setup(trainer_type: str = "nle"):
     num_simulations = 7000
     prior = MultivariateNormal(zeros(num_dim), eye(num_dim))
     likelihood_shift = -1.0 * ones(num_dim)
-    likelihood_cov = 0.25 * eye(num_dim)
+    sigma = 0.5
+    likelihood_cov = sigma**2 * eye(num_dim)
 
-    def simulator(theta):
-        return linear_gaussian(theta, likelihood_shift, likelihood_cov)
-
-    # Generate simulation data
     theta = prior.sample((num_simulations,))
-    x = simulator(theta)
+    x = linear_gaussian(theta, likelihood_shift, likelihood_cov)
 
-    # Train estimator and create potential based on trainer type
-    if trainer_type == "nle":
-        trainer = NLE(prior=prior, show_progress_bars=False, density_estimator="nsf")
-        trainer.append_simulations(theta, x)
-        estimator = trainer.train()
+    exact = dict(scale=1.0, shift=likelihood_shift, sigma=sigma)
+    if estimator_type == "likelihood":
         potential_fn, _ = likelihood_estimator_based_potential(
-            likelihood_estimator=estimator,
+            likelihood_estimator=ExactLinearGaussianLikelihood(num_dim, **exact),
             prior=prior,
         )
-    elif trainer_type == "nre":
-        trainer = NRE(prior=prior, show_progress_bars=False, classifier="mlp")
-        trainer.append_simulations(theta, x)
-        estimator = trainer.train()
+    elif estimator_type == "ratio":
         potential_fn, _ = ratio_estimator_based_potential(
-            ratio_estimator=estimator,
+            ratio_estimator=exact_linear_gaussian_ratio_estimator(num_dim, **exact),
             prior=prior,
         )
     else:
-        raise ValueError(f"Unknown trainer_type: {trainer_type}")
+        raise ValueError(f"Unknown estimator_type: {estimator_type}")
 
     return {
         "prior": prior,
@@ -189,19 +186,19 @@ def _build_linear_gaussian_setup(trainer_type: str = "nle"):
         "likelihood_shift": likelihood_shift,
         "likelihood_cov": likelihood_cov,
         "num_dim": num_dim,
-        "trainer_type": trainer_type,
+        "estimator_type": estimator_type,
     }
 
 
 @pytest.fixture
 def linear_gaussian_setup():
-    """Setup for linear Gaussian test problem with trained NLE."""
-    return _build_linear_gaussian_setup("nle")
+    """Setup for the linear Gaussian test problem with the exact likelihood."""
+    return _build_linear_gaussian_setup("likelihood")
 
 
-@pytest.fixture(params=["nle", "nre"])
-def linear_gaussian_setup_trainers(request):
-    """Parametrized setup for linear Gaussian with NLE or NRE."""
+@pytest.fixture(params=["likelihood", "ratio"])
+def linear_gaussian_setup_estimators(request):
+    """Parametrized setup with the exact likelihood or the exact ratio."""
     return _build_linear_gaussian_setup(request.param)
 
 
@@ -655,6 +652,45 @@ def test_retrain_from_scratch_with_bounded_prior():
     samples = posterior.sample((20,))
     assert samples.shape == (20, num_dim)
     assert torch.isfinite(posterior.log_prob(samples)).all()
+
+
+def test_samples_and_log_prob_respect_a_restricted_prior():
+    torch.manual_seed(7)
+    normal = MultivariateNormal(zeros(1), eye(1))
+    prior = RestrictedPrior(normal, lambda theta: theta[..., 0] > 0)
+    link = torch_tf.IndependentTransform(torch_tf.identity_transform, 1)
+    posterior = VIPosterior(
+        FakePotential(prior=prior),
+        prior,
+        q="gaussian",
+        theta_transform=link,
+        vi_method="IW",
+    )
+    posterior.set_default_x(zeros(1, 1))
+    posterior.train(
+        n_particles=4,
+        max_num_iters=1,
+        warm_up_rounds=0,
+        quality_control=False,
+        show_progress_bar=False,
+    )
+
+    samples = posterior.sample((2, 8), show_progress_bars=False)
+    assert samples.shape == (2, 8, 1)
+    assert (samples > 0).all()
+    theta = torch.tensor([[-1.0], [1.0]])
+    log_prob = posterior.log_prob(theta)
+    assert torch.isneginf(log_prob[0])
+    assert torch.allclose(
+        log_prob[1:], normal.log_prob(theta[1:]) + np.log(2), atol=0.03
+    )
+
+    # A failed rKL run, even on the same x, leaves q fit to no x.
+    posterior.set_vi_method("rKL")
+    with pytest.raises(ValueError, match="potential is -inf"):
+        posterior.train(warm_up_rounds=0, show_progress_bar=False)
+    with pytest.raises(ValueError, match="not fit on"):
+        posterior.sample((1,), x=zeros(1, 1))
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -1116,8 +1152,11 @@ def test_rolled_back_step_does_not_end_training(monkeypatch, surrogate: str):
 
 def _loss_and_grads(monkeypatch, optimizer_class, kwargs, noise, outside_value):
     """Gradient loss and its gradients for fixed reparameterized particles, under a
-    target whose log density is `outside_value` for theta < -1.5."""
-    prior = MultivariateNormal(zeros(1), eye(1))
+    target whose log density is `outside_value` for theta < -1.5, a restriction of
+    the prior."""
+    prior = RestrictedPrior(
+        MultivariateNormal(zeros(1), eye(1)), lambda theta: theta[..., 0] >= -1.5
+    )
     shifted = MultivariateNormal(ones(1), 0.25 * eye(1))
 
     def target_log_prob(theta):
@@ -1166,6 +1205,17 @@ def test_iw_and_alpha_losses_leave_out_particles_outside_the_support(
     for grad, grad_underflow in zip(grads, grads_underflow, strict=True):
         assert torch.isfinite(grad).all()
         assert torch.allclose(grad, grad_underflow)
+
+
+def test_alpha_one_raises_for_particles_outside_the_support(monkeypatch):
+    with pytest.raises(ValueError, match="potential is -inf"):
+        _loss_and_grads(
+            monkeypatch,
+            RenyiDivergenceOptimizer,
+            {"alpha": 1.0},
+            [-2.0, 0.0, 1.0],
+            -torch.inf,
+        )
 
 
 def test_iw_loss_leaves_out_groups_entirely_outside_the_support(monkeypatch):
@@ -1476,9 +1526,9 @@ def test_vi_flow_builders(num_dim: int, q_type: str):
 
 
 @pytest.mark.slow
-def test_amortized_vi_accuracy(linear_gaussian_setup_trainers):
-    """Test that amortized VI produces accurate posteriors (NLE and NRE)."""
-    setup = linear_gaussian_setup_trainers
+def test_amortized_vi_accuracy(linear_gaussian_setup_estimators):
+    """Test that amortized VI produces accurate posteriors (likelihood and ratio)."""
+    setup = linear_gaussian_setup_estimators
 
     posterior = VIPosterior(
         potential_fn=setup["potential_fn"],
@@ -1498,9 +1548,10 @@ def test_amortized_vi_accuracy(linear_gaussian_setup_trainers):
     # Verify training completed successfully
     assert posterior._mode == "amortized"
 
-    # Test on multiple observations
+    # Test on multiple observations; unequal coordinates catch a swapped x.
     test_x_os = [
         zeros(1, setup["num_dim"]),
+        torch.linspace(-1.0, 1.0, setup["num_dim"]).unsqueeze(0),
         ones(1, setup["num_dim"]),
         -ones(1, setup["num_dim"]),
     ]
@@ -1516,10 +1567,10 @@ def test_amortized_vi_accuracy(linear_gaussian_setup_trainers):
         true_samples = true_posterior.sample((1000,))
         vi_samples = posterior.sample((1000,), x=x_o)
 
-        c2st_score = c2st(true_samples, vi_samples).item()
-        assert c2st_score < 0.65, (
-            f"C2ST too high for {setup['trainer_type']}, "
-            f"x_o={x_o.squeeze().tolist()}: {c2st_score:.3f}"
+        check_c2st(
+            true_samples,
+            vi_samples,
+            alg=f"amortized VI ({setup['estimator_type']}, x_o={x_o.tolist()})",
         )
 
 
@@ -1579,15 +1630,16 @@ def test_amortized_vi_batched_sampling(linear_gaussian_setup):
     ],
     ids=["box_outside", "gamma_edge"],
 )
-def test_vi_with_bounded_prior(mode, make_prior, impossible):
+@pytest.mark.parametrize("trainer_cls", [NLE, NRE], ids=["nle", "nre"])
+def test_vi_with_bounded_prior(mode, make_prior, impossible, trainer_cls):
     """Samples stay in the support, and θ of density zero gets `-inf`, not a value or
     NaN, also on a `q=` copy whose source moved to another device."""
     prior = make_prior()  # one per case: moving the posterior moves it in place
     theta = prior.sample((300,))
     x = theta + 0.3 * torch.randn_like(theta)
-    nle = NLE(prior, show_progress_bars=False)
-    nle.append_simulations(theta, x).train(max_num_epochs=3)
-    posterior = nle.build_posterior(sample_with="vi")
+    trainer = trainer_cls(prior, show_progress_bars=False)
+    trainer.append_simulations(theta, x).train(max_num_epochs=3)
+    posterior = trainer.build_posterior(sample_with="vi")
     x_o = x[:1]
     if mode == "amortized":
         posterior.train_amortized(theta, x, max_num_iters=5, show_progress_bar=False)
@@ -1597,6 +1649,7 @@ def test_vi_with_bounded_prior(mode, make_prior, impossible):
     clone = VIPosterior(posterior.potential_fn, prior, q=posterior)
 
     samples = posterior.sample((50,), x=x_o, show_progress_bars=False)
+    assert samples.shape == (50, 2)
     assert within_support(prior, samples).all()
     assert torch.isfinite(posterior.log_prob(samples, x=x_o)).all()
     impossible = torch.tensor([impossible])
@@ -1658,7 +1711,6 @@ def test_amortized_vi_default_x(linear_gaussian_setup):
     assert samples.shape == (100, setup["num_dim"])
 
 
-@pytest.mark.slow
 def test_amortized_vi_requires_training(linear_gaussian_setup):
     """Test that sampling before training raises an error."""
     setup = linear_gaussian_setup

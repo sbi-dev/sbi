@@ -319,7 +319,7 @@ def assert_transform_to_unconstrained_supported(
 
     The ``transform_to_unconstrained`` z-scoring option derives a bijection from the
     prior's support (rather than batch statistics). It is implemented for the
-    conditional Zuko builders and for ``build_mdn``. For the other builders,
+    conditional Zuko and nflows builders and for ``build_mdn``. For the other builders,
     ``z_score_parser`` returns ``(False, False)`` for this flag, which would otherwise
     make the option a silent no-op (the model is built with no reparametrization at
     all). This guard turns that silent no-op into a clear error.
@@ -608,6 +608,34 @@ class StandardizingTransform(_MeanStdBuffers, nflows_tf.Transform):
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         _shift_scale_to_mean_std(state_dict, prefix, "_shift", "_scale")
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+
+class NFlowsTorchTransform(nflows_tf.Transform):
+    """nflows wrapper of a PyTorch bijection, e.g. the map to unconstrained space.
+
+    The bijection is owned by a `CallableTransform`, so it follows `.to()`, dtype
+    casts and pickling. As with `CallableTransform`, its tensors are not in
+    `state_dict`: rebuild the estimator from the same distribution before loading
+    weights.
+    """
+
+    def __init__(self, transform: TorchTransform):
+        super().__init__()
+        self._callable_transform = CallableTransform(transform)
+
+    def forward(
+        self, inputs: Tensor, context: Optional[Tensor] = None
+    ) -> Tuple[Tensor, Tensor]:
+        transform = self._callable_transform.transform
+        outputs = transform(inputs)
+        return outputs, transform.log_abs_det_jacobian(inputs, outputs)
+
+    def inverse(
+        self, inputs: Tensor, context: Optional[Tensor] = None
+    ) -> Tuple[Tensor, Tensor]:
+        transform = self._callable_transform.transform
+        outputs = transform.inv(inputs)
+        return outputs, -transform.log_abs_det_jacobian(outputs, inputs)
 
 
 class ZukoStandardizingTransform(_MeanStdBuffers, zuko.lazy.LazyTransform):
@@ -1048,6 +1076,21 @@ def _constraint_is_real(constraint: constraints.Constraint) -> bool:
     return isinstance(constraint, constraints._Real)
 
 
+def has_prior_restriction(prior: Any) -> bool:
+    """Whether a prior is a `RestrictedPrior`, also inside sbi's prior wrappers."""
+    from sbi.utils.restriction_estimator import RestrictedPrior
+    from sbi.utils.user_input_checks_utils import (
+        MultipleIndependent,
+        PytorchReturnTypeWrapper,
+    )
+
+    if isinstance(prior, PytorchReturnTypeWrapper):
+        return has_prior_restriction(prior.prior)
+    if isinstance(prior, MultipleIndependent):
+        return any(has_prior_restriction(dist) for dist in prior.dists)
+    return isinstance(prior, RestrictedPrior)
+
+
 def within_support(distribution: Any, samples: Tensor) -> Tensor:
     """
     Return whether the samples are within the support or not.
@@ -1072,6 +1115,26 @@ def within_support(distribution: Any, samples: Tensor) -> Tensor:
     if distribution is None:
         return torch.ones(samples.shape[:-1], dtype=torch.bool, device=samples.device)
 
+    # Their `support` describes the base prior, for the parameter transforms.
+    if has_prior_restriction(distribution):
+        from sbi.utils.restriction_estimator import RestrictedPrior
+        from sbi.utils.user_input_checks_utils import PytorchReturnTypeWrapper
+
+        if isinstance(distribution, RestrictedPrior):
+            return distribution._within_restriction(samples)
+        if isinstance(distribution, PytorchReturnTypeWrapper):
+            return within_support(distribution.prior, samples)
+        parts = samples.split(distribution.dims_per_dist, dim=-1)
+        masks = [
+            within_support(dist, part).reshape(samples.shape[:-1])
+            for dist, part in zip(distribution.dists, parts, strict=True)
+        ]
+        return torch.stack(masks).all(dim=0)
+    return _within_base_support(distribution, samples)
+
+
+def _within_base_support(distribution: Any, samples: Tensor) -> Tensor:
+    """Like `within_support()`, but ignores the restriction of a `RestrictedPrior`."""
     # Try to check using the support property, use log prob method otherwise.
     # Before torch v1.7.0, `support.check()` returned bools for every element.
     # From v1.8.0 on, it directly considers all dimensions of a sample. E.g.,
@@ -1248,7 +1311,19 @@ def mcmc_transform(
                     "estimated from prior samples for z-scoring.",
                     stacklevel=2,
                 )
-                theta = prior.sample(torch.Size((num_prior_samples_for_zscoring,)))
+                # A fixed seed gives the same transform on every build, so saved
+                # weights still fit after a rebuild; the fork keeps the global RNG.
+                # Uninitialized CUDA means a CPU prior, so only the CPU RNG is seeded.
+                cuda_devices = (
+                    list(range(torch.cuda.device_count()))
+                    if torch.cuda.is_initialized()
+                    else []
+                )
+                with torch.random.fork_rng(devices=cuda_devices):
+                    torch.default_generator.manual_seed(0)
+                    if cuda_devices:
+                        torch.cuda.manual_seed_all(0)
+                    theta = prior.sample(torch.Size((num_prior_samples_for_zscoring,)))
                 prior_mean = theta.mean(dim=0)
                 prior_std = theta.std(dim=0)
             prior_mean, prior_std = prior_mean.detach(), prior_std.detach()
@@ -1634,6 +1709,29 @@ def gradient_ascent(
     return argmax_, max_val  # type: ignore
 
 
+def seed_random_states(seed: Optional[Union[int, Tensor]] = None) -> None:
+    """Seeds the global random states of Python, numpy and PyTorch.
+
+    The cuDNN flags are left untouched, see `seed_all_backends` for the variant that
+    also requests deterministic algorithms.
+
+    Args:
+        seed: Seed in [0, 2**64). PyTorch's CPU generator reads only its lowest 32
+            bits. If None, PyTorch is not reseeded and Python and numpy are seeded
+            from a PyTorch draw, so an upstream `torch.manual_seed` keeps the call
+            reproducible.
+    """
+    if seed is None:
+        # Reseeding PyTorch from its own draw would make repeated calls cycle.
+        _seed_python_and_numpy(int(torch.randint(2**62, size=(1,))))
+        return
+
+    # Cast Tensor to int (required by math.random since Python 3.11)
+    seed = int(seed)
+    _seed_python_and_numpy(seed)
+    torch.manual_seed(seed)  # Seeds all devices.
+
+
 def seed_all_backends(seed: Optional[Union[int, Tensor]] = None) -> None:
     """Seeds the global random states of Python, numpy and PyTorch.
 
@@ -1641,18 +1739,19 @@ def seed_all_backends(seed: Optional[Union[int, Tensor]] = None) -> None:
     session, which can slow down convolutions on a GPU.
 
     Args:
-        seed: Seed for all random states. If None, it is drawn from PyTorch's.
+        seed: Seed for all random states. If None, see `seed_random_states`.
     """
+    seed_random_states(seed)
 
-    # Cast Tensor to int (required by math.random since Python 3.11)
-    seed = int(torch.randint(1000000, size=(1,))) if seed is None else int(seed)
-
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
     torch.backends.cudnn.deterministic = True  # type: ignore
     torch.backends.cudnn.benchmark = False  # type: ignore
+
+
+def _seed_python_and_numpy(seed: int) -> None:
+    """Seeds Python's `random` and numpy with all bits of a non-negative seed."""
+    random.seed(seed)
+    # Hashed, as numpy and `random` given the same words draw the same numbers.
+    np.random.seed(np.random.SeedSequence(seed).generate_state(2))
 
 
 def log_prob_or_potential(

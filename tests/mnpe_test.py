@@ -1,12 +1,14 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
+import inspect
+
 import pytest
 import torch
 from torch import nn
 from torch.distributions import Bernoulli, Normal
 
-from sbi.inference import MNPE
+from sbi.inference import MNPE, NPE_C
 from sbi.inference.posteriors.rejection_posterior import RejectionPosterior
 from sbi.inference.posteriors.vi_posterior import VIPosterior
 from sbi.neural_nets import posterior_nn
@@ -198,6 +200,29 @@ def test_mnpe_api(
         posterior.sample((1,))
 
 
+def test_mnpe_train_signature_matches_npe_c():
+    """MNPE.train exposes every NPE_C.train argument with the same default. The
+    arguments MNPE lacked before are keyword-only, so positional calls such as
+    `train(64)` keep their meaning."""
+    mnpe_params = inspect.signature(MNPE.train).parameters
+    npe_c_params = inspect.signature(NPE_C.train).parameters
+    assert {name: p.default for name, p in mnpe_params.items()} == {
+        name: p.default for name, p in npe_c_params.items()
+    }
+
+    keyword_only = {
+        "num_atoms",
+        "calibration_kernel",
+        "force_first_round_loss",
+        "use_combined_loss",
+    }
+    assert {
+        name for name, p in mnpe_params.items() if p.kind == p.KEYWORD_ONLY
+    } == keyword_only
+    positional = [name for name, p in mnpe_params.items() if name not in keyword_only]
+    assert positional == [name for name in npe_c_params if name not in keyword_only]
+
+
 def reference_posterior_mog(tau2, sigma2, mu_0, mu_1, x_o, q, num_posterior_samples):
     """Reference posterior for a mixture of two Gaussians.
     Args:
@@ -310,3 +335,31 @@ def test_mnpe_accuracy():
         posterior_ref_samples,
         alg="MNPE",
     )
+
+
+def test_mnpe_rejects_unconstrained_transform_with_log_transform():
+    """The log-transform would hide the support of `x_dist` from the transform."""
+    with pytest.raises(ValueError, match="log_transform_x"):
+        posterior_nn(
+            "mnpe",
+            z_score_theta="transform_to_unconstrained",
+            x_dist=BoxUniform(0.5 * torch.ones(2), torch.ones(2)),
+            log_transform_x=True,
+        )
+
+
+def test_mnpe_rejects_x_dist_of_the_full_mixed_prior():
+    """`x_dist` must cover only the continuous parameters, not the full prior."""
+    prior = MultipleIndependent([
+        BoxUniform(-torch.ones(2), torch.ones(2)),
+        Bernoulli(probs=0.8 * torch.ones(1)),
+    ])
+    theta = prior.sample((20,))
+    density_estimator = posterior_nn(
+        "mnpe", z_score_theta="transform_to_unconstrained", x_dist=prior
+    )
+    trainer = MNPE(density_estimator=density_estimator)
+    with pytest.raises(ValueError, match="continuous columns"):
+        trainer.append_simulations(theta, mixed_simulator(theta)).train(
+            max_num_epochs=1
+        )
