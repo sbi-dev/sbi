@@ -83,14 +83,7 @@ def _split_each_class(
         num_val = max(0, min(num_val, len(indices) - 1))
         val_indices.append(indices[:num_val])
         train_indices.append(indices[num_val:])
-    val = torch.cat(val_indices)
-    if len(val) == 0:
-        raise ValueError(
-            f"Splitting {len(label)} simulations with "
-            f"validation_fraction={validation_fraction} gives no validation rows. "
-            "Add more simulations with `append_simulations`."
-        )
-    return torch.cat(train_indices), val
+    return torch.cat(train_indices), torch.cat(val_indices)
 
 
 def _class_weights(
@@ -340,15 +333,25 @@ class RestrictionEstimator:
             )
 
         num_examples = len(theta)
-        train_indices, val_indices = _split_each_class(label, validation_fraction)
-        if self._calibration_indices is not None:
+        if self._calibration_indices is None:
+            train_indices, val_indices = _split_each_class(label, validation_fraction)
+        else:
             # Rows that tune the threshold must never be trained on.
-            in_val = torch.zeros(num_examples, dtype=torch.bool)
-            in_val[val_indices] = True
-            in_val[self._calibration_indices] = True
-            train_indices = torch.nonzero(~in_val).squeeze(1)
-            val_indices = torch.nonzero(in_val).squeeze(1)
+            is_free = torch.ones(num_examples, dtype=torch.bool)
+            is_free[self._calibration_indices] = False
+            free_indices = torch.nonzero(is_free).squeeze(1)
+            train_free, val_free = _split_each_class(
+                label[free_indices], validation_fraction
+            )
+            train_indices = free_indices[train_free]
+            val_indices = torch.cat([free_indices[val_free], self._calibration_indices])
         num_validation_examples = len(val_indices)
+        if num_validation_examples == 0:
+            raise ValueError(
+                f"Splitting {num_examples} simulations with "
+                f"validation_fraction={validation_fraction} gives no validation rows. "
+                "Add more simulations with `append_simulations`."
+            )
 
         # The ratio of `valid` and `invalid` simulation outputs might not be balanced.
         # E.g. if there are fewer `valid` datapoints, one might want to sample them
