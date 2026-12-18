@@ -236,8 +236,11 @@ def _run_tarp(
     return ecp, alpha_grid
 
 
+@torch.no_grad()
 def get_tarp_references(thetas: Tensor, posterior_samples: Tensor) -> Tensor:
     """Returns one TARP reference point per theta, uniform on a box.
+
+    Coordinates with equal bounds are set to their shared value.
 
     Args:
         thetas: ground-truth parameters, of shape ``(num_tarp_samples, num_dims)``.
@@ -249,9 +252,8 @@ def get_tarp_references(thetas: Tensor, posterior_samples: Tensor) -> Tensor:
         Reference points of shape ``(num_tarp_samples, num_dims)``.
     """
     lo, hi = _get_tarp_bounds(thetas, posterior_samples)
-    refpdf = torch.distributions.Uniform(low=lo, high=hi)
-
-    return refpdf.sample(torch.Size([thetas.shape[0]]))
+    unit_samples = torch.rand(thetas.shape, dtype=lo.dtype, device=lo.device)
+    return lo + unit_samples * (hi - lo)
 
 
 def _get_tarp_bounds(

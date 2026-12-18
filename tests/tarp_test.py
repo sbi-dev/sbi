@@ -15,10 +15,11 @@ from torch import (
     ones,
     randint,
     randn,
+    stack,
     tensor,
     zeros,
 )
-from torch.distributions import Normal, Uniform
+from torch.distributions import Distribution, Normal, Uniform
 from torch.nn import L1Loss
 
 from sbi.analysis.plot import plot_tarp
@@ -139,6 +140,20 @@ def test_distances(accurate_samples):
     obs_ = l1(theta_, samples)
 
     assert allclose(obs, obs_)
+
+
+def test_get_tarp_references_with_fixed_coordinate(monkeypatch):
+    thetas = tensor([[0.0, 7.0], [1.0, 7.0], [2.0, 7.0]])
+    samples = stack([thetas + tensor([offset, 0.0]) for offset in (-0.25, 0.25)])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Distribution, "_validate_args", True)
+        references = get_tarp_references(thetas, samples)
+
+    assert references.shape == thetas.shape
+    assert equal(references[:, 1], thetas[:, 1])
+    assert (references[:, 0] >= -0.25).all()
+    assert (references[:, 0] <= 2.25).all()
 
 
 ######################################################################
