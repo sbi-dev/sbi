@@ -404,7 +404,8 @@ def test_vector_field_density_matches_closed_form_gaussian(config):
     if config == "gaussian_baseline":
         loc, scale = estimator.mean_0, estimator.std_0
     else:
-        loc, scale = estimator._theta_shift[0], estimator._theta_scale[0]
+        loc = estimator.from_z(torch.zeros(1, 2))[0]
+        scale = estimator.from_z(torch.ones(1, 2))[0] - loc
     expected = Normal(loc.reshape(2), scale.reshape(2))
     density = _VectorFieldDensity(estimator)
 

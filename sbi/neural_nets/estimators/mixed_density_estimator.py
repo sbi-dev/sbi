@@ -254,11 +254,6 @@ class _VectorFieldDensity(ConditionalDensityEstimator):
         )
         self.register_buffer("_validation_times", validation_times, persistent=False)
 
-    @property
-    def embedding_net(self) -> nn.Module:
-        r"""Return the embedding network of the vector field estimator."""
-        return self.net.embedding_net
-
     def _flow(self, condition: Tensor) -> Distribution:
         """Return the distribution of the probability flow ODE given `condition`.
 
