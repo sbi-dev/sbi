@@ -15,15 +15,13 @@ from torch.distributions import Distribution
 from torch.nn.utils.clip_grad import clip_grad_norm_
 from torch.optim.adam import Adam
 from torch.utils import data
-from torch.utils.data.sampler import SubsetRandomSampler, WeightedRandomSampler
+from torch.utils.data.sampler import WeightedRandomSampler
 
 from sbi.sbi_types import Shape
 from sbi.utils.pbar import end_progress_line, print_progress
 from sbi.utils.sbiutils import (
-    _split_train_validation,
     build_z_scored_embedding_net,
     get_simulations_since_round,
-    handle_invalid_x,
     log_prob_or_potential,
     within_support,
 )
@@ -64,6 +62,59 @@ def build_input_layer(
         Input layer with optional embedding net and z-scoring.
     """
     return build_z_scored_embedding_net(batch_theta, z_score_theta, embedding_net_theta)
+
+
+def _split_each_class(
+    label: Tensor, validation_fraction: float, held_out: Optional[Tensor] = None
+) -> Tuple[Tensor, Tensor]:
+    """Return random training and validation indices, split within each class.
+
+    The rows in `held_out` always go to validation and count towards
+    `validation_fraction`. Of the other rows, a class keeps at least one in
+    training, and without `held_out`, a class with two or more rows also keeps one
+    in validation. So the validation rows hold a valid simulation whenever two or
+    more exist.
+    """
+    if not 0 < validation_fraction < 1:
+        raise ValueError(
+            "`validation_fraction` must be strictly between 0 and 1, got "
+            f"{validation_fraction}."
+        )
+    is_held = torch.zeros(len(label), dtype=torch.bool)
+    if held_out is not None:
+        is_held[held_out] = True
+    train_indices, val_indices = [], []
+    for value in (0, 1):
+        in_class = label == value
+        num_class = int(in_class.sum())
+        free = torch.nonzero(in_class & ~is_held).squeeze(1)
+        free = free[torch.randperm(len(free))]
+        num_val = num_class - int((1 - validation_fraction) * num_class)
+        num_val -= num_class - len(free)
+        num_val = max(0, min(num_val, len(free) - 1))
+        val_indices.append(free[:num_val])
+        train_indices.append(free[num_val:])
+    if held_out is not None:
+        val_indices.append(held_out)
+    return torch.cat(train_indices), torch.cat(val_indices)
+
+
+def _class_weights(
+    label: Tensor, loss_importance_weights: Union[bool, float]
+) -> Tensor:
+    """Return the loss weights of the invalid and the valid class."""
+    if isinstance(loss_importance_weights, bool):
+        valid_fraction = float(label.float().mean())
+        # With one class absent, its weight would zero out every loss.
+        if loss_importance_weights and 0.0 < valid_fraction < 1.0:
+            importance_weights = valid_fraction
+        else:
+            importance_weights = 0.5
+    else:
+        importance_weights = float(loss_importance_weights)
+
+    # Factor of two such that the average learning rate remains the same.
+    return 2 * torch.tensor([importance_weights, 1 - importance_weights])
 
 
 class RestrictionEstimator:
@@ -147,6 +198,11 @@ class RestrictionEstimator:
         self._label_roundwise = []
         self._data_round_index = []
         self._validation_log_probs = []
+        # The rows that tune the classifier threshold, and their indices into all
+        # simulations.
+        self._calibration_indices: Optional[Tensor] = None
+        self._first_round_validation_theta: Optional[Tensor] = None
+        self._first_round_validation_label: Optional[Tensor] = None
 
     def build_resnet(self, theta) -> nn.Module:
         classifier = nets.ResidualNet(
@@ -197,12 +253,18 @@ class RestrictionEstimator:
         theta, x = validate_theta_and_x(theta, x, training_device=self._device)
 
         if self._valid_or_invalid_criterion == "nan":
-            label, _, _ = handle_invalid_x(x)
+            # A batch may be all invalid: its rows are negative examples.
+            label = torch.isfinite(x.reshape(len(x), -1)).all(dim=1)
         else:
             assert isinstance(self._valid_or_invalid_criterion, Callable)
             label = self._valid_or_invalid_criterion(x)
+            if label.shape not in ((len(x),), (len(x), 1)):
+                raise ValueError(
+                    "`decision_criterion` must return one label per simulation, of "
+                    f"shape ({len(x)},), but returned shape {tuple(label.shape)}."
+                )
 
-        label = label.long()
+        label = label.reshape(len(x)).long()
 
         if self._data_round_index:
             self._data_round_index.append(self._data_round_index[-1] + 1)
@@ -239,7 +301,7 @@ class RestrictionEstimator:
         learning_rate: float = 5e-4,
         validation_fraction: float = 0.1,
         stop_after_epochs: int = 20,
-        max_num_epochs: int = 2**31 - 1,
+        max_num_epochs: Optional[int] = None,
         clip_max_norm: Optional[float] = 5.0,
         loss_importance_weights: Union[bool, float] = False,
         subsample_invalid_sims: Union[float, str] = 1.0,
@@ -250,7 +312,11 @@ class RestrictionEstimator:
         Args:
             training_batch_size: Training batch size.
             learning_rate: Learning rate for Adam optimizer.
-            validation_fraction: The fraction of data to use for validation.
+            validation_fraction: The fraction of valid and of invalid simulations to
+                use for validation. From the second call on, this includes the
+                simulations that the first call held out to tune the threshold of
+                `restrict_prior()`. They also decide early stopping, but are never
+                trained on.
             stop_after_epochs: The number of epochs to wait for improvement on the
                 validation set before terminating training.
             max_num_epochs: Maximum number of epochs to run. If reached, we stop
@@ -264,6 +330,8 @@ class RestrictionEstimator:
                 simulations). If you want to reweigh with a custom weight, pass a
                 `float`. The value assigned will be the reweighing factor for invalid
                 simulations, (1-reweigh_factor) will be the factor for good simulations.
+                If `True` and all simulations are valid or all invalid, the loss is
+                not reweighed.
             subsample_invalid_sims: Sampling weight of invalid simulations. This can be
                 useful when the fraction of invalid simulations is extremely high and
                 one wants to train on a larger fraction of valid simulations. This
@@ -272,16 +340,29 @@ class RestrictionEstimator:
                 are the majority, which reduces the imbalance.
         """
 
+        max_num_epochs = 2**31 - 1 if max_num_epochs is None else max_num_epochs
         validate_positive_int(max_num_epochs, "max_num_epochs")
 
         theta: Tensor = torch.cat(self._theta_roundwise)
         label: Tensor = torch.cat(self._label_roundwise)
+        if not label.any():
+            raise ValueError(
+                "None of the simulations is valid, so the classifier has nothing to "
+                "learn. Append simulations with valid outputs before `train()`."
+            )
 
         num_examples = len(theta)
-        train_indices, val_indices = _split_train_validation(
-            num_examples, validation_fraction, "append_simulations"
+        # Rows that tune the threshold must never be trained on.
+        train_indices, val_indices = _split_each_class(
+            label, validation_fraction, self._calibration_indices
         )
         num_validation_examples = len(val_indices)
+        if num_validation_examples == 0:
+            raise ValueError(
+                f"Splitting {num_examples} simulations with "
+                f"validation_fraction={validation_fraction} gives no validation rows. "
+                "Add more simulations with `append_simulations`."
+            )
 
         # The ratio of `valid` and `invalid` simulation outputs might not be balanced.
         # E.g. if there are fewer `valid` datapoints, one might want to sample them
@@ -334,17 +415,17 @@ class RestrictionEstimator:
                 replacement=False,
             ),
         )
+        # Every validation row in the same order, so that epochs are comparable.
         val_loader = data.DataLoader(
             dataset,
             batch_size=min(max(200, training_batch_size), num_validation_examples),
-            shuffle=False,
-            drop_last=True,
-            sampler=SubsetRandomSampler(val_indices.tolist()),
+            sampler=val_indices.tolist(),
         )
 
-        # Save the validation data to tune the classifier threshold: on the first
-        # training, and on each training on first-round data.
-        if self._classifier is None or max(self._data_round_index) == 0:
+        if self._calibration_indices is None:
+            # The false-negative guarantee of `restrict_prior()` needs prior samples
+            # that no `train()` call trains on, so the first call fixes this holdout.
+            self._calibration_indices = val_indices
             self._first_round_validation_theta = theta[val_indices]
             self._first_round_validation_label = label[val_indices]
 
@@ -356,25 +437,9 @@ class RestrictionEstimator:
             lr=learning_rate,
         )
 
-        # Compute the fraction of good simulations in dataset.
-        if loss_importance_weights:
-            if isinstance(loss_importance_weights, bool):
-                good_sim_fraction = torch.sum(label, dtype=torch.float) / label.shape[0]
-                importance_weights = good_sim_fraction
-            else:
-                importance_weights = loss_importance_weights
-        else:
-            importance_weights = 0.5
-
-        # Factor of two such that the average learning rate remains the same.
-        # Needed because the average of reweigh_factor and 1-reweigh_factor will be 0.5
-        # only.
-        importance_weights = 2 * torch.tensor([
-            importance_weights,
-            1 - importance_weights,
-        ])
-
-        criterion = nn.CrossEntropyLoss(importance_weights, reduction="none")
+        criterion = nn.CrossEntropyLoss(
+            _class_weights(label, loss_importance_weights), reduction="none"
+        )
 
         epoch, self._val_log_prob = 0, float("-Inf")
         self._best_val_log_prob = float("-Inf")
@@ -461,6 +526,13 @@ class RestrictionEstimator:
             Restricted prior with `.sample()` and `.predict()` methods.
 
         """
+        theta_cal = self._first_round_validation_theta
+        label_cal = self._first_round_validation_label
+        if theta_cal is None or label_cal is None:
+            raise ValueError(
+                "`restrict_prior()` tunes the classifier threshold on simulations that "
+                "the first `train()` holds out. Call `train()` first."
+            )
         if classifier is None:
             assert self._classifier is not None, "Classifier must be trained first."
             classifier_ = self._classifier
@@ -472,8 +544,8 @@ class RestrictionEstimator:
 
         accept_reject_fn = AcceptRejectFunction(
             classifier_,
-            self._first_round_validation_theta,
-            self._first_round_validation_label,
+            theta_cal,
+            label_cal,
             allowed_false_negatives=allowed_false_negatives,
             reweigh_factor=reweigh_factor,
         )
@@ -645,31 +717,45 @@ class AcceptRejectFunction:
 
         valid_val_theta = validation_theta[validation_label.bool()]
         num_valid = valid_val_theta.shape[0]
-        classifier_device = infer_module_device(classifier, str(valid_val_theta.device))
-        with torch.no_grad():
-            logits = classifier.forward(valid_val_theta.to(classifier_device))
-            clf_probs = F.softmax(logits, dim=1)[:, 1]
-
+        if num_valid == 0 and reweigh_factor is None:
+            raise ValueError(
+                "The validation data hold no valid simulation, so the threshold for "
+                "`allowed_false_negatives` cannot be tuned. With "
+                "`RestrictionEstimator`, the first `train()` holds out these "
+                "simulations for good: create a new `RestrictionEstimator` with at "
+                "least two valid simulations, or pass `reweigh_factor`."
+            )
         if reweigh_factor is not None:
+            # A fixed threshold needs no scores, and the classifier may not accept
+            # an empty batch.
             self._classifier_thr = None
-        elif allowed_false_negatives == 0.0:
-            if safety_margin is None:
-                self._classifier_thr = torch.min(clf_probs)
-            elif isinstance(safety_margin, float):
-                self._classifier_thr = torch.min(clf_probs) - safety_margin
-            elif safety_margin == "frequentist":
-                # We seek the minimum classifier output, not the maximum, as it usually
-                # is in the `German Tank Problem`. Hence, we transform the outputs with
-                # (1-output), apply the estimator, and then transform back.
-                tf_min_val = torch.max(1.0 - clf_probs)
-                tf_estimate = tf_min_val + tf_min_val / num_valid
-                self._classifier_thr = 1.0 - tf_estimate
-            else:
-                raise NameError(f"`safety_margin` {safety_margin} not supported.")
         else:
-            assert allowed_false_negatives is not None
-            quantile_index = floor(num_valid * allowed_false_negatives)
-            self._classifier_thr, _ = torch.kthvalue(clf_probs, quantile_index + 1)
+            classifier_device = infer_module_device(
+                classifier, str(valid_val_theta.device)
+            )
+            with torch.no_grad():
+                logits = classifier.forward(valid_val_theta.to(classifier_device))
+                clf_probs = F.softmax(logits, dim=1)[:, 1]
+
+            if allowed_false_negatives == 0.0:
+                if safety_margin is None:
+                    self._classifier_thr = torch.min(clf_probs)
+                elif isinstance(safety_margin, float):
+                    self._classifier_thr = torch.min(clf_probs) - safety_margin
+                elif safety_margin == "frequentist":
+                    # We seek the minimum classifier output, not the maximum, as it
+                    # usually is in the `German Tank Problem`. Hence, we transform the
+                    # outputs with (1-output), apply the estimator, and then transform
+                    # back.
+                    tf_min_val = torch.max(1.0 - clf_probs)
+                    tf_estimate = tf_min_val + tf_min_val / num_valid
+                    self._classifier_thr = 1.0 - tf_estimate
+                else:
+                    raise NameError(f"`safety_margin` {safety_margin} not supported.")
+            else:
+                assert allowed_false_negatives is not None
+                quantile_index = floor(num_valid * allowed_false_negatives)
+                self._classifier_thr, _ = torch.kthvalue(clf_probs, quantile_index + 1)
 
         if self._print_fp_rate:
             self.print_false_positive_rate(
