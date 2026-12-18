@@ -29,6 +29,7 @@ from sbi.simulators.linear_gaussian import (
 )
 from sbi.utils import RestrictionEstimator
 from sbi.utils.metrics import check_c2st
+from sbi.utils.restriction_estimator import _class_weights
 from sbi.utils.sbiutils import handle_invalid_x
 from sbi.utils.user_input_checks import (
     check_sbi_inputs,
@@ -650,3 +651,14 @@ def test_restriction_estimator_labels_rows_with_any_nan_or_inf_invalid():
     estimator.append_simulations(prior.sample((3,)), x)
     estimator.append_simulations(prior.sample((2,)), torch.full((2, 2), float("nan")))
     assert estimator.get_simulations()[2].tolist() == [1, 0, 0, 0, 0]
+
+
+@pytest.mark.parametrize(
+    "loss_importance_weights, label, expected",
+    [(0.0, [0, 1], [0.0, 2.0]), (True, [1, 1], [1.0, 1.0])],
+)
+def test_restriction_estimator_class_weights(loss_importance_weights, label, expected):
+    """`0.0` is used as given, and `True` with one class present keeps both weights
+    positive."""
+    weights = _class_weights(torch.tensor(label), loss_importance_weights)
+    assert weights.tolist() == expected

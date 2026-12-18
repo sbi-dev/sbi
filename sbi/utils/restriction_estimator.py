@@ -93,6 +93,24 @@ def _split_each_class(
     return torch.cat(train_indices), val
 
 
+def _class_weights(
+    label: Tensor, loss_importance_weights: Union[bool, float]
+) -> Tensor:
+    """Return the loss weights of the invalid and the valid class."""
+    if isinstance(loss_importance_weights, bool):
+        valid_fraction = float(label.float().mean())
+        # With one class absent, its weight would zero out every loss.
+        if loss_importance_weights and 0.0 < valid_fraction < 1.0:
+            importance_weights = valid_fraction
+        else:
+            importance_weights = 0.5
+    else:
+        importance_weights = float(loss_importance_weights)
+
+    # Factor of two such that the average learning rate remains the same.
+    return 2 * torch.tensor([importance_weights, 1 - importance_weights])
+
+
 class RestrictionEstimator:
     """Classifier to estimate regions of the prior that give good simulation results."""
 
@@ -405,25 +423,9 @@ class RestrictionEstimator:
             lr=learning_rate,
         )
 
-        if isinstance(loss_importance_weights, bool):
-            valid_fraction = float(label.float().mean())
-            # With one class absent, its weight would zero out every loss.
-            if loss_importance_weights and 0.0 < valid_fraction < 1.0:
-                importance_weights = valid_fraction
-            else:
-                importance_weights = 0.5
-        else:
-            importance_weights = float(loss_importance_weights)
-
-        # Factor of two such that the average learning rate remains the same.
-        # Needed because the average of reweigh_factor and 1-reweigh_factor will be 0.5
-        # only.
-        importance_weights = 2 * torch.tensor([
-            importance_weights,
-            1 - importance_weights,
-        ])
-
-        criterion = nn.CrossEntropyLoss(importance_weights, reduction="none")
+        criterion = nn.CrossEntropyLoss(
+            _class_weights(label, loss_importance_weights), reduction="none"
+        )
 
         max_num_epochs = 2**31 - 1 if max_num_epochs is None else max_num_epochs
         epoch, self._val_log_prob = 0, float("-Inf")
