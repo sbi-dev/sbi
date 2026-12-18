@@ -607,6 +607,11 @@ class VectorFieldPosterior(NeuralPosterior):
         estimator = self.vector_field_estimator
         input_shape = estimator.input_shape
         num_samples = torch.Size(sample_shape).numel()
+        if num_samples == 0:
+            return (
+                torch.empty((*sample_shape, *input_shape), device=self._device),
+                torch.empty(sample_shape, device=self._device),
+            )
 
         def draw(sample_shape: Shape) -> Tensor:
             flow = self.potential_fn.neural_ode(self.potential_fn.x_o, **ode_kwargs)
@@ -623,9 +628,7 @@ class VectorFieldPosterior(NeuralPosterior):
             theta = draws[..., :-1].reshape(*draws.shape[:-1], *input_shape)
             return theta, draws[..., -1]
 
-        if num_samples == 0:
-            draws = torch.empty((0, 1, math.prod(input_shape) + 1), device=self._device)
-        elif reject_outside_prior:
+        if reject_outside_prior:
             draws, _ = rejection.accept_reject_sample(
                 proposal=draw,
                 accept_reject_fn=lambda d: within_support(self.prior, unpack(d)[0]),
@@ -642,7 +645,7 @@ class VectorFieldPosterior(NeuralPosterior):
         theta, log_prob = unpack(draws[:, 0])
         outside = ~within_support(self.prior, theta)
         log_prob = log_prob.masked_fill(outside, -math.inf)
-        if norm_posterior and num_samples > 0:
+        if norm_posterior:
             mass = self.leakage_correction(
                 x=x, ode_kwargs=ode_kwargs or None, **(leakage_correction_params or {})
             )

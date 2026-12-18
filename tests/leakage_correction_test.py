@@ -373,3 +373,12 @@ def test_vector_field_sample_and_log_prob_rejects_iid_x():
     posterior = _posterior("flow", BoxUniform(-torch.ones(2), torch.ones(2)))
     with pytest.raises(ValueError, match="single observation"):
         posterior.sample_and_log_prob((3,), x=torch.zeros(2, 2))
+
+
+@pytest.mark.parametrize("sample_shape", [(0,), (2, 0)])
+def test_vector_field_sample_and_log_prob_empty_sample_shape(sample_shape):
+    posterior = _posterior("flow", BoxUniform(-torch.ones(2), torch.ones(2)))
+    x_o = torch.zeros(1, 2)
+    samples, log_probs = posterior.sample_and_log_prob(sample_shape, x=x_o)
+    assert samples.shape == (*sample_shape, 2)
+    assert log_probs.shape == sample_shape
