@@ -205,7 +205,8 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
 
         Stores $\theta$, $x$, prior_masks (indicating if simulations are coming from the
         prior or not) and an index indicating which round the batch of simulations came
-        from.
+        from. Consecutive calls with the same proposal object add to one round, so the
+        simulations of a round can be appended in several calls.
 
         Args:
             theta: Parameter sets.
@@ -242,6 +243,8 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
                 # This catches a pretty specific case: if, in the first round, one
                 # passes data that does not come from the prior.
                 current_round = 1
+            elif proposal is self._proposal_roundwise[-1]:
+                current_round = self._data_round_index[-1]
             else:
                 current_round = max(self._data_round_index) + 1
 
