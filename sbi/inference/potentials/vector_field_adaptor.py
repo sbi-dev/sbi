@@ -1308,16 +1308,23 @@ class AutoGaussCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
             vector_field_estimator, prior, device=conditions.device
         )
 
+        num_dim = max(prior.event_shape.numel(), 1)
+
         if precision_est_budget is None:
             if precision_est_only_diag:
-                precision_est_budget = int(math.sqrt(prior.event_shape[0]) * 1000)
+                precision_est_budget = int(math.sqrt(num_dim) * 1000)
             else:
-                precision_est_budget = min(int(prior.event_shape[0] * 1000), 5000)
+                precision_est_budget = min(int(num_dim * 1000), 5000)
 
-        if not precision_est_only_diag and precision_est_budget <= prior.event_shape[0]:
+        if precision_est_only_diag and precision_est_budget < 2:
+            raise ValueError(
+                "precision_est_budget must be at least 2 for diagonal precision "
+                f"estimation, got {precision_est_budget}."
+            )
+        if not precision_est_only_diag and precision_est_budget <= num_dim:
             raise ValueError(
                 f"precision_est_budget must be larger than the parameter dimension "
-                f"{prior.event_shape[0]} for full-covariance precision estimation, "
+                f"{num_dim} for full-covariance precision estimation, "
                 f"got {precision_est_budget}."
             )
 
@@ -1327,16 +1334,34 @@ class AutoGaussCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
             show_progress_bars=False,
             steps=precision_initial_sampler_steps,
         )
+        thetas = thetas.reshape(precision_est_budget, conditions.shape[0], num_dim)
+
+        finfo = torch.finfo(thetas.dtype)
+        # Bound fallback floors so summing precisions across observations cannot
+        # overflow `finfo.max` (e.g. inside `ensure_lam_positive_definite`).
+        num_obs = conditions.shape[0]
+        min_floor = max(finfo.eps**2, 16 * num_obs / finfo.max)
 
         if precision_est_only_diag:
-            variances = torch.var(thetas, dim=0)
+            variances = torch.var(thetas, dim=0).clamp(min=min_floor)
             precisions = 1 / variances
         else:
             thetas_centered = thetas - thetas.mean(dim=0, keepdim=True)
             cov = torch.einsum("bnd,bne->nde", thetas_centered, thetas_centered) / (
                 precision_est_budget - 1
             )
-            precisions = torch.inverse(cov)
+            cov = 0.5 * (cov + cov.mT)
+            precisions, info = torch.linalg.inv_ex(cov)
+            singular = info != 0
+            if singular.any():
+                eigenvalues, eigenvectors = torch.linalg.eigh(cov[singular])
+                floor = (
+                    10 * finfo.eps * eigenvalues.abs().amax(-1, keepdim=True)
+                ).clamp(min=min_floor)
+                eigenvalues = eigenvalues.clamp(min=floor)
+                precisions[singular] = (
+                    eigenvectors / eigenvalues[..., None, :]
+                ) @ eigenvectors.mT
 
         return precisions.unsqueeze(0)
 

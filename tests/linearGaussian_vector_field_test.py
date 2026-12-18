@@ -1200,6 +1200,100 @@ def test_estimate_posterior_precision_rejects_small_budget():
         )
 
 
+@pytest.mark.parametrize("only_diag", [False, True])
+def test_estimate_posterior_precision_handles_singular_covariance(
+    monkeypatch, only_diag
+):
+    """Degenerate samples must yield bounded precisions that stay finite when summed."""
+    from sbi.inference.posteriors.vector_field_posterior import VectorFieldPosterior
+    from sbi.inference.potentials.vector_field_adaptor import (
+        ensure_lam_positive_definite,
+    )
+
+    num_dim, num_obs = 2, 4
+    prior = BoxUniform(-torch.ones(num_dim), torch.ones(num_dim))
+    estimator = FlowMatchingEstimator(
+        net=_ZeroNet(),
+        input_shape=torch.Size([num_dim]),
+        condition_shape=torch.Size([num_dim]),
+    )
+
+    def zero_spread_samples(self, sample_shape, x, **kwargs):
+        return torch.zeros(sample_shape[0], x.shape[0], num_dim)
+
+    monkeypatch.setattr(VectorFieldPosterior, "sample_batched", zero_spread_samples)
+    precision = AutoGaussCorrectedScoreFn.estimate_posterior_precision(
+        estimator,
+        prior,
+        torch.zeros(num_obs, num_dim),
+        precision_est_only_diag=only_diag,
+        precision_est_budget=16,
+    )
+    assert torch.isfinite(precision).all()
+    if not only_diag:
+        assert precision.shape == (1, num_obs, num_dim, num_dim)
+        torch.testing.assert_close(precision, precision.mT)
+        prior_prec = torch.eye(num_dim).expand(1, 1, num_dim, num_dim)
+    else:
+        assert precision.shape == (1, num_obs, num_dim)
+        prior_prec = torch.ones(1, 1, num_dim)
+
+    _, adjusted = ensure_lam_positive_definite(prior_prec, precision, num_obs)
+    assert torch.isfinite(adjusted).all()
+
+
+def test_accept_reject_sample_preserves_multidim_event_shape():
+    """Rejection sampling must preserve multi-dimensional event shapes like (2, 2)."""
+    from sbi.samplers.rejection.rejection import accept_reject_sample
+
+    samples, acceptance = accept_reject_sample(
+        proposal=lambda shape: torch.randn(*shape, 1, 2, 2),
+        accept_reject_fn=lambda theta: torch.ones(theta.shape[:2], dtype=torch.bool),
+        num_samples=8,
+        num_xos=1,
+        show_progress_bars=False,
+    )
+    assert samples.shape == (8, 1, 2, 2)
+    assert torch.all(acceptance == 1.0)
+
+
+@pytest.mark.parametrize(
+    "event_shape,expected_dim",
+    [(torch.Size([]), 1), (torch.Size([2, 2]), 4)],
+)
+def test_estimate_posterior_precision_supports_scalar_and_multidim_prior(
+    monkeypatch, event_shape, expected_dim
+):
+    """Budget and covariance estimation must work for scalar and multi-dim priors."""
+    from torch.distributions import Independent, Normal
+
+    from sbi.inference.posteriors.vector_field_posterior import VectorFieldPosterior
+
+    prior = (
+        Normal(0.0, 1.0)
+        if len(event_shape) == 0
+        else Independent(Normal(torch.zeros(event_shape), torch.ones(event_shape)), 2)
+    )
+    estimator = FlowMatchingEstimator(
+        net=_ZeroNet(),
+        input_shape=event_shape,
+        condition_shape=torch.Size([2]),
+    )
+
+    def mock_samples(self, sample_shape, x, **kwargs):
+        return torch.randn(sample_shape[0], x.shape[0], *event_shape)
+
+    monkeypatch.setattr(VectorFieldPosterior, "sample_batched", mock_samples)
+    precision = AutoGaussCorrectedScoreFn.estimate_posterior_precision(
+        estimator,
+        prior,
+        torch.zeros(1, 2),
+        precision_est_budget=16,
+    )
+    assert precision.shape == (1, 1, expected_dim, expected_dim)
+    assert torch.isfinite(precision).all()
+
+
 def test_simformer_fixed_masks_and_single_latent_node():
     """Fixed mask tensors train, and score keeps the shape of 2D (B, 1) inputs
     when the condition has several rows."""
