@@ -26,7 +26,7 @@ from typing import (
 from warnings import warn
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 from torch.distributions import Distribution
 from torch.nn.utils.clip_grad import clip_grad_norm_
 from torch.optim.adam import Adam
@@ -86,6 +86,7 @@ from sbi.utils.sbiutils import (
     _stacklevel_to_caller,
     get_simulations_since_round,
     load_with_version,
+    nan_tolerant_input_net,
     save_with_version,
 )
 from sbi.utils.simulation_utils import simulate_for_sbi
@@ -364,6 +365,19 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         # Lets trainers check the condition's embedding before the net is built.
         build_fn.condition_embedding_net = getattr(builder, "embedding_net", None)
         return build_fn
+
+    def _nan_tolerant_x_embedding(self) -> Optional[nn.Module]:
+        """Return the embedding net of `x` if it accepts NaN input, else None.
+
+        For posterior estimators, whose condition is `x`. Before the net is built,
+        the embedding net is read from the builder, which the `posterior_*_nn`
+        factories and the estimator configs expose.
+        """
+        if self._neural_net is not None:
+            net = getattr(self._neural_net, "embedding_net", None)
+        else:
+            net = getattr(self._build_neural_net, "condition_embedding_net", None)
+        return nan_tolerant_input_net(net)
 
     @abstractmethod
     def append_simulations(
