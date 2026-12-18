@@ -98,6 +98,38 @@ def test_simulate_for_sbi_returns_float32_tensors(
     assert x.dtype == torch.float32
 
 
+def test_simulate_for_sbi_zero_simulations_keeps_shape(prior):
+    theta, x = simulate_for_sbi(double, prior, 0, show_progress_bar=False)
+
+    assert theta.shape == (0, 3)
+    assert theta.dtype == torch.float32
+    assert x.shape == (0,)
+    assert x.device == theta.device
+
+
+@pytest.mark.parametrize("simulator_is_batched", [True, False])
+@pytest.mark.parametrize(
+    "make_theta",
+    [lambda: torch.empty(0, 2), lambda: np.empty((0, 2))],
+    ids=["torch", "numpy"],
+)
+def test_simulate_from_theta_zero_simulations_keeps_empty_batch(
+    make_theta, simulator_is_batched
+):
+    theta = make_theta()
+
+    x = simulate_from_theta(
+        double,
+        theta,
+        simulator_is_batched=simulator_is_batched,
+        show_progress_bar=False,
+    )
+
+    assert type(x) is type(theta)
+    assert x.shape == ((0, 2) if simulator_is_batched else (0,))
+    assert x.dtype == theta.dtype
+
+
 @pytest.mark.parametrize(
     "device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu), "numpy"]
 )

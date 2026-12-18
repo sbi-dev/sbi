@@ -58,10 +58,13 @@ def simulate_for_sbi(
     Returns:
         Sampled parameters $\theta$ and simulation outputs $x$, both float32
         tensors on the device of $\theta$. One number per simulation gives $x$ of
-        shape (num_simulations, 1).
+        shape (num_simulations, 1). With `num_simulations=0`, `theta` has shape
+        (0, *parameter_shape) and `x` has shape (0,).
     """
     if num_simulations == 0:
-        return torch.tensor([], dtype=float32), torch.tensor([], dtype=float32)
+        theta = torch.as_tensor(proposal.sample((0,)), dtype=float32)
+        x = torch.empty(0, dtype=float32, device=theta.device)
+        return theta, x
 
     seed = None if seed is None else int(seed)
     seed_random_states(seed)
@@ -141,7 +144,9 @@ def simulate_from_theta(
         Simulation outputs in the order of `theta`, one per parameter set. Tensors
         of one shape form one tensor, arrays and numbers of one shape one numpy
         array, with a leading dimension of num_simulations. All other outputs,
-        such as file paths, come back as a list.
+        such as file paths, come back as a list. An empty `theta` gives an empty
+        output; a batched simulator is called once with the empty batch so that its
+        output shape is kept.
     """
     if not _is_int(num_workers) or num_workers == 0:
         raise ValueError(
@@ -170,6 +175,8 @@ def simulate_from_theta(
             "one parameter, `theta[:, None]`."
         )
     if len(theta) == 0:
+        if simulator_is_batched:
+            return _join([_call(simulator, True, theta, 0, None)], True)
         return theta.new_empty(0) if isinstance(theta, Tensor) else np.empty(0)
     seed = None if seed is None else int(seed)
     num_workers = effective_n_jobs(num_workers)  # E.g. 1 for -1 on one CPU.
