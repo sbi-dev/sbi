@@ -1564,7 +1564,8 @@ def _finite_z_score_stats(
     centered.sub_(residual).masked_fill_(~finite, 0)
     # The float32 mean of equal values is off by rounding, so take the value itself.
     mean = torch.where(constant, highest, mean + residual)
-    largest = values.abs().amax(dim=dims)
+    # From the extremes, without a copy of the data as `values.abs()` would make.
+    largest = torch.maximum(values.amax(dim=dims), -values.amin(dim=dims))
     std = _z_score_std(
         centered, mean, dims, count, largest, constant | too_few, min_std
     )
