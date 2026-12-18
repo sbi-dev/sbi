@@ -479,27 +479,27 @@ def _z_score_std(
             get std zero, raised to the floor.
     """
     # Square in power-of-two units, so ~1e-22 values don't underflow.
-    largest = largest.detach()
+    # Compute at least in float32, so float16 neither overflows nor underflows.
+    dtype = centered.dtype
+    wide = torch.promote_types(dtype, torch.float32)
+    largest = largest.detach().to(wide)
     unit = torch.exp2(torch.floor(torch.log2(largest)) - 1)
     # All-zero data, or a unit that underflows for subnormal data.
-    unit = torch.where(unit > 0, unit, torch.ones_like(unit))
+    unit = unit.clamp(min=torch.finfo(wide).tiny)
     num_minus_one = torch.as_tensor(count, device=unit.device) - 1
-    # Sum at least in float32, so float16 sums neither overflow nor underflow.
-    wide = torch.promote_types(centered.dtype, torch.float32)
-    var = (centered.to(wide) / unit).pow(2).sum(dim=dims)
-    var = (var / num_minus_one.clamp(min=1)).to(centered.dtype)
+    var = (centered.to(wide) / unit).pow(2).sum(dim=dims) / num_minus_one.clamp(min=1)
     if min_std is None:
-        scale = torch.where(largest > 0, largest, torch.ones_like(largest))
-        floor = 1e-14 * scale
+        floor = 1e-14 * torch.where(largest > 0, largest, torch.ones_like(largest))
     else:
         floor = torch.full_like(unit, min_std)
-    floor = floor.clamp(min=torch.finfo(unit.dtype).tiny)
+    floor = floor.clamp(min=torch.finfo(dtype).tiny).to(dtype)
 
     if unit_std_for_constant:
         # A spread below the float resolution of the mean is rounding, not data.
-        skip = skip | (var <= (torch.finfo(var.dtype).eps * mean / unit) ** 2)
+        resolution = torch.finfo(dtype).eps * mean.to(wide) / unit
+        skip = skip | (var <= resolution**2)
     # Replace the variance before the sqrt, whose gradient at zero is infinite.
-    std = torch.where(skip, torch.ones_like(var), var).sqrt() * unit
+    std = (torch.where(skip, torch.ones_like(var), var).sqrt() * unit).to(dtype)
     _warn_if_below_resolution(mean, std, skip)
     fallback = torch.ones_like(std) if unit_std_for_constant else floor
     return torch.where(skip, fallback, torch.maximum(std, floor))
