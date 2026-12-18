@@ -14,11 +14,13 @@ from sbi.neural_nets.net_builders.vector_field_nets import (
     AdaMLPConfig,
     FlowMatchingConfig,
     VectorFieldSimformer,
+    _probe_module,
     build_adamlp_network,
     build_simformer_network,
     build_standard_mlp_network,
     build_transformer_network,
 )
+from sbi.utils.torchutils import process_device
 
 
 def _grid(**kw_lists):
@@ -266,3 +268,30 @@ def test_simformer_shared_and_per_sample_edge_masks_agree(ada_time):
             edge_mask=per_sample[i],
         )
         assert torch.allclose(batched[i : i + 1], single, atol=1e-5)
+
+
+class _NoisyModule(nn.Module):
+    def forward(self, x):
+        return x + torch.randn_like(x)
+
+
+def _device_rng_state(device: torch.device):
+    if device.type == "cpu":
+        return torch.get_rng_state()
+    return getattr(torch, device.type).get_rng_state(device)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])
+def test_probe_module_restores_rng_state_of_input_device(device):
+    """A probe that draws random numbers leaves the generator of its device as is.
+
+    The "gpu" case runs on CUDA or MPS, whichever is available.
+    """
+    device = torch.device(process_device(device))
+    x = torch.zeros(2, 3, device=device)
+    cpu_state, device_state = torch.get_rng_state(), _device_rng_state(device)
+
+    _probe_module(_NoisyModule(), x)
+
+    assert torch.equal(torch.get_rng_state(), cpu_state)
+    assert torch.equal(_device_rng_state(device), device_state)
