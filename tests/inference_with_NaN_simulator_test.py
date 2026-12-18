@@ -334,6 +334,24 @@ def test_restriction_estimator_train_accepts_auto_subsample_weight():
     assert isinstance(classifier, nn.Module)
 
 
+def test_restriction_estimator_train_respects_max_num_epochs() -> None:
+    """`max_num_epochs` is an upper bound for the restriction classifier."""
+    prior = MultivariateNormal(torch.zeros(2), torch.eye(2))
+    theta = prior.sample((200,))
+    x = theta + 0.1 * torch.randn_like(theta)
+    x[:100] = float("nan")
+
+    estimator = RestrictionEstimator(prior=prior)
+    estimator.append_simulations(theta, x).train(
+        subsample_invalid_sims="auto",
+        training_batch_size=20,
+        stop_after_epochs=50,
+        max_num_epochs=1,
+    )
+
+    assert len(estimator._validation_log_probs) == 1
+
+
 def test_restrict_prior_uses_the_passed_classifier():
     """`restrict_prior(classifier=...)` decides with the classifier it is given.
 

@@ -219,6 +219,17 @@ def test_add_property_with_callable_model(toy_theta_property, posterior_stub) ->
     assert isinstance(net, nn.Module)
 
 
+def test_train_respects_max_num_epochs(toy_theta_property, posterior_stub) -> None:
+    """`max_num_epochs` is an upper bound for the regression network."""
+    theta, y = toy_theta_property
+    a = ActiveSubspace(posterior_stub)
+    a.add_property(theta=theta, emergent_property=y, model="mlp", hidden_features=8)
+
+    a.train(training_batch_size=16, stop_after_epochs=50, max_num_epochs=1)
+
+    assert len(a._validation_log_probs) == 1
+
+
 def test_add_property_invalid_model_raises(toy_theta_property, posterior_stub) -> None:
     """Tests that add_property raises for invalid model name."""
     theta, y = toy_theta_property

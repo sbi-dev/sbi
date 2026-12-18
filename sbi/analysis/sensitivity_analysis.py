@@ -280,7 +280,11 @@ class ActiveSubspace:
         criterion = MSELoss()
 
         epoch, self._val_log_prob = 0, float("-Inf")
-        while epoch <= max_num_epochs and not self._converged(epoch, stop_after_epochs):
+        self._best_val_log_prob = float("-Inf")
+        self._best_model_state_dict = None
+        self._epochs_since_last_improvement = 0
+        converged = False
+        while epoch < max_num_epochs:
             self._regression_net.train()
             for parameters, observations in train_loader:
                 optimizer.zero_grad()
@@ -309,7 +313,12 @@ class ActiveSubspace:
             self._validation_log_probs.append(self._val_log_prob)
 
             print_progress(f"Training neural network. Epochs trained: {epoch}")
+            if self._converged(epoch, stop_after_epochs):
+                converged = True
+                break
 
+        if epoch > 0 and not converged and self._best_model_state_dict is not None:
+            self._regression_net.load_state_dict(self._best_model_state_dict)
         end_progress_line()
         return deepcopy(self._regression_net)
 

@@ -993,10 +993,12 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
                 )
             self.optimizer = Adam(parameters, lr=train_config.learning_rate)
             self.epoch, self._val_loss = 0, float("Inf")
+            self._best_val_loss = float("Inf")
+            self._best_model_state_dict = None
+            self._epochs_since_last_improvement = 0
 
-        while self.epoch <= train_config.max_num_epochs and not self._converged(
-            self.epoch, train_config.stop_after_epochs
-        ):
+        converged = False
+        while self.epoch < train_config.max_num_epochs:
             # Train for a single epoch.
             self._neural_net.train()
             epoch_start_time = time.time()
@@ -1015,18 +1017,15 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
 
             self.epoch += 1
             self._maybe_show_progress(self._show_progress_bars, self.epoch)
+            converged = self._converged(self.epoch, train_config.stop_after_epochs)
+            if converged:
+                break
 
-        if self.epoch > train_config.max_num_epochs:
-            # The `and` above short-circuits on the last check, so `_converged` never
-            # saw the final epoch. Score it here before choosing the weights to keep.
-            if self._val_loss < self._best_val_loss:
-                self._best_val_loss = self._val_loss
-                self._best_model_state_dict = deepcopy(self._neural_net.state_dict())
-            elif self._best_model_state_dict is not None:
-                self._neural_net.load_state_dict(self._best_model_state_dict)
+        if self.epoch > 0 and not converged and self._best_model_state_dict is not None:
+            self._neural_net.load_state_dict(self._best_model_state_dict)
 
         converged = self._report_convergence_at_end(
-            self.epoch, train_config.max_num_epochs
+            self.epoch, train_config.max_num_epochs, converged
         )
 
         # Update summary.
@@ -1196,19 +1195,24 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         )
         return TensorBoardTracker(SummaryWriter(logdir))
 
-    def _report_convergence_at_end(self, epoch: int, max_num_epochs: int) -> bool:
+    def _report_convergence_at_end(
+        self, epoch: int, max_num_epochs: int, converged: Optional[bool] = None
+    ) -> bool:
         """Report why the training loop stopped.
 
         Args:
             epoch: Epoch counter as the training loop left it.
             max_num_epochs: The epoch budget the loop was given.
+            converged: Whether the loop stopped on convergence. If None, infer it
+                from `epoch <= max_num_epochs`, for callers of older sbi versions.
 
         Returns:
             True if validation loss stopped improving, False if the budget ran out.
         """
         # Not `_converged()`: it advances the counter it reads, so a second call can
         # flip its own verdict.
-        converged = epoch <= max_num_epochs
+        if converged is None:
+            converged = epoch <= max_num_epochs
         end_progress_line()
         if converged:
             print(f"Neural network successfully converged after {epoch} epochs.")

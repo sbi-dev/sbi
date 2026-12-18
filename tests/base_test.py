@@ -269,8 +269,7 @@ def test_vector_field_posterior_ode_rejects_iid_and_guidance():
 def test_exhausted_epoch_budget_returns_the_best_weights(losses):
     """A run that hits `max_num_epochs` must end on the weights of its best epoch.
 
-    Both shapes matter. The loop condition short-circuits, so `_converged` never
-    scores the final epoch: a run still improving at the budget must not roll back
+    Both shapes matter: a run still improving at the budget must not roll back
     to an earlier, worse checkpoint, and a run that got worse must roll back.
     """
     prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
@@ -283,14 +282,34 @@ def test_exhausted_epoch_budget_returns_the_best_weights(losses):
     scripted = iter(losses)
     inference._validate_epoch = lambda *_a, **_kw: next(scripted, losses[-1])
     # `stop_after_epochs` is large so the run cannot converge early.
-    inference.train(max_num_epochs=5, stop_after_epochs=50, training_batch_size=50)
+    inference.train(
+        max_num_epochs=len(losses), stop_after_epochs=50, training_batch_size=50
+    )
 
-    assert inference.epoch > 5, "the budget must have run out for this to test anything"
+    assert inference.epoch == len(losses), "the budget must have run out exactly"
     assert inference._best_val_loss == min(losses)
     final = inference._neural_net.state_dict()
     assert all(
         torch.equal(final[k], v) for k, v in inference._best_model_state_dict.items()
     )
+
+
+@pytest.mark.parametrize("max_num_epochs", [1, 3])
+def test_training_respects_max_num_epochs(max_num_epochs):
+    """`max_num_epochs` is an upper bound, not one more than the budget."""
+    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
+    theta = prior.sample((100,))
+    inference = NPE(prior=prior, show_progress_bars=False)
+    inference.append_simulations(theta, theta)
+
+    with pytest.warns(UserWarning, match="max_num_epochs"):
+        inference.train(
+            max_num_epochs=max_num_epochs, stop_after_epochs=50, training_batch_size=20
+        )
+
+    assert inference.epoch == max_num_epochs
+    assert inference.summary["epochs_trained"] == [max_num_epochs]
+    assert len(inference.summary["training_loss"]) == max_num_epochs
 
 
 @pytest.mark.parametrize(
