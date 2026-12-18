@@ -117,6 +117,37 @@ def _check_literal_values(config, allow_none: bool) -> None:
             )
 
 
+# Size settings that count layers, widths, transforms, bins or mixture components.
+_POSITIVE_SIZE_FIELDS = (
+    "hidden_features",
+    "num_transforms",
+    "num_bins",
+    "num_components",
+    "num_mixture_components",
+)
+
+
+def _check_positive_sizes(config) -> None:
+    """Raise if a size setting is below 1, as `VIPosteriorParameters` does.
+
+    Args:
+        config: The config instance to check.
+    """
+    names = {f.name for f in fields(config)}
+    for name in _POSITIVE_SIZE_FIELDS:
+        if name not in names:
+            continue
+        value = getattr(config, name)
+        if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            if not value:
+                raise ValueError(f"{name} must not be an empty sequence")
+            widths = value
+        else:
+            widths = [value]
+        if any(width < 1 for width in widths):
+            raise ValueError(f"{name} must be >= 1, got {value}")
+
+
 VF_MODELS = Literal["mlp", "ada_mlp", "transformer", "transformer_cross_attn"]
 
 _VALID_VF_MODELS = frozenset(get_args(VF_MODELS))
@@ -148,6 +179,7 @@ class _PerModelConfigBase:
 
     def __post_init__(self):
         _check_literal_values(self, allow_none=False)
+        _check_positive_sizes(self)
         field_names = {f.name for f in fields(self)}
         build_names = {_BUILD_KWARG_ALIASES.get(name, name) for name in field_names}
         shadowed = set(self.extra_kwargs) & (
