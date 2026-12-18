@@ -503,3 +503,18 @@ def test_sample_metrics_read_1d_input_as_one_feature(metric):
 def test_sample_metrics_reject_different_numbers_of_features(metric):
     with pytest.raises(ValueError, match="same (number of features|shape per sample)"):
         metric(torch.randn(50), torch.randn(50, 3))
+
+
+@pytest.mark.parametrize("mmd_fn", [unbiased_mmd_squared, biased_mmd])
+def test_mmd_rejects_empty_inputs(mmd_fn):
+    with pytest.raises(ValueError, match="Input samples are empty"):
+        mmd_fn(torch.empty(0, 2), torch.randn(5, 2))
+    with pytest.raises(ValueError, match="Input samples are empty"):
+        mmd_fn(torch.randn(5, 2), torch.empty(0, 2))
+
+
+@pytest.mark.parametrize("mmd_fn", [unbiased_mmd_squared, biased_mmd])
+@pytest.mark.parametrize("scale", [0.0, -1.0])
+def test_mmd_rejects_non_positive_scale(mmd_fn, scale: float):
+    with pytest.raises(ValueError, match="scale must be positive"):
+        mmd_fn(torch.randn(5, 2), torch.randn(5, 2), scale=scale)
