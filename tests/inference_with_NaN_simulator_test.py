@@ -315,6 +315,8 @@ def test_restriction_estimator_runs_max_num_epochs_and_keeps_the_best_weights():
 
     estimator = RestrictionEstimator(prior=prior)
     estimator.append_simulations(theta, x)
+    with pytest.raises(ValueError, match="max_num_epochs"):
+        estimator.train(max_num_epochs=0)
 
     # Epoch 2 scores best; `snapshots` holds the weights each epoch ended with.
     scores, snapshots = iter([-2.0, -1.0, -3.0]), []

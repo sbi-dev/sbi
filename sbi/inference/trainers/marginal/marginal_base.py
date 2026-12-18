@@ -31,6 +31,7 @@ from sbi.utils.pbar import end_progress_line, print_progress
 from sbi.utils.sbiutils import _split_train_validation, _stacklevel_to_caller
 from sbi.utils.torchutils import assert_all_finite, process_device
 from sbi.utils.tracking import TensorBoardTracker
+from sbi.utils.typechecks import validate_positive_int
 
 DensityEstimatorType = Union[
     MarginalConfigBase,
@@ -274,6 +275,8 @@ class MarginalTrainer:
         Returns:
             Density estimator that approximates the distribution $p(x)$.
         """
+
+        validate_positive_int(max_num_epochs, "max_num_epochs")
 
         # fake round setting just for compatibility with NeuralInference
         self._round = 0

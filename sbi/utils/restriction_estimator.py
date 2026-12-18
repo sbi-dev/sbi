@@ -34,6 +34,7 @@ from sbi.utils.torchutils import (
     move_tensors,
     process_device,
 )
+from sbi.utils.typechecks import validate_positive_int
 from sbi.utils.user_input_checks import validate_theta_and_x
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
 
@@ -270,6 +271,8 @@ class RestrictionEstimator:
                 downweighted by the ratio of valid to invalid simulations when they
                 are the majority, which reduces the imbalance.
         """
+
+        validate_positive_int(max_num_epochs, "max_num_epochs")
 
         theta: Tensor = torch.cat(self._theta_roundwise)
         label: Tensor = torch.cat(self._label_roundwise)

@@ -146,6 +146,8 @@ def test_marginal_trainer_exhausted_epoch_budget_returns_the_best_weights():
 
     trainer = MarginalTrainer(show_progress_bars=False)
     trainer.append_samples(x)
+    with pytest.raises(ValueError, match="max_num_epochs"):
+        trainer.train(max_num_epochs=0)
     with pytest.warns(UserWarning, match="max_num_epochs"):
         trainer.train(max_num_epochs=2, stop_after_epochs=50)
 

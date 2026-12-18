@@ -21,6 +21,7 @@ from sbi.utils.sbiutils import (
     standardizing_net,
     z_standardization,
 )
+from sbi.utils.typechecks import validate_positive_int
 
 
 class Destandardize(_MeanStdBuffers):
@@ -275,6 +276,7 @@ class ActiveSubspace:
             lr=learning_rate,
         )
         max_num_epochs = 2**31 - 1 if max_num_epochs is None else max_num_epochs
+        validate_positive_int(max_num_epochs, "max_num_epochs")
 
         # criterion / loss
         criterion = MSELoss()

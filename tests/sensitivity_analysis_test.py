@@ -227,6 +227,8 @@ def test_train_runs_max_num_epochs_and_keeps_the_best_weights(
     theta, y = toy_theta_property
     a = ActiveSubspace(_PosteriorStub(d=3))
     a.add_property(theta=theta, emergent_property=y, hidden_features=16)
+    with pytest.raises(ValueError, match="max_num_epochs"):
+        a.train(max_num_epochs=0)
 
     # Epoch 2 scores best; `snapshots` holds the weights each epoch ended with.
     scores, snapshots = iter([-2.0, -1.0, -3.0]), []
