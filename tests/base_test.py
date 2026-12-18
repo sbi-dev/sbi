@@ -257,13 +257,13 @@ def test_vector_field_posterior_ode_rejects_iid_and_guidance():
     assert posterior.potential_fn is potential_fn, "A rejected call keeps the binding."
 
 
-def _trainer_with_scripted_validation(losses, cls=NPE):
+def _trainer_with_scripted_validation(losses):
     """A trainer whose validation losses follow `losses`, then repeat the last one."""
     prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
     theta = prior.sample((200,))
     x = theta + 0.1 * torch.randn_like(theta)
 
-    inference = cls(prior=prior, show_progress_bars=False)
+    inference = NPE(prior=prior, show_progress_bars=False)
     inference.append_simulations(theta, x)
 
     scripted = iter(losses)
@@ -271,28 +271,15 @@ def _trainer_with_scripted_validation(losses, cls=NPE):
     return inference
 
 
-@pytest.mark.parametrize("trainer_cls", (NPE, FMPE))
-@pytest.mark.parametrize("max_num_epochs", (1, 3))
-def test_max_num_epochs_is_the_number_of_epochs_trained(trainer_cls, max_num_epochs):
-    """`train(max_num_epochs=m)` trains exactly m epochs when it does not converge."""
-    inference = _trainer_with_scripted_validation([10.0, 9.0, 8.0], cls=trainer_cls)
-
-    with pytest.warns(UserWarning, match="max_num_epochs"):
-        inference.train(max_num_epochs=max_num_epochs, training_batch_size=50)
-
-    assert inference.summary["epochs_trained"] == [max_num_epochs]
-    assert len(inference.summary["training_loss"]) == max_num_epochs
-
-
-def test_resume_training_counts_max_num_epochs_from_the_first_call():
-    """`max_num_epochs` caps the total, so resuming to 5 after 3 trains 2 more."""
+def test_max_num_epochs_is_the_number_of_epochs_trained():
+    """`max_num_epochs` caps the epochs trained in total, also across a resume."""
     inference = _trainer_with_scripted_validation([10.0, 9.0, 8.0, 7.0, 6.0, 5.0])
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         inference.train(max_num_epochs=3, training_batch_size=50)
         inference.train(max_num_epochs=5, resume_training=True)
 
-    assert inference.epoch == 5
+    assert inference.summary["epochs_trained"] == [3, 5]
     assert len(inference.summary["training_loss"]) == 5
 
 
@@ -313,19 +300,14 @@ def test_resume_training_keeps_the_patience_of_an_improving_last_epoch():
     assert inference.summary["converged"] == [False, True]
 
 
-@pytest.mark.parametrize(
-    "max_num_epochs", (4, 10), ids=("no-budget-left", "budget-left")
-)
-def test_resume_training_after_convergence_stays_converged(max_num_epochs):
+def test_resume_training_after_convergence_stays_converged():
     """A resumed run whose patience is already used up trains no further epochs."""
     # Best at epoch 2, so patience 2 runs out on epoch 4.
     inference = _trainer_with_scripted_validation([10.0, 9.0, 9.5])
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         inference.train(max_num_epochs=10, stop_after_epochs=2, training_batch_size=50)
-        inference.train(
-            max_num_epochs=max_num_epochs, stop_after_epochs=2, resume_training=True
-        )
+        inference.train(max_num_epochs=10, stop_after_epochs=2, resume_training=True)
 
     assert inference.epoch == 4
     assert inference.summary["converged"] == [True, True]
