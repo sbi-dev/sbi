@@ -6,6 +6,7 @@ from typing import Optional
 from warnings import warn
 
 import nflows.nn.nde.made as made
+import nflows.transforms.made as transform_made
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -130,6 +131,27 @@ class MADEWrapper(made.MADE):
         return outputs[..., self.output_multiplier :]
 
 
+class TransformMADEWrapper(transform_made.MADE):
+    """The MADE of nflows' autoregressive transforms, patched like `MADEWrapper`.
+
+    A zero dummy input in front gives every real input's outputs a path to the
+    context.
+    """
+
+    def __init__(self, features: int, *args, output_multiplier: int = 1, **kwargs):
+        super().__init__(
+            features + 1, *args, output_multiplier=output_multiplier, **kwargs
+        )
+        self.output_multiplier = output_multiplier
+
+    def forward(self, inputs: Tensor, context: Optional[Tensor] = None) -> Tensor:
+        dummy_input = inputs.new_zeros(inputs.shape[:-1] + (1,))
+        outputs = super().forward(torch.cat((dummy_input, inputs), dim=-1), context)
+        # The outputs of each feature sit next to each other, so the first
+        # self.output_multiplier outputs belong to the dummy input.
+        return outputs[..., self.output_multiplier :]
+
+
 """
 Temporary Patches to fix nflows MADE bug. Remove once upstream bug is fixed.
 """
@@ -165,7 +187,7 @@ class MADEMoGWrapper(distributions_.MADEMoG):
         )
 
     def _log_prob(self, inputs, context=None):
-        dummy_input = torch.zeros((inputs.shape[:-1] + (1,)))
+        dummy_input = inputs.new_zeros(inputs.shape[:-1] + (1,))
         concat_inputs = torch.cat((dummy_input, inputs), dim=-1)
 
         outputs = self._made.forward(concat_inputs, context=context)
@@ -202,5 +224,7 @@ class MADEMoGWrapper(distributions_.MADEMoG):
         return log_prob
 
     def _sample(self, num_samples, context=None):
-        samples = self._made.sample(num_samples, context=context)
+        # nflows creates the sampling buffer on the default device.
+        with torch.device(next(self.parameters()).device):
+            samples = self._made.sample(num_samples, context=context)
         return samples[..., 1:]

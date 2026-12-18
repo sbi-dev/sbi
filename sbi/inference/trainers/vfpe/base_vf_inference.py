@@ -173,6 +173,23 @@ class _VectorFieldTrainingMixin:
         batch_size = next(t for t in tensors if t is not None).shape[0]
         return repeated, validation_times.repeat_interleave(batch_size, dim=0)
 
+    @staticmethod
+    def _mean_over_validation_times(losses: Tensor, validation_times: Tensor) -> Tensor:
+        """Average the losses of a repeated validation batch over the times.
+
+        Without this, the validation loss of each sample would be summed over the
+        validation times and not be on the scale of the training loss.
+
+        Args:
+            losses: Losses `(num_times * batch_size,)` of a batch repeated with
+                `_repeat_for_validation_times`.
+            validation_times: Times `(num_times,)` at which the loss was evaluated.
+
+        Returns:
+            The losses `(batch_size,)` of each sample, averaged over the times.
+        """
+        return losses.reshape(validation_times.shape[0], -1).mean(dim=0)
+
     def _train_epoch(
         self,
         train_loader: data.DataLoader,
@@ -691,6 +708,9 @@ class VectorFieldTrainer(
             prior_masks=prior_masks_batch,
             **loss_args_to_kwargs(loss_args),
         )
+
+        if validation_times is not None:
+            losses = self._mean_over_validation_times(losses, validation_times)
 
         return losses
 
@@ -1336,6 +1356,9 @@ class MaskedVectorFieldTrainer(
             loss_mask=valid_batch,
             **loss_args_to_kwargs(loss_args),
         )
+
+        if validation_times is not None:
+            losses = self._mean_over_validation_times(losses, validation_times)
 
         return losses
 
