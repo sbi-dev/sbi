@@ -22,13 +22,19 @@ def test_uniform_normal_convolution_integrates_to_one(scale: float):
     assert torch.isclose(integral, torch.tensor(1.0, dtype=torch.float64), atol=1e-4)
 
 
-@pytest.mark.parametrize("value", [-2.0, 2.0])
+@pytest.mark.parametrize(
+    "value",
+    # 9.5 (just past the switch to the series), 10, 13 and 500 noise stds out.
+    [-1.95, 1.95, -2.0, 2.0, -2.3, 2.3, -51.0, 51.0],
+)
 def test_uniform_normal_convolution_tail_score(value: float):
-    """In float32, the score 10 noise stds outside the box must not vanish."""
+    """In float32, the score far outside the box must follow the Gaussian tail, and
+    its derivative (PriorGuide differentiates the score) must stay finite."""
     low, high, noise = -1.0, 1.0, 0.1
     dist = UniformNormalConvolution(low, high, 1.0, noise)
     theta = torch.tensor(value, requires_grad=True)
-    score = torch.autograd.grad(dist.log_prob(theta), theta)[0]
+    score = torch.autograd.grad(dist.log_prob(theta), theta, create_graph=True)[0]
+    assert torch.isfinite(torch.autograd.grad(score, theta)[0])
 
     # Reference in float64 log space: on the right of the box the CDF difference
     # is Phi(-z_hi) - Phi(-z_lo); the left side follows by symmetry.
@@ -38,7 +44,7 @@ def test_uniform_normal_convolution_tail_score(value: float):
     log_mass = log_upper_hi + torch.log1p(-torch.exp(log_upper_lo - log_upper_hi))
     expected = torch.autograd.grad(log_mass, theta64)[0] * (1 if value > 0 else -1)
 
-    assert torch.isclose(score.double(), expected, rtol=1e-4)
+    assert torch.isclose(score.detach().double(), expected, rtol=1e-4)
 
 
 @pytest.mark.parametrize("scale", [0.0, 1e-7])
