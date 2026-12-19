@@ -2,7 +2,7 @@
 
 ## v0.28.1
 
-sbi 0.28.1 fixes more than 30 bugs found since 0.28.0, many of them in variational inference, NPE-PFN, the `RestrictionEstimator` and simulation seeding. It also lets NPE-PFN model discrete parameters and run on a GPU, makes `transform_to_unconstrained` work for the nflows flows, and adds normalization layers to `CNNEmbedding`. Several fixes change defaults or results: zuko NSF builds three transforms, VI trains an NSF, every trainer trains exactly `max_num_epochs` epochs, and seeded simulations give new draws. Please read the breaking changes before you upgrade.
+sbi 0.28.1 fixes more than 30 bugs found since 0.28.0, many of them in variational inference, NPE-PFN, the `RestrictionEstimator` and simulation seeding. It also lets NPE-PFN model discrete parameters and run on a GPU, makes `transform_to_unconstrained` work for the nflows flows, adds normalization layers to `CNNEmbedding` and lets MNPE use flow matching or score matching for its continuous parameters. Several fixes change defaults or results: zuko NSF builds three transforms, VI trains an NSF, every trainer trains exactly `max_num_epochs` epochs, and seeded simulations give new draws. Please read the breaking changes before you upgrade.
 
 Thanks to everyone who contributed to this release: @aniketpandey05, @auraCodesKM, @beartester34, @BHARATH0153, @bhawna346, @clarkf19, @Heet79908, @janfb, @manuelgloeckler, @patelshivani2283-lab, @Rohan-Dedhia, @ShreyanshuGhosh, @Somanshu-Jha and @tanishsalunke2005-ctrl, and to @shlokkvaishnav for reporting the MAF bug.
 
@@ -12,6 +12,7 @@ Thanks to everyone who contributed to this release: @aniketpandey05, @auraCodesK
 * **`z_score_theta="transform_to_unconstrained"` works for `made`, `maf`, `maf_rqs` and `nsf`** ([#2348](https://github.com/sbi-dev/sbi/pull/2348) by @manuelgloeckler)
 * **`CNNEmbedding` takes `normalization`: layer, group or batch norm** ([#2354](https://github.com/sbi-dev/sbi/pull/2354) by @manuelgloeckler)
 * **Rejection sampling raises a typed `LowAcceptanceError` when it stops for low acceptance** ([#2399](https://github.com/sbi-dev/sbi/pull/2399) by @manuelgloeckler)
+* **MNPE can use flow matching or score matching for its continuous parameters** ([#2438](https://github.com/sbi-dev/sbi/pull/2438) by @janfb)
 
 ### ⚠️ Breaking Changes
 
@@ -42,6 +43,7 @@ These changes alter networks built with this version. Networks saved with `save(
 
 * **Vector field posteriors get `log_prob_batched()`** ([#2275](https://github.com/sbi-dev/sbi/pull/2275) by @BHARATH0153)
 * **`MNPE.train()` takes the multi-round arguments of `NPE.train()`** ([#2398](https://github.com/sbi-dev/sbi/pull/2398) by @manuelgloeckler)
+* **FMPE and NPSE support `sample_batched()` and `log_prob_batched()` with `compose_standardization=True`** ([#2438](https://github.com/sbi-dev/sbi/pull/2438) by @janfb)
 
 ### 🐛 Bug Fixes
 
@@ -65,6 +67,7 @@ These changes alter networks built with this version. Networks saved with `save(
 * **Vector field posteriors keep the `iid_params` they were built with** ([#2232](https://github.com/sbi-dev/sbi/pull/2232) by @BHARATH0153)
 * **The diffused uniform prior keeps its score far outside the box** ([#2333](https://github.com/sbi-dev/sbi/pull/2333) by @janfb)
 * **FMPE, NPSE and the Simformer report a validation loss comparable with the training loss** ([#2401](https://github.com/sbi-dev/sbi/pull/2401) by @manuelgloeckler)
+* **The stopping rule of FMPE and NPSE no longer divides by zero when recent validation losses are identical** ([#2438](https://github.com/sbi-dev/sbi/pull/2438) by @janfb)
 
 #### NPE-PFN
 
@@ -104,6 +107,7 @@ These changes alter networks built with this version. Networks saved with `save(
 
 * The `tabpfn` extra caps scikit-learn below 1.10 ([#2353](https://github.com/sbi-dev/sbi/pull/2353) by @manuelgloeckler).
 * Tests use exact likelihoods for the pyro wrappers and amortized VI ([#2318](https://github.com/sbi-dev/sbi/pull/2318) by @janfb), and the dev dependencies drop `torchtestcase` ([#2334](https://github.com/sbi-dev/sbi/pull/2334) by @janfb).
+* The iid potential test compares against the true posterior up to a constant ([#2426](https://github.com/sbi-dev/sbi/pull/2426) by @manuelgloeckler), and the TARP test with a trained posterior uses a Gaussian prior ([#2436](https://github.com/sbi-dev/sbi/pull/2436) by @janfb).
 * `AGENTS.md` leaves the changelog to the release ([#2403](https://github.com/sbi-dev/sbi/pull/2403) by @janfb).
 
 ### 🎉 New Contributors
