@@ -401,7 +401,7 @@ class SMCABC(ABCBASE):
             "number of initial round simulations must be greater than population size"
         )
 
-        assert (x_o.shape[0] == 1) or self.distance.requires_iid_data, (
+        assert (process_x(x_o).shape[0] == 1) or self.distance.requires_iid_data, (
             "Your data contain iid data-points, but the choice of "
             "your distance does not allow multiple conditioning "
             "observations."
