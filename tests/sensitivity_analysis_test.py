@@ -323,14 +323,14 @@ def test_train_steps_with_fewer_rows_than_batch_size(posterior_stub, monkeypatch
 
 
 def test_find_directions_orients_each_eigenvector_individually(
-    posterior_stub, monkeypatch
+    monkeypatch,
 ) -> None:
     """Each eigenvector must align with the mean gradient, even with mixed signs."""
     net = torch.nn.Linear(2, 1, bias=False)
     with torch.no_grad():
         net.weight.copy_(torch.tensor([[3.0, -1.0]]))
 
-    a = ActiveSubspace(posterior_stub)
+    a = ActiveSubspace(_PosteriorStub(d=2))
     a.add_property(
         theta=torch.randn(20, 2),
         emergent_property=torch.randn(20, 1),
