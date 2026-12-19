@@ -422,23 +422,6 @@ def _align_gaussian_scales(
     return align(m), align(s)
 
 
-def _align_multivariate_scales(
-    m: Tensor, s: Tensor, loc: Tensor, x_t: Optional[Tensor] = None
-) -> Tuple[Tensor, Tensor]:
-    """Align scales for a multivariate Gaussian with a final event axis."""
-    prior_batch = loc.shape[:-1]
-    m_core = _strip_trailing_singletons(m, 1)
-    s_core = _strip_trailing_singletons(s, 1)
-    shapes = [prior_batch, m_core.shape, s_core.shape]
-    if x_t is not None:
-        shapes.append(x_t.shape[:-1])
-    target = torch.broadcast_shapes(*shapes)
-    return (
-        torch.broadcast_to(m_core, target),
-        torch.broadcast_to(s_core, target),
-    )
-
-
 def _add_component_axis(t: Tensor, event_ndim: int) -> Tensor:
     """Insert a component singleton axis before the trailing event axes."""
     t = _strip_trailing_singletons(t, event_ndim)
@@ -496,16 +479,18 @@ def denoise_multivariate_gaussian(
     mean0 = p.loc
     cov0 = p.covariance_matrix
     n = cov0.size(-1)  # type: ignore
-    m, s = _align_multivariate_scales(m, s, mean0, x_t)
-    batch_shape = m.shape
+    # Support batch dimensions by expanding the identity matrix to match cov0's
+    # batch shape
+    batch_shape = cov0.shape[:-2]  # type: ignore
     id_matrix = torch.eye(n, dtype=cov0.dtype, device=cov0.device)  # type: ignore
+    id_matrix = id_matrix.expand(*batch_shape, n, n)
     precision_prior = torch.linalg.inv(cov0)
+    # Reshape m and s so the operation broadcasts correctly over batch dims
     precision_likelihood = (m**2 / s**2)[..., None, None] * id_matrix
     posterior_cov = torch.linalg.inv(precision_prior + precision_likelihood)
+    # unsqueeze mean0 and x_t for proper matrix multiplication
     term1 = torch.matmul(precision_prior, mean0.unsqueeze(-1))
-    term1 = torch.broadcast_to(term1, batch_shape + (n, 1))
-    x_t_batch = torch.broadcast_to(x_t.unsqueeze(-1), batch_shape + (n, 1))
-    term2 = (m / s**2)[..., None, None] * x_t_batch
+    term2 = (m / s**2)[..., None] * x_t.unsqueeze(-1)
     posterior_mean = torch.matmul(posterior_cov, term1 + term2).squeeze(-1)
     return MultivariateNormal(
         posterior_mean, covariance_matrix=posterior_cov, validate_args=False
@@ -681,11 +666,8 @@ def marginalize_mixture(
         )
     else:
         marg_components = marginalize(p.component_distribution, m, s)
-    logits = torch.broadcast_to(
-        p.mixture_distribution.logits, marg_components.batch_shape
-    )
     return MixtureSameFamily(
-        Categorical(logits=logits, validate_args=False),
+        p.mixture_distribution,
         marg_components,
         validate_args=False,
     )
@@ -738,15 +720,12 @@ def marginalize_multivariate_gaussian(
     """
     mean_0 = p.loc
     cov_0 = p.covariance_matrix
-    m, s = _align_multivariate_scales(m, s, mean_0)
 
-    marginal_mean = m[..., None] * mean_0
-    marginal_cov = (m**2)[..., None, None] * cov_0 + (s**2)[..., None, None] * (
-        torch.eye(
-            mean_0.shape[-1],
-            dtype=cov_0.dtype,  # type: ignore
-            device=cov_0.device,  # type: ignore
-        )
+    marginal_mean = m * mean_0
+    marginal_cov = (m**2) * cov_0 + s**2 * torch.eye(
+        mean_0.shape[-1],
+        dtype=cov_0.dtype,  # type: ignore
+        device=cov_0.device,  # type: ignore
     )
 
     return MultivariateNormal(

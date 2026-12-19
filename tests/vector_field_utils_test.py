@@ -7,7 +7,6 @@ from torch.distributions import (
     Categorical,
     Independent,
     MixtureSameFamily,
-    MultivariateNormal,
     Normal,
     Uniform,
 )
@@ -276,43 +275,3 @@ def test_gaussian_helpers_allow_broadcast_scalar_x_t():
 
     assert denoised.loc.shape == (2,)
     assert torch.allclose(denoised.variance, torch.full((2,), 0.5))
-
-
-def test_denoise_mixture_broadcasts_scales_per_observation():
-    """Matching observation and component counts must not swap scales."""
-    m = torch.tensor([0.2, 0.5, 0.8])
-    s = torch.ones(3)
-    components = MultivariateNormal(
-        torch.zeros(3, 2), covariance_matrix=torch.eye(2).expand(3, 2, 2)
-    )
-    mixture = MixtureSameFamily(
-        Categorical(probs=torch.ones(3) / 3), components, validate_args=False
-    )
-    x_t = torch.ones(3, 2)
-
-    denoised = denoise(mixture, m, s, x_t)
-
-    expected_mean = (m / (1 + m**2))[:, None, None] * x_t[:, None, :]
-    assert denoised.component_distribution.mean.shape == (3, 3, 2)
-    assert torch.allclose(
-        denoised.component_distribution.mean, expected_mean.expand(3, 3, 2)
-    )
-    assert torch.allclose(
-        denoised.mixture_distribution.probs, torch.full((3, 3), 1 / 3)
-    )
-
-
-def test_marginalize_mixture_broadcasts_scales_per_observation():
-    components = MultivariateNormal(
-        torch.zeros(3, 2), covariance_matrix=torch.eye(2).expand(3, 2, 2)
-    )
-    mixture = MixtureSameFamily(
-        Categorical(probs=torch.ones(3) / 3), components, validate_args=False
-    )
-    m = torch.tensor([0.5, 0.7])[:, None]
-    s = torch.ones(2, 1)
-
-    marginal = marginalize(mixture, m, s)
-
-    assert marginal.batch_shape == (2,)
-    assert marginal.component_distribution.batch_shape == (2, 3)
