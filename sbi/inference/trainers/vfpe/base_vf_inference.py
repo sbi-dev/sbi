@@ -116,12 +116,12 @@ def _converged_on_noisy_loss(self, stop_after_epochs: int) -> bool:
 
             # Calculate how many standard deviations the current loss is from the
             # best
-            diff_to_best_normalized = (self._val_loss - self._best_val_loss) / loss_std
+            diff_to_best = self._val_loss - self._best_val_loss
             # Consider it "no improvement" if current loss is significantly
             # worse than the best loss (more than 2 std deviations above best)
             # This accounts for natural fluctuations while being sensitive to
-            # real degradation
-            if diff_to_best_normalized > 2.0:
+            # real degradation. Identical recent losses are no improvement either.
+            if loss_std == 0 or diff_to_best / loss_std > 2.0:
                 self._epochs_since_last_improvement += 1
             else:
                 # Reset counter if loss is within acceptable range
@@ -136,6 +136,20 @@ def _converged_on_noisy_loss(self, stop_after_epochs: int) -> bool:
         converged = True
 
     return converged
+
+
+def _ema_losses(
+    summary: Dict[str, list], train_loss: float, val_loss: float, decay: float
+) -> Tuple[float, float]:
+    """Return moving averages of the noisy training and validation losses, given
+    the previous averages in `summary` and the current epoch's weight `decay`."""
+
+    def ema(key: str, loss: float) -> float:
+        if len(summary[key]) == 0:
+            return loss
+        return (1.0 - decay) * summary[key][-1] + decay * loss
+
+    return ema("training_loss", train_loss), ema("validation_loss", val_loss)
 
 
 class _VectorFieldTrainingMixin:
@@ -248,23 +262,9 @@ class _VectorFieldTrainingMixin:
         ema_loss_decay = summarization_kwargs.get("ema_loss_decay")
         assert ema_loss_decay is not None and isinstance(ema_loss_decay, float)
 
-        # NOTE: Due to the inherently noisy nature we do instead log an exponential
-        # moving average of the training loss.
-        if len(self._summary["training_loss"]) == 0:
-            train_loss_ema = train_loss
-        else:
-            previous_loss = self._summary["training_loss"][-1]
-            train_loss_ema = (
-                1.0 - ema_loss_decay
-            ) * previous_loss + ema_loss_decay * train_loss
-
-        if len(self._summary["validation_loss"]) == 0:
-            val_loss_ema = val_loss
-        else:
-            previous_loss = self._summary["validation_loss"][-1]
-            val_loss_ema = (
-                1 - ema_loss_decay
-            ) * previous_loss + ema_loss_decay * val_loss
+        train_loss_ema, val_loss_ema = _ema_losses(
+            self._summary, train_loss, val_loss, ema_loss_decay
+        )
 
         super()._summarize_epoch(  # type: ignore[misc]
             train_loss=train_loss_ema,

@@ -4,8 +4,8 @@
 """Builders for density estimators over mixed continuous and discrete data.
 
 The conditioning variable ``y`` is z-scored and embedded here, then concatenated
-with the discrete columns. The combined net becomes the continuous flow's
-``embedding_net``, so the flow disables its own condition z-scoring.
+with the discrete columns. The combined net becomes the continuous model's
+``embedding_net``, so the model disables its own condition z-scoring.
 """
 
 import warnings
@@ -14,8 +14,12 @@ from dataclasses import replace
 import torch
 from torch import Tensor, nn
 
-from sbi.neural_nets.estimators import MixedDensityEstimator
+from sbi.neural_nets.estimators import (
+    ConditionalVectorFieldEstimator,
+    MixedDensityEstimator,
+)
 from sbi.neural_nets.estimators.mixed_density_estimator import (
+    _VectorFieldDensity,
     _is_discrete,
     _separate_input,
 )
@@ -26,6 +30,7 @@ from sbi.neural_nets.net_builders.estimator_configs import (
     MixedConfig,
     _factory_defaults,
     _mixed_config_from_factory_kwargs,
+    _mixed_continuous_width,
 )
 from sbi.utils.sbiutils import build_z_scored_embedding_net
 from sbi.utils.user_input_checks import check_data_device
@@ -51,7 +56,7 @@ def _build_mixed_density_estimator(
     """
     check_data_device(batch_x, batch_y)
 
-    continuous_hidden_features = config.continuous.hidden_features  # type: ignore[attr-defined]
+    continuous_hidden_features = _mixed_continuous_width(config.continuous)
     _discrete_hf = (
         config.discrete_hidden_features
         if config.discrete_hidden_features is not None
@@ -114,6 +119,8 @@ def _build_mixed_density_estimator(
         z_score_condition="none",
         embedding_net=combined_embedding_net,
     ).build(batch_input=continuous_x, batch_condition=combined_condition)
+    if isinstance(continuous_net, ConditionalVectorFieldEstimator):
+        continuous_net = _VectorFieldDensity(continuous_net)
 
     return MixedDensityEstimator(
         discrete_net=discrete_net,
