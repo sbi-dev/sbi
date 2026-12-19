@@ -760,3 +760,54 @@ def test_langevin_corrector_scores_at_current_time():
     corrector(torch.zeros(1, 2), t0=torch.tensor(0.3), t1=torch.tensor(0.5))
 
     assert [float(t) for t in queried_times] == [pytest.approx(0.3)]
+
+
+def test_langevin_corrector_batched_t0():
+    """LangevinCorrector handles batched t0 tensors without RuntimeError."""
+    from sbi.samplers.score.correctors import LangevinCorrector
+
+    queried_times = []
+
+    class _RecordingGradient:
+        def gradient(self, theta: Tensor, t: Tensor) -> Tensor:
+            queried_times.append(t)
+            return torch.zeros_like(theta)
+
+    class _RecordingPredictor:
+        device = "cpu"
+        potential_fn = _RecordingGradient()
+
+    corrector = LangevinCorrector(
+        predictor=_RecordingPredictor(),
+        num_steps=1,
+        step_size=0.1,
+    )
+
+    theta = torch.ones(4, 2)
+    # All-zero batched t0 skips correction without calling gradient.
+    out_zero = corrector(theta, t0=torch.zeros(4), t1=torch.ones(4))
+    assert torch.equal(out_zero, theta)
+    assert len(queried_times) == 0
+
+    # Non-zero batched t0 runs correction step cleanly.
+    out_nonzero = corrector(theta, t0=torch.full((4,), 0.3), t1=torch.full((4,), 0.5))
+    assert out_nonzero.shape == theta.shape
+    assert len(queried_times) == 1
+
+    # Mixed batched t0 excludes zero-time rows from gradient and leaves them unchanged.
+    queried_times.clear()
+    t0_mixed = torch.tensor([0.0, 0.3, 0.0, 0.5])
+    out_mixed = corrector(theta, t0=t0_mixed, t1=torch.full((4,), 0.5))
+    assert out_mixed.shape == theta.shape
+    assert len(queried_times) == 1
+    assert torch.all(queried_times[0] != 0)
+    assert torch.equal(out_mixed[0], theta[0])
+    assert torch.equal(out_mixed[2], theta[2])
+
+    # Mixed batched t0 with shape (batch, 1) also works without IndexError.
+    out_mixed_2d = corrector(
+        theta, t0=t0_mixed.unsqueeze(-1), t1=torch.full((4, 1), 0.5)
+    )
+    assert out_mixed_2d.shape == theta.shape
+    assert torch.equal(out_mixed_2d[0], theta[0])
+    assert torch.equal(out_mixed_2d[2], theta[2])
