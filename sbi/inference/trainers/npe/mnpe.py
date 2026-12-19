@@ -200,6 +200,10 @@ class MNPE(NPE_C):
         Returns:
             Mixed density estimator that approximates the distribution $p(\theta|x)$.
         """
+        # Before `retrain_from_scratch` replaces the trained net.
+        self._check_round_supported(
+            max(self._data_round_index, default=0), force_first_round_loss
+        )
         density_estimator = super().train(
             **del_entries(locals(), entries=("self", "__class__"))
         )
@@ -217,6 +221,19 @@ class MNPE(NPE_C):
             net.continuous_net, _VectorFieldDensity
         )
 
+    def _check_round_supported(self, round_: int, force_first_round_loss: bool):
+        """Raise for a later round with a flow or score matching continuous part."""
+        if (
+            round_ > 0
+            and not force_first_round_loss
+            and self._continuous_is_vector_field
+        ):
+            raise NotImplementedError(
+                "Multi-round MNPE is not implemented for a flow or score matching "
+                "continuous part. If the new simulations come from the prior, pass "
+                "`force_first_round_loss=True` to `train()`."
+            )
+
     def _loss(
         self,
         theta: Tensor,
@@ -228,16 +245,7 @@ class MNPE(NPE_C):
     ) -> Tensor:
         """Return the NPE loss; reject proposal-corrected losses for a vector field
         continuous part, which would solve an ODE for every atom."""
-        if (
-            self._round > 0
-            and not force_first_round_loss
-            and self._continuous_is_vector_field
-        ):
-            raise NotImplementedError(
-                "Multi-round MNPE is not implemented for a flow or score matching "
-                "continuous part. If the new simulations come from the prior, pass "
-                "`force_first_round_loss=True` to `train()`."
-            )
+        self._check_round_supported(self._round, force_first_round_loss)
         return super()._loss(
             theta,
             x,

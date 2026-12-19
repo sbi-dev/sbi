@@ -214,7 +214,11 @@ class MixedDensityEstimator(ConditionalDensityEstimator):
             combined_condition,
         )
         loss = disc_loss + cont_loss
-        if self.log_transform_input:
+        # The log-Jacobian turns a negative log density into one of the original
+        # data; a vector field loss is no density.
+        if self.log_transform_input and not isinstance(
+            self.continuous_net, _VectorFieldDensity
+        ):
             loss = loss + torch.log(cont_input).sum(-1)
         return loss
 

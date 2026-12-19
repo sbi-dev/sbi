@@ -211,6 +211,28 @@ def test_mnpe_api(
         posterior.sample((1,))
 
 
+def test_later_round_with_vector_field_raises_and_keeps_trained_net():
+    prior = MultipleIndependent(
+        [
+            BoxUniform(low=-torch.ones(2), high=torch.ones(2)),
+            Bernoulli(probs=0.8 * torch.ones(1)),
+        ],
+    )
+    theta = prior.sample((50,))
+    trainer = MNPE(
+        prior=prior, density_estimator=MixedConfig(continuous=FlowMatchingConfig())
+    )
+    trained = trainer.append_simulations(theta, mixed_simulator(theta)).train(
+        max_num_epochs=1
+    )
+    posterior = trainer.build_posterior().set_default_x(mixed_simulator(theta[:1]))
+    trainer.append_simulations(theta, mixed_simulator(theta), proposal=posterior)
+
+    with pytest.raises(NotImplementedError, match="force_first_round_loss"):
+        trainer.train(max_num_epochs=1, retrain_from_scratch=True)
+    assert trainer._neural_net is trained
+
+
 def test_mnpe_train_signature_matches_npe_c():
     """MNPE.train exposes every NPE_C.train argument with the same default. The
     arguments MNPE lacked before are keyword-only, so positional calls such as
