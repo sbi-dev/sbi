@@ -438,6 +438,29 @@ def test_noisy_loss_stopping_judges_the_smoothed_validation_loss():
     assert inference.summary["best_validation_loss"] == [min(smoothed)]
 
 
+def test_noisy_loss_stopping_restarts_the_smoothed_loss_on_a_new_run():
+    """A new training run starts its moving average afresh.
+
+    Carried over from run one's 1.0, the average would rise over run two's falling
+    raw losses, and run two would return the weights of its worst epoch.
+    """
+    inference = _trainer_with_scripted_validation(
+        [1.0, 1.0, 1.0, 10.0, 9.0, 8.0], method=FMPE
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        inference.train(max_num_epochs=3, ema_loss_decay=0.5)
+        inference.train(
+            max_num_epochs=3,
+            stop_after_epochs=50,
+            ema_loss_decay=0.5,
+            force_first_round_loss=True,
+        )
+
+    assert inference.summary["validation_loss"][-3:] == [10.0, 9.5, 8.75]
+    assert inference.summary["best_validation_loss"][-1] == 8.75
+
+
 # NPSE shares `_get_losses` with FMPE, so FMPE covers it.
 @pytest.mark.parametrize("method", (FMPE, Simformer))
 @pytest.mark.parametrize("validation_times", (3, torch.tensor([0.2, 0.5, 0.9])))

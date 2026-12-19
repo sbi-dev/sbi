@@ -103,7 +103,10 @@ def _converged_on_noisy_loss(self, stop_after_epochs: int) -> bool:
 
     # The rule judges the logged moving average of the validation loss, the same
     # series its spread comes from; the raw loss of a single epoch is too noisy.
-    val_loss = self._summary["validation_loss"][-1]
+    # Only this run's epochs count: the summary also holds earlier runs, trained on
+    # other data or from other weights.
+    run_losses = self._summary["validation_loss"][-self.epoch :]
+    val_loss = run_losses[-1]
 
     # Check if we have a new best loss
     if val_loss < self._best_val_loss:
@@ -112,11 +115,9 @@ def _converged_on_noisy_loss(self, stop_after_epochs: int) -> bool:
         self._best_model_state_dict = deepcopy(neural_net.state_dict())
     else:
         # Only start statistical analysis after we have enough data
-        if len(self._summary["validation_loss"]) >= stop_after_epochs:
+        if len(run_losses) >= stop_after_epochs:
             # Calculate running statistics of recent losses
-            recent_losses = torch.tensor(
-                self._summary["validation_loss"][-stop_after_epochs * 2 :]
-            )
+            recent_losses = torch.tensor(run_losses[-stop_after_epochs * 2 :])
             loss_std = recent_losses.std().item()
 
             # Calculate how many standard deviations the current loss is from the
@@ -144,13 +145,21 @@ def _converged_on_noisy_loss(self, stop_after_epochs: int) -> bool:
 
 
 def _ema_losses(
-    summary: Dict[str, list], train_loss: float, val_loss: float, decay: float
+    summary: Dict[str, list],
+    train_loss: float,
+    val_loss: float,
+    decay: float,
+    first_epoch_of_run: bool,
 ) -> Tuple[float, float]:
     """Return moving averages of the noisy training and validation losses, given
-    the previous averages in `summary` and the current epoch's weight `decay`."""
+    the previous averages in `summary` and the current epoch's weight `decay`.
+
+    The averages start anew with each training run, as a new run trains on other
+    data or from other weights; a resumed run continues them.
+    """
 
     def ema(key: str, loss: float) -> float:
-        if len(summary[key]) == 0:
+        if first_epoch_of_run or len(summary[key]) == 0:
             return loss
         return (1.0 - decay) * summary[key][-1] + decay * loss
 
@@ -168,6 +177,7 @@ class _VectorFieldTrainingMixin:
 
     _converged = _converged_on_noisy_loss
     _summary: Dict[str, list]
+    epoch: int
 
     @staticmethod
     def _repeat_for_validation_times(
@@ -268,7 +278,11 @@ class _VectorFieldTrainingMixin:
         assert ema_loss_decay is not None and isinstance(ema_loss_decay, float)
 
         train_loss_ema, val_loss_ema = _ema_losses(
-            self._summary, train_loss, val_loss, ema_loss_decay
+            self._summary,
+            train_loss,
+            val_loss,
+            ema_loss_decay,
+            first_epoch_of_run=self.epoch == 0,
         )
 
         super()._summarize_epoch(  # type: ignore[misc]
