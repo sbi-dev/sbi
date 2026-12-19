@@ -4,7 +4,7 @@
 
 sbi 0.28.1 fixes more than 30 bugs found since 0.28.0, many of them in variational inference, NPE-PFN, the `RestrictionEstimator` and simulation seeding. It also lets NPE-PFN model discrete parameters and run on a GPU, makes `transform_to_unconstrained` work for the nflows flows, adds normalization layers to `CNNEmbedding` and lets MNPE use flow matching or score matching for its continuous parameters. Several fixes change defaults or results: zuko NSF builds three transforms, VI trains an NSF, every trainer trains exactly `max_num_epochs` epochs, the vector field methods train longer, and seeded simulations give new draws. Please read the breaking changes before you upgrade.
 
-Thanks to everyone who contributed to this release: @aniketpandey05, @auraCodesKM, @beartester34, @BHARATH0153, @bhawna346, @clarkf19, @Heet79908, @janfb, @manuelgloeckler, @patelshivani2283-lab, @Rohan-Dedhia, @ShreyanshuGhosh, @Somanshu-Jha and @tanishsalunke2005-ctrl, and to @shlokkvaishnav for reporting the MAF bug.
+Thanks to everyone who contributed to this release: @aniketpandey05, @auraCodesKM, @beartester34, @BHARATH0153, @bhawna346, @clarkf19, @Heet79908, @janfb, @manuelgloeckler, @nMaax, @patelshivani2283-lab, @Rohan-Dedhia, @ShreyanshuGhosh, @Somanshu-Jha and @tanishsalunke2005-ctrl, and to @shlokkvaishnav for reporting the MAF bug.
 
 ### ✨ Highlights
 
@@ -109,6 +109,7 @@ These changes alter networks built with this version. Networks saved with `save(
 * The `tabpfn` extra caps scikit-learn below 1.10 ([#2353](https://github.com/sbi-dev/sbi/pull/2353) by @manuelgloeckler).
 * Tests use exact likelihoods for the pyro wrappers and amortized VI ([#2318](https://github.com/sbi-dev/sbi/pull/2318) by @janfb), and the dev dependencies drop `torchtestcase` ([#2334](https://github.com/sbi-dev/sbi/pull/2334) by @janfb).
 * The iid potential test compares against the true posterior up to a constant ([#2426](https://github.com/sbi-dev/sbi/pull/2426) by @manuelgloeckler), and the TARP test with a trained posterior uses a Gaussian prior ([#2436](https://github.com/sbi-dev/sbi/pull/2436) by @janfb).
+* The mini-benchmark loads the right true parameters and mixed-data simulator ([#2167](https://github.com/sbi-dev/sbi/pull/2167) by @manuelgloeckler) and runs on a GPU with `--bm-device` ([#2168](https://github.com/sbi-dev/sbi/pull/2168) by @manuelgloeckler and @nMaax).
 * `AGENTS.md` leaves the changelog to the release ([#2403](https://github.com/sbi-dev/sbi/pull/2403) by @janfb).
 
 ### 🎉 New Contributors
