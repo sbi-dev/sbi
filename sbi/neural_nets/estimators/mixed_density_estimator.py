@@ -214,8 +214,7 @@ class MixedDensityEstimator(ConditionalDensityEstimator):
             combined_condition,
         )
         loss = disc_loss + cont_loss
-        # The log-Jacobian turns a negative log density into one of the original
-        # data; a vector field loss is no density.
+        # The log-Jacobian applies to a density loss only.
         if self.log_transform_input and not isinstance(
             self.continuous_net, _VectorFieldDensity
         ):

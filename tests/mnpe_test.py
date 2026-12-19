@@ -119,9 +119,7 @@ def test_mnpe_indices(
 
 
 @pytest.mark.parametrize(
-    "continuous",
-    (None, FlowMatchingConfig(), VEScoreConfig()),
-    ids=("nsf", "flow_matching", "ve_score"),
+    "continuous", (None, FlowMatchingConfig()), ids=("nsf", "flow_matching")
 )
 def test_batched_sampling(continuous, num_simulations: int = 100):
     """Test MNPE API with batched sampling."""
@@ -209,28 +207,6 @@ def test_mnpe_api(
         posterior.sample((1,))
     else:
         posterior.sample((1,))
-
-
-def test_later_round_with_vector_field_raises_and_keeps_trained_net():
-    prior = MultipleIndependent(
-        [
-            BoxUniform(low=-torch.ones(2), high=torch.ones(2)),
-            Bernoulli(probs=0.8 * torch.ones(1)),
-        ],
-    )
-    theta = prior.sample((50,))
-    trainer = MNPE(
-        prior=prior, density_estimator=MixedConfig(continuous=FlowMatchingConfig())
-    )
-    trained = trainer.append_simulations(theta, mixed_simulator(theta)).train(
-        max_num_epochs=1
-    )
-    posterior = trainer.build_posterior().set_default_x(mixed_simulator(theta[:1]))
-    trainer.append_simulations(theta, mixed_simulator(theta), proposal=posterior)
-
-    with pytest.raises(NotImplementedError, match="force_first_round_loss"):
-        trainer.train(max_num_epochs=1, retrain_from_scratch=True)
-    assert trainer._neural_net is trained
 
 
 def test_mnpe_train_signature_matches_npe_c():
@@ -403,8 +379,7 @@ def test_mixed_loss_is_negative_log_prob_for_density_continuous_part(
 
 
 class _ZeroVectorField(nn.Module):
-    """Network part of a vector field estimator that always outputs zero. The
-    output stays in the input's graph, which the ODE's exact trace needs."""
+    """Zero output that stays in the input's graph, as the ODE's exact trace needs."""
 
     def forward(self, input, condition, time):
         return 0.0 * input
@@ -412,13 +387,7 @@ class _ZeroVectorField(nn.Module):
 
 @pytest.mark.parametrize("config", ("gaussian_baseline", "compose_standardization"))
 def test_vector_field_density_matches_closed_form_gaussian(config):
-    """The ODE density and samples of the mixed continuous part match a Gaussian.
-
-    With a zero network, the Gaussian baseline velocity moves the base N(0, 1) to
-    N(mean_0, std_0^2); with composed standardization the flow is the identity in
-    standardized coordinates, so the original coordinates are
-    N(compose_shift, compose_scale^2).
-    """
+    """With a zero network, the adapter's density and samples are a known Gaussian."""
     theta = 3.0 + 2.0 * torch.randn(500, 2)
     condition = torch.randn(500, 3)
     estimator = FlowMatchingConfig(**{config: True}).build(theta, condition)

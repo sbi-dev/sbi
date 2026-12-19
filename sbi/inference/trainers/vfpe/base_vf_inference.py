@@ -141,21 +141,8 @@ def _converged_on_noisy_loss(self, stop_after_epochs: int) -> bool:
 def _ema_losses(
     summary: Dict[str, list], train_loss: float, val_loss: float, decay: float
 ) -> Tuple[float, float]:
-    """Return exponential moving averages of the training and validation losses.
-
-    Vector field losses are noisy by construction, so their trainers log and
-    compare moving averages instead of the raw epoch losses.
-
-    Args:
-        summary: Training summary holding the previous averages under
-            `training_loss` and `validation_loss`.
-        train_loss: Training loss of the current epoch.
-        val_loss: Validation loss of the current epoch.
-        decay: Weight of the current epoch's loss.
-
-    Returns:
-        The averaged training and validation losses.
-    """
+    """Return moving averages of the noisy training and validation losses, given
+    the previous averages in `summary` and the current epoch's weight `decay`."""
 
     def ema(key: str, loss: float) -> float:
         if len(summary[key]) == 0:
