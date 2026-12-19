@@ -452,8 +452,10 @@ class TabPFNFlow(ConditionalDensityEstimator):
         r"""Return log probabilities of input given condition.
 
         Args:
-            input: Tensor of shape `(sample_dim, batch_dim, *input_shape)`.
-            condition: Tensor of shape `(batch_dim, *condition_shape)`.
+            input: Tensor of shape `(sample_dim, batch_dim, *input_shape)` or
+                `(batch_dim, *input_shape)`.
+            condition: Tensor of shape `(batch_dim, *condition_shape)` or
+                `(sample_dim, batch_dim, *condition_shape)`.
 
         Returns:
             Tensor of shape `(sample_dim, batch_dim)`.
@@ -469,26 +471,18 @@ class TabPFNFlow(ConditionalDensityEstimator):
                 "TabPFN provides no gradients, so gradient-based methods such as "
                 "`map()` are not supported for NPE-PFN."
             )
-        self._check_input_shape(input)
-        condition_flat = self._embed_condition(condition)
+        input, condition, batch_dim = self._broadcast_and_align(input, condition)
+        sample_dim = input.shape[0]
 
-        input_sample_dim = input.shape[0]
-        input_batch_dim = input.shape[1]
-        condition_batch_dim = condition.shape[0]
-
-        if input_batch_dim != condition_batch_dim:
-            raise ValueError(
-                f"Batch shape of condition ({condition_batch_dim}) and input "
-                f"({input_batch_dim}) do not match."
-            )
-
-        input_flat = input.reshape(input_sample_dim * input_batch_dim, -1)
-        repeated_condition = condition_flat.repeat(input_sample_dim, 1)
+        input_flat = input.reshape(sample_dim * batch_dim, -1)
+        condition_flat = self._embed_condition(
+            condition.reshape(sample_dim * batch_dim, *self.condition_shape)
+        )
 
         log_probs_flat = self._autoregressive_log_prob(
-            input_flat=input_flat, condition_flat=repeated_condition, eps=eps
+            input_flat=input_flat, condition_flat=condition_flat, eps=eps
         )
-        log_probs = log_probs_flat.reshape(input_sample_dim, input_batch_dim)
+        log_probs = log_probs_flat.reshape(sample_dim, batch_dim)
 
         return log_probs.to(device=input.device)
 
