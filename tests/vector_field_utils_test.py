@@ -3,10 +3,14 @@
 
 import pytest
 import torch
-from torch.distributions import Normal, Uniform
+from torch.distributions import MultivariateNormal, Normal, Uniform
 from torch.special import log_ndtr
 
-from sbi.utils.vector_field_utils import UniformNormalConvolution, denoise
+from sbi.utils.vector_field_utils import (
+    UniformNormalConvolution,
+    denoise,
+    marginalize_multivariate_gaussian,
+)
 
 
 @pytest.mark.parametrize("scale", [0.5, 1.0, 2.0])
@@ -95,3 +99,22 @@ def test_uniform_denoise_matches_truncated_normal(x_t, s, mean, var):
 
     assert dist.mean.item() == pytest.approx(mean, rel=1e-4, abs=0)
     assert dist.variance.item() == pytest.approx(var, rel=1e-4, abs=0)
+
+
+@pytest.mark.parametrize("batch_size", [2, 3])
+def test_marginalize_multivariate_gaussian_batched(batch_size: int):
+    """Batched m and s must broadcast over event dimensions, including when B == D."""
+    mean_0 = torch.tensor([1.0, -2.0])
+    cov_0 = torch.tensor([[1.5, 0.4], [0.4, 2.0]])
+    p = MultivariateNormal(mean_0, covariance_matrix=cov_0)
+    m = torch.linspace(0.3, 0.9, batch_size)
+    s = torch.linspace(0.2, 0.7, batch_size)
+
+    batched = marginalize_multivariate_gaussian(p, m, s)
+    assert batched.batch_shape == (batch_size,)
+    assert batched.event_shape == (2,)
+
+    for i in range(batch_size):
+        single = marginalize_multivariate_gaussian(p, m[i], s[i])
+        assert torch.allclose(batched.loc[i], single.loc)
+        assert torch.allclose(batched.covariance_matrix[i], single.covariance_matrix)

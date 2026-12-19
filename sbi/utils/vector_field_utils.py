@@ -613,13 +613,15 @@ def marginalize_multivariate_gaussian(
     """
     mean_0 = p.loc
     cov_0 = p.covariance_matrix
-
-    marginal_mean = m * mean_0
-    marginal_cov = (m**2) * cov_0 + s**2 * torch.eye(
+    id_matrix = torch.eye(
         mean_0.shape[-1],
         dtype=cov_0.dtype,  # type: ignore
         device=cov_0.device,  # type: ignore
     )
+
+    # Reshape m and s so they broadcast over trailing event dimensions
+    marginal_mean = m[..., None] * mean_0
+    marginal_cov = (m**2)[..., None, None] * cov_0 + (s**2)[..., None, None] * id_matrix
 
     return MultivariateNormal(
         marginal_mean, covariance_matrix=marginal_cov, validate_args=False
