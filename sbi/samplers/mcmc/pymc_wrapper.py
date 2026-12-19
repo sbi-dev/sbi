@@ -1,7 +1,7 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Dict, Optional
 
 import numpy as np
 import pymc
@@ -122,6 +122,7 @@ class PyMCSampler:
         device: str = "cpu",
         seed: Optional[int] = None,
         target_accept: Optional[float] = None,
+        step_kwargs: Optional[Dict[str, Any]] = None,
     ):
         """Interface for PyMC samplers
 
@@ -144,6 +145,9 @@ class PyMCSampler:
                 default. The HMC default avoids poor finite-chain mixing observed
                 with PyMC's `0.65` default in sbi's Gaussian regression test.
                 Ignored for the `"slice"` step.
+            step_kwargs: Further keyword arguments of the PyMC step method
+                (`pymc.Slice`, `pymc.HamiltonianMC` or `pymc.NUTS`), except
+                `target_accept`, which has its own argument above.
         """
         self.param_name = param_name
         self._step = step
@@ -155,6 +159,12 @@ class PyMCSampler:
         self._progressbar = progressbar
         self._device = device
         self._seed = seed
+        self._step_kwargs = dict(step_kwargs or {})
+        if "target_accept" in self._step_kwargs:
+            raise ValueError(
+                "target_accept cannot be set in step_kwargs; pass it as the "
+                "`target_accept` argument instead."
+            )
         validate_target_accept(target_accept)
         self._target_accept = (
             _DEFAULT_HMC_TARGET_ACCEPT
@@ -182,12 +192,19 @@ class PyMCSampler:
         step_class = dict(slice=pymc.Slice, hmc=pymc.HamiltonianMC, nuts=pymc.NUTS)
         # target_accept only applies to the gradient-based samplers; Slice
         # does not take it.
-        step_kwargs = {}
+        step_kwargs = dict(self._step_kwargs)
         if self._target_accept is not None and self._step in ("hmc", "nuts"):
             step_kwargs["target_accept"] = self._target_accept
         with self._model:
+            try:
+                step = step_class[self._step](**step_kwargs)
+            except TypeError as e:
+                raise ValueError(
+                    f"Could not build the PyMC '{self._step}' step method with "
+                    f"step_kwargs={self._step_kwargs}: {e}"
+                ) from e
             inference_data = pymc.sample(
-                step=step_class[self._step](**step_kwargs),
+                step=step,
                 tune=self._tune,
                 draws=self._draws,
                 initvals=self._initvals,  # type: ignore

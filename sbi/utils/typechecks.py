@@ -102,6 +102,17 @@ def validate_float_range(
             )
 
 
+def validate_max_width(x: Any) -> None:
+    """Validate that x is a positive number (`inf` allowed) for slice `max_width`.
+
+    Args:
+        x: The value to validate.
+    """
+
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or not x > 0:
+        raise ValueError(f"max_width must be a positive number or inf, got {x!r}.")
+
+
 def validate_target_accept(x: Any) -> None:
     """Validate that x is `None` or a target acceptance probability in (0, 1).
 

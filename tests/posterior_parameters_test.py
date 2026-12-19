@@ -408,6 +408,30 @@ def test_mcmc_target_accept_rejects_invalid_values(target_accept):
         MCMCPosteriorParameters(target_accept=target_accept)
 
 
+@pytest.mark.mcmc
+@pytest.mark.parametrize("legacy", (False, True))
+def test_build_posterior_forwards_mcmc_method_parameters(get_inference, legacy):
+    """`method_parameters` reaches the slice sampler from both builder paths."""
+    params = dict(
+        num_chains=2,
+        warmup_steps=2,
+        init_strategy="proposal",
+        method_parameters={"max_width": 2.0},
+    )
+    if legacy:
+        with pytest.warns(FutureWarning):
+            posterior = get_inference.build_posterior(
+                sample_with="mcmc", mcmc_method="slice_np", mcmc_parameters=params
+            )
+    else:
+        posterior = get_inference.build_posterior(
+            posterior_parameters=MCMCPosteriorParameters(**params)
+        )
+    assert posterior.method_parameters == {"max_width": 2.0}
+    posterior.sample((4,), x=torch.zeros(1, 3), show_progress_bars=False)
+    assert posterior.posterior_sampler.max_width == 2.0
+
+
 @pytest.mark.parametrize(
     "params",
     [

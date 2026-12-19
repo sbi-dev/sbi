@@ -15,6 +15,61 @@ from matplotlib.figure import FigureBase
 
 from sbi.simulators.simutils import tqdm_joblib
 from sbi.utils.pbar import tqdm, trange
+from sbi.utils.typechecks import is_nonnegative_int, validate_max_width
+
+
+def _bracket_step_out_budget(width: float, max_width: float, rng):
+    """Return the bracket width and how many steps each bracket end may step out.
+
+    For a finite `max_width`, this is the bounded stepping-out of Neal (2003),
+    "Slice sampling", Fig. 3: the bracket width is clipped to `max_width`, and a
+    budget of `m = floor(max_width / width)` brackets is split at random between the
+    two ends. The bracket then never exceeds `max_width`, and the update still leaves
+    the target invariant, which capping each end by its distance from the current
+    value would not. For `max_width=inf`, both ends step out without limit and no
+    random number is drawn, so the uncapped sampler is unchanged.
+
+    Args:
+        width: Bracket width of the current dimension.
+        max_width: Maximum total width of the bracket.
+        rng: Random number generator to use.
+
+    Returns:
+        Bracket width, number of lower steps, number of upper steps.
+    """
+    if np.isinf(max_width):
+        return width, np.inf, np.inf
+    width = min(width, max_width)
+    num_steps = int(max_width // width)
+    num_lower_steps = int(num_steps * rng.rand())
+    return width, num_lower_steps, num_steps - 1 - num_lower_steps
+
+
+def validate_bracket_arguments(
+    init_width: Union[float, np.ndarray] = 0.01,
+    max_width: float = float("inf"),
+    tuning: int = 50,
+) -> None:
+    """Raise a `ValueError` if the slice samplers' bracket arguments are invalid.
+
+    Args:
+        init_width: Initial width of brackets, must be positive and finite (per
+            dimension).
+        max_width: Maximum total width of a bracket, must be positive or `inf`.
+        tuning: Number of tuning steps for brackets, must be a non-negative int.
+    """
+    try:
+        init_width_array = np.asarray(init_width, dtype=float)
+    except (TypeError, ValueError):
+        init_width_array = np.array(np.nan)  # Not numeric, so rejected below.
+    if isinstance(init_width, bool) or not np.all(
+        (init_width_array > 0) & np.isfinite(init_width_array)
+    ):
+        raise ValueError(f"init_width must be positive and finite, got {init_width!r}.")
+    validate_max_width(max_width)
+    # A negative `tuning` would leave entries of the sample buffer uninitialized.
+    if not is_nonnegative_int(tuning):
+        raise ValueError(f"tuning must be a non-negative int, got {tuning!r}.")
 
 
 class MCMCSampler:
@@ -72,7 +127,8 @@ class SliceSampler(MCMCSampler):
         Args:
             x: Initial state.
             lp_f: Function that returns the log prob.
-            max_width: maximum bracket width.
+            max_width: Maximum total width of a bracket, see
+                `_bracket_step_out_budget`.
             init_width: Initial width of brackets.
             thin: Amount of thinning; if None, no thinning.
             tuning: Number of tuning steps for brackets.
@@ -157,7 +213,7 @@ class SliceSampler(MCMCSampler):
 
         order = list(range(self.n_dims))
         x = self.x.copy()
-        self.width = np.full(self.n_dims, self.init_width)
+        self.width = np.full(self.n_dims, self.init_width, dtype=float)
 
         tbar = trange(self.tuning, miniters=10, disable=not self.verbose)
         tbar.set_description("Tuning bracket width...")
@@ -185,22 +241,27 @@ class SliceSampler(MCMCSampler):
 
         # conditional log prob
         Li = lambda t: self.lp_f(np.concatenate([self.x[:i], [t], self.x[i + 1 :]]))
-        wi = self.width[i]
 
         # sample a slice uniformly
         logu = Li(cxi) + np.log(1.0 - rng.rand())
+
+        wi, lower_steps, upper_steps = _bracket_step_out_budget(
+            self.width[i], self.max_width, rng
+        )
 
         # position the bracket randomly around the current sample
         lx = cxi - wi * rng.rand()
         ux = lx + wi
 
         # find lower bracket end
-        while Li(lx) >= logu and cxi - lx < self.max_width:
+        while lower_steps > 0 and Li(lx) >= logu:
             lx -= wi
+            lower_steps -= 1
 
         # find upper bracket end
-        while Li(ux) >= logu and ux - cxi < self.max_width:
+        while upper_steps > 0 and Li(ux) >= logu:
             ux += wi
+            upper_steps -= 1
 
         # sample uniformly from bracket
         xi = (ux - lx) * rng.rand() + lx
@@ -241,7 +302,8 @@ class SliceSamplerSerial:
             tuning: Number of tuning steps for brackets.
             verbose: Show/hide additional info such as progress bars.
             init_width: Initial width of brackets.
-            max_width: Maximum width of brackets.
+            max_width: Maximum total width of a bracket, positive and possibly
+                `inf`, see `_bracket_step_out_budget`.
             num_workers: Number of parallel workers to use.
         """
         self._log_prob_fn = log_prob_fn
@@ -252,6 +314,7 @@ class SliceSamplerSerial:
         self.tuning = tuning
         self.verbose = verbose
 
+        validate_bracket_arguments(init_width, max_width, tuning)
         self.init_width = init_width
         self.max_width = max_width
 
@@ -377,7 +440,8 @@ class SliceSamplerVectorized:
             tuning: Number of tuning steps for brackets.
             verbose: Show/hide additional info such as progress bars.
             init_width: Initial width of brackets.
-            max_width: Maximum width of brackets.
+            max_width: Maximum total width of a bracket, positive and possibly
+                `inf`, see `_bracket_step_out_budget`.
             num_workers: Number of parallel workers to use (not implemented.)
         """
         self._log_prob_fn = log_prob_fn
@@ -388,6 +452,7 @@ class SliceSamplerVectorized:
         self.tuning = tuning
         self.verbose = verbose
 
+        validate_bracket_arguments(init_width, max_width, tuning)
         self.init_width = init_width
         self.max_width = max_width
 
@@ -440,7 +505,7 @@ class SliceSamplerVectorized:
             self.state[c]["state"] = "BEGIN"  # state of chain
 
             self.state[c]["width"] = np.full(
-                self.n_dims, self.init_width
+                self.n_dims, self.init_width, dtype=float
             )  # bracket width per dimension
 
         if self.verbose:
@@ -476,6 +541,9 @@ class SliceSamplerVectorized:
                 if sc["state"] == "BEGIN":
                     # position the bracket randomly around the current sample.
                     sc["logu"] = log_probs[c] + np.log(1.0 - self.rng.rand())
+                    sc["wi"], sc["lower_steps"], sc["upper_steps"] = (
+                        _bracket_step_out_budget(sc["wi"], self.max_width, self.rng)
+                    )
                     sc["lx"] = sc["cxi"] - sc["wi"] * self.rng.rand()
                     sc["ux"] = sc["lx"] + sc["wi"]
                     sc["next_param"] = np.concatenate([
@@ -486,13 +554,11 @@ class SliceSamplerVectorized:
                     sc["state"] = "LOWER"
 
                 elif sc["state"] == "LOWER":
-                    outside_lower = (
-                        log_probs[c] >= sc["logu"]
-                        and sc["cxi"] - sc["lx"] < self.max_width
-                    )
+                    outside_lower = log_probs[c] >= sc["logu"] and sc["lower_steps"] > 0
                     # decrease lower end of bracket.
                     if outside_lower:
                         sc["lx"] -= sc["wi"]
+                        sc["lower_steps"] -= 1
                         sc["next_param"] = np.concatenate([
                             sc["x"][: sc["order"][sc["i"]]],
                             [sc["lx"]],
@@ -508,13 +574,11 @@ class SliceSamplerVectorized:
                         sc["state"] = "UPPER"
 
                 elif sc["state"] == "UPPER":
-                    outside_upper = (
-                        log_probs[c] >= sc["logu"]
-                        and sc["ux"] - sc["cxi"] < self.max_width
-                    )
+                    outside_upper = log_probs[c] >= sc["logu"] and sc["upper_steps"] > 0
                     # increase upper end of bracket.
                     if outside_upper:
                         sc["ux"] += sc["wi"]
+                        sc["upper_steps"] -= 1
                         sc["next_param"] = np.concatenate([
                             sc["x"][: sc["order"][sc["i"]]],
                             [sc["ux"]],
