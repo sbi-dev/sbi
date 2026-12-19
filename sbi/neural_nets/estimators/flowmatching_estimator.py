@@ -477,8 +477,8 @@ class FlowMatchingEstimator(_FlowMatchingSDE, ConditionalVectorFieldEstimator):
         # Randomly sample time steps
         if times is None:
             times = torch.rand(input.shape[:-1], device=input.device, dtype=input.dtype)
-        times_ = times[..., None]
-
+        times_flat = times.reshape(-1)
+        times_ = times_flat.view(-1, *([1] * len(self.input_shape)))
         # Sample from probability path at time t
         # θ_t = (1-t) * θ_data + (t + σ_min) * θ_noise, where θ_noise ~ N(0,1)
         theta_1 = torch.randn_like(input)
@@ -491,7 +491,6 @@ class FlowMatchingEstimator(_FlowMatchingSDE, ConditionalVectorFieldEstimator):
         condition_emb = self._embedding_net(condition)
 
         # Compute time-dependent z-scoring stats for input
-        times_flat = times.reshape(-1)
         mu_t, std_t = self._get_time_dependent_stats(times_flat)
 
         # Get velocity normalization stats (constant, not time-dependent)

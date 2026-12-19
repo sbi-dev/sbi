@@ -1047,3 +1047,25 @@ def test_finite_z_score_stats_fall_back_for_too_few_values():
         mean, std = _finite_z_score_stats(data, structured=False)
     assert torch.allclose(mean, torch.tensor([2.0, 2.0]))
     assert torch.allclose(std, torch.tensor([2.0**0.5, 1.0]))
+
+
+def test_flowmatching_score_and_loss_shape_broadcasting():
+    from sbi.neural_nets.estimators.flowmatching_estimator import FlowMatchingEstimator
+
+    class ZeroNet(torch.nn.Module):
+        def forward(self, x, cond, t):
+            return torch.zeros_like(x)
+
+    est = FlowMatchingEstimator(
+        net=ZeroNet(),
+        input_shape=torch.Size([2]),
+        condition_shape=torch.Size([3]),
+    )
+    x = torch.randn(4, 2)
+    cond = torch.randn(4, 3)
+
+    s = est.score(x, cond, torch.full((4,), 0.5))
+    assert s.shape == (4, 2)
+
+    loss_val = est.loss(x, cond, times=torch.full((4, 1), 0.5))
+    assert loss_val.shape == (4,)
