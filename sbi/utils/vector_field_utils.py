@@ -448,6 +448,13 @@ def _add_component_axis(t: Tensor, event_ndim: int) -> Tensor:
     return t
 
 
+def _is_normal_component(dist: Distribution) -> bool:
+    """Return whether `dist` is Normal or nested Independent wrappers of Normal."""
+    while isinstance(dist, Independent):
+        dist = dist.base_dist
+    return isinstance(dist, Normal)
+
+
 def denoise_gaussian(
     p: Normal,
     m: Tensor,
@@ -531,13 +538,11 @@ def denoise_mixture(
     mixture_dist = p.mixture_distribution
     component_dist = p.component_distribution
     event_ndim = len(p.event_shape)
-    scale_event_ndim = (
-        0 if isinstance(component_dist, MultivariateNormal) else event_ndim
-    )
     # The component axis goes between the batch of x_t and the event.
     x_t = x_t.unsqueeze(-1 - event_ndim)
-    m = _add_component_axis(m, scale_event_ndim)
-    s = _add_component_axis(s, scale_event_ndim)
+    if _is_normal_component(component_dist):
+        m = _add_component_axis(m, event_ndim)
+        s = _add_component_axis(s, event_ndim)
     if isinstance(component_dist, Normal):
         denoised_components = denoise_gaussian(component_dist, m, s, x_t, event_ndim=0)
         component_loglikelihood = marginalize_gaussian(
@@ -681,11 +686,9 @@ def marginalize_mixture(
         The marginal MixtureSameFamily distribution.
     """
     event_ndim = len(p.event_shape)
-    scale_event_ndim = (
-        0 if isinstance(p.component_distribution, MultivariateNormal) else event_ndim
-    )
-    m = _add_component_axis(m, scale_event_ndim)
-    s = _add_component_axis(s, scale_event_ndim)
+    if _is_normal_component(p.component_distribution):
+        m = _add_component_axis(m, event_ndim)
+        s = _add_component_axis(s, event_ndim)
     if isinstance(p.component_distribution, Normal):
         marg_components = marginalize_gaussian(
             p.component_distribution, m, s, event_ndim=0

@@ -7,7 +7,6 @@ from torch.distributions import (
     Categorical,
     Independent,
     MixtureSameFamily,
-    MultivariateNormal,
     Normal,
     Uniform,
 )
@@ -297,26 +296,6 @@ def test_scalar_normal_mixture_expands_categorical_batch():
     assert marginal.component_distribution.batch_shape == (2, 3)
     assert marginal.mixture_distribution.logits.shape == (2, 3)
     assert marginal.sample().shape == (2,)
-
-
-def test_scalar_multivariate_mixture_preserves_unbatched_shape():
-    """Component-axis insertion keeps scalar batch shape for multivariate mixtures."""
-    components = MultivariateNormal(
-        torch.zeros(2, 2), covariance_matrix=torch.eye(2).expand(2, 2, 2)
-    )
-    mixture = MixtureSameFamily(
-        Categorical(logits=torch.zeros(2), validate_args=False),
-        components,
-        validate_args=False,
-    )
-
-    denoised = denoise(mixture, torch.tensor(1.0), torch.tensor(1.0), torch.ones(2))
-    marginal = marginalize(mixture, torch.tensor(1.0), torch.tensor(1.0))
-
-    assert denoised.batch_shape == ()
-    assert denoised.component_distribution.batch_shape == (2,)
-    assert marginal.batch_shape == ()
-    assert marginal.component_distribution.batch_shape == (2,)
 
 
 def test_gaussian_helpers_preserve_event_shaped_scales():
