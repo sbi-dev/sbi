@@ -758,9 +758,9 @@ class VectorFieldTrainer(
                 "This network has already been trained. To continue training on the "
                 "same simulations, call `.train(resume_training=True)`. If you "
                 "appended simulations from the prior, call "
-                "`.train(force_first_round_loss=True)`; if they were not drawn from "
-                "the prior, pass their proposal to `append_simulations(theta, x, "
-                "proposal)`, as with `force_first_round_loss=True` the result is the "
+                "`.train(force_first_round_loss=True)`. If they were not drawn from "
+                "the prior, this trainer cannot use them yet (multi-round training is "
+                "not implemented): `force_first_round_loss=True` would give the "
                 "proposal posterior, which is usually narrower than the true one."
             )
 
