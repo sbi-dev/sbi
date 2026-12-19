@@ -673,6 +673,37 @@ def standardizing_net(
     return Standardize(t_mean, t_std)
 
 
+def _is_spectral_conv_with_positions(batch: Tensor, embedding_net: nn.Module) -> bool:
+    """Return whether a `SpectralConvEmbedding` gets 4D `(signal, positions)`."""
+    from sbi.neural_nets.embedding_nets.SC_embedding import SpectralConvEmbedding
+
+    return (
+        isinstance(embedding_net, SpectralConvEmbedding)
+        and batch.ndim == 4
+        and batch.shape[1] == 2
+    )
+
+
+def _spectral_signal_standardizing_net(
+    batch: Tensor, structured_dims: bool = False, min_std: float = 1e-14
+) -> Standardize:
+    """Build a z-scoring layer that standardizes signal and leaves positions raw."""
+    t_mean, t_std = z_standardization(batch[:, :1], structured_dims, min_std)
+
+    nan_in_stats = torch.logical_or(torch.isnan(t_mean).any(), torch.isnan(t_std).any())
+    assert not nan_in_stats, (
+        "Training data mean or std for standardizing net must not contain NaNs."
+    )
+
+    if structured_dims:
+        full_mean = torch.stack([t_mean, torch.zeros_like(t_mean)]).reshape(2, 1, 1)
+        full_std = torch.stack([t_std, torch.ones_like(t_std)]).reshape(2, 1, 1)
+    else:
+        full_mean = torch.cat([t_mean, torch.zeros_like(t_mean)], dim=0)
+        full_std = torch.cat([t_std, torch.ones_like(t_std)], dim=0)
+    return Standardize(full_mean, full_std)
+
+
 def build_z_scored_embedding_net(
     batch: Tensor,
     z_score: Optional[str] = "independent",
@@ -709,9 +740,11 @@ def build_z_scored_embedding_net(
         )
     z_score_bool, structured = z_score_parser(z_score)
     if z_score_bool:
-        embedding_net = nn.Sequential(
-            standardizing_net(batch, structured), embedding_net
-        )
+        if _is_spectral_conv_with_positions(batch, embedding_net):
+            standardizer = _spectral_signal_standardizing_net(batch, structured)
+        else:
+            standardizer = standardizing_net(batch, structured)
+        embedding_net = nn.Sequential(standardizer, embedding_net)
     return embedding_net
 
 

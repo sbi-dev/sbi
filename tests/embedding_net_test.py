@@ -308,6 +308,51 @@ def test_spectral_conv_embedding_on_gpu():
     assert torch.allclose(output.cpu(), expected, atol=1e-5)
 
 
+@pytest.mark.parametrize("z_score_x", ("independent", "structured"))
+def test_spectral_conv_embedding_preserves_grid_positions_under_z_scoring(z_score_x):
+    """Non-equispaced grid positions in channel 1 stay unscaled under z-scoring."""
+    from sbi.inference import NPE
+    from sbi.neural_nets import posterior_nn
+    from sbi.utils import BoxUniform
+    from sbi.utils.sbiutils import build_z_scored_embedding_net
+
+    torch.manual_seed(0)
+    n, n_points = 40, 16
+    prior = BoxUniform(torch.tensor([0.5, 0.0]), torch.tensor([3.0, 6.28]))
+    positions = torch.sort(torch.rand(n_points))[0]
+    theta = prior.sample((n,))
+    x = torch.zeros(n, 2, 1, n_points)
+    x[:, 0, 0] = torch.sin(2 * torch.pi * theta[:, :1] * positions + theta[:, 1:])
+    x[:, 1, 0] = positions
+
+    emb = SpectralConvEmbedding(in_channels=1, modes=4, conv_channels=4, num_layers=2)
+    seen = {}
+    emb.register_forward_pre_hook(lambda _mod, args: seen.update(x=args[0].detach()))
+    net = posterior_nn("mdn", embedding_net=emb, z_score_x=z_score_x)
+    NPE(prior, density_estimator=net, show_progress_bars=False).append_simulations(
+        theta, x
+    ).train(max_num_epochs=1)
+
+    seen_signal = seen["x"][:, 0, 0]
+    seen_positions = seen["x"][:, 1, 0]
+    assert torch.allclose(seen_positions, positions.expand_as(seen_positions))
+    assert not torch.allclose(seen_signal, torch.zeros_like(seen_signal))
+
+    z_scored_net = build_z_scored_embedding_net(x, z_score=z_score_x, embedding_net=emb)
+    out = z_scored_net[0](x)
+    assert torch.allclose(out[:, 1], x[:, 1])
+    if z_score_x == "independent":
+        assert torch.allclose(
+            out[:, 0].mean(dim=0), torch.zeros_like(out[0, 0]), atol=1e-5
+        )
+        assert torch.allclose(
+            out[:, 0].std(dim=0), torch.ones_like(out[0, 0]), atol=1e-5
+        )
+    else:
+        assert torch.allclose(out[:, 0].mean(), torch.tensor(0.0), atol=1e-5)
+        assert torch.allclose(out[:, 0].std(), torch.tensor(1.0), atol=1e-5)
+
+
 BASE_CONFIG = {
     "pos_emb_base": 10e4,
     "rms_norm_eps": 1e-05,
