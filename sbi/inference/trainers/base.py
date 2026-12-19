@@ -347,6 +347,19 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
             epoch_durations_sec=[],
         )
 
+    def _nan_tolerant_x_embedding(self) -> Optional[nn.Module]:
+        """Return the embedding net of `x` if it accepts NaN input, else None.
+
+        For posterior estimators, whose condition is `x`. Before the net is built,
+        the embedding net is read from the builder, which the `posterior_*_nn`
+        factories and the estimator configs expose.
+        """
+        if self._neural_net is not None:
+            net = getattr(self._neural_net, "embedding_net", None)
+        else:
+            net = getattr(self._build_neural_net, "condition_embedding_net", None)
+        return nan_tolerant_input_net(net)
+
     @abstractmethod
     def append_simulations(
         self,
@@ -1427,6 +1440,8 @@ class NeuralInference(
                 return builder.build(batch_input=batch_theta, batch_condition=batch_x)
             return builder.build(batch_input=batch_x, batch_condition=batch_theta)
 
+        # Lets trainers check the condition's embedding before the net is built.
+        build_fn.condition_embedding_net = getattr(builder, "embedding_net", None)
         return build_fn
 
     def append_simulations(
