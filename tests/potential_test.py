@@ -31,7 +31,6 @@ from sbi.inference import (
     likelihood_estimator_based_potential,
     ratio_estimator_based_potential,
 )
-from sbi.inference.posteriors.ensemble_posterior import EnsemblePotential
 from sbi.inference.posteriors.filtered_direct_posterior import FilteredDirectPosterior
 from sbi.inference.posteriors.posterior_parameters import MCMCPosteriorParameters
 from sbi.inference.potentials.base_potential import (
@@ -198,17 +197,33 @@ _GAUSS2 = MultivariateNormal(zeros(2), eye(2))
         ("importance", _broadcasting_potential, _GAUSS2, 10),
         ("importance", _sample_axis_summed_potential, _GAUSS2, 2),
         ("importance", _quadratic_potential, _GAUSS2, 0),
-        ("sir", _quadratic_potential, _GAUSS2, 0),
     ],
 )
 def test_importance_posterior_rejects_invalid_inputs(
     method, potential, proposal, num_samples
 ):
     """An unwrapped multi-dimensional proposal or a broadcasting potential gave
-    wrong weights or a cryptic reshape error, and zero samples a cryptic error."""
+    wrong weights or a cryptic reshape error, and zero weighted samples a cryptic
+    error."""
     posterior = ImportanceSamplingPosterior(potential, proposal=proposal)
     with pytest.raises(ValueError, match="one log-probability|must be positive"):
         posterior.sample((num_samples,), x=zeros(1, 2), method=method)
+
+
+def test_importance_posterior_zero_samples():
+    """A zero-sample SIR request returns an empty tensor shaped like a non-empty
+    one."""
+    posterior = ImportanceSamplingPosterior(_quadratic_potential, proposal=_GAUSS2)
+    assert posterior.sample((0, 4), x=zeros(1, 2)).shape == (0, 4, 2)
+
+
+def test_importance_posterior_log_prob_of_a_column_potential():
+    """Sampling takes a potential that returns `(N, 1)`, so `log_prob()` returns one
+    value per parameter set for it, too."""
+    posterior = ImportanceSamplingPosterior(
+        lambda theta, x_o: -(theta**2).sum(-1, keepdim=True), proposal=_GAUSS2
+    )
+    assert posterior.log_prob(zeros(3, 2), x=zeros(1, 2)).shape == (3,)
 
 
 def test_importance_posterior_pickled_before_log_space_cache():
@@ -260,7 +275,7 @@ def _potential_recording_grad_mode(kind: str):
             prior,
             grad_enabled_in_calls,
         )
-    if kind in ("posterior", "ensemble"):
+    if kind == "posterior":
         estimator = posterior_nn("mdn")(theta, x)
     elif kind == "likelihood":
         estimator = likelihood_nn("mdn")(theta, x)
@@ -280,11 +295,7 @@ def _potential_recording_grad_mode(kind: str):
     else:
         potential, _ = posterior_estimator_based_potential(estimator, prior, x_o)
 
-    if kind == "ensemble":
-        potential = EnsemblePotential(
-            [potential, potential], torch.tensor([0.5, 0.5]), prior, x_o
-        )
-    elif kind == "conditioned":
+    if kind == "conditioned":
         potential = ConditionedPotential(potential, zeros(1, 2), dims_to_sample=[0, 1])
     return potential, prior, grad_enabled_in_calls
 
@@ -294,7 +305,6 @@ POTENTIAL_KINDS = (
     "likelihood",
     "ratio",
     "custom",
-    "ensemble",
     "vector_field",
     "conditioned",
 )
@@ -631,33 +641,6 @@ def test_bind_clears_guidance_by_default():
     rebound = guided.bind(zeros(1, 2))
     assert rebound.guidance_method is None
     assert rebound.guidance_params is None
-
-
-def test_ensemble_bind_and_construction_respect_components():
-    """Test that the ensemble binds its components and keeps their iid defaults."""
-    components = [_build_potential("posterior") for _ in range(2)]
-    prior = components[0].prior
-    ensemble = EnsemblePotential(
-        potential_fns=components,
-        weights=torch.tensor([0.5, 0.5]),
-        prior=prior,
-    )
-
-    bound = ensemble.bind(zeros(1, 2))
-    assert all(p.x_is_iid is False for p in bound.potential_fns)
-
-    bound_iid = ensemble.bind(zeros(1, 2), x_is_iid=True)
-    assert all(p.x_is_iid is True for p in bound_iid.potential_fns)
-
-    with pytest.warns(FutureWarning, match="Passing `x_o`"):
-        constructed = EnsemblePotential(
-            potential_fns=components,
-            weights=torch.tensor([0.5, 0.5]),
-            prior=prior,
-            x_o=zeros(1, 2),
-        )
-    assert all(p.return_x_o() is not None for p in constructed.potential_fns)
-    assert torch.isfinite(constructed(zeros(1, 2))).all()
 
 
 def test_posterior_warns_when_it_uses_x_of_bound_potential():

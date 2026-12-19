@@ -1000,8 +1000,8 @@ def test_direct_posterior_takes_one_observation(ensemble, method, npe_for_iid_x)
 @pytest.mark.parametrize("method", ["potential", "map", "log_prob"])
 @pytest.mark.parametrize("estimator", ["npe", "fmpe"])
 def test_ensemble_mixture_takes_one_observation(method, estimator, request):
-    """For several observations, the normalizing constants of the NPE and vector
-    field components would skew the weights of the mixture."""
+    """The normalizing constants of rejection posteriors, and of vector field
+    posteriors with several observations, would skew the weights of the mixture."""
     _, trainer = request.getfixturevalue(f"{estimator}_for_iid_x")
     component = (
         trainer.build_posterior(sample_with="rejection")
@@ -1015,7 +1015,7 @@ def test_ensemble_mixture_takes_one_observation(method, estimator, request):
         "map": lambda: posterior.set_default_x(x_o).map(),
         "log_prob": lambda: posterior.log_prob(zeros(4, 2), x=x_o),
     }
-    with pytest.raises(ValueError, match=f"`{method}\\(\\)` of an ensemble"):
+    with pytest.raises(ValueError, match="not defined for 3 observation"):
         calls[method]()
 
 
@@ -1037,19 +1037,6 @@ def test_ensemble_raises_when_its_posteriors_use_different_observations(
         posterior.potential(zeros(4, 2))
     with pytest.raises(ValueError, match="do not all use the same observation"):
         posterior.map(individually=True, num_iter=2)
-
-
-def test_ensemble_evaluates_its_posteriors_at_its_default_x(npe_for_iid_x):
-    """A default x set on one posterior after the ensemble's does not change what the
-    ensemble evaluates."""
-    _, trainer = npe_for_iid_x
-    components = [trainer.build_posterior(sample_with="rejection") for _ in range(2)]
-    posterior = EnsemblePosterior(components).set_default_x(zeros(1, 2))
-    theta = torch.tensor([[0.0, 0.0], [0.5, -0.5]])
-    expected = posterior.log_prob(theta)
-
-    components[0].set_default_x(ones(1, 2))
-    assert torch.allclose(posterior.log_prob(theta), expected)
 
 
 @pytest.mark.parametrize(

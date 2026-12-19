@@ -71,8 +71,8 @@ class ImportanceSamplingPosterior(NeuralPosterior):
 
         self._purpose = (
             "It provides sampling-importance resampling (SIR) to .sample() from the "
-            "posterior and can evaluate the _unnormalized_ posterior density with "
-            ".log_prob()."
+            "posterior and can evaluate the posterior density with .log_prob(), "
+            "normalized by an importance sampling estimate."
         )
 
     def to(self, device: Union[str, torch.device]) -> Self:
@@ -81,6 +81,10 @@ class ImportanceSamplingPosterior(NeuralPosterior):
             self._log_normalization_cache, self._device
         )
         return self
+
+    def _log_prob_is_normalized(self, num_observations: int) -> bool:
+        """`log_prob()` subtracts an importance sampling estimate of the constant."""
+        return True
 
     def log_prob(
         self,
@@ -114,7 +118,7 @@ class ImportanceSamplingPosterior(NeuralPosterior):
         with torch.set_grad_enabled(track_gradients):
             potential_values = self.potential_fn(
                 theta.to(self._device), track_gradients=track_gradients
-            )
+            ).reshape(theta.shape[0])
 
             if normalization_constant_params is None:
                 normalization_constant_params = dict()  # use defaults
@@ -309,6 +313,10 @@ class ImportanceSamplingPosterior(NeuralPosterior):
         )
 
         num_samples = torch.Size(sample_shape).numel()
+        if num_samples == 0:
+            # Not every proposal can draw zero samples: one draw gives the width.
+            one = self.proposal.sample((1,))
+            return one.new_empty((*sample_shape, one.numel())).to(self._device)
         samples = sampling_importance_resampling(
             self.potential_fn,
             proposal=self.proposal,

@@ -117,6 +117,10 @@ class DirectPosterior(NeuralPosterior):
             "set as one observation."
         )
 
+    def _log_prob_is_normalized(self, num_observations: int) -> bool:
+        """`log_prob()` is the estimator's density, normalized within the prior."""
+        return True
+
     def sample(
         self,
         sample_shape: Shape = torch.Size(),
