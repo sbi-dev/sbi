@@ -616,9 +616,9 @@ def marginalize_multivariate_gaussian(
 
     m = torch.as_tensor(m, dtype=mean_0.dtype, device=mean_0.device)
     s = torch.as_tensor(s, dtype=mean_0.dtype, device=mean_0.device)
-    if m.ndim > 0 and m.shape[-1] == 1:
+    if m.ndim > 1 and m.shape[-1] == 1:
         m = m.squeeze(-1)
-    if s.ndim > 0 and s.shape[-1] == 1:
+    if s.ndim > 1 and s.shape[-1] == 1:
         s = s.squeeze(-1)
     m = m[..., None]
     s = s[..., None]

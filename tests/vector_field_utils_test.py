@@ -93,6 +93,26 @@ def test_marginalize_multivariate_gaussian_broadcast_batched_m_s(
         assert torch.allclose(marginal.covariance_matrix[i], expected.covariance_matrix)
 
 
+def test_marginalize_multivariate_gaussian_preserves_singleton_batch():
+    """(1,) and (1, 1) scales both keep a batch dimension when B == 1."""
+    prior = MultivariateNormal(torch.zeros(2), torch.eye(2))
+    m = torch.tensor([0.5])
+    s = torch.tensor([0.3])
+
+    marginal = marginalize_multivariate_gaussian(prior, m, s)
+    marginal_trailing = marginalize_multivariate_gaussian(prior, m[:, None], s[:, None])
+
+    assert marginal.batch_shape == (1,)
+    assert marginal_trailing.batch_shape == (1,)
+    assert torch.allclose(marginal.mean, marginal_trailing.mean)
+    assert torch.allclose(
+        marginal.covariance_matrix, marginal_trailing.covariance_matrix
+    )
+
+    scalar = marginalize_multivariate_gaussian(prior, m[0], s[0])
+    assert scalar.batch_shape == ()
+
+
 # Reference moments from 50-digit quadrature.
 @pytest.mark.parametrize(
     "x_t, s, mean, var",
