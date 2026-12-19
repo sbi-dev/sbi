@@ -413,7 +413,7 @@ def denoise_multivariate_gaussian(
     posterior_cov = torch.linalg.inv(precision_prior + precision_likelihood)
     # unsqueeze mean0 and x_t for proper matrix multiplication
     term1 = torch.matmul(precision_prior, mean0.unsqueeze(-1))
-    term2 = (m / s**2)[..., None] * x_t.unsqueeze(-1)
+    term2 = (m / s**2)[..., None, None] * x_t.unsqueeze(-1)
     posterior_mean = torch.matmul(posterior_cov, term1 + term2).squeeze(-1)
     return MultivariateNormal(
         posterior_mean, covariance_matrix=posterior_cov, validate_args=False
