@@ -4,6 +4,7 @@
 import warnings
 from copy import deepcopy
 from math import floor
+from numbers import Real
 from typing import Any, Callable, Literal, Optional, Self, Tuple, Union
 
 import torch
@@ -14,15 +15,15 @@ from torch.distributions import Distribution
 from torch.nn.utils.clip_grad import clip_grad_norm_
 from torch.optim.adam import Adam
 from torch.utils import data
-from torch.utils.data.sampler import SubsetRandomSampler, WeightedRandomSampler
+from torch.utils.data.sampler import WeightedRandomSampler
 
 from sbi.sbi_types import Shape
 from sbi.utils.pbar import end_progress_line, print_progress
 from sbi.utils.sbiutils import (
     build_z_scored_embedding_net,
     get_simulations_since_round,
-    handle_invalid_x,
     log_prob_or_potential,
+    within_support,
 )
 from sbi.utils.torchutils import (
     ensure_theta_batched,
@@ -31,6 +32,7 @@ from sbi.utils.torchutils import (
     move_tensors,
     process_device,
 )
+from sbi.utils.typechecks import validate_positive_int
 from sbi.utils.user_input_checks import validate_theta_and_x
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
 
@@ -60,6 +62,59 @@ def build_input_layer(
         Input layer with optional embedding net and z-scoring.
     """
     return build_z_scored_embedding_net(batch_theta, z_score_theta, embedding_net_theta)
+
+
+def _split_each_class(
+    label: Tensor, validation_fraction: float, held_out: Optional[Tensor] = None
+) -> Tuple[Tensor, Tensor]:
+    """Return random training and validation indices, split within each class.
+
+    The rows in `held_out` always go to validation and count towards
+    `validation_fraction`. Of the other rows, a class keeps at least one in
+    training, and without `held_out`, a class with two or more rows also keeps one
+    in validation. So the validation rows hold a valid simulation whenever two or
+    more exist.
+    """
+    if not 0 < validation_fraction < 1:
+        raise ValueError(
+            "`validation_fraction` must be strictly between 0 and 1, got "
+            f"{validation_fraction}."
+        )
+    is_held = torch.zeros(len(label), dtype=torch.bool)
+    if held_out is not None:
+        is_held[held_out] = True
+    train_indices, val_indices = [], []
+    for value in (0, 1):
+        in_class = label == value
+        num_class = int(in_class.sum())
+        free = torch.nonzero(in_class & ~is_held).squeeze(1)
+        free = free[torch.randperm(len(free))]
+        num_val = num_class - int((1 - validation_fraction) * num_class)
+        num_val -= num_class - len(free)
+        num_val = max(0, min(num_val, len(free) - 1))
+        val_indices.append(free[:num_val])
+        train_indices.append(free[num_val:])
+    if held_out is not None:
+        val_indices.append(held_out)
+    return torch.cat(train_indices), torch.cat(val_indices)
+
+
+def _class_weights(
+    label: Tensor, loss_importance_weights: Union[bool, float]
+) -> Tensor:
+    """Return the loss weights of the invalid and the valid class."""
+    if isinstance(loss_importance_weights, bool):
+        valid_fraction = float(label.float().mean())
+        # With one class absent, its weight would zero out every loss.
+        if loss_importance_weights and 0.0 < valid_fraction < 1.0:
+            importance_weights = valid_fraction
+        else:
+            importance_weights = 0.5
+    else:
+        importance_weights = float(loss_importance_weights)
+
+    # Factor of two such that the average learning rate remains the same.
+    return 2 * torch.tensor([importance_weights, 1 - importance_weights])
 
 
 class RestrictionEstimator:
@@ -143,6 +198,11 @@ class RestrictionEstimator:
         self._label_roundwise = []
         self._data_round_index = []
         self._validation_log_probs = []
+        # The rows that tune the classifier threshold, and their indices into all
+        # simulations.
+        self._calibration_indices: Optional[Tensor] = None
+        self._first_round_validation_theta: Optional[Tensor] = None
+        self._first_round_validation_label: Optional[Tensor] = None
 
     def build_resnet(self, theta) -> nn.Module:
         classifier = nets.ResidualNet(
@@ -193,12 +253,18 @@ class RestrictionEstimator:
         theta, x = validate_theta_and_x(theta, x, training_device=self._device)
 
         if self._valid_or_invalid_criterion == "nan":
-            label, _, _ = handle_invalid_x(x)
+            # A batch may be all invalid: its rows are negative examples.
+            label = torch.isfinite(x.reshape(len(x), -1)).all(dim=1)
         else:
             assert isinstance(self._valid_or_invalid_criterion, Callable)
             label = self._valid_or_invalid_criterion(x)
+            if label.shape not in ((len(x),), (len(x), 1)):
+                raise ValueError(
+                    "`decision_criterion` must return one label per simulation, of "
+                    f"shape ({len(x)},), but returned shape {tuple(label.shape)}."
+                )
 
-        label = label.long()
+        label = label.reshape(len(x)).long()
 
         if self._data_round_index:
             self._data_round_index.append(self._data_round_index[-1] + 1)
@@ -235,7 +301,7 @@ class RestrictionEstimator:
         learning_rate: float = 5e-4,
         validation_fraction: float = 0.1,
         stop_after_epochs: int = 20,
-        max_num_epochs: int = 2**31 - 1,
+        max_num_epochs: Optional[int] = None,
         clip_max_norm: Optional[float] = 5.0,
         loss_importance_weights: Union[bool, float] = False,
         subsample_invalid_sims: Union[float, str] = 1.0,
@@ -246,7 +312,11 @@ class RestrictionEstimator:
         Args:
             training_batch_size: Training batch size.
             learning_rate: Learning rate for Adam optimizer.
-            validation_fraction: The fraction of data to use for validation.
+            validation_fraction: The fraction of valid and of invalid simulations to
+                use for validation. From the second call on, this includes the
+                simulations that the first call held out to tune the threshold of
+                `restrict_prior()`. They also decide early stopping, but are never
+                trained on.
             stop_after_epochs: The number of epochs to wait for improvement on the
                 validation set before terminating training.
             max_num_epochs: Maximum number of epochs to run. If reached, we stop
@@ -260,25 +330,39 @@ class RestrictionEstimator:
                 simulations). If you want to reweigh with a custom weight, pass a
                 `float`. The value assigned will be the reweighing factor for invalid
                 simulations, (1-reweigh_factor) will be the factor for good simulations.
+                If `True` and all simulations are valid or all invalid, the loss is
+                not reweighed.
             subsample_invalid_sims: Sampling weight of invalid simulations. This can be
                 useful when the fraction of invalid simulations is extremely high and
                 one wants to train on a larger fraction of valid simulations. This
-                factor has to be in [0, 1]. If it is `auto`, automatically infer
-                subsample weights such that the data is balanced.
+                factor has to be in [0, 1]. If it is `auto`, invalid simulations are
+                downweighted by the ratio of valid to invalid simulations when they
+                are the majority, which reduces the imbalance.
         """
+
+        max_num_epochs = 2**31 - 1 if max_num_epochs is None else max_num_epochs
+        validate_positive_int(max_num_epochs, "max_num_epochs")
 
         theta: Tensor = torch.cat(self._theta_roundwise)
         label: Tensor = torch.cat(self._label_roundwise)
+        if not label.any():
+            raise ValueError(
+                "None of the simulations is valid, so the classifier has nothing to "
+                "learn. Append simulations with valid outputs before `train()`."
+            )
 
-        # Get indices for permutation of the data.
         num_examples = len(theta)
-        permuted_indices = torch.randperm(num_examples)
-        num_training_examples = int((1 - validation_fraction) * num_examples)
-        num_validation_examples = num_examples - num_training_examples
-        train_indices, val_indices = (
-            permuted_indices[:num_training_examples],
-            permuted_indices[num_training_examples:],
+        # Rows that tune the threshold must never be trained on.
+        train_indices, val_indices = _split_each_class(
+            label, validation_fraction, self._calibration_indices
         )
+        num_validation_examples = len(val_indices)
+        if num_validation_examples == 0:
+            raise ValueError(
+                f"Splitting {num_examples} simulations with "
+                f"validation_fraction={validation_fraction} gives no validation rows. "
+                "Add more simulations with `append_simulations`."
+            )
 
         # The ratio of `valid` and `invalid` simulation outputs might not be balanced.
         # E.g. if there are fewer `valid` datapoints, one might want to sample them
@@ -286,10 +370,21 @@ class RestrictionEstimator:
         # is implemented below. Also see: https://discuss.pytorch.org/t/29907
         subsample_weights: Tensor = torch.ones(num_examples)
         if subsample_invalid_sims == "auto":
-            subsample_invalid = float(label.sum()) / float(theta.shape[0] - label.sum())
+            num_valid = float(label.sum())
+            num_invalid = num_examples - num_valid
+            # A weight above 1 asks the sampler for more draws than training rows,
+            # and it then draws validation rows.
+            subsample_invalid = min(1.0, num_valid / max(num_invalid, 1.0))
+        elif (
+            isinstance(subsample_invalid_sims, Real)
+            and 0 <= subsample_invalid_sims <= 1
+        ):
+            subsample_invalid = float(subsample_invalid_sims)
         else:
-            assert isinstance(subsample_invalid_sims, float)
-            subsample_invalid = subsample_invalid_sims
+            raise ValueError(
+                "`subsample_invalid_sims` must be 'auto' or a number in [0, 1], got "
+                f"{subsample_invalid_sims!r}."
+            )
 
         subsample_weights[torch.logical_not(label.bool())] = subsample_invalid
 
@@ -299,63 +394,59 @@ class RestrictionEstimator:
         # Dataset is shared for training and validation loaders.
         dataset = data.TensorDataset(theta, label)
 
+        # The classifier's batch norm needs at least two rows per batch.
+        num_draws = int(subsample_weights.sum())
+        if num_draws < 2:
+            raise ValueError(
+                f"The training split draws {num_draws} rows per epoch, but training "
+                "needs at least two: its sampling weights sum to "
+                f"{float(subsample_weights.sum()):.3g}. Increase "
+                "`subsample_invalid_sims` or add simulations with valid outputs."
+            )
+
         # Create neural_net and validation loaders using a subset sampler.
         train_loader = data.DataLoader(
             dataset,
-            batch_size=training_batch_size,
+            batch_size=min(training_batch_size, num_draws),
             drop_last=True,
             sampler=WeightedRandomSampler(
                 subsample_weights.tolist(),
-                int(subsample_weights.sum()),
+                num_draws,
                 replacement=False,
             ),
         )
+        # Every validation row in the same order, so that epochs are comparable.
         val_loader = data.DataLoader(
             dataset,
-            batch_size=min(
-                max(200, training_batch_size), num_examples - num_training_examples
-            ),
-            shuffle=False,
-            drop_last=True,
-            sampler=SubsetRandomSampler(val_indices.tolist()),
+            batch_size=min(max(200, training_batch_size), num_validation_examples),
+            sampler=val_indices.tolist(),
         )
+
+        if self._calibration_indices is None:
+            # The false-negative guarantee of `restrict_prior()` needs prior samples
+            # that no `train()` call trains on, so the first call fixes this holdout.
+            self._calibration_indices = val_indices
+            self._first_round_validation_theta = theta[val_indices]
+            self._first_round_validation_label = label[val_indices]
 
         if self._classifier is None:
             self._classifier = self._build_nn(theta[train_indices])
-
-        # If we are in the first round, save the validation data in order to be able to
-        # tune the classifier threshold.
-        if max(self._data_round_index) == 0:
-            self._first_round_validation_theta = theta[val_indices]
-            self._first_round_validation_label = label[val_indices]
 
         optimizer = Adam(
             list(self._classifier.parameters()),
             lr=learning_rate,
         )
 
-        # Compute the fraction of good simulations in dataset.
-        if loss_importance_weights:
-            if isinstance(loss_importance_weights, bool):
-                good_sim_fraction = torch.sum(label, dtype=torch.float) / label.shape[0]
-                importance_weights = good_sim_fraction
-            else:
-                importance_weights = loss_importance_weights
-        else:
-            importance_weights = 0.5
-
-        # Factor of two such that the average learning rate remains the same.
-        # Needed because the average of reweigh_factor and 1-reweigh_factor will be 0.5
-        # only.
-        importance_weights = 2 * torch.tensor([
-            importance_weights,
-            1 - importance_weights,
-        ])
-
-        criterion = nn.CrossEntropyLoss(importance_weights, reduction="none")
+        criterion = nn.CrossEntropyLoss(
+            _class_weights(label, loss_importance_weights), reduction="none"
+        )
 
         epoch, self._val_log_prob = 0, float("-Inf")
-        while epoch <= max_num_epochs and not self._converged(epoch, stop_after_epochs):
+        self._best_val_log_prob = float("-Inf")
+        self._epochs_since_last_improvement = 0
+        self._best_model_state_dict = None
+        converged = False
+        while not converged and epoch < max_num_epochs:
             self._classifier.train()
             for parameters, observations in train_loader:
                 optimizer.zero_grad()
@@ -379,14 +470,18 @@ class RestrictionEstimator:
                 for parameters, observations in val_loader:
                     outputs = self._classifier(parameters)
                     loss = criterion(outputs, observations)
-                    loss[~observations.bool()] *= subsample_invalid_sims
+                    loss[~observations.bool()] *= subsample_invalid
                     val_loss += loss.sum().item()
             self._val_log_prob = -val_loss / num_validation_examples
             self._validation_log_probs.append(self._val_log_prob)
 
             print_progress(f"Training neural network. Epochs trained: {epoch}")
 
+            converged = self._converged(stop_after_epochs)
+
         end_progress_line()
+        if not converged and self._best_model_state_dict is not None:
+            self._classifier.load_state_dict(self._best_model_state_dict)
         return deepcopy(self._classifier)
 
     def restrict_prior(
@@ -431,6 +526,13 @@ class RestrictionEstimator:
             Restricted prior with `.sample()` and `.predict()` methods.
 
         """
+        theta_cal = self._first_round_validation_theta
+        label_cal = self._first_round_validation_label
+        if theta_cal is None or label_cal is None:
+            raise ValueError(
+                "`restrict_prior()` tunes the classifier threshold on simulations that "
+                "the first `train()` holds out. Call `train()` first."
+            )
         if classifier is None:
             assert self._classifier is not None, "Classifier must be trained first."
             classifier_ = self._classifier
@@ -442,22 +544,21 @@ class RestrictionEstimator:
 
         accept_reject_fn = AcceptRejectFunction(
             classifier_,
-            self._first_round_validation_theta,
-            self._first_round_validation_label,
+            theta_cal,
+            label_cal,
             allowed_false_negatives=allowed_false_negatives,
             reweigh_factor=reweigh_factor,
         )
 
         return RestrictedPrior(self._prior, accept_reject_fn)
 
-    def _converged(self, epoch: int, stop_after_epochs: int) -> bool:
+    def _converged(self, stop_after_epochs: int) -> bool:
         r"""
         Return whether the training converged yet and save best model state so far.
 
         Checks for improvement in validation performance over previous epochs.
 
         Args:
-            epoch: Current epoch in training.
             stop_after_epochs: How many fruitless epochs to let pass before stopping.
 
         Returns:
@@ -468,8 +569,8 @@ class RestrictionEstimator:
         assert self._classifier is not None, "Classifier must be trained first."
         posterior_nn = self._classifier
 
-        # (Re)-start the epoch count with the first epoch or any improvement.
-        if epoch == 0 or self._val_log_prob > self._best_val_log_prob:
+        # (Re)-start the epoch count with any improvement.
+        if self._val_log_prob > self._best_val_log_prob:
             self._best_val_log_prob = self._val_log_prob
             self._epochs_since_last_improvement = 0
             self._best_model_state_dict = deepcopy(posterior_nn.state_dict())
@@ -478,7 +579,8 @@ class RestrictionEstimator:
 
         # If no validation improvement over many epochs, stop training.
         if self._epochs_since_last_improvement > stop_after_epochs - 1:
-            posterior_nn.load_state_dict(self._best_model_state_dict)
+            if self._best_model_state_dict is not None:
+                posterior_nn.load_state_dict(self._best_model_state_dict)
             converged = True
 
         return converged
@@ -615,31 +717,45 @@ class AcceptRejectFunction:
 
         valid_val_theta = validation_theta[validation_label.bool()]
         num_valid = valid_val_theta.shape[0]
-        classifier_device = infer_module_device(classifier, str(valid_val_theta.device))
-        with torch.no_grad():
-            logits = classifier.forward(valid_val_theta.to(classifier_device))
-            clf_probs = F.softmax(logits, dim=1)[:, 1]
-
+        if num_valid == 0 and reweigh_factor is None:
+            raise ValueError(
+                "The validation data hold no valid simulation, so the threshold for "
+                "`allowed_false_negatives` cannot be tuned. With "
+                "`RestrictionEstimator`, the first `train()` holds out these "
+                "simulations for good: create a new `RestrictionEstimator` with at "
+                "least two valid simulations, or pass `reweigh_factor`."
+            )
         if reweigh_factor is not None:
+            # A fixed threshold needs no scores, and the classifier may not accept
+            # an empty batch.
             self._classifier_thr = None
-        elif allowed_false_negatives == 0.0:
-            if safety_margin is None:
-                self._classifier_thr = torch.min(clf_probs)
-            elif isinstance(safety_margin, float):
-                self._classifier_thr = torch.min(clf_probs) - safety_margin
-            elif safety_margin == "frequentist":
-                # We seek the minimum classifier output, not the maximum, as it usually
-                # is in the `German Tank Problem`. Hence, we transform the outputs with
-                # (1-output), apply the estimator, and then transform back.
-                tf_min_val = torch.max(1.0 - clf_probs)
-                tf_estimate = tf_min_val + tf_min_val / num_valid
-                self._classifier_thr = 1.0 - tf_estimate
-            else:
-                raise NameError(f"`safety_margin` {safety_margin} not supported.")
         else:
-            assert allowed_false_negatives is not None
-            quantile_index = floor(num_valid * allowed_false_negatives)
-            self._classifier_thr, _ = torch.kthvalue(clf_probs, quantile_index + 1)
+            classifier_device = infer_module_device(
+                classifier, str(valid_val_theta.device)
+            )
+            with torch.no_grad():
+                logits = classifier.forward(valid_val_theta.to(classifier_device))
+                clf_probs = F.softmax(logits, dim=1)[:, 1]
+
+            if allowed_false_negatives == 0.0:
+                if safety_margin is None:
+                    self._classifier_thr = torch.min(clf_probs)
+                elif isinstance(safety_margin, float):
+                    self._classifier_thr = torch.min(clf_probs) - safety_margin
+                elif safety_margin == "frequentist":
+                    # We seek the minimum classifier output, not the maximum, as it
+                    # usually is in the `German Tank Problem`. Hence, we transform the
+                    # outputs with (1-output), apply the estimator, and then transform
+                    # back.
+                    tf_min_val = torch.max(1.0 - clf_probs)
+                    tf_estimate = tf_min_val + tf_min_val / num_valid
+                    self._classifier_thr = 1.0 - tf_estimate
+                else:
+                    raise NameError(f"`safety_margin` {safety_margin} not supported.")
+            else:
+                assert allowed_false_negatives is not None
+                quantile_index = floor(num_valid * allowed_false_negatives)
+                self._classifier_thr, _ = torch.kthvalue(clf_probs, quantile_index + 1)
 
         if self._print_fp_rate:
             self.print_false_positive_rate(
@@ -648,7 +764,8 @@ class AcceptRejectFunction:
 
     def __call__(self, theta: Tensor) -> Tensor:
         classifier_device = infer_module_device(self._classifier, str(theta.device))
-        logits = self._classifier.forward(theta.to(classifier_device))
+        dtype = next(self._classifier.parameters(), theta).dtype
+        logits = self._classifier.forward(theta.to(classifier_device, dtype))
         pred = F.softmax(logits, dim=1)[:, 1]
         if self._reweigh_factor is None:
             # Inclusive: on the quantile path, the threshold is the
@@ -947,6 +1064,17 @@ class RestrictedPrior(Distribution):
 
             acceptance = self.prior_acceptance(**(prior_acceptance_params or {}))
             return _normalize_by_support_mass(masked_log_prob, acceptance)
+
+    @torch.no_grad()
+    def _within_restriction(self, theta: Tensor) -> Tensor:
+        """Whether each θ lies in the base prior's support and in the restriction."""
+        flat_theta = theta.reshape(-1, theta.shape[-1])
+        in_support = within_support(self._prior, flat_theta).reshape(-1)
+        candidates = flat_theta[in_support]
+        accepted = in_support.clone()
+        if candidates.shape[0]:
+            accepted[in_support] = self._accept_reject_fn(candidates).bool().reshape(-1)
+        return accepted.reshape(theta.shape[:-1])
 
     @torch.no_grad()
     def prior_acceptance(

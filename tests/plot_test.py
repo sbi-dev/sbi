@@ -8,9 +8,10 @@ import numpy as np
 import pytest
 import torch
 from matplotlib.axes import Axes
+from matplotlib.colors import to_hex
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
-from matplotlib.pyplot import close, subplots
+from matplotlib.pyplot import close, figure, subplots
 from scipy.stats import binom
 from torch.utils.tensorboard.writer import SummaryWriter
 
@@ -291,6 +292,7 @@ def mock_inference(mocker, tmp_path):
         (True, None, None, 1),
         (True, {"color": "red"}, None, 1),
         (True, {"color": "red"}, ["blue", "green"], 1),
+        (False, {"label": "loss"}, None, 2),
     ),
 )
 def test_plot_summary_overlay_kwargs_precedence(
@@ -312,7 +314,54 @@ def test_plot_summary_overlay_kwargs_precedence(
         # colors wins over plot_kwargs["color"]
         lines = axes[0].get_lines()
         assert [line.get_color() for line in lines] == colors
+    if plot_kwargs is not None and "label" in plot_kwargs:
+        assert all(ax.get_lines()[0].get_label() == "loss" for ax in axes)
     close()
+
+
+def test_plot_summary_warns_when_any_tag_hits_scalar_limit(mocker, tmp_path, caplog):
+    """The subsampling warning fires when a later tag reaches the scalar limit."""
+    scalars = {
+        "training_loss": {"step": [0], "value": [1.0]},
+        "validation_loss": {"step": [0, 1], "value": [1.0, 0.5]},
+    }
+    mocker.patch(
+        "sbi.analysis.tensorboard_output._get_event_data_from_log_dir",
+        return_value={"scalars": scalars},
+    )
+    plot_summary(
+        tmp_path,
+        tags=["training_loss", "validation_loss"],
+        tensorboard_scalar_limit=2,
+        verbose=False,
+    )
+    assert "subsampling" in caplog.text
+    close()
+
+
+@pytest.mark.parametrize("passed", ("fig", "axes", "both"))
+def test_plot_summary_into_passed_fig_or_axes(mock_inference, passed):
+    """Curves land in the passed figure/axes when only one of them is given, and
+    passed axes keep their layout."""
+    if passed == "fig":
+        fig = figure()
+        kwargs = {"fig": fig}
+    else:
+        fig, axes = subplots(1, 2)
+        fig.subplots_adjust(wspace=0.05)
+        kwargs = {"axes": axes} if passed == "axes" else {"fig": fig, "axes": axes}
+    out_fig, _ = plot_summary(
+        mock_inference,
+        tags=["training_loss", "validation_loss"],
+        verbose=False,
+        **kwargs,
+    )
+    assert out_fig is fig
+    assert len(fig.axes) == 2
+    assert all(len(ax.get_lines()) == 1 for ax in fig.axes)
+    if passed != "fig":
+        assert fig.subplotpars.wspace == 0.05
+    close("all")
 
 
 @pytest.mark.parametrize("kwarg", ("colors", "labels", "ylabel"))
@@ -521,6 +570,27 @@ def test_sbc_rank_plot_legend_names_each_rank_set(plot_type, ranks_labels):
     assert legend_texts == [*ranks_labels, "expected under uniformity"]
     assert ax[1].get_legend() is None
     close()
+
+
+def test_sbc_rank_plot_hist_colors():
+    """Compared rank sets get distinct colors, as in the cdf plots; a single set of
+    ranks is firebrick, as in Talts et al., or takes one color per parameter."""
+    rng = np.random.default_rng(0)
+    ranks = [rng.integers(0, 101, size=(100, 2)) for _ in range(2)]
+    _, ax = sbc_rank_plot(ranks, 100, plot_type="hist")
+    legend_patches = ax[0].get_legend().get_patches()[:2]
+    legend_colors = [to_hex(patch.get_facecolor()) for patch in legend_patches]
+    assert legend_colors == [to_hex("C0"), to_hex("C1")]
+    close()
+
+    for colors, expected in (
+        (None, ["firebrick", "firebrick"]),
+        (["red", "blue"], ["red", "blue"]),
+    ):
+        _, ax = sbc_rank_plot(ranks[0], 100, plot_type="hist", colors=colors)
+        bar_colors = [to_hex(axis.patches[0].get_facecolor()) for axis in ax]
+        assert bar_colors == [to_hex(color) for color in expected]
+        close()
 
 
 @pytest.mark.parametrize("plot_type", ("hist", "cdf", "cdf-diff"))

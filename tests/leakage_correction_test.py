@@ -7,12 +7,13 @@ import pickle
 
 import pytest
 import torch
+from torch.distributions import MultivariateNormal
 
 from sbi.inference import DirectPosterior, VectorFieldPosterior
 from sbi.inference.posteriors.npe_a_posterior import NPE_A_Posterior
 from sbi.neural_nets import posterior_flow_nn, posterior_nn, posterior_score_nn
 from sbi.samplers.rejection.rejection import count_accepted
-from sbi.utils import BoxUniform
+from sbi.utils import BoxUniform, RestrictedPrior
 from sbi.utils.torchutils import process_device
 from tests.test_utils import mps_fallback_disabled
 
@@ -31,10 +32,15 @@ def _posterior(estimator_type: str, prior, device: str = "cpu"):
     return posterior_class[estimator_type](estimator, prior, device=device)
 
 
+@pytest.mark.parametrize("restricted", [False, True])
 @pytest.mark.parametrize("estimator_type", ["direct", "flow", "score"])
-def test_log_prob_is_normalized_inside_bounded_prior(estimator_type):
+def test_log_prob_is_normalized_inside_bounded_prior(estimator_type, restricted):
     """`exp(log_prob)` must integrate to one over a box that cuts off most mass."""
-    prior = BoxUniform(torch.zeros(2), 3 * torch.ones(2))
+    if restricted:
+        normal = MultivariateNormal(torch.zeros(2), torch.eye(2))
+        prior = RestrictedPrior(normal, lambda th: ((th > 0) & (th < 3)).all(-1))
+    else:
+        prior = BoxUniform(torch.zeros(2), 3 * torch.ones(2))
     posterior = _posterior(estimator_type, prior).set_default_x(torch.zeros(1, 2))
 
     num_cells = 60
@@ -123,15 +129,10 @@ def test_count_accepted_stops_at_target_or_cap_within_batch_size():
 
 
 @pytest.mark.parametrize("estimator_type", ["flow", "score"])
-def test_vector_field_leakage_correction_and_map_take_one_observation(
-    estimator_type,
-):
-    """Several observations raise: the leakage factor would add up their masses above
-    one, and `map()` binds its ODE flow to one observation."""
+def test_vector_field_map_takes_one_observation(estimator_type):
+    """Several observations raise: `map()` binds its ODE flow to one observation."""
     prior = BoxUniform(torch.zeros(2), 3 * torch.ones(2))
     posterior = _posterior(estimator_type, prior)
-    with pytest.raises(ValueError, match="takes one observation"):
-        posterior.leakage_correction(x=torch.zeros(3, 2), num_rejection_samples=10)
     with pytest.raises(ValueError, match="`map\\(\\)` of a vector field posterior"):
         posterior.set_default_x(torch.zeros(3, 2)).map(num_iter=1)
 
@@ -234,6 +235,89 @@ def test_explicit_cpu_x_for_posterior_on_gpu(estimator_type):
     posterior.log_prob(theta, x=x, norm_posterior=False)
     posterior.log_prob(theta, x=x, leakage_correction_params=params)
     posterior.sample((2,), x=x, show_progress_bars=False)
+    posterior.log_prob_batched(theta, x=x, leakage_correction_params=params)
     if isinstance(posterior, DirectPosterior):
-        posterior.log_prob_batched(theta, x=x, leakage_correction_params=params)
         posterior.sample_batched((2,), x=x, show_progress_bars=False)
+
+
+def _train_estimator(kind: str):
+    """An estimator whose mass inside the prior box depends on `x`."""
+    torch.manual_seed(0)
+    theta = 3 * torch.rand(1000, 2)
+    x = theta + 0.3 * torch.randn_like(theta) + 0.5 * torch.sin(theta)
+    build = posterior_flow_nn if kind == "flow" else posterior_score_nn
+    estimator = build(hidden_features=32, num_layers=3)(theta, x)
+    optimizer = torch.optim.Adam(estimator.parameters(), lr=3e-3)
+    for _ in range(300):
+        batch = torch.randint(0, 1000, (256,))
+        loss = estimator.loss(theta[batch], x[batch]).mean()
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+    return estimator.eval()
+
+
+@pytest.fixture(scope="module")
+def trained_flow():
+    return _train_estimator("flow")
+
+
+@pytest.fixture(scope="module", params=["flow", "score"])
+def trained_estimator(request):
+    if request.param == "flow":
+        return request.getfixturevalue("trained_flow")
+    return _train_estimator("score")
+
+
+# The masses inside the box [0, 3]^2 are about 1.0, 0.45 and 0.1.
+OBSERVATIONS = torch.tensor([[1.5, 1.5], [3.5, 3.5], [-1.0, -1.0]])
+PARAMS = {"num_rejection_samples": 50, "max_num_draws": 200}
+
+
+def _box_posterior(estimator):
+    prior = BoxUniform(torch.zeros(2), 3 * torch.ones(2))
+    # 130 draws per call put two observations into one chunk of the count.
+    return VectorFieldPosterior(estimator, prior, max_sampling_batch_size=130)
+
+
+def test_vector_field_leakage_correction_counts_each_observation(trained_flow):
+    """Each mass matches a Monte Carlo reference without ODE samples: the box volume
+    times the mean density."""
+    posterior = _box_posterior(trained_flow)
+    uniform = 3 * torch.rand(1500, 1, 2).expand(-1, 3, -1)
+    density = posterior.log_prob_batched(uniform, OBSERVATIONS, norm_posterior=False)
+    reference = 3.0**2 * density.exp().mean(dim=0)
+    assert reference.sort().values.diff().min() > 0.2, "Masses must differ clearly."
+
+    mass = posterior.leakage_correction(OBSERVATIONS, **PARAMS)
+    assert posterior.sample_via_ode((3,)).shape == (3, 3, 2)
+
+    assert mass.shape == (3,)
+    assert torch.allclose(mass, reference, atol=0.15)
+
+
+def test_vector_field_log_prob_batched_pairs_theta_with_observations(
+    trained_estimator,
+):
+    """Each value equals `log_prob()` of its own pair, for `(B, d)` and `(S, B, d)`
+    parameters, and is normalized by the mass of its own observation."""
+    posterior = _box_posterior(trained_estimator)
+    mass = posterior.leakage_correction(OBSERVATIONS, **PARAMS)
+    theta = 3 * torch.rand(2, 3, 2)
+    pairs = zip(theta.reshape(-1, 2), OBSERVATIONS.repeat(2, 1), strict=True)
+    expected = torch.stack([
+        posterior.log_prob(t[None], x=x[None], norm_posterior=False)[0]
+        for t, x in pairs
+    ]).reshape(2, 3)
+
+    unnormalized = posterior.log_prob_batched(theta, OBSERVATIONS, norm_posterior=False)
+    normalized = posterior.log_prob_batched(
+        theta, OBSERVATIONS, leakage_correction_params=PARAMS
+    )
+    one_row_each = posterior.log_prob_batched(
+        theta[0], OBSERVATIONS, norm_posterior=False
+    )
+
+    torch.testing.assert_close(unnormalized, expected, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(one_row_each, expected[:1], rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(normalized, unnormalized - mass.log())
