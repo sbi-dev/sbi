@@ -3,13 +3,21 @@
 
 import pytest
 import torch
-from torch.distributions import Normal, Uniform
+from torch.distributions import (
+    Categorical,
+    Independent,
+    MixtureSameFamily,
+    MultivariateNormal,
+    Normal,
+    Uniform,
+)
 from torch.special import log_ndtr
 
 from sbi.utils.vector_field_utils import (
     UniformNormalConvolution,
     denoise,
     denoise_gaussian,
+    marginalize,
     marginalize_gaussian,
 )
 
@@ -137,3 +145,81 @@ def test_marginalize_gaussian_broadcast_batched_m_s(trailing_singleton: bool):
         expected = marginalize_gaussian(prior, m[i], s[i])
         assert torch.allclose(marginal.loc[i], expected.loc)
         assert torch.allclose(marginal.scale[i], expected.scale)
+
+
+def test_gaussian_helpers_keep_singleton_batch_axes():
+    """Scales (B, 1, 1) stay aligned with observations (B, N, d)."""
+    prior = Normal(torch.zeros(2), torch.ones(2))
+    m = torch.tensor([0.2, 0.5, 0.8])[:, None, None]
+    s = torch.ones(3, 1, 1)
+    x_t = torch.randn(3, 1, 2)
+
+    denoised = denoise_gaussian(prior, m, s, x_t)
+    marginal = marginalize_gaussian(prior, m, s)
+
+    assert denoised.loc.shape == (3, 1, 2)
+    assert marginal.loc.shape == (3, 1, 2)
+    for i in range(3):
+        expected = denoise_gaussian(prior, m[i], s[i], x_t[i])
+        assert torch.allclose(denoised.loc[i], expected.loc)
+        expected_marginal = marginalize_gaussian(prior, m[i], s[i])
+        assert torch.allclose(marginal.loc[i], expected_marginal.loc)
+
+
+def test_gaussian_helpers_preserve_multidimensional_events():
+    """Scales broadcast over Independent event dimensions of rank > 1."""
+    prior = Independent(Normal(torch.zeros(3, 4), torch.ones(3, 4)), 2)
+    m = torch.tensor([0.5, 0.8])[:, None, None]
+    s = torch.ones(2, 1, 1)
+    x_t = torch.randn(2, 3, 4)
+
+    denoised = denoise(prior, m, s, x_t)
+    marginal = marginalize(prior, m, s)
+
+    assert denoised.batch_shape == (2,)
+    assert denoised.event_shape == (3, 4)
+    assert marginal.batch_shape == (2,)
+    assert marginal.event_shape == (3, 4)
+    for i in range(2):
+        expected = marginalize(prior, m[i], s[i])
+        assert torch.allclose(marginal.mean[i], expected.mean)
+
+
+def test_denoise_mixture_broadcasts_scales_per_observation():
+    """Matching observation and component counts must not swap scales."""
+    m = torch.tensor([0.2, 0.5, 0.8])
+    s = torch.ones(3)
+    components = MultivariateNormal(
+        torch.zeros(3, 2), covariance_matrix=torch.eye(2).expand(3, 2, 2)
+    )
+    mixture = MixtureSameFamily(
+        Categorical(probs=torch.ones(3) / 3), components, validate_args=False
+    )
+    x_t = torch.ones(3, 2)
+
+    denoised = denoise(mixture, m, s, x_t)
+
+    expected_mean = (m / (1 + m**2))[:, None, None] * x_t[:, None, :]
+    assert denoised.component_distribution.mean.shape == (3, 3, 2)
+    assert torch.allclose(
+        denoised.component_distribution.mean, expected_mean.expand(3, 3, 2)
+    )
+    assert torch.allclose(
+        denoised.mixture_distribution.probs, torch.full((3, 3), 1 / 3)
+    )
+
+
+def test_marginalize_mixture_broadcasts_scales_per_observation():
+    components = MultivariateNormal(
+        torch.zeros(3, 2), covariance_matrix=torch.eye(2).expand(3, 2, 2)
+    )
+    mixture = MixtureSameFamily(
+        Categorical(probs=torch.ones(3) / 3), components, validate_args=False
+    )
+    m = torch.tensor([0.5, 0.7])[:, None]
+    s = torch.ones(2, 1)
+
+    marginal = marginalize(mixture, m, s)
+
+    assert marginal.batch_shape == (2,)
+    assert marginal.component_distribution.batch_shape == (2, 3)

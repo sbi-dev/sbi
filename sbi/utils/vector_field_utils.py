@@ -362,6 +362,66 @@ def denoise_independent(
         )
 
 
+def _strip_trailing_singletons(t: Tensor, max_axes: int) -> Tensor:
+    """Remove up to `max_axes` trailing singleton axes from a scale tensor."""
+    for _ in range(max_axes):
+        if t.dim() == 0 or t.shape[-1] != 1:
+            break
+        t = t.squeeze(-1)
+    return t
+
+
+def _align_gaussian_scales(
+    m: Tensor, s: Tensor, mean_0: Tensor, x_t: Optional[Tensor] = None
+) -> Tuple[Tensor, Tensor]:
+    """Align scales with the prior parameter shape and, if given, `x_t`'s batch."""
+    param_ndim = mean_0.dim()
+    leading_ndim = None
+    if x_t is not None:
+        if x_t.dim() < param_ndim:
+            raise ValueError(
+                f"x_t has {x_t.dim()} dimensions, fewer than the prior parameter "
+                f"shape with {param_ndim} dimensions."
+            )
+        leading_ndim = x_t.dim() - param_ndim
+
+    def align(t: Tensor) -> Tensor:
+        t = _strip_trailing_singletons(t, param_ndim)
+        if leading_ndim is not None and t.dim() < leading_ndim:
+            t = t.reshape((1,) * (leading_ndim - t.dim()) + tuple(t.shape))
+        if param_ndim:
+            t = t.reshape(tuple(t.shape) + (1,) * param_ndim)
+        return t
+
+    return align(m), align(s)
+
+
+def _align_multivariate_scales(
+    m: Tensor, s: Tensor, loc: Tensor, x_t: Optional[Tensor] = None
+) -> Tuple[Tensor, Tensor]:
+    """Align scales for a multivariate Gaussian with a final event axis."""
+    prior_batch = loc.shape[:-1]
+    m_core = _strip_trailing_singletons(m, 1)
+    s_core = _strip_trailing_singletons(s, 1)
+    shapes = [prior_batch, m_core.shape, s_core.shape]
+    if x_t is not None:
+        shapes.append(x_t.shape[:-1])
+    target = torch.broadcast_shapes(*shapes)
+    return (
+        torch.broadcast_to(m_core, target),
+        torch.broadcast_to(s_core, target),
+    )
+
+
+def _add_component_axis(t: Tensor, event_ndim: int) -> Tensor:
+    """Insert a component singleton axis before the trailing event axes."""
+    t = _strip_trailing_singletons(t, event_ndim)
+    t = t.unsqueeze(-1)
+    if event_ndim:
+        t = t.reshape(tuple(t.shape) + (1,) * event_ndim)
+    return t
+
+
 def denoise_gaussian(p: Normal, m: Tensor, s: Tensor, x_t: Tensor) -> Normal:
     """Denoise a Gaussian distribution.
 
@@ -376,17 +436,11 @@ def denoise_gaussian(p: Normal, m: Tensor, s: Tensor, x_t: Tensor) -> Normal:
     """
     mean_0 = p.loc
     std_0 = p.scale
-
-    while m.dim() > 1 and m.shape[-1] == 1:
-        m = m.squeeze(-1)
-    while s.dim() > 1 and s.shape[-1] == 1:
-        s = s.squeeze(-1)
+    m, s = _align_gaussian_scales(m, s, mean_0, x_t)
 
     # Calculate the posterior mean and variance
-    posterior_variance = 1 / (1 / std_0**2 + (m**2 / s**2)[..., None])
-    posterior_mean = posterior_variance * (
-        mean_0 / std_0**2 + (m / s**2)[..., None] * x_t
-    )
+    posterior_variance = 1 / (1 / std_0**2 + m**2 / s**2)
+    posterior_mean = posterior_variance * (mean_0 / std_0**2 + m * x_t / s**2)
     posterior_std = torch.sqrt(posterior_variance)
 
     return Normal(posterior_mean, posterior_std, validate_args=False)
@@ -409,18 +463,16 @@ def denoise_multivariate_gaussian(
     mean0 = p.loc
     cov0 = p.covariance_matrix
     n = cov0.size(-1)  # type: ignore
-    # Support batch dimensions by expanding the identity matrix to match cov0's
-    # batch shape
-    batch_shape = cov0.shape[:-2]  # type: ignore
+    m, s = _align_multivariate_scales(m, s, mean0, x_t)
+    batch_shape = m.shape
     id_matrix = torch.eye(n, dtype=cov0.dtype, device=cov0.device)  # type: ignore
-    id_matrix = id_matrix.expand(*batch_shape, n, n)
     precision_prior = torch.linalg.inv(cov0)
-    # Reshape m and s so the operation broadcasts correctly over batch dims
     precision_likelihood = (m**2 / s**2)[..., None, None] * id_matrix
     posterior_cov = torch.linalg.inv(precision_prior + precision_likelihood)
-    # unsqueeze mean0 and x_t for proper matrix multiplication
     term1 = torch.matmul(precision_prior, mean0.unsqueeze(-1))
-    term2 = (m / s**2)[..., None] * x_t.unsqueeze(-1)
+    term1 = torch.broadcast_to(term1, batch_shape + (n, 1))
+    x_t_batch = torch.broadcast_to(x_t.unsqueeze(-1), batch_shape + (n, 1))
+    term2 = (m / s**2)[..., None, None] * x_t_batch
     posterior_mean = torch.matmul(posterior_cov, term1 + term2).squeeze(-1)
     return MultivariateNormal(
         posterior_mean, covariance_matrix=posterior_cov, validate_args=False
@@ -443,8 +495,11 @@ def denoise_mixture(
     """
     mixture_dist = p.mixture_distribution
     component_dist = p.component_distribution
+    event_ndim = len(p.event_shape)
     # The component axis goes between the batch of x_t and the event.
-    x_t = x_t.unsqueeze(-1 - len(p.event_shape))
+    x_t = x_t.unsqueeze(-1 - event_ndim)
+    m = _add_component_axis(m, event_ndim)
+    s = _add_component_axis(s, event_ndim)
     denoised_components = denoise(component_dist, m, s, x_t)
     # Update the logits to reflect the new likelihoods
     component_loglikelihood = marginalize(component_dist, m, s).log_prob(x_t)
@@ -573,9 +628,16 @@ def marginalize_mixture(
     Returns:
         The marginal MixtureSameFamily distribution.
     """
+    event_ndim = len(p.event_shape)
+    m = _add_component_axis(m, event_ndim)
+    s = _add_component_axis(s, event_ndim)
+    marg_components = marginalize(p.component_distribution, m, s)
+    logits = torch.broadcast_to(
+        p.mixture_distribution.logits, marg_components.batch_shape
+    )
     return MixtureSameFamily(
-        p.mixture_distribution,
-        marginalize(p.component_distribution, m, s),
+        Categorical(logits=logits, validate_args=False),
+        marg_components,
         validate_args=False,
     )
 
@@ -593,15 +655,11 @@ def marginalize_gaussian(p: Normal, m: Tensor, s: Tensor) -> Normal:
     """
     mean_0 = p.loc
     std_0 = p.scale
-
-    while m.dim() > 1 and m.shape[-1] == 1:
-        m = m.squeeze(-1)
-    while s.dim() > 1 and s.shape[-1] == 1:
-        s = s.squeeze(-1)
+    m, s = _align_gaussian_scales(m, s, mean_0)
 
     # Calculate the marginal mean and variance
-    marginal_mean = (m[..., None]) * mean_0
-    marginal_variance = ((m[..., None]) * std_0) ** 2 + (s[..., None]) ** 2
+    marginal_mean = m * mean_0
+    marginal_variance = (m * std_0) ** 2 + s**2
     marginal_std = torch.sqrt(marginal_variance)
 
     return Normal(marginal_mean, marginal_std, validate_args=False)
@@ -625,12 +683,15 @@ def marginalize_multivariate_gaussian(
     """
     mean_0 = p.loc
     cov_0 = p.covariance_matrix
+    m, s = _align_multivariate_scales(m, s, mean_0)
 
-    marginal_mean = m * mean_0
-    marginal_cov = (m**2) * cov_0 + s**2 * torch.eye(
-        mean_0.shape[-1],
-        dtype=cov_0.dtype,  # type: ignore
-        device=cov_0.device,  # type: ignore
+    marginal_mean = m[..., None] * mean_0
+    marginal_cov = (m**2)[..., None, None] * cov_0 + (s**2)[..., None, None] * (
+        torch.eye(
+            mean_0.shape[-1],
+            dtype=cov_0.dtype,  # type: ignore
+            device=cov_0.device,  # type: ignore
+        )
     )
 
     return MultivariateNormal(
