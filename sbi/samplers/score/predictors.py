@@ -157,12 +157,39 @@ class Heun(Predictor):
         return f - 0.5 * g**2 * score
 
     def predict(self, theta: Tensor, t1: Tensor, t0: Tensor) -> Tensor:
-        dt = t1 - t0
-        k1 = self._probability_flow_drift(theta, t1, dt.device)
+        """Take one Heun step from ``t1`` to ``t0``.
+
+        Args:
+            theta: The samples, of shape ``(batch, *input_shape)``.
+            t1: The current time. A scalar or one time per sample.
+            t0: The smaller time to move the samples to. A scalar or one time per
+                sample.
+
+        Returns:
+            The samples at ``t0``.
+        """
+        dt = self._match_batch_shape(t1 - t0, theta)
+        k1 = self._probability_flow_drift(theta, t1, theta.device)
         theta_predicted = theta - k1 * dt
-        if t0 == 0:
-            # The VP and sub-VP scores diverge at t=0, so skip the correction and
-            # keep the Euler step, which evaluates only at t1.
+
+        # The VP and sub-VP scores diverge at t=0, so keep the Euler step, which
+        # evaluates only at t1, for the samples that are at t0 == 0.
+        at_zero = self._match_batch_shape(torch.as_tensor(t0) == 0, theta)
+        if bool(at_zero.all()):
             return theta_predicted
-        k2 = self._probability_flow_drift(theta_predicted, t0, dt.device)
-        return theta - 0.5 * (k1 + k2) * dt
+
+        k2 = self._probability_flow_drift(theta_predicted, t0, theta.device)
+        average_drift = 0.5 * (k1 + k2)
+        if bool(at_zero.any()):
+            average_drift = torch.where(at_zero, k1, average_drift)
+        return theta - average_drift * dt
+
+    @staticmethod
+    def _match_batch_shape(values: Tensor, theta: Tensor) -> Tensor:
+        """Reshape per-sample values to ``(batch, 1, ..., 1)`` for ``theta``.
+
+        A scalar value, or one value per sample, is left as is for a scalar.
+        """
+        if values.ndim > 0 and values.numel() == theta.shape[0]:
+            return values.reshape(theta.shape[0], *([1] * (theta.ndim - 1)))
+        return values

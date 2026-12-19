@@ -95,23 +95,36 @@ class Diffuser:
             return 1
         return self.batch_shape.numel()
 
-    def initialize(self, num_samples: int) -> Tensor:
-        """Initialize the sampler by drawing samples from the initial distribution.
+    def initialize(self, num_samples: int, t0: Optional[Tensor] = None) -> Tensor:
+        """Initialize the sampler by drawing samples at time ``t0``.
 
         If we have to sample from a batch of distributions, we draw samples from each
         distribution in the batch i.e. of shape (num_batch, num_samples, input_shape).
 
         Args:
             num_samples (int): Number of samples to draw.
+            t0 (optional): Time at which to draw the samples. Defaults to ``t_max``,
+                the start of the default time grid. A custom grid that starts below
+                ``t_max`` must start from the marginal at its own first time point,
+                otherwise the first predictor step integrates a distribution that
+                does not match the score.
 
         Returns:
-            Tensor: Initial noise samples.
+            Tensor: Initial samples.
         """
         init_shape = (num_samples, self.num_xos) + self.input_shape
         init_std = self.predictor.potential_fn.init_std_scale * self.init_std
+        mean = self.init_mean
+
+        estimator = self.predictor.potential_fn.vector_field_estimator
+        if t0 is not None and hasattr(estimator, "approx_marginal_mean"):
+            mean = estimator.approx_marginal_mean(t0).to(self.device)
+            init_std = self.predictor.potential_fn.init_std_scale * (
+                estimator.approx_marginal_std(t0).to(self.device)
+            )
 
         eps = torch.randn(init_shape, device=self.device)
-        mean, std, eps = torch.broadcast_tensors(self.init_mean, init_std, eps)
+        mean, std, eps = torch.broadcast_tensors(mean, init_std, eps)
         return mean + std * eps
 
     @torch.no_grad()
@@ -129,7 +142,9 @@ class Diffuser:
 
         Args:
             num_samples: Number of samples to draw.
-            ts: Time grid to propagate samples forward, or "solve" the SDE.
+            ts: Time grid to propagate samples forward, or "solve" the SDE. Must be
+                strictly decreasing and hold at least two points. The sampler starts
+                from the marginal distribution at ``ts[0]``.
             show_progress_bars: Whether to show progressbar. Defaults to True.
             save_intermediate: Whether to return samples at all time point, instead of
                 only returning samples at the end. Defaults to False.
@@ -137,8 +152,19 @@ class Diffuser:
         Returns:
             Tensor: Samples from the distribution(s).
         """
-        # Initialize samples from the base distribution
-        samples = self.initialize(num_samples).to(ts.device)
+        if ts.numel() < 2:
+            raise ValueError(
+                "The time grid `ts` must hold at least two points, so that the "
+                f"sampler takes at least one step. Got {ts.numel()} point(s)."
+            )
+        if not bool(torch.all(ts[1:] < ts[:-1])):
+            raise ValueError(
+                "The time grid `ts` must be strictly decreasing, from `t_max` down "
+                f"to `t_min`. Got ts[0]={float(ts[0])} and ts[-1]={float(ts[-1])}."
+            )
+
+        # Initialize samples from the marginal at the start of the grid
+        samples = self.initialize(num_samples, ts[0]).to(ts.device)
 
         # Set up progress bar for time-stepping through the diffusion process
         total_time_steps = ts.numel() - 1  # We skip the first time point
