@@ -2,7 +2,7 @@
 
 ## v0.28.1
 
-sbi 0.28.1 fixes more than 30 bugs found since 0.28.0, many of them in variational inference, NPE-PFN, the `RestrictionEstimator` and simulation seeding. It also lets NPE-PFN model discrete parameters and run on a GPU, makes `transform_to_unconstrained` work for the nflows flows, adds normalization layers to `CNNEmbedding` and lets MNPE use flow matching or score matching for its continuous parameters. Several fixes change defaults or results: zuko NSF builds three transforms, VI trains an NSF, every trainer trains exactly `max_num_epochs` epochs, and seeded simulations give new draws. Please read the breaking changes before you upgrade.
+sbi 0.28.1 fixes more than 30 bugs found since 0.28.0, many of them in variational inference, NPE-PFN, the `RestrictionEstimator` and simulation seeding. It also lets NPE-PFN model discrete parameters and run on a GPU, makes `transform_to_unconstrained` work for the nflows flows, adds normalization layers to `CNNEmbedding` and lets MNPE use flow matching or score matching for its continuous parameters. Several fixes change defaults or results: zuko NSF builds three transforms, VI trains an NSF, every trainer trains exactly `max_num_epochs` epochs, the vector field methods train longer, and seeded simulations give new draws. Please read the breaking changes before you upgrade.
 
 Thanks to everyone who contributed to this release: @aniketpandey05, @auraCodesKM, @beartester34, @BHARATH0153, @bhawna346, @clarkf19, @Heet79908, @janfb, @manuelgloeckler, @patelshivani2283-lab, @Rohan-Dedhia, @ShreyanshuGhosh, @Somanshu-Jha and @tanishsalunke2005-ctrl, and to @shlokkvaishnav for reporting the MAF bug.
 
@@ -29,6 +29,7 @@ These changes alter networks built with this version. Networks saved with `save(
 #### Changed results and behaviour
 
 * **Trainers train exactly `max_num_epochs` epochs, one fewer than before** ([#2427](https://github.com/sbi-dev/sbi/pull/2427) by @janfb)
+* **FMPE, NPSE, the Simformer and vector field MNPE stop training on the smoothed validation loss again, so they train longer** ([#2440](https://github.com/sbi-dev/sbi/pull/2440) by @janfb)
 * **Seeded and unseeded simulations give different draws than before** ([#2375](https://github.com/sbi-dev/sbi/pull/2375) by @janfb)
 * **Reverse-KL VI with a `RestrictedPrior` raises** ([#2343](https://github.com/sbi-dev/sbi/pull/2343) by @janfb): use `vi_method="IW"`, `"fKL"` or `"alpha"` with `alpha < 1`.
 * **`train_amortized()` raises when no validation loss is finite, and `evaluate()` raises for an amortized posterior** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb)
