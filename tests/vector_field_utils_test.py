@@ -205,6 +205,68 @@ def test_gaussian_helpers_distinguish_prior_batch_and_event_axes():
     assert torch.allclose(marginal.variance, 1 + m**2)
 
 
+def test_denoise_gaussian_preserves_singleton_batch_axis():
+    """Scales (B, 1) preserve the singleton batch axis of observations (B, 1, d)."""
+    prior = Normal(torch.zeros(2), torch.ones(2))
+    m = torch.tensor([[0.5], [0.8], [0.3]])
+    s = torch.ones(3, 1)
+    x_t = torch.randn(3, 1, 2)
+
+    denoised = denoise_gaussian(prior, m, s, x_t)
+
+    assert denoised.loc.shape == (3, 1, 2)
+    for i in range(3):
+        expected = denoise_gaussian(prior, m[i], s[i], x_t[i])
+        assert torch.allclose(denoised.loc[i], expected.loc)
+
+
+def test_nested_independent_matches_flat_independent():
+    """Nested Independent wrappers match a flat wrapper with the summed event rank."""
+    base = Normal(torch.zeros(3, 4), torch.ones(3, 4))
+    nested = Independent(Independent(base, 1), 1)
+    flat = Independent(base, 2)
+    m = torch.tensor([0.2, 0.5, 0.8])
+    s = torch.ones(3)
+    x_t = torch.ones(3, 3, 4)
+
+    denoised = denoise(nested, m, s, x_t)
+    denoised_flat = denoise(flat, m, s, x_t)
+    marginal = marginalize(nested, m, s)
+    marginal_flat = marginalize(flat, m, s)
+
+    assert denoised.batch_shape == denoised_flat.batch_shape == (3,)
+    assert denoised.event_shape == denoised_flat.event_shape == (3, 4)
+    assert torch.allclose(denoised.mean, denoised_flat.mean)
+    assert torch.allclose(denoised.variance, denoised_flat.variance)
+    assert marginal.batch_shape == marginal_flat.batch_shape == (3,)
+    assert marginal.event_shape == marginal_flat.event_shape == (3, 4)
+    assert torch.allclose(marginal.mean, marginal_flat.mean)
+    assert torch.allclose(marginal.variance, marginal_flat.variance)
+
+
+def test_scalar_normal_mixture_broadcasts_scales_per_observation():
+    """Scalar mixture components keep the component axis when scales are batched."""
+    components = Normal(torch.zeros(2, 3), torch.ones(2, 3))
+    mixture = MixtureSameFamily(
+        Categorical(logits=torch.zeros(2, 3), validate_args=False),
+        components,
+        validate_args=False,
+    )
+    m = torch.tensor([0.2, 0.8])
+    s = torch.ones(2)
+    x_t = torch.ones(2)
+
+    denoised = denoise(mixture, m, s, x_t)
+    marginal = marginalize(mixture, m, s)
+
+    assert denoised.batch_shape == (2,)
+    assert denoised.component_distribution.batch_shape == (2, 3)
+    assert denoised.component_distribution.event_shape == ()
+    assert marginal.batch_shape == (2,)
+    assert marginal.component_distribution.batch_shape == (2, 3)
+    assert marginal.component_distribution.event_shape == ()
+
+
 def test_gaussian_helpers_allow_broadcast_scalar_x_t():
     """Lower-rank observations broadcast with the prior parameters."""
     prior = Normal(torch.zeros(2), torch.ones(2))
