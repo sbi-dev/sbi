@@ -619,6 +619,13 @@ def marginalize_multivariate_gaussian(
         device=cov_0.device,  # type: ignore
     )
 
+    # Normalize trailing singleton dim (e.g. (B, 1) -> (B,)) so batched scales
+    # produce batch_shape (B,) rather than (B, 1)
+    if m.ndim > 1 and m.shape[-1] == 1:
+        m = m.squeeze(-1)
+    if s.ndim > 1 and s.shape[-1] == 1:
+        s = s.squeeze(-1)
+
     # Reshape m and s so they broadcast over trailing event dimensions
     marginal_mean = m[..., None] * mean_0
     marginal_cov = (m**2)[..., None, None] * cov_0 + (s**2)[..., None, None] * id_matrix

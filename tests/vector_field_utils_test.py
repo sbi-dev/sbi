@@ -118,3 +118,9 @@ def test_marginalize_multivariate_gaussian_batched(batch_size: int):
         single = marginalize_multivariate_gaussian(p, m[i], s[i])
         assert torch.allclose(batched.loc[i], single.loc)
         assert torch.allclose(batched.covariance_matrix[i], single.covariance_matrix)
+
+    batched_col = marginalize_multivariate_gaussian(p, m[:, None], s[:, None])
+    assert batched_col.batch_shape == (batch_size,)
+    assert batched_col.event_shape == (2,)
+    assert torch.allclose(batched_col.loc, batched.loc)
+    assert torch.allclose(batched_col.covariance_matrix, batched.covariance_matrix)
