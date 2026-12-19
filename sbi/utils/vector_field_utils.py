@@ -334,7 +334,11 @@ def denoise(p: Distribution, m: Tensor, s: Tensor, x_t: Tensor) -> Distribution:
 
 
 def denoise_independent(
-    p: Independent, m: Tensor, s: Tensor, x_t: Tensor
+    p: Independent,
+    m: Tensor,
+    s: Tensor,
+    x_t: Tensor,
+    _outer_event_ndim: int = 0,
 ) -> Independent | Distribution:
     """Denoise an independent distribution.
 
@@ -352,7 +356,17 @@ def denoise_independent(
         # Fit the whole prior: wrapping a fitted base would fold the batch of x_t
         # into the event.
         return denoise_general(p, m, s, x_t)
-    denoised_base_dist = denoise(p.base_dist, m, s, x_t)
+    event_ndim = _outer_event_ndim + p.reinterpreted_batch_ndims
+    if isinstance(p.base_dist, Normal):
+        denoised_base_dist = denoise_gaussian(
+            p.base_dist, m, s, x_t, event_ndim=event_ndim
+        )
+    elif isinstance(p.base_dist, Independent):
+        denoised_base_dist = denoise_independent(
+            p.base_dist, m, s, x_t, _outer_event_ndim=event_ndim
+        )
+    else:
+        denoised_base_dist = denoise(p.base_dist, m, s, x_t)
     batch_shape = denoised_base_dist.batch_shape
     if len(batch_shape) < p.reinterpreted_batch_ndims:
         return denoised_base_dist
@@ -362,7 +376,92 @@ def denoise_independent(
         )
 
 
-def denoise_gaussian(p: Normal, m: Tensor, s: Tensor, x_t: Tensor) -> Normal:
+def _strip_trailing_singletons(t: Tensor, max_axes: int) -> Tensor:
+    """Remove up to `max_axes` trailing singleton axes from a scale tensor."""
+    for _ in range(max_axes):
+        if t.dim() == 0 or t.shape[-1] != 1:
+            break
+        t = t.squeeze(-1)
+    return t
+
+
+def _align_gaussian_scales(
+    m: Tensor,
+    s: Tensor,
+    mean_0: Tensor,
+    x_t: Optional[Tensor] = None,
+    event_ndim: Optional[int] = None,
+) -> Tuple[Tensor, Tensor]:
+    """Align scales with the prior parameter shape and, if given, `x_t`'s batch."""
+    if event_ndim is None:
+        event_ndim = mean_0.dim()
+    leading_ndim = None
+    target_shape = None
+    if x_t is not None:
+        try:
+            target_shape = torch.broadcast_shapes(x_t.shape, mean_0.shape)
+        except RuntimeError as e:
+            raise ValueError(
+                f"x_t shape {tuple(x_t.shape)} is not broadcast-compatible with "
+                f"prior parameter shape {tuple(mean_0.shape)}."
+            ) from e
+        leading_ndim = max(0, x_t.dim() - event_ndim)
+
+    def align(t: Tensor) -> Tensor:
+        # Leave scales that already broadcast without adding new axes alone.
+        # This preserves event-shaped scales and fully aligned batch scales.
+        if target_shape is not None:
+            try:
+                if torch.broadcast_shapes(t.shape, target_shape) == target_shape:
+                    return t
+            except RuntimeError:
+                pass
+        else:
+            try:
+                torch.broadcast_shapes(t.shape, mean_0.shape)
+            except RuntimeError:
+                pass
+            else:
+                return t
+
+        if leading_ndim is not None:
+            t = _strip_trailing_singletons(
+                t, min(event_ndim, max(0, t.dim() - leading_ndim))
+            )
+        else:
+            t = _strip_trailing_singletons(t, event_ndim)
+        if leading_ndim is not None and t.dim() < leading_ndim:
+            t = t.reshape((1,) * (leading_ndim - t.dim()) + tuple(t.shape))
+        if event_ndim:
+            t = t.reshape(tuple(t.shape) + (1,) * event_ndim)
+        return t
+
+    return align(m), align(s)
+
+
+def _add_component_axis(t: Tensor, event_ndim: int) -> Tensor:
+    """Insert a component singleton axis before the trailing event axes."""
+    t = _strip_trailing_singletons(t, event_ndim)
+    t = t.unsqueeze(-1)
+    if event_ndim:
+        t = t.reshape(tuple(t.shape) + (1,) * event_ndim)
+    return t
+
+
+def _is_normal_component(dist: Distribution) -> bool:
+    """Return whether `dist` is Normal or nested Independent wrappers of Normal."""
+    while isinstance(dist, Independent):
+        dist = dist.base_dist
+    return isinstance(dist, Normal)
+
+
+def denoise_gaussian(
+    p: Normal,
+    m: Tensor,
+    s: Tensor,
+    x_t: Tensor,
+    event_ndim: Optional[int] = None,
+) -> Normal:
     """Denoise a Gaussian distribution.
 
     Args:
@@ -370,12 +469,14 @@ def denoise_gaussian(p: Normal, m: Tensor, s: Tensor, x_t: Tensor) -> Normal:
         m: The scaling factor.
         s: The standard deviation of the noise.
         x_t: The observed data.
+        event_ndim: Number of trailing event axes in `p.loc`. Defaults to all axes.
 
     Returns:
         The posterior Gaussian distribution.
     """
     mean_0 = p.loc
     std_0 = p.scale
+    m, s = _align_gaussian_scales(m, s, mean_0, x_t, event_ndim)
 
     # Calculate the posterior mean and variance
     posterior_variance = 1 / (1 / std_0**2 + m**2 / s**2)
@@ -436,11 +537,21 @@ def denoise_mixture(
     """
     mixture_dist = p.mixture_distribution
     component_dist = p.component_distribution
+    event_ndim = len(p.event_shape)
     # The component axis goes between the batch of x_t and the event.
-    x_t = x_t.unsqueeze(-1 - len(p.event_shape))
-    denoised_components = denoise(component_dist, m, s, x_t)
-    # Update the logits to reflect the new likelihoods
-    component_loglikelihood = marginalize(component_dist, m, s).log_prob(x_t)
+    x_t = x_t.unsqueeze(-1 - event_ndim)
+    if _is_normal_component(component_dist):
+        m = _add_component_axis(m, event_ndim)
+        s = _add_component_axis(s, event_ndim)
+    if isinstance(component_dist, Normal):
+        denoised_components = denoise_gaussian(component_dist, m, s, x_t, event_ndim=0)
+        component_loglikelihood = marginalize_gaussian(
+            component_dist, m, s, event_ndim=0
+        ).log_prob(x_t)
+    else:
+        denoised_components = denoise(component_dist, m, s, x_t)
+        # Update the logits to reflect the new likelihoods
+        component_loglikelihood = marginalize(component_dist, m, s).log_prob(x_t)
     denoised_logits = mixture_dist.logits + component_loglikelihood
     # Normalize the logits
     denoised_logits = denoised_logits - denoised_logits.logsumexp(dim=-1, keepdims=True)
@@ -531,7 +642,7 @@ def marginalize(p: Distribution, m: Tensor, s: Tensor) -> Distribution:
 
 
 def marginalize_independent(
-    p: Independent, m: Tensor, s: Tensor
+    p: Independent, m: Tensor, s: Tensor, _outer_event_ndim: int = 0
 ) -> Independent | Distribution:
     """Marginalize an independent distribution.
 
@@ -543,7 +654,15 @@ def marginalize_independent(
     Returns:
         The marginal independent distribution.
     """
-    marg_base_dist = marginalize(p.base_dist, m, s)
+    event_ndim = _outer_event_ndim + p.reinterpreted_batch_ndims
+    if isinstance(p.base_dist, Normal):
+        marg_base_dist = marginalize_gaussian(p.base_dist, m, s, event_ndim=event_ndim)
+    elif isinstance(p.base_dist, Independent):
+        marg_base_dist = marginalize_independent(
+            p.base_dist, m, s, _outer_event_ndim=event_ndim
+        )
+    else:
+        marg_base_dist = marginalize(p.base_dist, m, s)
     batch_shape = marg_base_dist.batch_shape
     if len(batch_shape) < p.reinterpreted_batch_ndims:
         return marg_base_dist
@@ -566,26 +685,49 @@ def marginalize_mixture(
     Returns:
         The marginal MixtureSameFamily distribution.
     """
+    event_ndim = len(p.event_shape)
+    if _is_normal_component(p.component_distribution):
+        m = _add_component_axis(m, event_ndim)
+        s = _add_component_axis(s, event_ndim)
+    if isinstance(p.component_distribution, Normal):
+        marg_components = marginalize_gaussian(
+            p.component_distribution, m, s, event_ndim=0
+        )
+    else:
+        marg_components = marginalize(p.component_distribution, m, s)
+    mixture_distribution = p.mixture_distribution
+    if mixture_distribution.logits.shape != marg_components.batch_shape:
+        mixture_distribution = Categorical(
+            logits=mixture_distribution.logits.expand(marg_components.batch_shape),
+            validate_args=False,
+        )
     return MixtureSameFamily(
-        p.mixture_distribution,
-        marginalize(p.component_distribution, m, s),
+        mixture_distribution,
+        marg_components,
         validate_args=False,
     )
 
 
-def marginalize_gaussian(p: Normal, m: Tensor, s: Tensor) -> Normal:
+def marginalize_gaussian(
+    p: Normal,
+    m: Tensor,
+    s: Tensor,
+    event_ndim: Optional[int] = None,
+) -> Normal:
     """Marginalize a Gaussian distribution.
 
     Args:
         p: The prior Gaussian distribution.
         m: The scaling factor.
         s: The standard deviation of the noise.
+        event_ndim: Number of trailing event axes in `p.loc`. Defaults to all axes.
 
     Returns:
         The marginal Gaussian distribution.
     """
     mean_0 = p.loc
     std_0 = p.scale
+    m, s = _align_gaussian_scales(m, s, mean_0, event_ndim=event_ndim)
 
     # Calculate the marginal mean and variance
     marginal_mean = m * mean_0
