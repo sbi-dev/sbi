@@ -1,13 +1,13 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
+import warnings
 from copy import deepcopy
 from dataclasses import asdict
 from typing import Any, Dict, Literal, Optional, Self, Sequence, Tuple, Union
 
-from torch import Tensor, ones
+from torch import Tensor
 from torch.distributions import Distribution
-from torch.utils.tensorboard.writer import SummaryWriter
 
 from sbi import utils as utils
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
@@ -17,7 +17,6 @@ from sbi.inference.posteriors.posterior_parameters import (
     DirectPosteriorParameters,
     FilteredDirectPosteriorParameters,
     ImportanceSamplingPosteriorParameters,
-    RejectionPosteriorParameters,
 )
 from sbi.inference.potentials import posterior_estimator_based_potential
 from sbi.inference.potentials.posterior_based_potential import PosteriorBasedPotential
@@ -32,6 +31,7 @@ from sbi.neural_nets.net_builders.estimator_configs import (
     TabPFNConfig,
     _PerModelConfigBase,
 )
+from sbi.neural_nets.net_builders.flow import _random_context_subset
 from sbi.sbi_types import TorchTransform, Tracker
 from sbi.utils import (
     check_estimator_arg,
@@ -41,6 +41,13 @@ from sbi.utils import (
     warn_if_invalid_for_zscoring,
 )
 from sbi.utils.sbiutils import ImproperEmpirical, mask_sims_from_prior
+
+_Sampler = Literal["direct", "filtered_direct", "importance"]
+_SAMPLE_WITH: Dict[type, _Sampler] = {
+    DirectPosteriorParameters: "direct",
+    FilteredDirectPosteriorParameters: "filtered_direct",
+    ImportanceSamplingPosteriorParameters: "importance",
+}
 
 
 class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
@@ -60,8 +67,9 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
             Union[TabPFNConfig, ConditionalEstimatorBuildFn[TabPFNFlow]]
         ] = None,
         device: str = "cpu",
-        logging_level: Union[int, str] = "WARNING",
-        summary_writer: Optional[SummaryWriter] = None,
+        logging_level: Optional[Union[int, str]] = None,
+        *,
+        summary_writer: None = None,
         tracker: Optional[Tracker] = None,
         show_progress_bars: bool = True,
     ):
@@ -75,10 +83,10 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
                 Alternatively, a function that builds such an estimator needs to
                 be provided.
             device: Training device, e.g., "cpu", "cuda" or "cuda:{0, 1, ...}".
-            logging_level: Minimum severity of messages to log. One of the strings
-                INFO, WARNING, DEBUG, ERROR and CRITICAL.
-            summary_writer: Deprecated alias for the TensorBoard summary writer.
-                Use ``tracker`` instead.
+            logging_level: Deprecated, it has no effect and goes in sbi v0.29.0.
+                Use `logging.getLogger("sbi").setLevel(...)` instead.
+            summary_writer: Removed in sbi v0.28.0; passing it raises a `TypeError`.
+                Use `tracker=TensorBoardTracker(summary_writer)` instead.
             tracker: Tracking adapter used to log training metrics. If None, a
                 TensorBoard tracker is used with a default log directory.
             show_progress_bars: Whether to show a progressbar during training.
@@ -193,10 +201,7 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
         self._proposal_roundwise.append(proposal)
 
         if self._prior is None or isinstance(self._prior, ImproperEmpirical):
-            theta_prior = self.get_simulations()[0].to(self._device)
-            self._prior = ImproperEmpirical(
-                theta_prior, ones(theta_prior.shape[0], device=self._device)
-            )
+            self._set_improper_prior_from_simulations()
 
         return self
 
@@ -208,18 +213,16 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
         self,
         density_estimator: Optional[TabPFNFlow] = None,
         prior: Optional[Distribution] = None,
-        sample_with: Literal[
-            "direct", "filtered_direct", "rejection", "importance"
-        ] = "filtered_direct",
+        sample_with: Literal["direct", "filtered_direct", "importance"] = (
+            "filtered_direct"
+        ),
         direct_sampling_parameters: Optional[Dict[str, Any]] = None,
         filtered_direct_sampling_parameters: Optional[Dict[str, Any]] = None,
-        rejection_sampling_parameters: Optional[Dict[str, Any]] = None,
         importance_sampling_parameters: Optional[Dict[str, Any]] = None,
         posterior_parameters: Optional[
             Union[
                 DirectPosteriorParameters,
                 FilteredDirectPosteriorParameters,
-                RejectionPosteriorParameters,
                 ImportanceSamplingPosteriorParameters,
             ]
         ] = None,
@@ -236,15 +239,14 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
                 If `None`, use the latest neural density estimator that was trained.
             prior: Prior distribution.
             sample_with: Method used for posterior sampling. One of
-                [`direct`, `filtered_direct`, `rejection`, `importance`].
+                [`direct`, `filtered_direct`, `importance`]. Rejection sampling is not
+                supported: `direct` samples the same posterior faster.
             direct_sampling_parameters: Additional kwargs passed to `DirectPosterior`.
             filtered_direct_sampling_parameters: Additional kwargs passed to
                 `FilteredDirectPosterior`. Context tensors are derived from stored
                 simulations and combined with these overrides. Supported keys include
                 `filter_size` and `filter_type` (`'knn'`, `'first'`, or a callable
                 returning indices).
-            rejection_sampling_parameters: Additional kwargs passed to
-                `RejectionPosterior`.
             importance_sampling_parameters: Additional kwargs passed to
                 `ImportanceSamplingPosterior`.
             posterior_parameters: Configuration passed to the init method for the
@@ -252,7 +254,6 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
                 - `ImportanceSamplingPosteriorParameters`
                 - `DirectPosteriorParameters`
                 - `FilteredDirectPosteriorParameters`
-                - `RejectionPosteriorParameters`
             discard_prior_samples: Whether to discard samples simulated in round 0 of
                 a multi-round procedure. Should only be `True` in a multi-round setting.
 
@@ -261,6 +262,21 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
             (the returned log-probability is unnormalized).
         """
 
+        # Like the other trainers, a typed `posterior_parameters` selects the sampler.
+        if posterior_parameters is not None:
+            if type(posterior_parameters) not in _SAMPLE_WITH:
+                supported = ", ".join(cls.__name__ for cls in _SAMPLE_WITH)
+                raise TypeError(
+                    f"NPE_PFN does not support {type(posterior_parameters).__name__}. "
+                    f"Pass one of: {supported}."
+                )
+            sample_with = _SAMPLE_WITH[type(posterior_parameters)]
+        if sample_with not in _SAMPLE_WITH.values():
+            raise ValueError(
+                f"NPE_PFN does not support sample_with={sample_with!r}. For one "
+                "observation, use 'filtered_direct' (the default) or 'direct'; for "
+                "several iid observations, use 'importance'."
+            )
         if len(self._data_round_index) == 0:
             raise RuntimeError(
                 "No simulations found. You must call .append_simulations() "
@@ -279,45 +295,52 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
                 full_theta.to("cpu"), full_x.to("cpu")
             )
 
-        estimator, device = self._resolve_estimator(density_estimator)
+        estimator, _ = self._resolve_estimator(density_estimator)
         if not isinstance(estimator, TabPFNFlow):
             raise TypeError(
                 f"Expected estimator to be TabPFNFlow, got {type(estimator).__name__}."
             )
 
+        resolved_params = self._resolve_posterior_parameters(
+            sample_with,
+            posterior_parameters,
+            filtered_direct_sampling_parameters=filtered_direct_sampling_parameters,
+            direct_sampling_parameters=direct_sampling_parameters,
+            importance_sampling_parameters=importance_sampling_parameters,
+        )
+        # A copy, so that `set_context` below leaves a passed estimator unchanged.
+        estimator = deepcopy(estimator)
+        prior = self._resolve_prior(prior, resolved_params)
+        # The posterior lives on the trainer's device. The estimator's device says
+        # nothing about it: NPE-PFN never moves the estimator, its context stays on
+        # the CPU.
+        device = self._device
         if sample_with == "filtered_direct":
-            full_context_input, full_context_condition = full_theta, full_x
-
-            prior = self._resolve_prior(prior, sample_with)
-            estimator = deepcopy(estimator)
-
-            resolved_params = self._resolve_posterior_parameters(
-                sample_with,
-                posterior_parameters,
-                filtered_direct_sampling_parameters=filtered_direct_sampling_parameters,
-            )
-
             self._posterior = FilteredDirectPosterior(
                 estimator=estimator,
                 prior=prior,
-                full_context_input=full_context_input,
-                full_context_condition=full_context_condition,
+                full_context_input=full_theta,
+                full_context_condition=full_x,
                 device=device,
                 **asdict(resolved_params),
             )
-            return self._posterior
-
-        estimator.set_context(full_theta, full_x)
-
-        return super().build_posterior(
-            estimator,
-            prior,
-            sample_with,
-            posterior_parameters,
-            direct_sampling_parameters=direct_sampling_parameters,
-            rejection_sampling_parameters=rejection_sampling_parameters,
-            importance_sampling_parameters=importance_sampling_parameters,
-        )
+        else:
+            num_context = estimator.max_context_size
+            num_simulations = full_theta.shape[0]
+            if num_simulations > num_context:
+                warnings.warn(
+                    f"NPE_PFN with sample_with={sample_with!r} uses a random subset "
+                    f"of {num_context} of {num_simulations} simulations. To use "
+                    "more, raise TabPFNConfig.max_context_size.",
+                    stacklevel=2,
+                )
+            estimator.set_context(
+                *_random_context_subset(full_theta, full_x, num_context)
+            )
+            self._posterior = self._create_posterior(
+                estimator, prior, sample_with, device, resolved_params
+            )
+        return self._posterior
 
     def _get_start_index(self, context: StartIndexContext) -> int:
         """
@@ -349,7 +372,8 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
         into unconstrained space.
 
         The potential is the same as the log-probability of the `posterior_estimator`,
-        but it is set to $-\inf$ outside of the prior bounds.
+        but it is set to $-\inf$ outside of the prior bounds. It lives on the trainer's
+        device, like the posterior.
 
         Args:
             prior: The prior distribution.
@@ -360,12 +384,9 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
             to unconstrained space.
         """
 
-        potential_fn, theta_transform = posterior_estimator_based_potential(
-            posterior_estimator=estimator,
-            prior=prior,
-            x_o=None,
+        return posterior_estimator_based_potential(
+            posterior_estimator=estimator, prior=prior, device=self._device
         )
-        return potential_fn, theta_transform
 
     def _get_losses(self, batch: Sequence[Tensor], loss_args: LossArgs) -> Tensor:
         """Not implemented because NPE-PFN does not optimize a training loss."""

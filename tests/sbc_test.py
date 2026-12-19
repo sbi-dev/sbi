@@ -8,11 +8,11 @@ from typing import Callable, Dict, Optional
 import pytest
 import torch
 from torch import eye, ones, zeros
-from torch.distributions import MultivariateNormal, Uniform
+from torch.distributions import Bernoulli, Independent, MultivariateNormal, Uniform
 
 from sbi.analysis import sbc_rank_plot
 from sbi.diagnostics import check_sbc, get_nltp, run_sbc
-from sbi.inference import NLE, NPE, NPSE
+from sbi.inference import NLE, NPE, NPSE, VIPosterior
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.inference.posteriors.posterior_parameters import (
     MCMCPosteriorParameters,
@@ -112,7 +112,8 @@ def test_running_sbc(
         posterior_kwargs = {
             "posterior_parameters": mcmc_params_fast
             if sampler == "mcmc"
-            else VIPosteriorParameters()
+            # MAF trains faster than the default NSF.
+            else VIPosteriorParameters(q="maf")
         }
 
     posterior = train_inference_method(
@@ -204,13 +205,20 @@ def test_consistent_sbc_results(
     assert (checks["c2st_dap"] < 0.6).all(), f"C2ST DAP too large: {checks['c2st_dap']}"
 
 
+@pytest.mark.parametrize("prior_type", ("continuous", "discrete"))
 @pytest.mark.parametrize("num_posterior_samples", (2, 1000))
-def test_sbc_accuracy(num_posterior_samples: int):
-    """Test SBC with prior as posterior (perfect calibration case)."""
+def test_sbc_accuracy(num_posterior_samples: int, prior_type: str):
+    """Test SBC with prior as posterior (perfect calibration case).
+
+    With a discrete prior, posterior samples tie with the true parameter.
+    """
     num_dim = 2
     # Gaussian toy problem, set posterior = prior
     simulator = lambda theta: torch.randn_like(theta) + theta
-    prior = BoxUniform(-ones(num_dim), ones(num_dim))
+    if prior_type == "continuous":
+        prior = BoxUniform(-ones(num_dim), ones(num_dim))
+    else:
+        prior = Independent(Bernoulli(probs=0.5 * ones(num_dim)), 1)
     posterior_dist = prior
 
     # Create tractable posterior for testing
@@ -344,3 +352,44 @@ def test_sbc_batch_sampling(batch_sampling: bool, gaussian_setup: Dict):
     assert ranks.shape == (num_sbc_runs, gaussian_setup["num_dim"]), (
         f"Ranks shape incorrect with batched_sampling={batch_sampling}"
     )
+
+
+def test_check_sbc_1d_inputs():
+    """check_sbc treats 1D ranks and samples as a single parameter."""
+    num_posterior_samples = 100
+    ranks = torch.randint(0, num_posterior_samples + 1, (100,))
+
+    checks = check_sbc(
+        ranks,
+        torch.randn(100),
+        torch.randn(100, 1),
+        num_posterior_samples=num_posterior_samples,
+    )
+
+    assert all(value.shape == (1,) for value in checks.values())
+
+
+def test_sbc_keeps_an_amortized_vi_posterior():
+    """Expected coverage scores the amortized q it was asked to check, instead of
+    replacing it with a q trained on each x."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+
+    def potential(theta, x_o):
+        return prior.log_prob(theta) - ((theta - x_o) ** 2).sum(-1)
+
+    posterior = VIPosterior(potential, prior)
+    theta = prior.sample((100,))
+    posterior.train_amortized(theta, theta, max_num_iters=2, show_progress_bar=False)
+    amortized_q = posterior._amortized_q
+
+    run_sbc(
+        theta[:3],
+        theta[:3],
+        posterior,
+        num_posterior_samples=10,
+        reduce_fns=posterior.log_prob,
+        use_batched_sampling=False,
+        show_progress_bar=False,
+    )
+
+    assert posterior._amortized_q is amortized_q

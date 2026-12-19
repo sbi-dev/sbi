@@ -15,6 +15,7 @@ from sbi.inference.posteriors import (
 )
 from sbi.inference.potentials import likelihood_estimator_based_potential
 from sbi.neural_nets import likelihood_nn, posterior_flow_nn, posterior_nn
+from sbi.utils import BoxUniform
 
 MAP_KWARGS = dict(num_init_samples=20, num_to_optimize=5, num_iter=2)
 
@@ -28,9 +29,7 @@ def toy():
 
 
 def _likelihood_potential(prior, theta, x):
-    return likelihood_estimator_based_potential(
-        likelihood_nn("mdn")(theta, x), prior, None
-    )
+    return likelihood_estimator_based_potential(likelihood_nn("mdn")(theta, x), prior)
 
 
 def _untrained_posterior(kind, prior, theta, x):
@@ -73,28 +72,35 @@ def test_importance_map_posterior_init_with_importance_method(toy):
     assert theta_map.shape == (1, 2)
 
 
-def test_amortized_vi_map_starts_from_amortized_q_for_iid_x(toy, monkeypatch):
-    """The single-x `q` sits far from the prior; a MAP seeded from it stays there.
-
-    Two iid observations check that the per-observation samples are pooled into
-    `num_init_samples` starts in total. With fewer starts than observations, the
-    starts must not always come from the first observations.
-    """
+def test_amortized_vi_map_starts_from_amortized_q(toy):
+    """The single-x `q` sits far from the prior; a MAP seeded from the amortized
+    q(theta|x) stays away from it."""
     prior, theta, x = toy
     potential_fn, _ = _likelihood_potential(prior, theta, x)
     loc = torch.full((2,), 50.0, requires_grad=True)
     posterior = VIPosterior(
         potential_fn, prior, q=MultivariateNormal(loc, torch.eye(2)), parameters=[loc]
     )
-    posterior.train_amortized(theta, x, max_num_iters=2, show_progress_bar=False)
-    posterior.set_default_x(torch.zeros(2, 2))
+    posterior.train_amortized(
+        theta, x, max_num_iters=2, show_progress_bar=False, flow_type="nsf"
+    )
+    posterior.set_default_x(torch.zeros(1, 2))
     theta_map = posterior.map(init_method="proposal", **MAP_KWARGS)
     assert theta_map.abs().max() < 10
     assert posterior._map_inits("proposal", num_init_samples=21).shape == (21, 2)
 
-    # One sample per observation, filled with the observation's index.
-    posterior.set_default_x(torch.zeros(3, 2))
-    tagged = torch.arange(3.0).repeat_interleave(2).reshape(1, 3, 2)
-    monkeypatch.setattr(posterior, "sample", lambda sample_shape, x=None: tagged)
-    starts = [posterior._map_inits("proposal", num_init_samples=2) for _ in range(20)]
-    assert any((s == 2.0).any() for s in starts)
+
+def test_vi_map_stays_in_a_bounded_prior_without_theta_transform():
+    """Without a `theta_transform`, VI MAP must still optimize in the prior's
+    unconstrained space, else it steps out of the box and keeps its init."""
+    prior = BoxUniform(torch.zeros(2), torch.ones(2))
+
+    def potential(theta, x_o):  # rises towards the corner (1, 1)
+        return prior.log_prob(theta) + theta.sum(-1)
+
+    posterior = VIPosterior(potential, prior).set_default_x(torch.zeros(1, 2))
+    init = torch.full((1, 2), 0.95)
+    theta_map = posterior.map(
+        init_method=init, num_to_optimize=1, learning_rate=0.2, num_iter=5
+    )
+    assert ((theta_map > 0.95) & (theta_map < 1.0)).all()

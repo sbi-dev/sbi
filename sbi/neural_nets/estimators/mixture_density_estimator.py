@@ -21,8 +21,9 @@ from torch.nn import functional as F
 from sbi.neural_nets.estimators.base import ConditionalDensityEstimator
 from sbi.neural_nets.estimators.mog import MoG, correct_for_proposal
 from sbi.sbi_types import TorchTransform
+from sbi.utils.nn_utils import probe_module
 from sbi.utils.sbiutils import CallableTransform
-from sbi.utils.torchutils import infer_module_device
+from sbi.utils.torchutils import infer_module_device, infer_tensor_device
 
 
 class MultivariateGaussianMDN(nn.Module):
@@ -269,6 +270,8 @@ class MultivariateGaussianMDN(nn.Module):
             perturbation: Standard deviation of the noise on the copied weights.
         """
         assert self._num_components == 1
+        # Swap all layers in at the end, so an interrupt leaves the network intact.
+        expanded_layers = {}
         for name in (
             "_logits_layer",
             "_means_layer",
@@ -290,6 +293,8 @@ class MultivariateGaussianMDN(nn.Module):
                 expanded.bias.copy_(layer.bias.repeat(num_components))
                 expanded.weight.add_(torch.randn_like(expanded.weight) * perturbation)
                 expanded.bias.add_(torch.randn_like(expanded.bias) * perturbation)
+            expanded_layers[name] = expanded
+        for name, expanded in expanded_layers.items():
             setattr(self, name, expanded)
         self._num_components = num_components
 
@@ -411,10 +416,18 @@ class MixtureDensityEstimator(ConditionalDensityEstimator):
 
         # Validate that embedding_net output matches MDN input if embedding is provided
         if embedding_net is not None:
-            with torch.no_grad():
-                test_input = torch.randn(1, *condition_shape)
-                test_output = self._embedding_net(test_input)
-                embedded_dim = test_output.shape[-1]
+            tensors = [
+                *self._embedding_net.parameters(),
+                *self._embedding_net.buffers(),
+            ]
+            floating = next((t for t in tensors if t.is_floating_point()), None)
+            test_input = torch.randn(
+                1,
+                *condition_shape,
+                device=infer_tensor_device(self._embedding_net),
+                dtype=None if floating is None else floating.dtype,
+            )
+            embedded_dim = probe_module(self._embedding_net, test_input).shape[-1]
             if embedded_dim != net.context_features:
                 raise ValueError(
                     f"embedding_net output dimension ({embedded_dim}) does not match "

@@ -16,13 +16,16 @@ from sbi.neural_nets.net_builders.estimator_configs import (
     ClassifierConfigBase,
     DensityConfigBase,
     LinearClassifierConfig,
+    MADEConfig,
     MAFConfig,
     MDNConfig,
     MLPClassifierConfig,
+    MarginalMAFConfig,
     MixedConfig,
     NSFConfig,
     PretrainedConfigBase,
     ResNetClassifierConfig,
+    ZukoMAFConfig,
     ZukoNCSFConfig,
     ZukoNSFConfig,
     _NFlowsFlowConfigBase,
@@ -32,6 +35,7 @@ from sbi.neural_nets.net_builders.estimator_configs import (
 from sbi.neural_nets.net_builders.flow import build_zuko_flow, get_base_dist
 from sbi.neural_nets.ratio_estimators import RatioEstimator
 from sbi.utils import BoxUniform
+from tests.test_utils import zuko_hidden_layer_widths
 
 DENSITY_MODELS = sorted(_DENSITY_CONFIGS)
 # TabPFN needs the optional dependency and a fitted regressor, so it takes part
@@ -260,8 +264,8 @@ def test_only_the_right_models_offer_the_unconstrained_transform(model):
     """`transform_to_unconstrained` must be offered exactly where it works.
 
     It derives the reparametrization from a distribution's support instead of
-    from batch statistics, and only the Zuko flows and the MDN implement it. On
-    the others `z_score_parser` would silently make it a no-op.
+    from batch statistics, and only the Zuko and nflows flows and the MDN
+    implement it. On the others `z_score_parser` would silently make it a no-op.
     """
     config_cls = _DENSITY_CONFIGS[model]
     # NCSF models data on [-pi, pi), which any transform of the input would move.
@@ -280,7 +284,11 @@ def test_only_the_right_models_offer_the_unconstrained_transform(model):
             config_cls(z_score_input="transform_to_unconstrained")
 
 
-@pytest.mark.parametrize("config_cls", [ZukoNSFConfig, MDNConfig], ids=["zuko", "mdn"])
+@pytest.mark.parametrize(
+    "config_cls",
+    [ZukoNSFConfig, MDNConfig, NSFConfig, MADEConfig],
+    ids=["zuko", "mdn", "nflows", "made"],
+)
 def test_unconstrained_transform_builds(config_cls, batches):
     """The unconstrained transform must survive an actual build."""
     theta, x = batches
@@ -421,3 +429,22 @@ def test_nflows_dtype_reaches_the_base_distribution(batches):
     )
 
     assert estimator.net._distribution._log_z.dtype == torch.float64
+
+
+@pytest.mark.parametrize(
+    "hidden_features, widths", [(24, [24, 24]), ([24, 32, 16], [24, 32, 16])]
+)
+@pytest.mark.parametrize("marginal", [False, True])
+def test_zuko_hidden_features_set_the_hidden_layers(
+    marginal, hidden_features, widths, batches
+):
+    """An int gives two hidden layers, whatever the number of transforms."""
+    theta, x = batches
+    if marginal:
+        config = MarginalMAFConfig(hidden_features=hidden_features, num_transforms=5)
+        estimator = config.build(theta)
+    else:
+        config = ZukoMAFConfig(hidden_features=hidden_features, num_transforms=5)
+        estimator = config.build(batch_input=theta, batch_condition=x)
+
+    assert zuko_hidden_layer_widths(estimator) == [widths] * 5

@@ -28,6 +28,7 @@ Prior and simulator
 
 - :doc:`how_to_guide/00_custom_prior`
 - :doc:`how_to_guide/01_crafting_summary_statistics`
+- :doc:`how_to_guide/28_running_simulations_in_parallel`
 
 
 Neural nets
@@ -46,6 +47,8 @@ Training
 
 - :doc:`how_to_guide/24_abstraction_levels`
 - :doc:`how_to_guide/06_choosing_inference_method`
+- :doc:`how_to_guide/30_npe_pfn`
+- :doc:`how_to_guide/29_observation_intervals`
 - :doc:`how_to_guide/02_multiround_inference`
 - :doc:`how_to_guide/07_gpu_training`
 - :doc:`how_to_guide/07_save_and_load`

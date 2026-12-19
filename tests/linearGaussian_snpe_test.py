@@ -584,7 +584,7 @@ def test_api_snpe_c_posterior_correction(
     x = simulator(theta)
     posterior_estimator = inference.append_simulations(theta, x).train()
     potential_fn, theta_transform = posterior_estimator_based_potential(
-        posterior_estimator, prior, x_o
+        posterior_estimator, prior
     )
     if sample_with == "mcmc":
         mcmc_params_fast = mcmc_params_fast.with_param(method=mcmc_method)
@@ -593,13 +593,13 @@ def test_api_snpe_c_posterior_correction(
             theta_transform=theta_transform,
             proposal=prior,
             **asdict(mcmc_params_fast),
-        )
+        ).set_default_x(x_o)
     elif sample_with == "rejection":
         posterior = RejectionPosterior(
             potential_fn=potential_fn,
             proposal=prior,
             theta_transform=theta_transform,
-        )
+        ).set_default_x(x_o)
 
     # Posterior should be corrected for leakage even if num_rounds just 1.
     samples = posterior.sample((10,))
@@ -718,7 +718,7 @@ def test_sample_conditional(mcmc_params_accurate: MCMCPosteriorParameters):
     # Evaluate the conditional density be drawing samples and smoothing with a Gaussian
     # kde.
     potential_fn, theta_transform = posterior_estimator_based_potential(
-        posterior_estimator, prior=prior, x_o=x_o
+        posterior_estimator, prior=prior
     )
     (
         conditioned_potential_fn,
@@ -773,7 +773,7 @@ def test_sample_conditional(mcmc_params_accurate: MCMCPosteriorParameters):
 
 
 def test_mdn_conditional_density(num_dim: int = 3, cond_dim: int = 1):
-    """Test whether the conditional density infered from MDN parameters of a
+    """Test whether the conditional density inferred from MDN parameters of a
     `DirectPosterior` matches analytical results for MVN. This uses a n-D joint and
     conditions on the last m values to generate a conditional.
 
@@ -1003,6 +1003,19 @@ def test_npe_c_warns_if_trained_estimator_has_non_normalizable_pairs(
     assert any("infinite mass" in str(w.message) for w in caught) == warns
 
 
+def test_npe_c_mog_loss_names_non_finite_mixtures():
+    """A non-finite MoG in the closed-form loss raises the error that names it."""
+    prior = MultivariateNormal(torch.zeros(2), torch.eye(2))
+    inference, estimator = _npe_c_with_mog_loss_state(prior)
+    proposal = DirectPosterior(estimator, prior).set_default_x(torch.zeros(1, 2))
+    inference._proposal_mog = inference._proposal_mog_in_z_space(proposal)
+
+    with pytest.raises(ValueError, match="float32 round-off"):
+        inference._log_prob_proposal_posterior_mog(
+            torch.zeros(3, 2), torch.full((3, 2), float("nan"))
+        )
+
+
 @pytest.mark.parametrize("force_first_round_loss", (False, True))
 def test_npe_c_checks_pairs_after_a_round_with_the_mog_loss(
     force_first_round_loss: bool, monkeypatch
@@ -1079,7 +1092,7 @@ def test_npe_c_mog_loss_with_retrain_from_scratch():
 @pytest.mark.parametrize("npe_method", [NPE_B, NPE_C])
 @pytest.mark.parametrize(
     "density_estimator",
-    ["zuko_maf", "zuko_nsf"],
+    ["zuko_maf", "zuko_nsf", "nsf"],
 )
 def test_density_estimators_unconstrained_space(
     num_dim, npe_method: type, density_estimator
@@ -1127,6 +1140,42 @@ def test_density_estimators_unconstrained_space(
 
     # Compute the c2st and assert it is near chance level of 0.5.
     check_c2st(samples, target_samples, alg=f"npe_{density_estimator}")
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("model", ["maf", "nsf"])
+def test_npe_c_atomic_unconstrained_nflows_has_no_leakage(model):
+    """Two rounds of NPE-C with the atomic loss and an nflows flow trained in
+    unconstrained space: every posterior draw lies inside the box prior, so
+    rejection sampling accepts all of them."""
+    num_dim = 2
+    prior = utils.BoxUniform(-2.0 * ones(num_dim), 2.0 * ones(num_dim))
+    x_o = 1.8 * ones(1, num_dim)  # Mass near the boundary tempts leakage.
+
+    def simulator(theta):
+        return theta + 0.3 * torch.randn_like(theta)
+
+    inference = NPE_C(
+        prior,
+        density_estimator=posterior_nn(
+            model,
+            hidden_features=20,
+            num_transforms=2,
+            z_score_theta="transform_to_unconstrained",
+            x_dist=prior,
+        ),
+        show_progress_bars=False,
+    )
+    proposal = prior
+    for _ in range(2):
+        theta = proposal.sample((300,))
+        inference.append_simulations(theta, simulator(theta), proposal=proposal).train(
+            max_num_epochs=5
+        )
+        proposal = inference.build_posterior().set_default_x(x_o)
+
+    assert not inference.use_non_atomic_loss
+    assert proposal.leakage_correction(x_o, num_rejection_samples=5000) == 1.0
 
 
 @pytest.mark.parametrize(
@@ -1178,3 +1227,49 @@ def test_npe_a_gaussian_proposal_equal_to_prior_keeps_the_density():
         assert torch.allclose(
             estimator.log_prob(theta, x), estimator.net.log_prob(theta, x), atol=1e-3
         )
+
+
+@pytest.mark.parametrize(
+    "inference_cls, init_kwargs",
+    [
+        pytest.param(NPE_A, {"num_components": 1}, id="NPE_A"),
+        pytest.param(NPE_C, {"density_estimator": MDNConfig()}, id="NPE_C_MDN"),
+    ],
+)
+def test_chunked_append_same_proposal_trains_on_all_chunks(inference_cls, init_kwargs):
+    """A round appended in two calls with the same proposal trains on both."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    inference = inference_cls(prior, show_progress_bars=False, **init_kwargs)
+
+    theta0 = prior.sample((100,))
+    inference.append_simulations(theta0, theta0).train(max_num_epochs=1)
+    proposal = inference.build_posterior().set_default_x(zeros(1, 2))
+
+    chunk_a = proposal.sample((40,), show_progress_bars=False)
+    chunk_b = proposal.sample((60,), show_progress_bars=False)
+    inference.append_simulations(chunk_a, chunk_a, proposal=proposal)
+    inference.append_simulations(chunk_b, chunk_b, proposal=proposal)
+    inference.train(max_num_epochs=1)
+    assert len(inference.train_indices) + len(inference.val_indices) == 100
+
+
+def test_npe_a_corrects_with_the_proposal_of_the_trained_round():
+    """Prior simulations appended after a proposal round do not drop the correction."""
+    prior = MultivariateNormal(zeros(2), 4 * eye(2))
+    inference = NPE_A(prior, num_components=1, show_progress_bars=False)
+    theta = prior.sample((100,))
+    inference.append_simulations(theta, theta).train(max_num_epochs=1)
+
+    proposal = MultivariateNormal(ones(2), 4 * eye(2))
+    theta = proposal.sample((100,))
+    inference.append_simulations(theta, theta, proposal=proposal)
+    theta = prior.sample((100,))
+    inference.append_simulations(theta, theta).train(max_num_epochs=1)
+
+    estimator = inference.build_posterior().posterior_estimator
+    theta, x = torch.tensor([[0.0, 0.0], [1.0, 1.0]]), zeros(2, 2)
+    with torch.no_grad():
+        correction = estimator.log_prob(theta, x) - estimator.net.log_prob(theta, x)
+    expected = prior.log_prob(theta) - proposal.log_prob(theta)
+    # Equal up to the normalizing constant.
+    assert torch.allclose(correction - expected, (correction - expected)[0], atol=1e-3)

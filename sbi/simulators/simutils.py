@@ -9,9 +9,9 @@ import joblib
 import torch
 from joblib import Parallel, delayed
 from torch import Tensor
-from tqdm.auto import tqdm
 
-from sbi.utils.sbiutils import seed_all_backends
+from sbi.utils.pbar import tqdm
+from sbi.utils.sbiutils import seed_random_states
 
 
 def simulate_in_batches(
@@ -25,25 +25,25 @@ def simulate_in_batches(
     r"""
     Return simulations $x$ for parameters $\theta$ conducted batchwise.
 
-    Parameters are batched with size `sim_batch_size` (default whole theta at once).
-    Multiprocessing is used when `num_workers > 1`.
+    Parameters are batched with size `sim_batch_size`. Multiprocessing is used when
+    `num_workers > 1`.
 
     Args:
         simulator: Simulator callable (a function or a class with `__call__`).
         theta: All parameters $\theta$ sampled from prior or posterior.
-        sim_batch_size: Number of simulations per batch. Default is to simulate
-            the entire theta in a single batch. When using multiple workers, increasing
-            this batch size can further speed up simulations by reducing overhead.
+        sim_batch_size: Number of simulations per batch. When using multiple
+            workers, increasing this batch size can further speed up simulations by
+            reducing overhead.
         num_workers: Number of workers for multiprocessing.
         seed: seed for reproducibility.
         show_progress_bars: Whether to show a progress bar during simulation.
 
     Returns:
-        Parameters theta and simulations $x$.
+        Simulations $x$.
     """
 
     num_sims, *_ = theta.shape
-    seed_all_backends(seed)
+    seed_random_states(seed)
 
     if num_sims == 0:
         x = torch.tensor([])
@@ -57,7 +57,7 @@ def simulate_in_batches(
 
             # define seeded simulator.
             def simulator_seeded(theta: Tensor, seed) -> Tensor:
-                seed_all_backends(seed)
+                seed_random_states(seed)
                 return simulator(theta)
 
             # Parallelize the sequence of batches across workers.

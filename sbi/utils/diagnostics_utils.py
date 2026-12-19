@@ -7,13 +7,13 @@ from typing import Tuple
 import torch
 from joblib import Parallel, delayed
 from torch import Tensor
-from tqdm import tqdm
 
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.inference.posteriors.mcmc_posterior import MCMCPosterior
 from sbi.inference.posteriors.vi_posterior import VIPosterior
 from sbi.sbi_types import Shape
 from sbi.utils import handle_invalid_x
+from sbi.utils.pbar import tqdm
 
 
 def get_posterior_samples_on_batch(
@@ -58,7 +58,8 @@ def get_posterior_samples_on_batch(
         def sample_fun(
             posterior: NeuralPosterior, sample_shape: Shape, x: Tensor, seed: int = 0
         ) -> Tensor:
-            if isinstance(posterior, VIPosterior):
+            # An amortized q covers every x; training would replace it.
+            if isinstance(posterior, VIPosterior) and posterior._mode != "amortized":
                 posterior.set_default_x(x)
                 posterior.train()
             torch.manual_seed(seed)
