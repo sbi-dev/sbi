@@ -269,9 +269,6 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
     _tracker: Tracker
     _summary: Dict[str, list]
 
-    # Overridden by subclasses when needed (e.g., LikelihoodEstimatorTrainer).
-    _INPUT_IS_THETA: ClassVar[bool] = True
-
     def __init__(
         self,
         prior: Optional[Distribution] = None,
@@ -349,22 +346,6 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
             training_loss=[],
             epoch_durations_sec=[],
         )
-
-    @classmethod
-    def _wrap_builder(
-        cls, builder: "_PerModelConfigBase"
-    ) -> Callable[[Tensor, Tensor], ConditionalEstimatorType]:
-        """Wrap an estimator config as a ``(batch_theta, batch_x)`` callable."""
-        input_is_theta = cls._INPUT_IS_THETA
-
-        def build_fn(batch_theta, batch_x):
-            if input_is_theta:
-                return builder.build(batch_input=batch_theta, batch_condition=batch_x)
-            return builder.build(batch_input=batch_x, batch_condition=batch_theta)
-
-        # Lets trainers check the condition's embedding before the net is built.
-        build_fn.condition_embedding_net = getattr(builder, "embedding_net", None)
-        return build_fn
 
     def _nan_tolerant_x_embedding(self) -> Optional[nn.Module]:
         """Return the embedding net of `x` if it accepts NaN input, else None.
@@ -1443,6 +1424,25 @@ class NeuralInference(
         self._theta_roundwise = []
         self._x_roundwise = []
         self._x_shape = None
+
+    # Overridden by subclasses when needed (e.g., LikelihoodEstimatorTrainer).
+    _INPUT_IS_THETA: ClassVar[bool] = True
+
+    @classmethod
+    def _wrap_builder(
+        cls, builder: "_PerModelConfigBase"
+    ) -> Callable[[Tensor, Tensor], ConditionalEstimatorType]:
+        """Wrap an estimator config as a ``(batch_theta, batch_x)`` callable."""
+        input_is_theta = cls._INPUT_IS_THETA
+
+        def build_fn(batch_theta, batch_x):
+            if input_is_theta:
+                return builder.build(batch_input=batch_theta, batch_condition=batch_x)
+            return builder.build(batch_input=batch_x, batch_condition=batch_theta)
+
+        # Lets trainers check the condition's embedding before the net is built.
+        build_fn.condition_embedding_net = getattr(builder, "embedding_net", None)
+        return build_fn
 
     def append_simulations(
         self,
