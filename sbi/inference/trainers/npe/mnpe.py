@@ -266,7 +266,11 @@ class MNPE(NPE_C):
         as the vector field trainers do."""
         if self._continuous_is_vector_field:
             train_loss, val_loss = _ema_losses(
-                self._summary, train_loss, val_loss, _EMA_LOSS_DECAY
+                self._summary,
+                train_loss,
+                val_loss,
+                _EMA_LOSS_DECAY,
+                first_epoch_of_run=self.epoch == 0,
             )
         super()._summarize_epoch(
             train_loss, val_loss, epoch_start_time, summarization_kwargs
