@@ -15,6 +15,7 @@ from sbi.samplers.importance.importance_sampling import (
     importance_sample,
     largest_weight_indices,
 )
+from sbi.utils.sbiutils import has_prior_restriction, within_support
 
 _QUALITY_METRIC = {}
 _METRIC_MESSAGE = {}
@@ -73,7 +74,9 @@ def basic_checks(posterior, N: int = int(5e4)):
     # Check at the observation `q` was trained on, which can differ from the default.
     x = posterior._trained_on
     prior_samples = prior.sample(Size((N,)))
-    samples = posterior.sample(Size((N,)), x=x)
+    # Raw draws of q: `sample()` rejects outside a `RestrictedPrior`'s restriction,
+    # which takes millions of draws when q has little mass inside it.
+    samples = posterior.q.sample(Size((N,)))
     if not torch.isfinite(samples).all():
         raise QualityControlError("Some of the samples are not finite.")
     try:
@@ -85,6 +88,8 @@ def basic_checks(posterior, N: int = int(5e4)):
         raise QualityControlError(
             "Some of the samples are not within the prior support."
         )
+    if has_prior_restriction(prior):
+        samples = samples[within_support(prior, samples)]
     if not torch.isfinite(posterior.log_prob(samples, x=x)).all():
         raise QualityControlError("The log probability is not finite for some samples.")
     if not torch.isfinite(posterior.log_prob(prior_samples, x=x)).all():

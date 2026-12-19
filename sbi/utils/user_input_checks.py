@@ -20,6 +20,7 @@ from torch import Tensor, float32, nn
 from torch.distributions import Distribution, Independent, Uniform
 
 from sbi.sbi_types import Array, CustomPrior
+from sbi.utils.nn_utils import probe_module
 from sbi.utils.sbiutils import within_support
 from sbi.utils.torchutils import (
     BoxUniform,
@@ -51,6 +52,29 @@ def check_prior(prior: Any) -> None:
         ), """Prior must be a PyTorch Distribution. Use
         `sbi.utils.user_input_checks.process_prior` for wrapping custom priors and
         lists of independent priors."""
+
+
+def reject_scalar_prior(prior: Optional[Distribution]) -> None:
+    """Raise if the prior is a scalar distribution, e.g. `Normal(0.0, 1.0)`.
+
+    Its log prob has shape (N, 1) for parameters of shape (N, 1). Added to a log
+    likelihood of shape (N,), it would broadcast to (N, N).
+
+    Raises:
+        ValueError: If the prior declares no batch or event shape and its samples
+            are scalars.
+    """
+    # Custom distributions may not declare their shapes, so the sample decides.
+    if (
+        isinstance(prior, Distribution)
+        and prior.batch_shape == torch.Size([])
+        and prior.event_shape == torch.Size([])
+        and prior.sample().dim() == 0
+    ):
+        raise ValueError(
+            "The prior is a scalar distribution. Give its parameters a length-one "
+            "axis, e.g. `Normal(zeros(1), ones(1))`."
+        )
 
 
 def maybe_wrap_batched_1d_prior(
@@ -853,7 +877,7 @@ def test_posterior_net_for_multi_d_x(net, theta: Tensor, x: Tensor) -> None:
         if hasattr(net, "log_prob"):
             # This only is checked for density estimators, not for classifiers and
             # others
-            net.log_prob(theta[:, :2], condition=x[:2])
+            probe_module(net, theta[:, :2], x[:2], method="log_prob")
 
     except RuntimeError as rte:
         ndims = x.ndim
