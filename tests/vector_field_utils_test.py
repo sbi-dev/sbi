@@ -185,6 +185,37 @@ def test_gaussian_helpers_preserve_multidimensional_events():
         assert torch.allclose(marginal.mean[i], expected.mean)
 
 
+def test_gaussian_helpers_distinguish_prior_batch_and_event_axes():
+    """Row scales broadcast over event axes, not prior batch axes."""
+    prior = Independent(Normal(torch.zeros(3, 2), torch.ones(3, 2)), 1)
+    m = torch.tensor([[0.5], [0.8], [0.3]])
+    s = torch.ones(3, 1)
+    x_t = torch.tensor([[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]])
+
+    denoised = denoise(prior, m, s, x_t)
+    marginal = marginalize(prior, m, s)
+
+    assert denoised.batch_shape == (3,)
+    assert denoised.event_shape == (2,)
+    assert denoised.mean.shape == (3, 2)
+    assert torch.allclose(denoised.mean, (m / (1 + m**2)) * x_t)
+    assert marginal.batch_shape == (3,)
+    assert marginal.event_shape == (2,)
+    assert marginal.mean.shape == (3, 2)
+    assert torch.allclose(marginal.variance, 1 + m**2)
+
+
+def test_gaussian_helpers_allow_broadcast_scalar_x_t():
+    """Lower-rank observations broadcast with the prior parameters."""
+    prior = Normal(torch.zeros(2), torch.ones(2))
+    denoised = denoise_gaussian(
+        prior, torch.tensor(1.0), torch.tensor(1.0), torch.tensor(0.0)
+    )
+
+    assert denoised.loc.shape == (2,)
+    assert torch.allclose(denoised.variance, torch.full((2,), 0.5))
+
+
 def test_denoise_mixture_broadcasts_scales_per_observation():
     """Matching observation and component counts must not swap scales."""
     m = torch.tensor([0.2, 0.5, 0.8])

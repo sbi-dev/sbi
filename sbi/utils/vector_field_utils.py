@@ -352,7 +352,12 @@ def denoise_independent(
         # Fit the whole prior: wrapping a fitted base would fold the batch of x_t
         # into the event.
         return denoise_general(p, m, s, x_t)
-    denoised_base_dist = denoise(p.base_dist, m, s, x_t)
+    if isinstance(p.base_dist, Normal):
+        denoised_base_dist = denoise_gaussian(
+            p.base_dist, m, s, x_t, event_ndim=p.reinterpreted_batch_ndims
+        )
+    else:
+        denoised_base_dist = denoise(p.base_dist, m, s, x_t)
     batch_shape = denoised_base_dist.batch_shape
     if len(batch_shape) < p.reinterpreted_batch_ndims:
         return denoised_base_dist
@@ -372,25 +377,32 @@ def _strip_trailing_singletons(t: Tensor, max_axes: int) -> Tensor:
 
 
 def _align_gaussian_scales(
-    m: Tensor, s: Tensor, mean_0: Tensor, x_t: Optional[Tensor] = None
+    m: Tensor,
+    s: Tensor,
+    mean_0: Tensor,
+    x_t: Optional[Tensor] = None,
+    event_ndim: Optional[int] = None,
 ) -> Tuple[Tensor, Tensor]:
     """Align scales with the prior parameter shape and, if given, `x_t`'s batch."""
-    param_ndim = mean_0.dim()
+    if event_ndim is None:
+        event_ndim = mean_0.dim()
     leading_ndim = None
     if x_t is not None:
-        if x_t.dim() < param_ndim:
+        try:
+            torch.broadcast_shapes(x_t.shape, mean_0.shape)
+        except RuntimeError as e:
             raise ValueError(
-                f"x_t has {x_t.dim()} dimensions, fewer than the prior parameter "
-                f"shape with {param_ndim} dimensions."
-            )
-        leading_ndim = x_t.dim() - param_ndim
+                f"x_t shape {tuple(x_t.shape)} is not broadcast-compatible with "
+                f"prior parameter shape {tuple(mean_0.shape)}."
+            ) from e
+        leading_ndim = max(0, x_t.dim() - event_ndim)
 
     def align(t: Tensor) -> Tensor:
-        t = _strip_trailing_singletons(t, param_ndim)
+        t = _strip_trailing_singletons(t, event_ndim)
         if leading_ndim is not None and t.dim() < leading_ndim:
             t = t.reshape((1,) * (leading_ndim - t.dim()) + tuple(t.shape))
-        if param_ndim:
-            t = t.reshape(tuple(t.shape) + (1,) * param_ndim)
+        if event_ndim:
+            t = t.reshape(tuple(t.shape) + (1,) * event_ndim)
         return t
 
     return align(m), align(s)
@@ -422,7 +434,13 @@ def _add_component_axis(t: Tensor, event_ndim: int) -> Tensor:
     return t
 
 
-def denoise_gaussian(p: Normal, m: Tensor, s: Tensor, x_t: Tensor) -> Normal:
+def denoise_gaussian(
+    p: Normal,
+    m: Tensor,
+    s: Tensor,
+    x_t: Tensor,
+    event_ndim: Optional[int] = None,
+) -> Normal:
     """Denoise a Gaussian distribution.
 
     Args:
@@ -430,13 +448,14 @@ def denoise_gaussian(p: Normal, m: Tensor, s: Tensor, x_t: Tensor) -> Normal:
         m: The scaling factor.
         s: The standard deviation of the noise.
         x_t: The observed data.
+        event_ndim: Number of trailing event axes in `p.loc`. Defaults to all axes.
 
     Returns:
         The posterior Gaussian distribution.
     """
     mean_0 = p.loc
     std_0 = p.scale
-    m, s = _align_gaussian_scales(m, s, mean_0, x_t)
+    m, s = _align_gaussian_scales(m, s, mean_0, x_t, event_ndim)
 
     # Calculate the posterior mean and variance
     posterior_variance = 1 / (1 / std_0**2 + m**2 / s**2)
@@ -605,7 +624,12 @@ def marginalize_independent(
     Returns:
         The marginal independent distribution.
     """
-    marg_base_dist = marginalize(p.base_dist, m, s)
+    if isinstance(p.base_dist, Normal):
+        marg_base_dist = marginalize_gaussian(
+            p.base_dist, m, s, event_ndim=p.reinterpreted_batch_ndims
+        )
+    else:
+        marg_base_dist = marginalize(p.base_dist, m, s)
     batch_shape = marg_base_dist.batch_shape
     if len(batch_shape) < p.reinterpreted_batch_ndims:
         return marg_base_dist
@@ -642,20 +666,26 @@ def marginalize_mixture(
     )
 
 
-def marginalize_gaussian(p: Normal, m: Tensor, s: Tensor) -> Normal:
+def marginalize_gaussian(
+    p: Normal,
+    m: Tensor,
+    s: Tensor,
+    event_ndim: Optional[int] = None,
+) -> Normal:
     """Marginalize a Gaussian distribution.
 
     Args:
         p: The prior Gaussian distribution.
         m: The scaling factor.
         s: The standard deviation of the noise.
+        event_ndim: Number of trailing event axes in `p.loc`. Defaults to all axes.
 
     Returns:
         The marginal Gaussian distribution.
     """
     mean_0 = p.loc
     std_0 = p.scale
-    m, s = _align_gaussian_scales(m, s, mean_0)
+    m, s = _align_gaussian_scales(m, s, mean_0, event_ndim=event_ndim)
 
     # Calculate the marginal mean and variance
     marginal_mean = m * mean_0
