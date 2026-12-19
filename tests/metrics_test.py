@@ -239,6 +239,44 @@ def test_regularized_ot_dual_warns_when_not_converged(dtype):
         regularized_ot_dual(a, b, cost, relative_epsilon=1e-3, max_iter=10)
 
 
+@pytest.mark.parametrize("dtype", (torch.float32, torch.float64))
+@pytest.mark.parametrize(
+    "a_vals,b_vals",
+    [
+        ([0.0, 0.5, 0.5], [0.2, 0.4, 0.4]),
+        ([0.2, 0.4, 0.4], [0.0, 0.5, 0.5]),
+        ([0.0, 0.5, 0.5], [0.4, 0.0, 0.6]),
+    ],
+)
+def test_regularized_ot_dual_zero_weights(dtype, a_vals, b_vals):
+    a = torch.tensor(a_vals, dtype=dtype)
+    b = torch.tensor(b_vals, dtype=dtype)
+    cost = a.new_tensor([[1.0, 1.0, 1.0], [1.0, 0.0, 0.0], [3.0, 2.0, 0.0]])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        coupling = regularized_ot_dual(a, b, cost, relative_epsilon=1.0, tol=1e-6)
+    assert torch.isfinite(coupling).all()
+    assert torch.equal(coupling[a == 0], torch.zeros_like(coupling[a == 0]))
+    assert torch.equal(coupling[:, b == 0], torch.zeros_like(coupling[:, b == 0]))
+    assert torch.allclose(coupling.sum(dim=1), a, atol=1e-5)
+    assert torch.allclose(coupling.sum(dim=0), b, atol=1e-5)
+
+
+def test_regularized_ot_dual_batched_mixed_zero_weights():
+    a = torch.tensor([[0.0, 0.5, 0.5], [0.5, 0.0, 0.5]], dtype=torch.float64)
+    b = torch.tensor([[0.2, 0.4, 0.4], [0.3, 0.7, 0.0]], dtype=torch.float64)
+    base_cost = torch.tensor(
+        [[1.0, 1.0, 1.0], [1.0, 0.0, 0.0], [3.0, 2.0, 0.0]], dtype=torch.float64
+    )
+    cost = torch.stack([base_cost, 2.0 * base_cost])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        coupling = regularized_ot_dual(a, b, cost, relative_epsilon=1.0, tol=1e-10)
+    assert torch.isfinite(coupling).all()
+    assert torch.allclose(coupling.sum(dim=-1), a, atol=1e-9)
+    assert torch.allclose(coupling.sum(dim=-2), b, atol=1e-9)
+
+
 def test_wasserstein_distance_regularizes_each_pair_separately():
     torch.manual_seed(0)
     x_o = torch.randn(10, 2)
