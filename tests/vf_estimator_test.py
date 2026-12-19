@@ -1047,3 +1047,65 @@ def test_finite_z_score_stats_fall_back_for_too_few_values():
         mean, std = _finite_z_score_stats(data, structured=False)
     assert torch.allclose(mean, torch.tensor([2.0, 2.0]))
     assert torch.allclose(std, torch.tensor([2.0**0.5, 1.0]))
+
+
+# *** ======== Score preconditioning hook (issue #1436) ======== *** #
+
+
+@pytest.mark.parametrize("config_cls", SCORE_CONFIGS)
+def test_precondition_score_default_matches_formula(config_cls):
+    """The default `_precondition_score` reproduces the inlined Gaussian skip
+    connection, so the VP, SubVP and VE score estimators are behaviourally
+    unchanged by the refactor that introduced the hook."""
+    torch.manual_seed(0)
+    estimator = config_cls(embedding_net=torch.nn.Identity()).build(
+        torch.randn(100, 3), torch.randn(100, 2)
+    )
+
+    batch = 5
+    net_output = torch.randn(batch, 3)
+    input = torch.randn(batch, 3)
+    time = torch.rand(batch)
+    mean = estimator.approx_marginal_mean(time)
+    std = estimator.approx_marginal_std(time)
+
+    expected = (
+        -(estimator.mean_t_fn(time) / estimator.std_fn(time)) * net_output
+        - (input - mean) / std**2
+    )
+    got = estimator._precondition_score(net_output, input, mean, std, time)
+
+    assert torch.allclose(got, expected)
+
+
+@pytest.mark.parametrize("config_cls", SCORE_CONFIGS)
+def test_forward_routes_through_precondition_hook(config_cls):
+    """`forward` forms the score only through `_precondition_score`, passing the
+    marginal mean and std at the requested time, so subclasses (e.g. a future
+    EDMScoreEstimator) can override the preconditioning."""
+    torch.manual_seed(0)
+    estimator = config_cls(embedding_net=torch.nn.Identity()).build(
+        torch.randn(100, 3), torch.randn(100, 2)
+    )
+
+    batch = 5
+    input = torch.randn(batch, 3)
+    condition = torch.randn(batch, 2)
+    time = torch.rand(batch)
+
+    captured = {}
+
+    def fake_precondition(net_output, input, mean, std, time):
+        captured["mean"] = mean
+        captured["std"] = std
+        return torch.full_like(net_output, 7.0)
+
+    estimator._precondition_score = fake_precondition
+
+    out = estimator.forward(input, condition, time)
+
+    # forward returned the hook's output verbatim: the score is formed only there.
+    assert torch.allclose(out, torch.full_like(out, 7.0))
+    # and the hook received the marginal mean/std at the requested time.
+    assert torch.allclose(captured["mean"], estimator.approx_marginal_mean(time))
+    assert torch.allclose(captured["std"], estimator.approx_marginal_std(time))
