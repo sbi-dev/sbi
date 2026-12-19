@@ -320,3 +320,37 @@ def test_train_steps_with_fewer_rows_than_batch_size(posterior_stub, monkeypatch
     a.add_property(theta=torch.randn(20, 3), emergent_property=torch.randn(20, 1))
     a.train(training_batch_size=200, max_num_epochs=1)
     assert steps
+
+
+def test_find_directions_orients_each_eigenvector_individually(
+    posterior_stub, monkeypatch
+) -> None:
+    """Each eigenvector must align with the mean gradient, even with mixed signs."""
+    net = torch.nn.Linear(2, 1, bias=False)
+    with torch.no_grad():
+        net.weight.copy_(torch.tensor([[3.0, -1.0]]))
+
+    a = ActiveSubspace(posterior_stub)
+    a.add_property(
+        theta=torch.randn(20, 2),
+        emergent_property=torch.randn(20, 1),
+        model=net,
+    )
+    a._regression_net = net
+
+    # Return eigenvectors where column 0 points opposite to E[grad f] = [3, -1]
+    # and column 1 already aligns with it, so a global sign flip cannot fix both.
+    orig_eigh = torch.linalg.eigh
+
+    def eigh_with_mixed_signs(mat, UPLO="U"):
+        evals, _ = orig_eigh(mat, UPLO=UPLO)
+        evecs = torch.tensor([[0.0, 1.0], [1.0, 0.0]], dtype=mat.dtype)
+        return evals, evecs
+
+    monkeypatch.setattr(torch.linalg, "eigh", eigh_with_mixed_signs)
+    _evals, evecs = a.find_directions(
+        norm_gradients_to_prior=False, num_monte_carlo_samples=16
+    )
+
+    expected_grad = torch.tensor([3.0, -1.0])
+    assert torch.all(expected_grad @ evecs >= 0)
