@@ -100,6 +100,7 @@ class MarginalTrainer:
 
         self._device = process_device(device)
         self._neural_net = None
+        self._x_chunks: list[Tensor] = []
 
         self._show_progress_bars = show_progress_bars
         self._val_loss = float("Inf")
@@ -221,11 +222,11 @@ class MarginalTrainer:
                 "x must be a torch.Tensor of dtype float32, got "
                 f"{type(x).__name__} of dtype {getattr(x, 'dtype', None)}."
             )
-        self._x = x
+        self._x_chunks.append(x)
         return self
 
     def get_samples(self) -> Tensor:
-        return self._x
+        return torch.cat(self._x_chunks)
 
     def loss(self, x: Tensor) -> Tensor:
         """Return loss.

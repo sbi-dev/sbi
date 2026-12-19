@@ -159,6 +159,16 @@ def test_marginal_trainer_exhausted_epoch_budget_returns_the_best_weights():
     )
 
 
+def test_marginal_trainer_appends_samples():
+    """`append_samples` replaced the earlier samples instead of adding to them."""
+    x1, x2 = torch.randn(50, 2), torch.randn(70, 2)
+
+    trainer = MarginalTrainer(show_progress_bars=False)
+    trainer.append_samples(x1).append_samples(x2)
+
+    assert torch.equal(trainer.get_samples(), torch.cat([x1, x2]))
+
+
 @pytest.mark.parametrize("x_shape", [(100,), (100, 2, 3)])
 def test_marginal_trainer_flattens_each_row(x_shape):
     """Test that marginal flows train on flat rows and score one value per row."""
