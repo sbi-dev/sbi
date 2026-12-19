@@ -258,13 +258,13 @@ def test_vector_field_posterior_ode_rejects_iid_and_guidance():
     assert posterior.potential_fn is potential_fn, "A rejected call keeps the binding."
 
 
-def _trainer_with_scripted_validation(losses):
+def _trainer_with_scripted_validation(losses, method=NPE):
     """A trainer whose validation losses follow `losses`, then repeat the last one."""
     prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
     theta = prior.sample((200,))
     x = theta + 0.1 * torch.randn_like(theta)
 
-    inference = NPE(prior=prior, show_progress_bars=False)
+    inference = method(prior=prior, show_progress_bars=False)
     inference.append_simulations(theta, x)
 
     scripted = iter(losses)
@@ -421,6 +421,21 @@ def test_best_val_loss_resets_between_runs():
         inference.train(max_num_epochs=1, force_first_round_loss=True)
 
     assert inference._best_val_loss > float("-inf")
+
+
+def test_noisy_loss_stopping_judges_the_smoothed_validation_loss():
+    """The vector field trainers' stopping rule compares the moving average of the
+    validation loss, the series it takes the spread from, not the raw loss.
+
+    One raw outlier (1.0) is the raw best; the moving average never gets near it.
+    """
+    inference = _trainer_with_scripted_validation([10.0, 1.0, 10.0], method=FMPE)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        inference.train(max_num_epochs=20, stop_after_epochs=2, ema_loss_decay=0.5)
+
+    smoothed = inference.summary["validation_loss"]
+    assert inference.summary["best_validation_loss"] == [min(smoothed)]
 
 
 # NPSE shares `_get_losses` with FMPE, so FMPE covers it.

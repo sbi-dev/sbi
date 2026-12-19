@@ -81,13 +81,14 @@ def _converged_on_noisy_loss(self, stop_after_epochs: int) -> bool:
 
     Diffusion or flow matching objectives are inherently more stochastic than MLE
     for e.g. NPE because they additionally add "noise" by construction. We hence
-    use a statistical approach to detect convergence by tracking standard deviation
-    of validation losses. Training is considered converged when the current loss is
-    significantly worse than the best loss for a sustained period (more than 2 std
-    deviations above best).
+    use a statistical approach to detect convergence on the exponential moving
+    average of the validation loss, as logged in `_summary["validation_loss"]`.
+    Training is considered converged when the averaged loss is significantly worse
+    than its best for a sustained period (more than 2 std deviations above best).
+    The best weights are those of the epoch with the lowest averaged loss.
 
-    NOTE: The standard deviation of the `validation_loss `is computed in a running
-        fashion over the most recent 2 × stop_after_epochs loss values.
+    NOTE: The standard deviation of the averaged loss is computed in a running
+        fashion over the most recent 2 × stop_after_epochs values.
 
     Args:
         stop_after_epochs: How many fruitless epochs to let pass before stopping.
@@ -100,9 +101,13 @@ def _converged_on_noisy_loss(self, stop_after_epochs: int) -> bool:
     assert self._neural_net is not None, "Initialize self._neural_net."
     neural_net = self._neural_net
 
+    # The rule judges the logged moving average of the validation loss, the same
+    # series its spread comes from; the raw loss of a single epoch is too noisy.
+    val_loss = self._summary["validation_loss"][-1]
+
     # Check if we have a new best loss
-    if self._val_loss < self._best_val_loss:
-        self._best_val_loss = self._val_loss
+    if val_loss < self._best_val_loss:
+        self._best_val_loss = val_loss
         self._epochs_since_last_improvement = 0
         self._best_model_state_dict = deepcopy(neural_net.state_dict())
     else:
@@ -116,7 +121,7 @@ def _converged_on_noisy_loss(self, stop_after_epochs: int) -> bool:
 
             # Calculate how many standard deviations the current loss is from the
             # best
-            diff_to_best = self._val_loss - self._best_val_loss
+            diff_to_best = val_loss - self._best_val_loss
             # Consider it "no improvement" if current loss is significantly
             # worse than the best loss (more than 2 std deviations above best)
             # This accounts for natural fluctuations while being sensitive to
@@ -486,7 +491,8 @@ class VectorFieldTrainer(
                 to the simulations `x` (optional). See Lueckmann, Gonçalves et al.,
                 NeurIPS 2017. If `None`, no calibration is used.
             ema_loss_decay: Loss decay strength for exponential moving average of
-                training and validation losses.
+                training and validation losses. Early stopping and the choice of
+                the best weights use the averaged validation loss.
             validation_times: Diffusion times at which to evaluate the validation loss
                 to reduce variance of validation loss.
             validation_times_nugget: As both diffusion and flow matching losses often
@@ -1000,7 +1006,8 @@ class MaskedVectorFieldTrainer(
                 to the simulations `x` (optional). See Lueckmann, Gonçalves et al.,
                 NeurIPS 2017. If `None`, no calibration is used.
             ema_loss_decay: Loss decay strength for exponential moving average of
-                training and validation losses.
+                training and validation losses. Early stopping and the choice of
+                the best weights use the averaged validation loss.
             validation_times: Diffusion times at which to evaluate the validation loss
                 to reduce variance of validation loss.
             validation_times_nugget: As both diffusion and flow matching losses often
