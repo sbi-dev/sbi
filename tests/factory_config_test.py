@@ -33,11 +33,14 @@ from sbi.neural_nets.factory import (
 from sbi.neural_nets.net_builders.estimator_configs import (
     _CLASSIFIER_CONFIGS,
     _DENSITY_CONFIGS,
+    MarginalNSFConfig,
     MixedConfig,
     NSFConfig,
+    ZukoNSFConfig,
     _mixed_config_from_factory_kwargs,
 )
 from sbi.neural_nets.net_builders.mixed_nets import build_mnle
+from sbi.utils.nn_utils import check_net_device
 
 THETA, X = torch.randn(100, 3), torch.randn(100, 5)
 
@@ -77,7 +80,8 @@ def test_factory_warns_on_unknown_kwargs(factory_fn, factory_args, bad_kwarg):
     "factory_fn,model,kwarg",
     [
         (posterior_nn, "mdn", {"num_bins": 20}),
-        (posterior_nn, "mdn", {"num_transforms": 3}),
+        (posterior_nn, "mdn", {"num_transforms": 5}),
+        (likelihood_nn, "mnle", {"flow_model": "mdn", "num_transforms": 5}),
         (likelihood_nn, "made", {"num_components": 5}),
         (posterior_nn, "maf", {"num_bins": 20}),
         (classifier_nn, "linear", {"hidden_features": 64}),
@@ -94,6 +98,7 @@ def test_factory_warns_on_unknown_kwargs(factory_fn, factory_args, bad_kwarg):
     ids=[
         "mdn-bins",
         "mdn-transforms",
+        "mnle-mdn-transforms",
         "made-components",
         "maf-bins",
         "linear-width",
@@ -148,6 +153,44 @@ def test_num_bins_still_reaches_the_zuko_flows():
 
 
 @pytest.mark.parametrize(
+    "factory_fn,batch_input,batch_condition",
+    [(posterior_nn, THETA, X), (likelihood_nn, X, THETA)],
+    ids=["posterior", "likelihood"],
+)
+@pytest.mark.parametrize("num_transforms", [None, 5])
+def test_num_transforms_reaches_zuko_nsf_when_set(
+    factory_fn, batch_input, batch_condition, num_transforms
+):
+    """An explicit 5 must not read as unset: `zuko_nsf` defaults to 3."""
+    estimator = factory_fn("zuko_nsf", num_transforms=num_transforms)(THETA, X)
+    config = (
+        ZukoNSFConfig()
+        if num_transforms is None
+        else ZukoNSFConfig(num_transforms=num_transforms)
+    )
+    expected = config.build(batch_input=batch_input, batch_condition=batch_condition)
+
+    assert sum(p.numel() for p in estimator.parameters()) == sum(
+        p.numel() for p in expected.parameters()
+    )
+
+
+@pytest.mark.parametrize("num_transforms", [None, 5])
+def test_num_transforms_reaches_marginal_nsf_when_set(num_transforms):
+    """An explicit 5 must not read as unset: marginal NSF defaults to 3."""
+    estimator = marginal_nn(ZukoFlowType.NSF, num_transforms=num_transforms)(X)
+    config = (
+        MarginalNSFConfig()
+        if num_transforms is None
+        else MarginalNSFConfig(num_transforms=num_transforms)
+    )
+
+    assert sum(p.numel() for p in estimator.parameters()) == sum(
+        p.numel() for p in config.build(X).parameters()
+    )
+
+
+@pytest.mark.parametrize(
     "factory_fn,input_dim,condition_dim",
     [(posterior_nn, 3, 5), (likelihood_nn, 5, 3)],
     ids=["posterior", "likelihood"],
@@ -158,6 +201,18 @@ def test_factories_keep_their_roles(factory_fn, input_dim, condition_dim):
 
     assert estimator.input_shape == torch.Size([input_dim])
     assert estimator.condition_shape == torch.Size([condition_dim])
+
+
+def test_check_net_device_handles_nets_without_parameters():
+    """A net without tensors stays as it is; one with only buffers moves."""
+    flatten = torch.nn.Flatten()
+    assert check_net_device(flatten, "meta") is flatten
+
+    # Without affine weights, batch norm keeps only its running statistics.
+    with pytest.warns(UserWarning, match="Moving it to meta"):
+        net = check_net_device(torch.nn.BatchNorm1d(2, affine=False), "meta")
+
+    assert net.running_mean.device.type == "meta"
 
 
 def test_posterior_nn_accepts_valid_extra_kwargs():
@@ -277,6 +332,35 @@ def test_mixed_treats_another_models_field_set_to_none_as_unset(flow_model, name
     explicit_none = build_mnle(mixed, theta, flow_model=flow_model, **{name: None})
 
     _assert_same_net(omitted, explicit_none)
+
+
+@pytest.mark.parametrize(
+    "factory_fn,model",
+    [(posterior_nn, "mnpe"), (likelihood_nn, "mnle")],
+    ids=["posterior", "likelihood"],
+)
+@pytest.mark.parametrize("num_transforms", [None, 5])
+def test_num_transforms_reaches_the_mixed_zuko_nsf_when_set(
+    factory_fn, model, num_transforms
+):
+    """The mixed route builds its continuous part apart from the plain one."""
+    mixed, theta = _mixed_batches()
+    factory_args = (mixed, X) if factory_fn is posterior_nn else (theta, mixed)
+    config_args = (mixed, X) if factory_fn is posterior_nn else (mixed, theta)
+    continuous = (
+        ZukoNSFConfig()
+        if num_transforms is None
+        else ZukoNSFConfig(num_transforms=num_transforms)
+    )
+
+    estimator = factory_fn(model, flow_model="zuko_nsf", num_transforms=num_transforms)(
+        *factory_args
+    )
+    expected = MixedConfig(continuous=continuous).build(*config_args)
+
+    assert sum(p.numel() for p in estimator.parameters()) == sum(
+        p.numel() for p in expected.parameters()
+    )
 
 
 @pytest.mark.parametrize(
@@ -434,7 +518,7 @@ def test_none_means_no_z_scoring(factory_fn, z_kwargs):
         return [
             type(m).__name__
             for m in net.modules()
-            if type(m).__name__ in ("Standardize", "PointwiseAffineTransform")
+            if type(m).__name__ in ("Standardize", "StandardizingTransform")
         ]
 
     assert standardizing(from_none) == []

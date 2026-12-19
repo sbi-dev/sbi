@@ -8,7 +8,10 @@ import pytest
 import torch
 from torch import eye, ones, zeros
 
-from sbi.inference.posteriors.mcmc_posterior import build_from_potential
+from sbi.inference.posteriors.mcmc_posterior import (
+    MCMCPosterior,
+    build_from_potential,
+)
 from sbi.inference.posteriors.posterior_parameters import MCMCPosteriorParameters
 from sbi.samplers.mcmc.slice_numpy import (
     SliceSampler,
@@ -121,6 +124,50 @@ def test_c2st_slice_np_vectorized_parallelized_on_Gaussian(
     }[slice_sampler]
 
     check_c2st(samples, target_samples, alg=alg)
+
+
+@pytest.mark.mcmc
+def test_slice_np_serial_thins_once(monkeypatch):
+    """`SliceSamplerSerial.run(n)` takes n steps per chain, like the vectorized one."""
+    num_dim, num_steps, tuning, thin = 2, 30, 10, 3
+    num_updates = []
+    sample_from_conditional = SliceSampler._sample_from_conditional
+
+    def counted(self, *args, **kwargs):
+        num_updates.append(1)
+        return sample_from_conditional(self, *args, **kwargs)
+
+    monkeypatch.setattr(SliceSampler, "_sample_from_conditional", counted)
+    sampler = SliceSamplerSerial(
+        log_prob_fn=lambda theta: -0.5 * np.sum(theta**2),
+        init_params=np.zeros((1, num_dim)),
+        num_chains=1,
+        thin=thin,
+        tuning=tuning,
+        verbose=False,
+    )
+    samples = sampler.run(num_steps)
+
+    assert samples.shape == (1, num_steps // thin, num_dim)
+    # One update per dimension in each tuning step and each MCMC step.
+    assert len(num_updates) == num_dim * (tuning + num_steps)
+
+
+def test_mcmc_method_sets_the_sampling_method():
+    prior = BoxUniform(-ones(2), ones(2))
+    posterior = MCMCPosterior(
+        lambda theta, x_o: prior.log_prob(theta),
+        proposal=prior,
+        method="slice_np_vectorized",
+    )
+
+    posterior.mcmc_method = "slice_np"
+    assert posterior.method == posterior.mcmc_method == "slice_np"
+    assert posterior.set_mcmc_method("slice_np_vectorized") is posterior
+    assert posterior.method == "slice_np_vectorized"
+    with pytest.raises(NotImplementedError):
+        posterior.set_mcmc_method("slice_typo")
+    assert posterior.method == "slice_np_vectorized"
 
 
 @pytest.mark.mcmc
@@ -258,6 +305,33 @@ def test_latest_sample_raises_when_more_chains_than_stored():
     posterior.sample(
         (10,), num_chains=2, init_strategy="latest_sample", show_progress_bars=False
     )
+
+
+@pytest.mark.mcmc
+def test_latest_sample_batched_continues_each_x_own_chains():
+    """Each x of `sample_batched` continues its own chains, also with fewer chains."""
+    prior = BoxUniform(low=-2 * ones(2), high=2 * ones(2))
+
+    def potential_fn(theta, x):
+        return -((theta - x) ** 2).sum(axis=-1)
+
+    posterior = build_from_potential(potential_fn, prior, x=zeros(1, 2))
+    x = torch.tensor([[-1.0, -1.0], [1.0, 1.0]])
+    posterior.sample_batched((5,), x=x, num_chains=3, show_progress_bars=False)
+    stored = posterior._mcmc_init_params
+    assert stored.untyped_storage().nbytes() == stored.nbytes  # not the whole trace
+
+    # Rows 0-2 hold the chains of x[0], rows 3-5 those of x[1].
+    initial_params = posterior._get_initial_params_batched(
+        x, "latest_sample", 2, num_workers=1, show_progress_bars=False
+    )
+    assert torch.equal(initial_params, stored[[0, 1, 3, 4]])
+
+    # The stored chains belong to two x; a single x cannot continue them.
+    with pytest.raises(ValueError, match="sampled 2 x"):
+        posterior.sample(
+            (5,), x=x[1], init_strategy="latest_sample", show_progress_bars=False
+        )
 
 
 @pytest.mark.mcmc

@@ -7,7 +7,6 @@ from typing import Callable, Dict, List, Tuple, Union
 import torch
 from scipy.stats import kstest, uniform
 from torch import Tensor
-from tqdm.auto import tqdm
 
 from sbi.inference import DirectPosterior, VectorFieldPosterior
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
@@ -17,6 +16,7 @@ from sbi.utils.diagnostics_utils import (
     remove_nans_and_infs_in_x,
 )
 from sbi.utils.metrics import c2st
+from sbi.utils.pbar import tqdm
 
 
 def run_sbc(
@@ -51,13 +51,18 @@ def run_sbc(
         reduce_fns: Function used to reduce the parameter space into 1D.
             Simulation-based calibration can be recovered by setting this to the
             string `"marginals"`. Sample-based expected coverage can be recovered
-            by setting it to `posterior.log_prob` (as a Callable).
+            by setting it to `posterior.log_prob` (as a Callable), or to
+            `posterior.potential` for MCMC and rejection posteriors.
         num_workers: Number of CPU cores to use in parallel.
         show_progress_bar: Whether to display a progress bar over SBC runs.
         use_batched_sampling: Whether to use batched sampling for posterior samples.
 
     Returns:
         ranks: Ranks of the ground truth parameters under the inferred posterior.
+            Ties with the ground truth (discrete parameters) are broken at random:
+            a uniformly drawn number of the tied samples counts as below it, so
+            that ranks stay uniform under calibration (Smith 1985). Such ranks vary
+            between calls unless the torch seed is fixed.
         dap_samples: Samples from the data-averaged posterior.
     """
     # Remove NaNs and infinities from the input data.
@@ -91,9 +96,10 @@ def run_sbc(
 
             def wrapped_reduce_fn(theta: Tensor, x: Tensor) -> Tensor:
                 """Wrap reduce function to ensure VIPosterior is trained."""
-                # Train the posterior on the current x if needed
-                posterior.set_default_x(x)
-                posterior.train(show_progress_bar=False)
+                # An amortized q covers every x; training would replace it.
+                if posterior._mode != "amortized":
+                    posterior.set_default_x(x)
+                    posterior.train(show_progress_bar=False)
                 return original_reduce_fn(theta, x)
 
             return wrapped_reduce_fn
@@ -174,14 +180,21 @@ def _run_sbc(
         # For each reduce_fn (e.g., per marginal for SBC)
         for dim_idx, reduce_fn in enumerate(reduce_fns):
             # Rank posterior samples against true parameter, reduced to 1D
-            ranks[sbc_idx, dim_idx] = (
-                (
-                    reduce_fn(posterior_samples[:, sbc_idx, :], x_i)
-                    < reduce_fn(true_theta.unsqueeze(0), x_i)
-                )
-                .sum()
-                .item()
-            )
+            values = reduce_fn(posterior_samples[:, sbc_idx, :], x_i)
+            reference = reduce_fn(true_theta.unsqueeze(0), x_i)
+            # Compare at the lower precision of the two, else the upcast side
+            # misses ties on levels such as 0.1.
+            if values.is_floating_point() and reference.is_floating_point():
+                if torch.finfo(values.dtype).eps > torch.finfo(reference.dtype).eps:
+                    reference = reference.to(values.dtype)
+                else:
+                    values = values.to(reference.dtype)
+            num_below = int((values < reference).sum())
+            num_tied = int((values == reference).sum())
+            # Break ties uniformly, so that discrete posteriors get uniform ranks.
+            # Without ties, no random number is drawn.
+            tie_offset = int(torch.randint(num_tied + 1, ())) if num_tied else 0
+            ranks[sbc_idx, dim_idx] = num_below + tie_offset
 
     return ranks
 
@@ -233,7 +246,10 @@ def get_nltp(thetas: Tensor, xs: Tensor, posterior: NeuralPosterior) -> Tensor:
     and NPSE.
     With a bounded prior, `log_prob()` estimates a leakage correction for each `x`.
     For vector field posteriors (FMPE, NPSE), this needs ODE sampling for each `x`
-    and can be slow.
+    and can be slow. When no posterior draw for an `x` falls inside the prior, its
+    NLTP is NaN: drop these rows and report how many there are. With 95% confidence,
+    such a row has a mass below about 3e-6 for NPE, but below about 3e-4 for FMPE and
+    NPSE, because their default `max_num_draws` differ (see `leakage_correction()`).
 
     Args:
         thetas: Parameters (sampled from the prior) for which to calculate NLTP values.
@@ -276,9 +292,11 @@ def check_sbc(
 
     Args:
         ranks: Ranks for each SBC run and for each model parameter,
-            shape (N, dim_parameters)
-        prior_samples: N samples from the prior
-        dap_samples: N samples from the data-averaged posterior
+            shape (N, dim_parameters), or (N,) for a single parameter.
+        prior_samples: N samples from the prior, shape (N, dim_parameters), or
+            (N,) for a single parameter.
+        dap_samples: N samples from the data-averaged posterior, shape
+            (N, dim_parameters), or (N,) for a single parameter.
         num_posterior_samples: Number of posterior samples used for SBC ranking.
         num_c2st_repetitions: Number of times C2ST is repeated to estimate robustness.
 
@@ -289,7 +307,8 @@ def check_sbc(
           seed is fixed, see `check_uniformity_frequentist`.
         - c2st_ranks: C2ST accuracy between ranks and the discrete uniform baseline,
           one for each dim_parameters.
-        - c2st_dap: C2ST accuracy between prior and DAP samples, single value.
+        - c2st_dap: C2ST accuracy between prior and DAP samples,
+          one for each dim_parameters.
     """
     if ranks.shape[0] < 100:
         warnings.warn(
@@ -298,6 +317,13 @@ def check_sbc(
             "recommend using at least 100.",
             stacklevel=2,
         )
+
+    if ranks.ndim == 1:
+        ranks = ranks.unsqueeze(1)
+    if prior_samples.ndim == 1:
+        prior_samples = prior_samples.unsqueeze(1)
+    if dap_samples.ndim == 1:
+        dap_samples = dap_samples.unsqueeze(1)
 
     # Run uniformity checks
     ks_pvals = check_uniformity_frequentist(ranks, num_posterior_samples)
@@ -397,13 +423,13 @@ def check_uniformity_c2st(
     c2st_scores = torch.tensor([
         [
             c2st(
-                rks.unsqueeze(1).float(),
+                rks.unsqueeze(1),
                 torch.randint(
                     0,
                     num_posterior_samples + 1,
                     (ranks.shape[0], 1),
                     device=ranks.device,
-                ).float(),
+                ),
             )
             for rks in ranks.T
         ]

@@ -10,12 +10,17 @@ from pyro.infer.predictive import Predictive
 from torch.distributions import constraints
 
 from sbi.inference import NLE, NPE, NRE
+from sbi.simulators.linear_gaussian import true_posterior_linear_gaussian_mvn_prior
 from sbi.utils.metrics import check_c2st
 from sbi.utils.pyroutils import (
     ConditionalDensityEstimatorDistribution,
     RatioEstimatorDistribution,
     get_transforms,
     to_pyro_distribution,
+)
+from tests.test_utils import (
+    ExactLinearGaussianLikelihood,
+    exact_linear_gaussian_ratio_estimator,
 )
 
 
@@ -31,38 +36,6 @@ def single_level_prior_theta(num_dim=10):
     mu_0 = torch.zeros(num_dim)
     sigma_0 = torch.ones(num_dim) * 1.0
     return dist.MultivariateNormal(mu_0, torch.diag(sigma_0))
-
-
-def pyro_gaussian_model(x_o=None, num_dim=None, num_trials=1, sigma_x=0.5):
-    """
-    Pyro model for Bayesian inference with Gaussian likelihoods.
-
-    Args:
-        x_o (torch.Tensor, optional): Observed data (N, D), if available.
-
-    Returns:
-        Pyro model for inference.
-    """
-    if num_dim is None:
-        if x_o is not None:
-            num_dim = x_o.shape[-1]
-        else:
-            raise ValueError("num_dim must be provided if x_o is not provided")
-
-    theta = pyro.sample("theta", single_level_prior_theta(num_dim))  # Shape: (D,)
-
-    # Sample observations (batch shape: N, event shape: D)
-    with pyro.plate("trials", num_trials):
-        x = pyro.sample(
-            "x",
-            dist.MultivariateNormal(theta, sigma_x**2 * torch.eye(num_dim)),
-            obs=x_o,
-        )
-
-    if x_o is None:
-        return theta, x
-    else:
-        return x_o
 
 
 def hierarchical_gaussian_model(
@@ -108,21 +81,6 @@ def hierarchical_gaussian_model(
 
 
 @pytest.fixture
-def data_and_pyro_gaussian_mcmc_samples(num_dim, num_trials, num_samples, warmup_steps):
-    """Generate observed data and return MCMC samples from the true model."""
-    # Get data we will condition on
-    _, x_o = pyro_gaussian_model(num_trials=num_trials, num_dim=num_dim)
-
-    # Get MCMC samples from a model using the true likelihood
-    nuts_kernel = NUTS(pyro_gaussian_model)
-    mcmc = MCMC(nuts_kernel, num_samples=num_samples, warmup_steps=warmup_steps)
-    mcmc.run(x_o=x_o)
-    pyro_samples = mcmc.get_samples()["theta"]
-
-    return x_o, pyro_samples
-
-
-@pytest.fixture
 def data_and_pyro_hierarchical_gaussian_mcmc_samples(
     num_subjects, num_trials, num_samples, warmup_steps
 ):
@@ -143,21 +101,11 @@ def data_and_pyro_hierarchical_gaussian_mcmc_samples(
 
 
 @pytest.fixture
-def num_simulations(trainer_cls, num_trials, num_dim, num_subjects):
-    num_simulations = num_dim * num_subjects * num_trials * 400
+def num_simulations(trainer_cls, num_trials, num_subjects):
+    num_simulations = num_subjects * num_trials * 400
     if trainer_cls is NRE:
         num_simulations *= 6
     return num_simulations
-
-
-@pytest.fixture
-def gaussian_simulation_data(num_simulations, num_dim):
-    samples = Predictive(
-        pyro_gaussian_model, num_samples=num_simulations, parallel=True
-    )(num_dim=num_dim, num_trials=1)
-    theta = samples['theta'].squeeze(1)
-    x = samples['x'].squeeze(1)
-    return theta, x
 
 
 @pytest.fixture
@@ -277,9 +225,14 @@ def test_estimator_distribution_basic_properties(
             estimator_dist.sample(torch.Size([3]))
         x_samples = torch.distributions.Normal(theta, 1.0).sample(torch.Size([3]))
 
-    # Test log_prob method
-    assert estimator_dist.log_prob(x).shape == torch.Size([num_simulations])
-    assert estimator_dist.log_prob(x_samples).shape == torch.Size([3, num_simulations])
+    # Test log_prob method: each row is scored under its own condition
+    if trainer_cls is NRE:
+        expected = density_estimator.unnormalized_log_ratio(theta, x)
+    else:
+        expected = density_estimator.log_prob(x.unsqueeze(0), condition=theta)[0]
+    torch.testing.assert_close(estimator_dist.log_prob(x), expected)
+    expected = torch.stack([estimator_dist.log_prob(xs) for xs in x_samples])
+    torch.testing.assert_close(estimator_dist.log_prob(x_samples), expected)
 
     # Test expand method
     estimator_dist_expanded = estimator_dist.expand(torch.Size([2, num_simulations]))
@@ -293,70 +246,62 @@ def test_estimator_distribution_basic_properties(
     assert estimator_dist_expanded.estimator == estimator_dist.estimator
 
 
+# SCALE != 1 makes the likelihood asymmetric in theta and x, so a wrapper that swaps
+# them gives a different posterior.
+SCALE = 2.0
+SHIFT = 0.0
+SIGMA_X = 0.5
+
+
 @pytest.mark.slow
-@pytest.mark.parametrize("num_subjects", [1])  # unused, required by fixture
-@pytest.mark.parametrize("num_samples", [1_000])
-@pytest.mark.parametrize("warmup_steps", [750])
 @pytest.mark.parametrize("num_dim", [3, 5])
 @pytest.mark.parametrize("num_trials", [1, 5])
 @pytest.mark.parametrize(
-    "trainer_cls, distribution_cls",
-    [
-        (NLE, ConditionalDensityEstimatorDistribution),
-        (NRE, RatioEstimatorDistribution),
-    ],
+    "distribution_cls",
+    [ConditionalDensityEstimatorDistribution, RatioEstimatorDistribution],
 )
-def test_pyro_gaussian_model(
-    data_and_pyro_gaussian_mcmc_samples,
-    trainer_cls,
-    distribution_cls,
-    num_dim,
-    num_trials,
-    gaussian_simulation_data,
-    num_samples,
-    warmup_steps,
-):
-    """Test consistency of MCMC samples between the true and estimated likelihood."""
-    x_o, pyro_samples = data_and_pyro_gaussian_mcmc_samples
+def test_pyro_gaussian_model(distribution_cls, num_dim, num_trials):
+    """NUTS through an estimator wrapper recovers the exact Gaussian posterior.
 
-    theta, x = gaussian_simulation_data
-    prior = single_level_prior_theta(num_dim=num_dim)
-    trainer = trainer_cls(prior=prior).append_simulations(theta=theta, x=x)
-    density_estimator = trainer.train()
+    The estimators compute the true likelihood, so a failure points at the wrapper
+    or its use in a Pyro model, not at training.
+    """
+    exact = dict(scale=SCALE, shift=SHIFT, sigma=SIGMA_X)
+    if distribution_cls is RatioEstimatorDistribution:
+        likelihood = exact_linear_gaussian_ratio_estimator(num_dim, **exact)
+    else:
+        likelihood = ExactLinearGaussianLikelihood(num_dim, **exact)
 
-    # Define a model that uses the estimated likelihood
+    prior = single_level_prior_theta(num_dim)
+
     def sbi_pyro_model(likelihood, x_o=None):
-        theta = pyro.sample("theta", single_level_prior_theta(num_dim))  # (D,)
-
+        theta = pyro.sample("theta", prior)
         with pyro.plate("trials", num_trials):
-            x = pyro.sample("x", distribution_cls(likelihood, theta), obs=x_o)
+            return pyro.sample("x", distribution_cls(likelihood, theta), obs=x_o)
 
-        if x_o is None:
-            return theta, x
-        else:
-            return x_o
+    theta_o = prior.sample()
+    x_o = dist.Normal(SCALE * theta_o + SHIFT, SIGMA_X).sample((num_trials,))
+    if distribution_cls is ConditionalDensityEstimatorDistribution:
+        assert sbi_pyro_model(likelihood).shape == x_o.shape
 
-    if trainer_cls is not NRE:
-        _, _ = sbi_pyro_model(density_estimator)
-    sbi_pyro_model(density_estimator, x_o=x_o)
+    mcmc = MCMC(NUTS(sbi_pyro_model), num_samples=1_000, warmup_steps=500)
+    mcmc.run(likelihood=likelihood, x_o=x_o)
+    samples = mcmc.get_samples()["theta"]
 
-    # Get MCMC samples from a model that uses the estimated likelihood
-    nuts_kernel = NUTS(sbi_pyro_model)
-    mcmc = MCMC(nuts_kernel, num_samples=num_samples, warmup_steps=warmup_steps)
-    mcmc.run(x_o=x_o, likelihood=density_estimator)
-    sbi_samples = mcmc.get_samples()["theta"]
-
-    # Compare posterior samples
-    check_c2st(
-        sbi_samples,
-        pyro_samples,
-        tol=0.1,
-        alg=f"pyro MCMC vs SBI-pyro-{trainer_cls.__name__} MCMC",
+    # (x - SHIFT) / SCALE ~ N(theta, (SIGMA_X / SCALE)^2 I): a shift-only likelihood.
+    exact_posterior = true_posterior_linear_gaussian_mvn_prior(
+        (x_o - SHIFT) / SCALE,
+        torch.zeros(num_dim),
+        (SIGMA_X / SCALE) ** 2 * torch.eye(num_dim),
+        prior.mean,
+        prior.covariance_matrix,
     )
+    exact_samples = exact_posterior.sample((1_000,))
+
+    check_c2st(samples, exact_samples, alg=f"NUTS with {distribution_cls.__name__}")
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize("num_dim", [1])  # unused, required by fixture
 @pytest.mark.parametrize("num_samples", [1_000])
 @pytest.mark.parametrize("warmup_steps", [500])
 @pytest.mark.parametrize("num_trials", [1, 3])

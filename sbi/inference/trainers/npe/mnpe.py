@@ -2,10 +2,10 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 import warnings
-from typing import Any, ClassVar, Dict, Literal, Optional, Tuple, Union
+from typing import Any, Callable, ClassVar, Dict, Literal, Optional, Tuple, Union
 
+from torch import Tensor
 from torch.distributions import Distribution
-from torch.utils.tensorboard.writer import SummaryWriter
 
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.inference.posteriors.posterior_parameters import (
@@ -16,14 +16,22 @@ from sbi.inference.posteriors.posterior_parameters import (
     VIPosteriorParameters,
 )
 from sbi.inference.trainers.npe.npe_c import NPE_C
+from sbi.inference.trainers.vfpe.base_vf_inference import (
+    _converged_on_noisy_loss,
+    _ema_losses,
+)
 from sbi.neural_nets import posterior_nn
 from sbi.neural_nets.estimators import MixedDensityEstimator
 from sbi.neural_nets.estimators.base import ConditionalEstimatorBuildFn
+from sbi.neural_nets.estimators.mixed_density_estimator import _VectorFieldDensity
 from sbi.neural_nets.net_builders.estimator_configs import (
     MixedConfig,
 )
 from sbi.sbi_types import Tracker
 from sbi.utils.sbiutils import del_entries
+
+# The vector field trainers' default weight of the current epoch's loss.
+_EMA_LOSS_DECAY = 0.1
 
 
 class MNPE(NPE_C):
@@ -36,7 +44,7 @@ class MNPE(NPE_C):
     net will only operate on the continuous parameters, note this to design the
     dimension of the embedding net.
 
-    Example:
+    Example
     --------
 
     ::
@@ -54,7 +62,7 @@ class MNPE(NPE_C):
         discrete_theta = torch.randint(low=0, high=2, size=(100, dim_theta_discrete))
         continuous_theta = torch.randn((num_sims, dim_theta_discrete))
 
-        # Important: the theta must have all continuous paramters first, and
+        # Important: the theta must have all continuous parameters first, and
         # discrete parameters after this.
         theta = torch.cat([continuous_theta, discrete_theta], dim=1)
         x = torch.randn((num_sims, dim_x))
@@ -81,8 +89,9 @@ class MNPE(NPE_C):
             None,
         ] = None,
         device: str = "cpu",
-        logging_level: Union[int, str] = "WARNING",
-        summary_writer: Optional[SummaryWriter] = None,
+        logging_level: Optional[Union[int, str]] = None,
+        *,
+        summary_writer: None = None,
         tracker: Optional[Tracker] = None,
         show_progress_bars: bool = True,
     ):
@@ -101,10 +110,10 @@ class MNPE(NPE_C):
                 can thus be used for shape inference and potentially for
                 z-scoring.
             device: Training device, e.g., "cpu", "cuda" or "cuda:{0, 1, ...}".
-            logging_level: Minimum severity of messages to log. One of the strings
-                INFO, WARNING, DEBUG, ERROR and CRITICAL.
-            summary_writer: Deprecated alias for the TensorBoard summary writer.
-                Use ``tracker`` instead.
+            logging_level: Deprecated, it has no effect and goes in sbi v0.29.0.
+                Use `logging.getLogger("sbi").setLevel(...)` instead.
+            summary_writer: Removed in sbi v0.28.0; passing it raises a `TypeError`.
+                Use `tracker=TensorBoardTracker(summary_writer)` instead.
             tracker: Tracking adapter used to log training metrics. If None, a
                 TensorBoard tracker is used with a default log directory.
             show_progress_bars: Whether to show a progressbar during simulation and
@@ -120,7 +129,8 @@ class MNPE(NPE_C):
                     f"not {density_estimator!r}."
                 )
             warnings.warn(
-                "Passing a string for `density_estimator` is deprecated. "
+                "Passing a string for `density_estimator` is deprecated and will be "
+                "removed in sbi v0.30.0. "
                 "Use MixedConfig(...) instead, e.g. "
                 "`from sbi.neural_nets import MixedConfig`.",
                 FutureWarning,
@@ -143,7 +153,57 @@ class MNPE(NPE_C):
         retrain_from_scratch: bool = False,
         show_train_summary: bool = False,
         dataloader_kwargs: Optional[Dict] = None,
+        *,
+        num_atoms: int = 10,
+        calibration_kernel: Optional[Callable] = None,
+        force_first_round_loss: bool = False,
+        use_combined_loss: bool = False,
     ) -> MixedDensityEstimator:
+        r"""Return density estimator that approximates the distribution $p(\theta|x)$.
+
+        Args:
+            training_batch_size: Training batch size.
+            learning_rate: Learning rate for Adam optimizer.
+            validation_fraction: The fraction of data to use for validation.
+            stop_after_epochs: The number of epochs to wait for improvement on the
+                validation set before terminating training.
+            max_num_epochs: Maximum number of epochs to run. If reached, we stop
+                training even when the validation loss is still decreasing. Otherwise,
+                we train until validation loss increases (see also
+                ``stop_after_epochs``).
+            clip_max_norm: Value at which to clip the total gradient norm in order to
+                prevent exploding gradients. Use None for no clipping.
+            resume_training: Can be used in case training time is limited, e.g. on a
+                cluster. If ``True``, the split between train and validation set, the
+                optimizer, the number of epochs, and the best validation log-prob will
+                be restored from the last time ``.train()`` was called.
+            discard_prior_samples: Whether to discard samples simulated in round 1, i.e.
+                from the prior. Training may be sped up by ignoring such less targeted
+                samples.
+            retrain_from_scratch: Whether to retrain the conditional density
+                estimator for the posterior from scratch each round.
+            show_train_summary: Whether to print the number of epochs and validation
+                loss and leakage after the training.
+            dataloader_kwargs: Additional or updated kwargs to be passed to the training
+                and validation dataloaders (like, e.g., a collate_fn)
+            num_atoms: Number of atoms to use for classification.
+            calibration_kernel: A function to calibrate the loss with respect to the
+                simulations ``x``. See Lueckmann, Gonçalves et al., NeurIPS 2017.
+            force_first_round_loss: If ``True``, train with maximum likelihood,
+                i.e., potentially ignoring the correction for using a proposal
+                distribution different from the prior.
+            use_combined_loss: Whether to train the neural net also on prior samples
+                using maximum likelihood in addition to training it on all samples using
+                atomic loss. The extra MLE loss helps prevent density leaking with
+                bounded priors.
+
+        Returns:
+            Mixed density estimator that approximates the distribution $p(\theta|x)$.
+        """
+        # Before `retrain_from_scratch` replaces the trained net.
+        self._check_round_supported(
+            max(self._data_round_index, default=0), force_first_round_loss
+        )
         density_estimator = super().train(
             **del_entries(locals(), entries=("self", "__class__"))
         )
@@ -153,6 +213,72 @@ class MNPE(NPE_C):
             MixedDensityEstimator but is {type(density_estimator)}."""
         return density_estimator
 
+    @property
+    def _continuous_is_vector_field(self) -> bool:
+        """Whether the continuous part is a flow or score matching estimator."""
+        net = self._neural_net
+        return isinstance(net, MixedDensityEstimator) and isinstance(
+            net.continuous_net, _VectorFieldDensity
+        )
+
+    def _check_round_supported(self, round_: int, force_first_round_loss: bool):
+        """Raise for a later round with a flow or score matching continuous part."""
+        if (
+            round_ > 0
+            and not force_first_round_loss
+            and self._continuous_is_vector_field
+        ):
+            raise NotImplementedError(
+                "Multi-round MNPE is not implemented for a flow or score matching "
+                "continuous part. If the new simulations come from the prior, pass "
+                "`force_first_round_loss=True` to `train()`."
+            )
+
+    def _loss(
+        self,
+        theta: Tensor,
+        x: Tensor,
+        masks: Tensor,
+        proposal: Optional[Any],
+        calibration_kernel: Callable,
+        force_first_round_loss: bool = False,
+    ) -> Tensor:
+        """Return the NPE loss; reject proposal-corrected losses for a vector field
+        continuous part, which would solve an ODE for every atom."""
+        self._check_round_supported(self._round, force_first_round_loss)
+        return super()._loss(
+            theta,
+            x,
+            masks,
+            proposal,
+            calibration_kernel,
+            force_first_round_loss=force_first_round_loss,
+        )
+
+    def _summarize_epoch(
+        self,
+        train_loss: float,
+        val_loss: float,
+        epoch_start_time: float,
+        summarization_kwargs: Dict[str, Any],
+    ) -> None:
+        """Log moving averages of the losses for a vector field continuous part,
+        as the vector field trainers do."""
+        if self._continuous_is_vector_field:
+            train_loss, val_loss = _ema_losses(
+                self._summary, train_loss, val_loss, _EMA_LOSS_DECAY
+            )
+        super()._summarize_epoch(
+            train_loss, val_loss, epoch_start_time, summarization_kwargs
+        )
+
+    def _converged(self, stop_after_epochs: int) -> bool:
+        """Stop on the vector field trainers' rule for noisy losses when the
+        continuous part is a vector field."""
+        if self._continuous_is_vector_field:
+            return _converged_on_noisy_loss(self, stop_after_epochs)
+        return super()._converged(stop_after_epochs)
+
     def build_posterior(
         self,
         density_estimator: Optional[MixedDensityEstimator] = None,
@@ -160,16 +286,18 @@ class MNPE(NPE_C):
         sample_with: Literal[
             "mcmc", "rejection", "vi", "importance", "direct"
         ] = "direct",
-        mcmc_method: Literal[
-            "slice_np",
-            "slice_np_vectorized",
-            "hmc_pyro",
-            "nuts_pyro",
-            "slice_pymc",
-            "hmc_pymc",
-            "nuts_pymc",
-        ] = "slice_np_vectorized",
-        vi_method: Literal["rKL", "fKL", "IW", "alpha"] = "rKL",
+        mcmc_method: Optional[
+            Literal[
+                "slice_np",
+                "slice_np_vectorized",
+                "hmc_pyro",
+                "nuts_pyro",
+                "slice_pymc",
+                "hmc_pymc",
+                "nuts_pymc",
+            ]
+        ] = None,
+        vi_method: Optional[Literal["rKL", "fKL", "IW", "alpha"]] = None,
         direct_sampling_parameters: Optional[Dict[str, Any]] = None,
         mcmc_parameters: Optional[Dict[str, Any]] = None,
         vi_parameters: Optional[Dict[str, Any]] = None,
@@ -193,7 +321,9 @@ class MNPE(NPE_C):
             prior: Prior distribution.
             sample_with: Method to use for sampling from the posterior. Must be one of
                 [`direct` | `mcmc` | `rejection` | `vi` | `importance`].
-            mcmc_method: Method used for MCMC sampling, one of `slice_np`,
+            mcmc_method: Deprecated, removed in sbi v0.29.0: pass
+                `MCMCPosteriorParameters(method=...)` instead. Method used for MCMC
+                sampling (default `slice_np_vectorized`), one of `slice_np`,
                 `slice_np_vectorized`, `hmc_pyro`, `nuts_pyro`, `slice_pymc`,
                 `hmc_pymc`, `nuts_pymc`. `slice_np` is a custom
                 numpy implementation of slice sampling. `slice_np_vectorized` is
@@ -201,7 +331,9 @@ class MNPE(NPE_C):
                 vectorized for `slice_np_vectorized` whereas they are run sequentially
                 for `slice_np`. The samplers ending on `_pyro` are using Pyro, and
                 likewise the samplers ending on `_pymc` are using PyMC.
-            vi_method: Method used for VI, one of [`rKL`, `fKL`, `IW`, `alpha`].
+            vi_method: Deprecated, removed in sbi v0.29.0: pass
+                `VIPosteriorParameters(vi_method=...)` instead. Method used for VI
+                (default `rKL`), one of [`rKL`, `fKL`, `IW`, `alpha`].
             direct_sampling_parameters: Additional kwargs passed to `DirectPosterior`.
             mcmc_parameters: Additional kwargs passed to `MCMCPosterior`.
             vi_parameters: Additional kwargs passed to `VIPosterior`.

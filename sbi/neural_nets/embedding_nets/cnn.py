@@ -2,7 +2,7 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 from math import prod
-from typing import List, Optional, Tuple, Union
+from typing import List, Literal, Optional, Tuple, Union
 
 import torch
 from torch import Tensor, nn
@@ -88,8 +88,43 @@ def get_new_cnn_output_size(
     return tuple(out_after_pool)  # pyright: ignore[reportReturnType]
 
 
+# Maps each `normalization` name to a layer built from (channels, num_groups,
+# use_2d_cnn). Used both to validate the name and to build the layer.
+_NORM_LAYERS = {
+    # One group normalizes over channels and spatial dimensions jointly.
+    "layer": lambda channels, num_groups, use_2d_cnn: nn.GroupNorm(1, channels),
+    "group": lambda channels, num_groups, use_2d_cnn: nn.GroupNorm(
+        num_groups, channels
+    ),
+    "batch": lambda channels, num_groups, use_2d_cnn: (
+        nn.BatchNorm2d(channels) if use_2d_cnn else nn.BatchNorm1d(channels)
+    ),
+}
+
+
 class CNNEmbedding(nn.Module):
-    """Convolutional embedding network with channel-first 1D or 2D inputs."""
+    """Convolutional embedding network with channel-first 1D or 2D inputs.
+
+    Examples
+    --------
+
+    ::
+
+        import torch
+        from sbi.neural_nets.embedding_nets import CNNEmbedding
+
+        embedding_net = CNNEmbedding(
+            input_shape=(28, 28),
+            in_channels=1,
+            output_dim=20,
+        )
+
+        x = torch.randn(32, 1, 28, 28)
+        embeddings = embedding_net(x)
+
+        print(embeddings.shape)
+        # torch.Size([32, 20])
+    """
 
     def __init__(
         self,
@@ -102,49 +137,107 @@ class CNNEmbedding(nn.Module):
         output_dim: int = 20,
         kernel_size: int = 5,
         pool_kernel_size: int = 2,
+        normalization: Optional[Literal["layer", "group", "batch"]] = None,
+        num_groups: Optional[int] = None,
     ):
         """Convolutional embedding network.
 
-        First two layers are convolutional, followed by fully connected layers.
-
-        Automatically infers whether to apply 1D or 2D convolution depending on
-        input_shape.
-        Allows usage of multiple (color) channels by passing in_channels > 1.
+        Applies `num_conv_layers` blocks of convolution, ReLU and max pooling,
+        followed by fully connected layers. A 1D `input_shape` uses `Conv1d` and
+        `MaxPool1d`, a 2D `input_shape` uses `Conv2d` and `MaxPool2d`. Each
+        convolution (stride 1, padding 1) turns a spatial size `n` into
+        `n + 3 - kernel_size`, and each pooling step then divides it by
+        `pool_kernel_size`, rounding down.
 
         Args:
             input_shape: Spatial input shape without batch or channel dimensions, e.g.,
                 (28,) for 1D or (28, 28) for 2D. Inputs may be flat or use
                 channel-first layout.
-            in_channels: Number of image channels, default 1.
-            out_channels_per_layer: Number of out convolutional out_channels for each
-                layer. Must match the number of layers passed below.
-            num_cnn_layers: Number of convolutional layers.
-            num_linear_layers: Number fully connected layer.
-            num_linear_units: Number of hidden units in fully-connected layers.
-            output_dim: Number of output units of the final layer.
-            kernel_size: Kernel size for both convolutional layers.
-            pool_size: pool size for MaxPool1d operation after the convolutional
+            in_channels: Number of input channels, e.g., 3 for RGB images.
+            out_channels_per_layer: Number of output channels of each convolutional
+                layer, one entry per layer. Defaults to 6 channels in the first
+                layer, doubling in each further layer, e.g., `[6, 12]` for two
                 layers.
+            num_conv_layers: Number of convolutional layers.
+            num_linear_layers: Number of fully connected layers.
+            num_linear_units: Number of hidden units in the fully connected layers.
+            output_dim: Number of output units of the final layer.
+            kernel_size: Kernel size of every convolutional layer.
+            pool_kernel_size: Kernel size of the max pooling after every
+                convolutional layer.
+            normalization: Normalization between each convolution and its ReLU:
+                `"layer"` (over channels and spatial dimensions), `"group"`
+                (`num_groups` groups of channels), `"batch"`, or None for none.
+                `"batch"` couples the samples of a training batch: in training
+                mode, each embedding depends on the other samples in its batch.
+            num_groups: Number of channel groups. Required for
+                `normalization="group"` and must divide every entry of
+                `out_channels_per_layer`; must be None otherwise.
+
+        Unlike `"batch"`, `"layer"` and `"group"` do not depend on the batch
+        size (Wu & He, 2018, "Group Normalization"). The default builds the plain
+        network of earlier versions, so saved weights still load.
+
+        Raises:
+            ValueError: If an option is invalid, e.g., if a `"layer"` or
+                `"group"` normalization group would hold a single value, which
+                GroupNorm maps to zero regardless of the input.
         """
         super(CNNEmbedding, self).__init__()
 
-        assert isinstance(input_shape, Tuple), (
-            "input_shape must be a Tuple of size 1 or 2, e.g., (width, [height])."
-        )
-        assert (
-            0 < len(input_shape) < 3
-        ), """input_shape must be a Tuple of size 1 or 2, e.g.,
-            (width, [height]). Number of input channels are passed separately"""
+        if not isinstance(input_shape, tuple):
+            raise TypeError(
+                "input_shape must be a tuple, e.g., (28,) or (28, 28), but got "
+                f"{type(input_shape).__name__}."
+            )
+        if not 0 < len(input_shape) < 3:
+            raise ValueError(
+                "input_shape must have length 1 or 2, e.g., (28,) or (28, 28). "
+                "Pass the number of channels as in_channels."
+            )
 
         use_2d_cnn = len(input_shape) == 2
         conv_module = nn.Conv2d if use_2d_cnn else nn.Conv1d
         pool_module = nn.MaxPool2d if use_2d_cnn else nn.MaxPool1d
 
+        if pool_kernel_size < 1:
+            raise ValueError(
+                f"pool_kernel_size must be at least 1, but got {pool_kernel_size}."
+            )
+        if num_conv_layers < 1:
+            raise ValueError(
+                f"num_conv_layers must be at least 1, but got {num_conv_layers}."
+            )
         if out_channels_per_layer is None:
-            out_channels_per_layer = [6, 12]
-        assert len(out_channels_per_layer) == num_conv_layers, (
-            "out_channels needs as many entries as num_cnn_layers."
-        )
+            out_channels_per_layer = [6 * 2**ii for ii in range(num_conv_layers)]
+        if len(out_channels_per_layer) != num_conv_layers:
+            raise ValueError(
+                f"out_channels_per_layer has {len(out_channels_per_layer)} entries, "
+                f"but num_conv_layers is {num_conv_layers}. Pass one entry per "
+                "convolutional layer."
+            )
+        if normalization is not None and normalization not in _NORM_LAYERS:
+            raise ValueError(
+                f"normalization must be None or one of {list(_NORM_LAYERS)}, but "
+                f"got {normalization!r}."
+            )
+        if normalization == "group":
+            if num_groups is None:
+                raise ValueError("normalization='group' requires num_groups.")
+            if num_groups < 1:
+                raise ValueError(
+                    f"num_groups must be at least 1, but got {num_groups}."
+                )
+            if any(channels % num_groups != 0 for channels in out_channels_per_layer):
+                raise ValueError(
+                    f"num_groups={num_groups} must divide every entry of "
+                    f"out_channels_per_layer={out_channels_per_layer}."
+                )
+        elif num_groups is not None:
+            raise ValueError(
+                "num_groups is only used with normalization='group', but got "
+                f"normalization={normalization!r} and num_groups={num_groups}."
+            )
 
         # define input shape with channel
         self.input_shape = (in_channels, *input_shape)
@@ -156,7 +249,6 @@ class CNNEmbedding(nn.Module):
         padding = 1
 
         for ii in range(num_conv_layers):
-            # Defining another 2D convolution layer
             conv_layer = conv_module(
                 in_channels=in_channels if ii == 0 else out_channels_per_layer[ii - 1],
                 out_channels=out_channels_per_layer[ii],
@@ -165,15 +257,54 @@ class CNNEmbedding(nn.Module):
                 padding=padding,
             )
             pool = pool_module(kernel_size=pool_kernel_size)
-            cnn_layers += [conv_layer, nn.ReLU(inplace=True), pool]
+            cnn_layers.append(conv_layer)
+            # Without a norm, the layer indices and so the state_dict keys stay as
+            # in earlier versions.
+            if normalization is not None:
+                cnn_layers.append(
+                    _NORM_LAYERS[normalization](
+                        out_channels_per_layer[ii], num_groups, use_2d_cnn
+                    )
+                )
+            cnn_layers += [nn.ReLU(inplace=True), pool]
+            # The norm sees the conv output, i.e., the size before pooling.
+            conv_output_size = [
+                calculate_filter_output_size(
+                    size,
+                    conv_layer.padding[dim],
+                    conv_layer.dilation[dim],
+                    conv_layer.kernel_size[dim],
+                    conv_layer.stride[dim],
+                )
+                for dim, size in enumerate(cnn_output_size)
+            ]
             # Calculate change of output size of each CNN layer
             cnn_output_size = get_new_cnn_output_size(cnn_output_size, conv_layer, pool)
 
-            assert all(
-                cnn_output_size
-            ), f"""CNN output size is zero at layer {ii + 1}. Either reduce
-                 num_cnn_layers to {ii} or adjust the kernel_size
-                 and pool_kernel_size accordingly."""
+            if not all(size > 0 for size in cnn_output_size):
+                fewer_layers_hint = (
+                    f", or set num_conv_layers to at most {ii}" if ii > 0 else ""
+                )
+                raise ValueError(
+                    f"CNN output size {cnn_output_size} is not positive at layer "
+                    f"{ii + 1}. Use a smaller kernel_size or pool_kernel_size"
+                    f"{fewer_layers_hint}."
+                )
+            if normalization in ("layer", "group"):
+                # num_groups is None for "layer", i.e., a single group.
+                values_per_group = (
+                    out_channels_per_layer[ii]
+                    // (num_groups or 1)
+                    * prod(conv_output_size)
+                )
+                if values_per_group == 1:
+                    raise ValueError(
+                        f"With normalization={normalization!r}, each normalization "
+                        f"group at layer {ii + 1} holds a single value, which "
+                        "GroupNorm maps to zero, so the embedding would ignore "
+                        "its input. Use fewer groups, more channels or a larger "
+                        "conv output (larger input or smaller kernel_size)."
+                    )
 
         self.cnn_subnet = nn.Sequential(*cnn_layers)
 

@@ -11,10 +11,10 @@ from sbi.neural_nets.estimators.mixture_density_estimator import (
     MixtureDensityEstimator,
     MultivariateGaussianMDN,
 )
+from sbi.neural_nets.net_builders.flow import _unconstraining_transform
 from sbi.utils.nn_utils import get_numel
 from sbi.utils.sbiutils import (
-    mcmc_transform,
-    standardizing_net,
+    build_z_scored_embedding_net,
     z_score_parser,
     z_standardization,
 )
@@ -46,7 +46,7 @@ def build_mdn(
             - `transform_to_unconstrained`: transform inputs to unconstrained space
             using the prior's support. Requires `x_dist` to be provided.
         z_score_y: Whether to z-score ys passing into the network, same options as
-            z_score_x.
+            z_score_x except `transform_to_unconstrained`.
         hidden_features: Number of hidden features.
         num_components: Number of components.
         embedding_net: Optional embedding network for y.
@@ -68,22 +68,14 @@ def build_mdn(
     prior_transform = None
     z_score_x_bool, structured_x = z_score_parser(z_score_x)
     if z_score_x == "transform_to_unconstrained":
-        if x_dist is None:
-            raise ValueError(
-                "x_dist must be provided when z_score_x='transform_to_unconstrained'."
-            )
-        prior_transform = mcmc_transform(x_dist, device=batch_x.device)
+        prior_transform = _unconstraining_transform(x_dist, batch_x)
     elif z_score_x_bool:
         x_mean, x_std = z_standardization(batch_x, structured_x)
         # Store as [shift, scale] tensor for the estimator
         transform_input = torch.stack([x_mean, x_std], dim=0)
 
     # Handle z-scoring for y (condition) via embedding net
-    z_score_y_bool, structured_y = z_score_parser(z_score_y)
-    if z_score_y_bool:
-        embedding_net = nn.Sequential(
-            standardizing_net(batch_y, structured_y), embedding_net
-        )
+    embedding_net = build_z_scored_embedding_net(batch_y, z_score_y, embedding_net)
 
     # Create the MDN network
     mdn_net = MultivariateGaussianMDN(

@@ -1,7 +1,6 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
-import logging
 from copy import deepcopy
 from typing import Any, Callable, Optional, Tuple, Union
 from warnings import warn
@@ -15,52 +14,38 @@ from torch.optim.adam import Adam
 from torch.utils import data
 from torch.utils.data.sampler import SubsetRandomSampler
 
-from sbi.utils.sbiutils import handle_invalid_x, standardizing_net
+from sbi.utils.pbar import end_progress_line, print_progress
+from sbi.utils.sbiutils import (
+    _MeanStdBuffers,
+    _split_train_validation,
+    standardizing_net,
+    z_standardization,
+)
+from sbi.utils.typechecks import validate_positive_int
 
 
-class Destandardize(nn.Module):
-    def __init__(self, mean: Union[Tensor, float], std: Union[Tensor, float]):
-        super(Destandardize, self).__init__()
-        mean, std = map(torch.as_tensor, (mean, std))
-        self.mean = mean
-        self.std = std
-        self.register_buffer("_mean", mean)
-        self.register_buffer("_std", std)
+class Destandardize(_MeanStdBuffers):
+    """Undoes z-scoring: `input * std + mean`."""
 
     def forward(self, tensor):
         return tensor * self._std + self._mean
 
 
-def destandardizing_net(batch_t: Tensor, min_std: float = 1e-7) -> nn.Module:
+def destandardizing_net(batch_t: Tensor, min_std: Optional[float] = None) -> nn.Module:
     """Net that de-standardizes the output so the NN can learn the standardized target.
 
     Args:
         batch_t: Batched tensor from which mean and std deviation (across
             first dimension) are computed.
-        min_std:  Minimum value of the standard deviation to use when z-scoring to
-            avoid division by zero.
+        min_std: Minimum of the standard deviation, to avoid division by zero. If
+            None, 1e-14 times the data's largest absolute value, so that data at a
+            tiny scale (e.g. ~1e-22) is standardized too.
 
     Returns:
         Neural network module for z-scoring
     """
 
-    is_valid_t, *_ = handle_invalid_x(batch_t, True)
-
-    t_mean = torch.mean(batch_t[is_valid_t], dim=0)
-
-    # Use batch size to decide whether a reliable std can be computed.
-    if len(batch_t) > 1:
-        t_std = torch.std(batch_t[is_valid_t], dim=0)
-        t_std[t_std < min_std] = min_std
-    else:
-        t_std = 1
-        logging.warning(
-            """Using a one-dimensional batch will instantiate a Standardize transform
-            with (mean, std) parameters which are not representative of the data. We
-            allow this behavior because you might be loading a pre-trained. If this is
-            not the case, please be sure to use a larger batch."""
-        )
-
+    t_mean, t_std = z_standardization(batch_t, min_std=min_std)
     return Destandardize(t_mean, t_std)
 
 
@@ -112,7 +97,7 @@ class ActiveSubspace:
             Deistler et al. 2021, in preparation.
 
         Args:
-            posterior: Posterior distribution obtained with `SNPE`, `SNLE`, or `SNRE`.
+            posterior: Posterior distribution obtained with NPE, NLE or NRE.
                 Needs to have a `.sample()` method. If we want to analyse the
                 sensitivity of the posterior probability, it also must have a
                 `.potential()` method.
@@ -236,7 +221,7 @@ class ActiveSubspace:
         learning_rate: float = 5e-4,
         validation_fraction: float = 0.1,
         stop_after_epochs: int = 20,
-        max_num_epochs: int = 2**31 - 1,
+        max_num_epochs: Optional[int] = None,
         clip_max_norm: Optional[float] = 5.0,
     ) -> nn.Module:
         r"""Train a regression network to predict the specified property from $\theta$.
@@ -248,8 +233,8 @@ class ActiveSubspace:
             stop_after_epochs: The number of epochs to wait for improvement on the
                 validation set before terminating training.
             max_num_epochs: Maximum number of epochs to run. If reached, we stop
-                training even when the validation loss is still decreasing. Otherwise,
-                we train until validation loss increases (see also `stop_after_epochs`).
+                training even when the validation loss is still decreasing. If None, we
+                train until validation loss increases (see also `stop_after_epochs`).
             clip_max_norm: Value at which to clip the total gradient norm in order to
                 prevent exploding gradients. Use `None` for no clipping.
         """
@@ -258,15 +243,11 @@ class ActiveSubspace:
             "You must call .add_property() first."
         )
 
-        # Get indices for permutation of the data.
-        num_examples = len(self._theta)
-        permuted_indices = torch.randperm(num_examples)
-        num_training_examples = int((1 - validation_fraction) * num_examples)
-        num_validation_examples = num_examples - num_training_examples
-        train_indices, val_indices = (
-            permuted_indices[:num_training_examples],
-            permuted_indices[num_training_examples:],
+        train_indices, val_indices = _split_train_validation(
+            len(self._theta), validation_fraction, "add_property"
         )
+        num_training_examples = len(train_indices)
+        num_validation_examples = len(val_indices)
 
         # Dataset is shared for training and validation loaders.
         dataset = data.TensorDataset(self._theta, self._emergent_property)
@@ -274,16 +255,15 @@ class ActiveSubspace:
         # Create neural_net and validation loaders using a subset sampler.
         train_loader = data.DataLoader(
             dataset,
-            batch_size=training_batch_size,
+            batch_size=min(training_batch_size, num_training_examples),
             drop_last=True,
             sampler=SubsetRandomSampler(train_indices.tolist()),
         )
+        # Every validation row in the same order, so that epochs are comparable.
         val_loader = data.DataLoader(
             dataset,
-            batch_size=min(training_batch_size, num_examples - num_training_examples),
-            shuffle=False,
-            drop_last=True,
-            sampler=SubsetRandomSampler(val_indices.tolist()),
+            batch_size=min(training_batch_size, num_validation_examples),
+            sampler=val_indices.tolist(),
         )
 
         if self._regression_net is None:
@@ -296,12 +276,17 @@ class ActiveSubspace:
             lr=learning_rate,
         )
         max_num_epochs = 2**31 - 1 if max_num_epochs is None else max_num_epochs
+        validate_positive_int(max_num_epochs, "max_num_epochs")
 
         # criterion / loss
         criterion = MSELoss()
 
         epoch, self._val_log_prob = 0, float("-Inf")
-        while epoch <= max_num_epochs and not self._converged(epoch, stop_after_epochs):
+        self._best_val_log_prob = float("-Inf")
+        self._epochs_since_last_improvement = 0
+        self._best_model_state_dict = None
+        converged = False
+        while not converged and epoch < max_num_epochs:
             self._regression_net.train()
             for parameters, observations in train_loader:
                 optimizer.zero_grad()
@@ -325,21 +310,25 @@ class ActiveSubspace:
                 for parameters, observations in val_loader:
                     outputs = self._regression_net(parameters.to(self._device))
                     loss = criterion(outputs, observations.to(self._device))
-                    val_loss += loss.item()
+                    val_loss += loss.item() * len(parameters)
             self._val_log_prob = -val_loss / num_validation_examples
             self._validation_log_probs.append(self._val_log_prob)
 
-            print("\r", "Training neural network. Epochs trained: ", epoch, end="")
+            print_progress(f"Training neural network. Epochs trained: {epoch}")
 
+            converged = self._converged(stop_after_epochs)
+
+        end_progress_line()
+        if not converged and self._best_model_state_dict is not None:
+            self._regression_net.load_state_dict(self._best_model_state_dict)
         return deepcopy(self._regression_net)
 
-    def _converged(self, epoch: int, stop_after_epochs: int) -> bool:
+    def _converged(self, stop_after_epochs: int) -> bool:
         r"""Return whether the training converged yet and save best model state so far.
 
         Checks for improvement in validation performance over previous epochs.
 
         Args:
-            epoch: Current epoch in training.
             stop_after_epochs: How many fruitless epochs to let pass before stopping.
         Returns:
             Whether the training has stopped improving, i.e. has converged.
@@ -349,8 +338,8 @@ class ActiveSubspace:
         assert self._regression_net is not None
         posterior_nn = self._regression_net
 
-        # (Re)-start the epoch count with the first epoch or any improvement.
-        if epoch == 0 or self._val_log_prob > self._best_val_log_prob:
+        # (Re)-start the epoch count with any improvement.
+        if self._val_log_prob > self._best_val_log_prob:
             self._best_val_log_prob = self._val_log_prob
             self._epochs_since_last_improvement = 0
             self._best_model_state_dict = deepcopy(posterior_nn.state_dict())
@@ -359,7 +348,8 @@ class ActiveSubspace:
 
         # If no validation improvement over many epochs, stop training.
         if self._epochs_since_last_improvement > stop_after_epochs - 1:
-            posterior_nn.load_state_dict(self._best_model_state_dict)
+            if self._best_model_state_dict is not None:
+                posterior_nn.load_state_dict(self._best_model_state_dict)
             converged = True
 
         return converged
@@ -416,11 +406,11 @@ class ActiveSubspace:
             raise ValueError(
                 "You have not yet passed an emergent property whose "
                 "sensitivity you would like to analyse. Please use "
-                "`.add_emergent_property().train()` to do so. If you want "
+                "`.add_property().train()` to do so. If you want "
                 "to use all features that had also been used to infer the "
                 "posterior distribution (i.e. you want to analyse the "
                 "sensitivity of the posterior probability), use: "
-                "`.find_active(posterior_log_prob_as_property=True)`."
+                "`.find_directions(posterior_log_prob_as_property=True)`."
             )
         if self._emergent_property is not None and posterior_log_prob_as_property:
             warn(
@@ -441,9 +431,8 @@ class ActiveSubspace:
                 "self._regression_net is None, you must call `.train()` first."
             )
             predictions = self._regression_net.forward(thetas)
-        loss = predictions.mean()
-        loss.backward()
-        gradients = torch.squeeze(thetas.grad)
+        predictions.sum().backward()
+        gradients = thetas.grad
         if norm_gradients_to_prior:
             if hasattr(self._posterior.prior, "stddev") and hasattr(
                 self._posterior.prior, "mean"

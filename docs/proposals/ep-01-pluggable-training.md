@@ -1,7 +1,27 @@
 # EP-01: Pluggable Training Infrastructure for sbi
 
-Status: Discussion
-Feedback: See GitHub Discussion → [EP-01 Discussion](https://github.com/sbi-dev/sbi/discussions/new?category=ideas)
+Status: Completed (see Outcome; the loop extraction continues in [EP-02](ep-02-training-loop.md))
+Feedback: [EP-01 Discussion](https://github.com/sbi-dev/sbi/discussions/1673)
+
+## Outcome
+
+- **Shared training loop: done.** The NPE, NLE, NRE and vector field trainers run one
+  loop in the `BaseNeuralInference` class.
+  `MarginalTrainer`, `ActiveSubspace` and `RestrictionEstimator` keep their own.
+- **Pluggable logging: done**, as the `Tracker` protocol
+  ([PR #1741](https://github.com/sbi-dev/sbi/pull/1741)). Users pass any object that
+  implements the protocol, for example a small adapter around their logger, with
+  TensorBoard as the default. This replaces the
+  `LoggingConfig` sketched below.
+- **Typed configuration: not adopted for users.** `TrainConfig` and `LossArgs` exist
+  internally ([PR #1668](https://github.com/sbi-dev/sbi/pull/1668)) but duplicate the
+  keyword arguments of `.train()`; EP-02 removes them.
+- **Early stopping strategies: not adopted.** sbi keeps patience-based stopping and
+  the noise-aware rule of the vector field trainers. EP-02 makes the stopping rule a
+  small user-replaceable object instead of a set of built-in strategies.
+- **Standalone training loop: moved to [EP-02](ep-02-training-loop.md).**
+
+The design sketches below are kept as they were discussed.
 
 ## Summary
 
@@ -49,7 +69,7 @@ codebase harder to work with.
 - **Type safety**: Prevent entire classes of bugs through static typing
 - **Easier feature integration**: Clean interfaces for community contributions
 - **Future extensibility**: Lightweight interfaces for external tools, e.g., logging and
-  early stoppping.
+  early stopping.
 
 ## Non-Goals
 
@@ -60,7 +80,7 @@ more important than reducing code duplication.
 
 We also want to avoid adding complexity by aiming implementing all possible features.
 E.g., we probably should not implement all kinds of early stopping tools internally
-because this will add maintainance and documentation burden for us, and overhead for the
+because this will add maintenance and documentation burden for us, and overhead for the
 user to understand the API and the docs. Instead, we should implement either a
 lightweight interface that allows to plug external early stopping tool, or implement
 just a basic version in our internal training (like we do now), and refer to the
@@ -253,7 +273,7 @@ We welcome feedback and implementation interest in GitHub Discussions:
 3. Any concerns about the proposed API?
 4. What do you think about the external training function?
 
-- Discussion thread: [EP-01 Discussion](https://github.com/sbi-dev/sbi/discussions/new?category=ideas)
+- Discussion thread: [EP-01 Discussion](https://github.com/sbi-dev/sbi/discussions/1673)
 
 ## References
 

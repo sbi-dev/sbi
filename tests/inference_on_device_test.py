@@ -209,11 +209,11 @@ def test_training_and_mcmc_on_device(
             # build potential for NLE or NRE and construct ImportanceSamplingPosterior
             if method == NLE:
                 potential_fn, theta_transform = likelihood_estimator_based_potential(
-                    estimator, prior, x_o
+                    estimator, prior
                 )
             elif method in [NRE_A, NRE_B, NRE_C]:
                 potential_fn, theta_transform = ratio_estimator_based_potential(
-                    estimator, prior, x_o
+                    estimator, prior
                 )
             else:
                 raise ValueError()
@@ -407,13 +407,10 @@ def test_vi_on_gpu(num_dim: int, q: str, vi_method: str):
     if device == "mps:0" and num_dim > 1 and q == "nsf":
         return
 
-    # Good run where everythink is one the correct device.
+    # Good run where everything is on the correct device.
     class FakePotential(BasePotential):
         def __call__(self, theta, **kwargs):
             return torch.ones(len(theta), dtype=torch.float32, device=device)
-
-        def allow_iid_x(self) -> bool:
-            return True
 
         def bind(self, x_o: torch.Tensor, x_is_iid: bool = True) -> "FakePotential":
             """Create new potential with x bound, without mutable state."""
@@ -474,9 +471,6 @@ def test_amortized_vi_on_gpu(num_dim: int, flow_type: str):
     class FakePotential(BasePotential):
         def __call__(self, theta, **kwargs):
             return torch.ones(len(theta), dtype=torch.float32, device=device)
-
-        def allow_iid_x(self) -> bool:
-            return True
 
         def bind(self, x_o: torch.Tensor, x_is_iid: bool = True) -> "FakePotential":
             """Create new potential with x bound, without mutable state."""
@@ -632,7 +626,7 @@ def test_conditioned_posterior_on_gpu(
     for conditional posteriors.
 
     Args:
-        training_device: device for trainig
+        training_device: device for training
         inference_device: device for inference
         mcmc_params_fast: MCMCPosteriorParameters dataclass for mcmc posterior
     """
@@ -667,9 +661,7 @@ def test_conditioned_posterior_on_gpu(
     )
 
     potential_fn, prior_transform = likelihood_estimator_based_potential(
-        estimator,
-        proposal,
-        x_o.to(inference_device),
+        estimator, proposal
     )
     conditioned_potential_fn = potential_fn.condition_on_theta(
         condition_o, dims_global_theta=[0, 1]
@@ -753,13 +745,13 @@ def test_to_method_on_potentials(device: str, potential: Union[ABC, BasePotentia
     """
 
     device = process_device(device)
-    prior = BoxUniform(torch.tensor([1.0]), torch.tensor([1.0]))
+    prior = BoxUniform(-torch.ones(3), torch.ones(3))
     inference = NPE()
     estimator = inference.append_simulations(
         torch.randn((100, 3)), torch.randn((100, 2))
     ).train(max_num_epochs=1)
 
-    x_o = torch.tensor([0.1]).to(device)
+    x_o = torch.tensor([0.1, 0.2]).to(device)
     if potential == EnsemblePotential:
         potential_fn = potential(
             [
@@ -767,9 +759,8 @@ def test_to_method_on_potentials(device: str, potential: Union[ABC, BasePotentia
                 PosteriorBasedPotential(estimator, prior),
             ],
             prior=prior,
-            x_o=x_o,
             weights=torch.tensor([0.1, 0.9]),
-        )
+        ).bind(x_o)
     else:
         potential_fn = potential(estimator, prior)
     potential_fn.to(device)
@@ -777,10 +768,9 @@ def test_to_method_on_potentials(device: str, potential: Union[ABC, BasePotentia
     assert str(potential_fn.device).split(":")[0] == device.split(":")[0], (
         "Device attribute of potential_fn is not correct"
     )
-    if hasattr("potential", "prior"):
-        assert str(potential_fn).split(":")[0].prior == device.split(":")[0], (
-            "Device attribute of potential_fn.prior is not vcorrect"
-        )
+    assert potential_fn.prior.mean.device.type == device.split(":")[0], (
+        "Device of potential_fn.prior is not correct"
+    )
 
 
 @pytest.mark.gpu
@@ -945,7 +935,17 @@ def test_vector_field_methods_degvice_handling(
 @pytest.mark.slow
 @pytest.mark.gpu
 @pytest.mark.parametrize("prior_device", ["cpu", "gpu"])
-def test_npe_pfn_on_device(prior_device):
+@pytest.mark.parametrize(
+    "posterior_parameters",
+    [
+        # A filter smaller than the simulation budget runs the k-NN context filter.
+        FilteredDirectPosteriorParameters(filter_size=10),
+        DirectPosteriorParameters(),
+        ImportanceSamplingPosteriorParameters(),
+    ],
+    ids=["filtered_direct", "direct", "importance"],
+)
+def test_npe_pfn_on_device(prior_device, posterior_parameters):
     """NPE_PFN should work correctly when prior/data come from different devices.
 
     TabPFN always runs on CPU, so the estimator context must remain on CPU
@@ -972,10 +972,7 @@ def test_npe_pfn_on_device(prior_device):
         device=prior_device,
     )
     inferer.append_simulations(theta, x)
-    # A filter smaller than the simulation budget runs the k-NN context filter.
-    posterior = inferer.build_posterior(
-        posterior_parameters=FilteredDirectPosteriorParameters(filter_size=10)
-    )
+    posterior = inferer.build_posterior(posterior_parameters=posterior_parameters)
     posterior.set_default_x(x_o)
 
     expected_device = prior_device.split(":")[0]
@@ -991,16 +988,19 @@ def test_npe_pfn_on_device(prior_device):
     assert log_probs.device.type == expected_device, (
         f"log_prob is on {log_probs.device}, expected {prior_device}."
     )
+    assert posterior.potential(samples).device.type == expected_device
 
-    assert posterior.posterior_estimator._context_input.device.type == "cpu", (
-        "TabPFN context must always remain on CPU."
-    )
+    assert (
+        posterior.potential_fn.posterior_estimator._context_input.device.type == "cpu"
+    ), "TabPFN context must always remain on CPU."
 
     other_device = process_device("gpu") if expected_device == "cpu" else "cpu"
     posterior.to(other_device)
     samples = posterior.sample((5,))
     assert samples.device.type == torch.device(other_device).type
-    assert posterior.posterior_estimator._context_input.device.type == "cpu"
+    assert (
+        posterior.potential_fn.posterior_estimator._context_input.device.type == "cpu"
+    )
 
 
 @pytest.mark.gpu
@@ -1030,15 +1030,17 @@ def test_mdn_device_transform():
 
 
 @pytest.mark.gpu
-def test_zuko_device_transform():
-    """Zuko's unconstraining transform follows accelerator device moves."""
-    from sbi.neural_nets.net_builders.flow import build_zuko_maf
+@pytest.mark.parametrize("builder_name", ["build_zuko_maf", "build_nsf", "build_made"])
+def test_flow_device_transform(builder_name):
+    """Zuko's and nflows' unconstraining transform follows accelerator device moves."""
+    from sbi.neural_nets.net_builders import flow
     from sbi.utils.sbiutils import CallableTransform
 
+    builder = getattr(flow, builder_name)
     device = process_device("gpu")
     prior = BoxUniform(-2 * torch.ones(2), 2 * torch.ones(2))
     bx, by = prior.sample((512,)), torch.randn(512, 3)
-    est = build_zuko_maf(bx, by, z_score_x="transform_to_unconstrained", x_dist=prior)
+    est = builder(bx, by, z_score_x="transform_to_unconstrained", x_dist=prior)
     est.to(device)
 
     wrappers = [
@@ -1138,6 +1140,22 @@ def test_restricted_prior_on_gpu():
 
     restricted_prior.to("cpu")
     assert restricted_prior.sample((10,)).device.type == "cpu"
+
+
+@pytest.mark.gpu
+def test_restricted_prior_with_density_thresholder_moves_with_to():
+    """`to()` also moves the distribution of a `get_density_thresholder`."""
+    device = process_device("gpu")
+    thresholder = utils.get_density_thresholder(
+        MultivariateNormal(zeros(2), eye(2)), num_samples_to_estimate_support=1_000
+    )
+    restricted_prior = utils.RestrictedPrior(
+        BoxUniform(-2 * ones(2), 2 * ones(2)), thresholder
+    )
+
+    restricted_prior.to(device)
+    samples = restricted_prior.sample((10,))
+    assert samples.device.type == torch.device(device).type
 
 
 @pytest.mark.gpu

@@ -1,13 +1,15 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
-# NOTE: the entire file was drafted by GPT-5 in GH Copilot, then editied by janfb.
+# NOTE: the entire file was drafted by GPT-5 in GH Copilot, then edited by janfb.
 
+from copy import deepcopy
 from typing import Tuple
 
 import pytest
 import torch
 from torch import Tensor, nn
+from torch.optim.adam import Adam
 
 from sbi.analysis.sensitivity_analysis import (
     ActiveSubspace,
@@ -95,7 +97,7 @@ def test_destandardize_and_destandardizing_net_forward() -> None:
     # Create a batch with near-zero variance in one dim to exercise min-std flooring
     n, d = 50, 2
     col0 = torch.randn(n, 1)
-    col1 = torch.zeros(n, 1)
+    col1 = 1e-3 * torch.randn(n, 1)
     batch = torch.cat([col0, col1], dim=1)
 
     min_std = 0.5
@@ -118,7 +120,7 @@ def test_destandardize_and_destandardizing_net_forward() -> None:
 
 def test_destandardizing_net_single_sample_branch() -> None:
     """Tests destandardizing_net when batch has a single row."""
-    # When batch has a single row, we enter the else-branch and use t_std = 1
+    # A single row gives that row as the mean and a std of one.
     batch = torch.tensor([[2.0, -3.0]], dtype=torch.float32)
     net = destandardizing_net(batch, min_std=0.5)
     # For standardized input 0, output should equal mean (the single row)
@@ -218,6 +220,33 @@ def test_add_property_with_callable_model(toy_theta_property, posterior_stub) ->
     assert isinstance(net, nn.Module)
 
 
+def test_train_runs_max_num_epochs_and_keeps_the_best_weights(
+    toy_theta_property,
+) -> None:
+    """A run that hits `max_num_epochs` trains that many epochs, then its best one."""
+    theta, y = toy_theta_property
+    a = ActiveSubspace(_PosteriorStub(d=3))
+    a.add_property(theta=theta, emergent_property=y, hidden_features=16)
+    with pytest.raises(ValueError, match="max_num_epochs"):
+        a.train(max_num_epochs=0)
+
+    # Epoch 2 scores best; `snapshots` holds the weights each epoch ended with.
+    scores, snapshots = iter([-2.0, -1.0, -3.0]), []
+    converged = a._converged
+
+    def scripted_converged(stop_after_epochs):
+        a._val_log_prob = next(scores, -3.0)
+        snapshots.append(deepcopy(a._regression_net.state_dict()))
+        return converged(stop_after_epochs)
+
+    a._converged = scripted_converged
+    # `stop_after_epochs` is large so the run cannot converge early.
+    net = a.train(training_batch_size=16, stop_after_epochs=50, max_num_epochs=3)
+
+    assert len(snapshots) == 3
+    assert all(torch.equal(net.state_dict()[k], v) for k, v in snapshots[1].items())
+
+
 def test_add_property_invalid_model_raises(toy_theta_property, posterior_stub) -> None:
     """Tests that add_property raises for invalid model name."""
     theta, y = toy_theta_property
@@ -308,3 +337,14 @@ def test_project_after_find_directions(
     assert proj2.shape == (theta.shape[0], 2)
     # Different dimensionality gives different projections
     assert not torch.allclose(proj1, proj2[:, :1])
+
+
+@pytest.mark.parametrize("posterior_stub", [True], indirect=True)
+def test_train_steps_with_fewer_rows_than_batch_size(posterior_stub, monkeypatch):
+    """Fewer training rows than `training_batch_size` still train the network."""
+    steps = []
+    monkeypatch.setattr(Adam, "step", lambda *a, **kw: steps.append(1))
+    a = ActiveSubspace(posterior_stub)
+    a.add_property(theta=torch.randn(20, 3), emergent_property=torch.randn(20, 1))
+    a.train(training_batch_size=200, max_num_epochs=1)
+    assert steps

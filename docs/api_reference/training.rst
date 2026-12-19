@@ -10,6 +10,7 @@ Training
 
    sbi.inference.BNRE
    sbi.inference.FMPE
+   sbi.inference.FlowMatchingSimformer
    sbi.inference.MarginalTrainer
    sbi.inference.MCABC
    sbi.inference.MNLE
@@ -18,8 +19,10 @@ Training
    sbi.inference.NPE_A
    sbi.inference.NPE_B
    sbi.inference.NPE_C
+   sbi.inference.NPE_PFN
    sbi.inference.NPSE
    sbi.inference.NRE_A
    sbi.inference.NRE_B
    sbi.inference.NRE_C
+   sbi.inference.Simformer
    sbi.inference.SMCABC

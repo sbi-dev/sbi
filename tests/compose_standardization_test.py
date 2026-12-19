@@ -15,6 +15,7 @@ from sbi.neural_nets import FlowMatchingConfig, VEScoreConfig
 from sbi.neural_nets.estimators.flowmatching_estimator import FlowMatchingEstimator
 from sbi.neural_nets.factory import posterior_flow_nn, posterior_score_nn
 from sbi.utils.sbiutils import z_standardization
+from sbi.utils.torchutils import process_device
 
 NUM_DIM = 3
 _COMPOSE_KEYS = ("_theta_shift", "_theta_scale", "_compose_standardization")
@@ -117,12 +118,13 @@ def test_compose_affine_rejects_invalid_values(affine_name, value):
 
 
 @pytest.mark.gpu
-def test_affine_contract_cuda():
-    estimator = _build().cuda()
-    theta = (100.0 + 5.0 * torch.randn(10, NUM_DIM)).cuda()
+def test_affine_contract_gpu():
+    device = torch.device(process_device("gpu"))
+    estimator = _build().to(device)
+    theta = (100.0 + 5.0 * torch.randn(10, NUM_DIM)).to(device)
 
     reconstructed = estimator.from_z(estimator.to_z(theta))
-    assert reconstructed.is_cuda
+    assert reconstructed.device == device
     assert torch.allclose(reconstructed, theta, atol=1e-5)
 
 
@@ -208,9 +210,8 @@ def test_checkpoint_loading_rejects_invalid_compose_affine(
         ("sample_guidance", "guided"),
         ("log_prob_iid", "iid"),
         ("map", "MAP"),
-        ("set_x_iid", "iid"),
-        ("set_x_guidance", "guided"),
-        ("sample_batched", "sample_batched"),
+        ("bind_iid", "iid"),
+        ("bind_guidance", "guided"),
     ],
 )
 def test_unsupported_entrypoints_raise(entrypoint, error_match):
@@ -232,17 +233,16 @@ def test_unsupported_entrypoints_raise(entrypoint, error_match):
             posterior.log_prob(torch.zeros(1, NUM_DIM), x=x_iid)
         elif entrypoint == "map":
             posterior.map(show_progress_bars=False)
-        elif entrypoint == "set_x_iid":
-            potential.set_x(x_iid, x_is_iid=True)
-        elif entrypoint == "set_x_guidance":
-            potential.set_x(
+        elif entrypoint == "bind_iid":
+            potential.bind(x_iid, x_is_iid=True)
+        else:
+            potential.bind(
                 torch.zeros(1, NUM_DIM),
                 guidance_method="classifier_free",
             )
-        else:
-            posterior.sample_batched(torch.Size([2]), x=x_iid)
 
 
+@pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize(
     "config_cls,sample_with",
     [
@@ -250,20 +250,22 @@ def test_unsupported_entrypoints_raise(entrypoint, error_match):
         (VEScoreConfig, "sde"),
     ],
 )
-def test_samples_are_returned_in_theta_space(config_cls, sample_with):
+def test_samples_are_returned_in_theta_space(config_cls, sample_with, batched):
     posterior = _posterior(
         config_cls=config_cls,
         sample_with=sample_with,
     )
-    samples = posterior.sample(
+    sample = posterior.sample_batched if batched else posterior.sample
+    num_xs = 2 if batched else 1
+    samples = sample(
         (5,),
-        x=torch.zeros(1, NUM_DIM),
+        x=torch.zeros(num_xs, NUM_DIM),
         steps=3,
         reject_outside_prior=False,
         show_progress_bars=False,
     )
 
-    assert samples.shape == (5, NUM_DIM)
+    assert samples.shape == ((5, num_xs, NUM_DIM) if batched else (5, NUM_DIM))
     assert torch.isfinite(samples).all()
     assert samples.abs().mean() > 10.0
 
@@ -273,10 +275,9 @@ def test_single_observation_log_prob_jacobian_exact():
     theta, x = _batches(dim)
     estimator = FlowMatchingConfig(compose_standardization=True).build(theta, x)
     prior = Independent(Normal(torch.zeros(dim), 100.0 * torch.ones(dim)), 1)
-    potential = VectorFieldBasedPotential(
-        estimator, prior=prior, x_o=None, device="cpu"
+    potential = VectorFieldBasedPotential(estimator, prior=prior).bind(
+        torch.zeros(1, dim), x_is_iid=False
     )
-    potential.set_x(torch.zeros(1, dim), x_is_iid=False)
     estimator._theta_scale.copy_(torch.tensor([[2.0, 3.0]]))
     potential.flow.log_prob = lambda z: torch.full(z.shape[:-1], 7.0)
 
@@ -284,6 +285,18 @@ def test_single_observation_log_prob_jacobian_exact():
     assert torch.allclose(
         potential(torch.zeros(1, dim)).flatten(), expected.reshape(-1)
     )
+
+
+def test_log_prob_batched_matches_log_prob_per_observation():
+    posterior = _posterior()
+    x = torch.randn(2, NUM_DIM)
+    theta = 100.0 + 5.0 * torch.randn(4, 2, NUM_DIM)
+
+    batched = posterior.log_prob_batched(theta, x=x)
+    single = torch.stack(
+        [posterior.log_prob(theta[:, i], x=x[i : i + 1]) for i in range(2)], dim=1
+    )
+    assert torch.allclose(batched, single, atol=1e-3)
 
 
 def test_pre_compose_pickled_posterior_samples():

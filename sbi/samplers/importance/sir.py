@@ -5,11 +5,10 @@ from typing import Callable
 
 import torch
 from torch import Tensor
-from tqdm.auto import tqdm
 
 from sbi.samplers.importance.importance_sampling import importance_sample
 from sbi.sbi_types import Proposal
-from sbi.utils.pbar import is_nested, nested_pbar_context, sampling_desc
+from sbi.utils.pbar import is_nested, nested_pbar_context, sampling_desc, tqdm
 
 _MAX_CANDIDATES_WITHOUT_SAMPLE = 100_000
 
@@ -39,9 +38,18 @@ def sampling_importance_resampling(
         Tensor: Samples of shape (num_samples, event_shape).
 
     Raises:
+        ValueError: If `num_samples`, `num_candidate_samples` or
+            `max_sampling_batch_size` is not positive.
         RuntimeError: If none of the first 100_000 or more candidates has a finite
             importance weight.
     """
+    for name, value in (
+        ("num_samples", num_samples),
+        ("num_candidate_samples", num_candidate_samples),
+        ("max_sampling_batch_size", max_sampling_batch_size),
+    ):
+        if value < 1:
+            raise ValueError(f"{name} must be positive, got {value}.")
 
     selected_samples = []
 
