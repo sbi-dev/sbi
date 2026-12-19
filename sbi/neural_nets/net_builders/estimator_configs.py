@@ -1054,6 +1054,14 @@ class MixedConfig(_PerModelConfigBase):
             config (`FlowMatchingConfig`, `VEScoreConfig`, `VPScoreConfig`,
             `SubVPScoreConfig`): it is trained with its flow or score matching
             loss and sampled and evaluated through its probability flow ODE.
+            Its `z_score_input` only rescales the network's inputs and outputs:
+            the training noise keeps a fixed scale in the units of the
+            continuous variables (as does the N(0, 1) base of flow matching).
+            When the continuous variables have standard deviations far from 1,
+            set `compose_standardization=True` on the vector field config.  For
+            positive variables that span orders of magnitude,
+            `log_transform_x=True` can help too (it log-transforms all
+            continuous variables).
         z_score_condition: Whether to z-score the conditioning variable, one of
             `none`, `independent`, or `structured`.
         num_categories_per_variable: Number of categories of each discrete
