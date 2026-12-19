@@ -396,9 +396,10 @@ def _align_gaussian_scales(
     if event_ndim is None:
         event_ndim = mean_0.dim()
     leading_ndim = None
+    target_shape = None
     if x_t is not None:
         try:
-            torch.broadcast_shapes(x_t.shape, mean_0.shape)
+            target_shape = torch.broadcast_shapes(x_t.shape, mean_0.shape)
         except RuntimeError as e:
             raise ValueError(
                 f"x_t shape {tuple(x_t.shape)} is not broadcast-compatible with "
@@ -407,6 +408,22 @@ def _align_gaussian_scales(
         leading_ndim = max(0, x_t.dim() - event_ndim)
 
     def align(t: Tensor) -> Tensor:
+        # Leave scales that already broadcast without adding new axes alone.
+        # This preserves event-shaped scales and fully aligned batch scales.
+        if target_shape is not None:
+            try:
+                if torch.broadcast_shapes(t.shape, target_shape) == target_shape:
+                    return t
+            except RuntimeError:
+                pass
+        else:
+            try:
+                torch.broadcast_shapes(t.shape, mean_0.shape)
+            except RuntimeError:
+                pass
+            else:
+                return t
+
         if leading_ndim is not None:
             t = _strip_trailing_singletons(
                 t, min(event_ndim, max(0, t.dim() - leading_ndim))
@@ -514,16 +531,22 @@ def denoise_mixture(
     mixture_dist = p.mixture_distribution
     component_dist = p.component_distribution
     event_ndim = len(p.event_shape)
+    scale_event_ndim = (
+        0 if isinstance(component_dist, MultivariateNormal) else event_ndim
+    )
     # The component axis goes between the batch of x_t and the event.
     x_t = x_t.unsqueeze(-1 - event_ndim)
-    m = _add_component_axis(m, event_ndim)
-    s = _add_component_axis(s, event_ndim)
+    m = _add_component_axis(m, scale_event_ndim)
+    s = _add_component_axis(s, scale_event_ndim)
     if isinstance(component_dist, Normal):
         denoised_components = denoise_gaussian(component_dist, m, s, x_t, event_ndim=0)
+        component_loglikelihood = marginalize_gaussian(
+            component_dist, m, s, event_ndim=0
+        ).log_prob(x_t)
     else:
         denoised_components = denoise(component_dist, m, s, x_t)
-    # Update the logits to reflect the new likelihoods
-    component_loglikelihood = marginalize(component_dist, m, s).log_prob(x_t)
+        # Update the logits to reflect the new likelihoods
+        component_loglikelihood = marginalize(component_dist, m, s).log_prob(x_t)
     denoised_logits = mixture_dist.logits + component_loglikelihood
     # Normalize the logits
     denoised_logits = denoised_logits - denoised_logits.logsumexp(dim=-1, keepdims=True)
@@ -658,16 +681,25 @@ def marginalize_mixture(
         The marginal MixtureSameFamily distribution.
     """
     event_ndim = len(p.event_shape)
-    m = _add_component_axis(m, event_ndim)
-    s = _add_component_axis(s, event_ndim)
+    scale_event_ndim = (
+        0 if isinstance(p.component_distribution, MultivariateNormal) else event_ndim
+    )
+    m = _add_component_axis(m, scale_event_ndim)
+    s = _add_component_axis(s, scale_event_ndim)
     if isinstance(p.component_distribution, Normal):
         marg_components = marginalize_gaussian(
             p.component_distribution, m, s, event_ndim=0
         )
     else:
         marg_components = marginalize(p.component_distribution, m, s)
+    mixture_distribution = p.mixture_distribution
+    if mixture_distribution.logits.shape != marg_components.batch_shape:
+        mixture_distribution = Categorical(
+            logits=mixture_distribution.logits.expand(marg_components.batch_shape),
+            validate_args=False,
+        )
     return MixtureSameFamily(
-        p.mixture_distribution,
+        mixture_distribution,
         marg_components,
         validate_args=False,
     )

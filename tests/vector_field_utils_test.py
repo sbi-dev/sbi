@@ -7,6 +7,7 @@ from torch.distributions import (
     Categorical,
     Independent,
     MixtureSameFamily,
+    MultivariateNormal,
     Normal,
     Uniform,
 )
@@ -261,9 +262,91 @@ def test_scalar_normal_mixture_broadcasts_scales_per_observation():
     assert denoised.batch_shape == (2,)
     assert denoised.component_distribution.batch_shape == (2, 3)
     assert denoised.component_distribution.event_shape == ()
+    expected_mean = (m / (1 + m**2))[:, None].expand(2, 3)
+    expected_variance = (1 / (1 + m**2))[:, None].expand(2, 3)
+    assert torch.allclose(denoised.component_distribution.mean, expected_mean)
+    assert torch.allclose(denoised.component_distribution.variance, expected_variance)
+    assert denoised.mixture_distribution.logits.shape == (2, 3)
+    assert denoised.log_prob(x_t).shape == (2,)
     assert marginal.batch_shape == (2,)
     assert marginal.component_distribution.batch_shape == (2, 3)
     assert marginal.component_distribution.event_shape == ()
+    assert marginal.log_prob(x_t).shape == (2,)
+
+
+def test_scalar_normal_mixture_expands_categorical_batch():
+    """Categorical weights expand when batched scales expand scalar components."""
+    components = Normal(torch.zeros(3), torch.ones(3))
+    mixture = MixtureSameFamily(
+        Categorical(logits=torch.zeros(3), validate_args=False),
+        components,
+        validate_args=False,
+    )
+    m = torch.tensor([0.2, 0.8])
+    s = torch.ones(2)
+    x_t = torch.ones(2)
+
+    denoised = denoise(mixture, m, s, x_t)
+    marginal = marginalize(mixture, m, s)
+
+    assert denoised.batch_shape == (2,)
+    assert denoised.component_distribution.batch_shape == (2, 3)
+    assert denoised.mixture_distribution.logits.shape == (2, 3)
+    assert denoised.log_prob(x_t).shape == (2,)
+    assert marginal.batch_shape == (2,)
+    assert marginal.component_distribution.batch_shape == (2, 3)
+    assert marginal.mixture_distribution.logits.shape == (2, 3)
+    assert marginal.sample().shape == (2,)
+
+
+def test_scalar_multivariate_mixture_preserves_unbatched_shape():
+    """Component-axis insertion keeps scalar batch shape for multivariate mixtures."""
+    components = MultivariateNormal(
+        torch.zeros(2, 2), covariance_matrix=torch.eye(2).expand(2, 2, 2)
+    )
+    mixture = MixtureSameFamily(
+        Categorical(logits=torch.zeros(2), validate_args=False),
+        components,
+        validate_args=False,
+    )
+
+    denoised = denoise(mixture, torch.tensor(1.0), torch.tensor(1.0), torch.ones(2))
+    marginal = marginalize(mixture, torch.tensor(1.0), torch.tensor(1.0))
+
+    assert denoised.batch_shape == ()
+    assert denoised.component_distribution.batch_shape == (2,)
+    assert marginal.batch_shape == ()
+    assert marginal.component_distribution.batch_shape == (2,)
+
+
+def test_gaussian_helpers_preserve_event_shaped_scales():
+    """Scales with existing event dimensions do not get an extra batch axis."""
+    prior = Normal(torch.zeros(2), torch.ones(2))
+    m = torch.tensor(1.0)
+    s = torch.tensor([0.5, 1.0])
+    x_t = torch.ones(2)
+
+    denoised = denoise_gaussian(prior, m, s, x_t)
+    marginal = marginalize_gaussian(prior, m, s)
+
+    assert denoised.variance.shape == (2,)
+    assert torch.allclose(denoised.variance, torch.tensor([0.2, 0.5]))
+    assert marginal.variance.shape == (2,)
+    assert torch.allclose(marginal.variance, torch.tensor([1.25, 2.0]))
+
+
+def test_gaussian_helpers_preserve_broadcast_prior_batches():
+    """Batched scales that already broadcast with expanded priors stay unchanged."""
+    batch, dim = 2, 3
+    prior = Normal(torch.zeros(1, 1, dim), torch.ones(1, 1, dim))
+    m = torch.ones(batch, 1, 1)
+    s = torch.full((batch, 1, 1), 1.1)
+    x_t = torch.randn(batch, batch, dim)
+
+    denoised = denoise_gaussian(prior, m, s, x_t)
+
+    assert denoised.mean.shape == (batch, batch, dim)
+    assert denoised.variance.shape == (batch, batch, dim)
 
 
 def test_gaussian_helpers_allow_broadcast_scalar_x_t():
