@@ -116,12 +116,12 @@ def _converged_on_noisy_loss(self, stop_after_epochs: int) -> bool:
 
             # Calculate how many standard deviations the current loss is from the
             # best
-            diff_to_best_normalized = (self._val_loss - self._best_val_loss) / loss_std
+            diff_to_best = self._val_loss - self._best_val_loss
             # Consider it "no improvement" if current loss is significantly
             # worse than the best loss (more than 2 std deviations above best)
             # This accounts for natural fluctuations while being sensitive to
-            # real degradation
-            if diff_to_best_normalized > 2.0:
+            # real degradation. Identical recent losses are no improvement either.
+            if loss_std == 0 or diff_to_best / loss_std > 2.0:
                 self._epochs_since_last_improvement += 1
             else:
                 # Reset counter if loss is within acceptable range

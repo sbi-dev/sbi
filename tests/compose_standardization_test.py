@@ -287,6 +287,18 @@ def test_single_observation_log_prob_jacobian_exact():
     )
 
 
+def test_log_prob_batched_matches_log_prob_per_observation():
+    posterior = _posterior()
+    x = torch.randn(2, NUM_DIM)
+    theta = 100.0 + 5.0 * torch.randn(4, 2, NUM_DIM)
+
+    batched = posterior.log_prob_batched(theta, x=x)
+    single = torch.stack(
+        [posterior.log_prob(theta[:, i], x=x[i : i + 1]) for i in range(2)], dim=1
+    )
+    assert torch.allclose(batched, single, atol=1e-3)
+
+
 def test_pre_compose_pickled_posterior_samples():
     estimator = _build(compose=False)
     posterior = VectorFieldPosterior(

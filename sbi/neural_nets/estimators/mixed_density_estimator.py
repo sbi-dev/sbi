@@ -192,9 +192,8 @@ class MixedDensityEstimator(ConditionalDensityEstimator):
     def loss(self, input: Tensor, condition: Tensor, **kwargs) -> Tensor:
         r"""Return the loss for training the mixed estimator.
 
-        The loss is the sum of the discrete and the continuous net's losses. For a
-        continuous density estimator this is the negative joint log probability;
-        a vector field estimator contributes its own training loss instead.
+        The negative joint log probability; with a vector field continuous part,
+        the discrete net's loss plus the vector field's own training loss.
 
         Args:
             input: Inputs of shape `(batch_dim, *input_event_shape)`.
@@ -203,23 +202,18 @@ class MixedDensityEstimator(ConditionalDensityEstimator):
         Returns:
             Loss of shape `(batch_dim,)`
         """
+        if not isinstance(self.continuous_net, _VectorFieldDensity):
+            return -self.log_prob(input.unsqueeze(0), condition)[0]
+
         num_discrete_variables = self.discrete_net.net.num_variables
         cont_input, disc_input = _separate_input(input, num_discrete_variables)
         embedded_condition = self.condition_embedding(condition)
         combined_condition = torch.cat((disc_input, embedded_condition), dim=-1)
-
-        disc_loss = self.discrete_net.loss(disc_input, condition)
         cont_loss = self.continuous_net.loss(
             torch.log(cont_input) if self.log_transform_input else cont_input,
             combined_condition,
         )
-        loss = disc_loss + cont_loss
-        # The log-Jacobian applies to a density loss only.
-        if self.log_transform_input and not isinstance(
-            self.continuous_net, _VectorFieldDensity
-        ):
-            loss = loss + torch.log(cont_input).sum(-1)
-        return loss
+        return self.discrete_net.loss(disc_input, condition) + cont_loss
 
 
 class _VectorFieldDensity(ConditionalDensityEstimator):

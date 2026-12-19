@@ -209,6 +209,26 @@ def test_mnpe_api(
         posterior.sample((1,))
 
 
+def test_later_round_with_vector_field_needs_first_round_loss():
+    prior = MultipleIndependent(
+        [
+            BoxUniform(low=-torch.ones(2), high=torch.ones(2)),
+            Bernoulli(probs=0.8 * torch.ones(1)),
+        ],
+    )
+    theta = prior.sample((50,))
+    trainer = MNPE(
+        prior=prior, density_estimator=MixedConfig(continuous=FlowMatchingConfig())
+    )
+    trainer.append_simulations(theta, mixed_simulator(theta)).train(max_num_epochs=1)
+    proposal = trainer.build_posterior().set_default_x(mixed_simulator(theta[:1]))
+    trainer.append_simulations(theta, mixed_simulator(theta), proposal=proposal)
+
+    with pytest.raises(NotImplementedError, match="force_first_round_loss"):
+        trainer.train(max_num_epochs=1)
+    trainer.train(max_num_epochs=1, force_first_round_loss=True)
+
+
 def test_mnpe_train_signature_matches_npe_c():
     """MNPE.train exposes every NPE_C.train argument with the same default. The
     arguments MNPE lacked before are keyword-only, so positional calls such as
@@ -358,24 +378,6 @@ def test_mnpe_accuracy(continuous):
     std = posterior_mnpe_samples[z == k, k].std()
     std_ref = posterior_ref_samples[z_ref == k, k].std()
     assert 0.8 < std / std_ref < 1.25
-
-
-@pytest.mark.parametrize("log_transform_x", (False, True))
-def test_mixed_loss_is_negative_log_prob_for_density_continuous_part(
-    log_transform_x,
-):
-    """With a density estimator as continuous part, the loss stays the negative
-    joint log probability, including the log-transform's Jacobian."""
-    theta = torch.cat(
-        (torch.rand(50, 2) + 0.1, torch.randint(0, 2, (50, 1)).float()), dim=1
-    )
-    x = torch.randn(50, 3)
-    estimator = MixedConfig(log_transform_x=log_transform_x).build(theta, x)
-    estimator.eval()
-
-    loss = estimator.loss(theta, x)
-    log_prob = estimator.log_prob(theta.unsqueeze(0), x)[0]
-    assert torch.allclose(loss, -log_prob, atol=1e-5)
 
 
 class _ZeroVectorField(nn.Module):
