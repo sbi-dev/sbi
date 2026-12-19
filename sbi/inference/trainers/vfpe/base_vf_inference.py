@@ -22,7 +22,6 @@ import torch
 from torch import Tensor, ones
 from torch.distributions import Distribution
 from torch.utils import data
-from torch.utils.tensorboard.writer import SummaryWriter
 
 from sbi import utils as utils
 from sbi.inference import MaskedNeuralInference, NeuralInference
@@ -77,21 +76,21 @@ from sbi.utils.user_input_checks import validate_inputs
 # TODO: Maybe a mixin could be a good idea for functions which are shared among the two?
 
 
-def _converged_on_noisy_loss(self, epoch: int, stop_after_epochs: int) -> bool:
+def _converged_on_noisy_loss(self, stop_after_epochs: int) -> bool:
     """Return whether the training converged yet and save best model state so far.
 
     Diffusion or flow matching objectives are inherently more stochastic than MLE
     for e.g. NPE because they additionally add "noise" by construction. We hence
-    use a statistical approach to detect convergence by tracking standard deviation
-    of validation losses. Training is considered converged when the current loss is
-    significantly worse than the best loss for a sustained period (more than 2 std
-    deviations above best).
+    use a statistical approach to detect convergence on the exponential moving
+    average of the validation loss, as logged in `_summary["validation_loss"]`.
+    Training is considered converged when the averaged loss is significantly worse
+    than its best for a sustained period (more than 2 std deviations above best).
+    The best weights are those of the epoch with the lowest averaged loss.
 
-    NOTE: The standard deviation of the `validation_loss `is computed in a running
-        fashion over the most recent 2 × stop_after_epochs loss values.
+    NOTE: The standard deviation of the averaged loss is computed in a running
+        fashion over the most recent 2 × stop_after_epochs values.
 
     Args:
-        epoch: Current epoch in training.
         stop_after_epochs: How many fruitless epochs to let pass before stopping.
 
     Returns:
@@ -102,34 +101,33 @@ def _converged_on_noisy_loss(self, epoch: int, stop_after_epochs: int) -> bool:
     assert self._neural_net is not None, "Initialize self._neural_net."
     neural_net = self._neural_net
 
-    # A stale best-val-loss would stop this run early on the earlier run's weights.
-    if epoch == 0:
-        self._best_val_loss = float("inf")
-        self._epochs_since_last_improvement = 0
-        self._best_model_state_dict = None
+    # The rule judges the logged moving average of the validation loss, the same
+    # series its spread comes from; the raw loss of a single epoch is too noisy.
+    # Only this run's epochs count: the summary also holds earlier runs, trained on
+    # other data or from other weights.
+    run_losses = self._summary["validation_loss"][-self.epoch :]
+    val_loss = run_losses[-1]
 
     # Check if we have a new best loss
-    if self._val_loss < self._best_val_loss:
-        self._best_val_loss = self._val_loss
+    if val_loss < self._best_val_loss:
+        self._best_val_loss = val_loss
         self._epochs_since_last_improvement = 0
         self._best_model_state_dict = deepcopy(neural_net.state_dict())
     else:
         # Only start statistical analysis after we have enough data
-        if len(self._summary["validation_loss"]) >= stop_after_epochs:
+        if len(run_losses) >= stop_after_epochs:
             # Calculate running statistics of recent losses
-            recent_losses = torch.tensor(
-                self._summary["validation_loss"][-stop_after_epochs * 2 :]
-            )
+            recent_losses = torch.tensor(run_losses[-stop_after_epochs * 2 :])
             loss_std = recent_losses.std().item()
 
             # Calculate how many standard deviations the current loss is from the
             # best
-            diff_to_best_normalized = (self._val_loss - self._best_val_loss) / loss_std
+            diff_to_best = val_loss - self._best_val_loss
             # Consider it "no improvement" if current loss is significantly
             # worse than the best loss (more than 2 std deviations above best)
             # This accounts for natural fluctuations while being sensitive to
-            # real degradation
-            if diff_to_best_normalized > 2.0:
+            # real degradation. Identical recent losses are no improvement either.
+            if loss_std == 0 or diff_to_best / loss_std > 2.0:
                 self._epochs_since_last_improvement += 1
             else:
                 # Reset counter if loss is within acceptable range
@@ -146,6 +144,28 @@ def _converged_on_noisy_loss(self, epoch: int, stop_after_epochs: int) -> bool:
     return converged
 
 
+def _ema_losses(
+    summary: Dict[str, list],
+    train_loss: float,
+    val_loss: float,
+    decay: float,
+    first_epoch_of_run: bool,
+) -> Tuple[float, float]:
+    """Return moving averages of the noisy training and validation losses, given
+    the previous averages in `summary` and the current epoch's weight `decay`.
+
+    The averages start anew with each training run, as a new run trains on other
+    data or from other weights; a resumed run continues them.
+    """
+
+    def ema(key: str, loss: float) -> float:
+        if first_epoch_of_run or len(summary[key]) == 0:
+            return loss
+        return (1.0 - decay) * summary[key][-1] + decay * loss
+
+    return ema("training_loss", train_loss), ema("validation_loss", val_loss)
+
+
 class _VectorFieldTrainingMixin:
     """Training-loop pieces shared by the vector field trainers (NPSE, FMPE) and
     the masked vector field trainers (Simformer).
@@ -157,6 +177,7 @@ class _VectorFieldTrainingMixin:
 
     _converged = _converged_on_noisy_loss
     _summary: Dict[str, list]
+    epoch: int
 
     @staticmethod
     def _repeat_for_validation_times(
@@ -179,6 +200,23 @@ class _VectorFieldTrainingMixin:
         ]
         batch_size = next(t for t in tensors if t is not None).shape[0]
         return repeated, validation_times.repeat_interleave(batch_size, dim=0)
+
+    @staticmethod
+    def _mean_over_validation_times(losses: Tensor, validation_times: Tensor) -> Tensor:
+        """Average the losses of a repeated validation batch over the times.
+
+        Without this, the validation loss of each sample would be summed over the
+        validation times and not be on the scale of the training loss.
+
+        Args:
+            losses: Losses `(num_times * batch_size,)` of a batch repeated with
+                `_repeat_for_validation_times`.
+            validation_times: Times `(num_times,)` at which the loss was evaluated.
+
+        Returns:
+            The losses `(batch_size,)` of each sample, averaged over the times.
+        """
+        return losses.reshape(validation_times.shape[0], -1).mean(dim=0)
 
     def _train_epoch(
         self,
@@ -239,23 +277,13 @@ class _VectorFieldTrainingMixin:
         ema_loss_decay = summarization_kwargs.get("ema_loss_decay")
         assert ema_loss_decay is not None and isinstance(ema_loss_decay, float)
 
-        # NOTE: Due to the inherently noisy nature we do instead log an exponential
-        # moving average of the training loss.
-        if len(self._summary["training_loss"]) == 0:
-            train_loss_ema = train_loss
-        else:
-            previous_loss = self._summary["training_loss"][-1]
-            train_loss_ema = (
-                1.0 - ema_loss_decay
-            ) * previous_loss + ema_loss_decay * train_loss
-
-        if len(self._summary["validation_loss"]) == 0:
-            val_loss_ema = val_loss
-        else:
-            previous_loss = self._summary["validation_loss"][-1]
-            val_loss_ema = (
-                1 - ema_loss_decay
-            ) * previous_loss + ema_loss_decay * val_loss
+        train_loss_ema, val_loss_ema = _ema_losses(
+            self._summary,
+            train_loss,
+            val_loss,
+            ema_loss_decay,
+            first_epoch_of_run=self.epoch == 0,
+        )
 
         super()._summarize_epoch(  # type: ignore[misc]
             train_loss=train_loss_ema,
@@ -278,8 +306,9 @@ class VectorFieldTrainer(
             None,
         ] = None,
         device: str = "cpu",
-        logging_level: Union[int, str] = "WARNING",
-        summary_writer: Optional[SummaryWriter] = None,
+        logging_level: Optional[Union[int, str]] = None,
+        *,
+        summary_writer: None = None,
         tracker: Optional[Tracker] = None,
         show_progress_bars: bool = True,
     ):
@@ -301,8 +330,8 @@ class VectorFieldTrainer(
                 transformer_cross_attn). Alternatively, a function that
                 builds a custom neural network can be provided.
             device: Device to run the training on.
-            logging_level: Logging level for the training. Can be an integer or a
-                string.
+            logging_level: Deprecated, it has no effect and goes in sbi v0.29.0.
+                Use `logging.getLogger("sbi").setLevel(...)` instead.
             tracker: Tracking adapter used to log training metrics. If None, a
                 TensorBoard tracker is used with a default log directory.
             show_progress_bars: Whether to show progress bars during training.
@@ -412,6 +441,7 @@ class VectorFieldTrainer(
             num_infs,
             exclude_invalid_x,
             algorithm=f"Single-round {inference_name}",
+            nan_padding=self._nan_tolerant_x_embedding() is not None,
         )
 
         self._data_round_index.append(current_round)
@@ -424,10 +454,7 @@ class VectorFieldTrainer(
         self._proposal_roundwise.append(proposal)
 
         if self._prior is None or isinstance(self._prior, ImproperEmpirical):
-            theta_prior = self.get_simulations()[0].to(self._device)
-            self._prior = ImproperEmpirical(
-                theta_prior, ones(theta_prior.shape[0], device=self._device)
-            )
+            self._set_improper_prior_from_simulations()
 
         return self
 
@@ -478,7 +505,8 @@ class VectorFieldTrainer(
                 to the simulations `x` (optional). See Lueckmann, Gonçalves et al.,
                 NeurIPS 2017. If `None`, no calibration is used.
             ema_loss_decay: Loss decay strength for exponential moving average of
-                training and validation losses.
+                training and validation losses. Early stopping and the choice of
+                the best weights use the averaged validation loss.
             validation_times: Diffusion times at which to evaluate the validation loss
                 to reduce variance of validation loss.
             validation_times_nugget: As both diffusion and flow matching losses often
@@ -701,6 +729,9 @@ class VectorFieldTrainer(
             **loss_args_to_kwargs(loss_args),
         )
 
+        if validation_times is not None:
+            losses = self._mean_over_validation_times(losses, validation_times)
+
         return losses
 
     def _get_start_index(self, context: StartIndexContext) -> int:
@@ -718,19 +749,19 @@ class VectorFieldTrainer(
         # Load data from most recent round.
         self._round = max(self._data_round_index)
 
-        if self._round == 0 and self._neural_net is not None:
-            assert context.force_first_round_loss or context.resume_training, (
-                "You have already trained this neural network. After you had trained "
-                "the network, you again appended simulations with `append_simulations"
-                "(theta, x)`, but you did not provide a proposal. If the new "
-                "simulations are sampled from the prior, you can set "
-                "`.train(..., force_first_round_loss=True`). However, if the new "
-                "simulations were not sampled from the prior, you should pass the "
-                "proposal, i.e. `append_simulations(theta, x, proposal)`. If "
-                "your samples are not sampled from the prior and you do not pass a "
-                "proposal and you set `force_first_round_loss=True`, the result of "
-                "NPSE will not be the true posterior. Instead, it will be the proposal "
-                "posterior, which (usually) is more narrow than the true posterior."
+        if (
+            self._round == 0
+            and self._neural_net is not None
+            and not (context.force_first_round_loss or context.resume_training)
+        ):
+            raise ValueError(
+                "This network has already been trained. To continue training on the "
+                "same simulations, call `.train(resume_training=True)`. If you "
+                "appended simulations from the prior, call "
+                "`.train(force_first_round_loss=True)`. If they were not drawn from "
+                "the prior, this trainer cannot use them yet (multi-round training is "
+                "not implemented): `force_first_round_loss=True` would give the "
+                "proposal posterior, which is usually narrower than the true one."
             )
 
         # Starting index for the training set (1 = discard round-0 samples).
@@ -792,8 +823,9 @@ class MaskedVectorFieldTrainer(
         posterior_observed_idx: Optional[list | Tensor] = None,
         prior: Optional[Distribution] = None,
         device: str = "cpu",
-        logging_level: Union[int, str] = "WARNING",
-        summary_writer: Optional[SummaryWriter] = None,
+        logging_level: Optional[Union[int, str]] = None,
+        *,
+        summary_writer: None = None,
         tracker: Optional[Tracker] = None,
         show_progress_bars: bool = True,
     ):
@@ -816,10 +848,10 @@ class MaskedVectorFieldTrainer(
                 the default prior of `build_posterior` (rejection of samples outside
                 its support, iid sampling). Training does not use it.
             device: Device to run the training on.
-            logging_level: Logging level for the training. Can be an integer or a
-                string.
-            summary_writer: Deprecated alias for the TensorBoard summary writer.
-                Use ``tracker`` instead.
+            logging_level: Deprecated, it has no effect and goes in sbi v0.29.0.
+                Use `logging.getLogger("sbi").setLevel(...)` instead.
+            summary_writer: Removed in sbi v0.28.0; passing it raises a `TypeError`.
+                Use `tracker=TensorBoardTracker(summary_writer)` instead.
             tracker: Tracking adapter used to log training metrics. If None, a
                 TensorBoard tracker is used with a default log directory.
             show_progress_bars: Whether to show progress bars during training.
@@ -988,7 +1020,8 @@ class MaskedVectorFieldTrainer(
                 to the simulations `x` (optional). See Lueckmann, Gonçalves et al.,
                 NeurIPS 2017. If `None`, no calibration is used.
             ema_loss_decay: Loss decay strength for exponential moving average of
-                training and validation losses.
+                training and validation losses. Early stopping and the choice of
+                the best weights use the averaged validation loss.
             validation_times: Diffusion times at which to evaluate the validation loss
                 to reduce variance of validation loss.
             validation_times_nugget: As both diffusion and flow matching losses often
@@ -1344,6 +1377,9 @@ class MaskedVectorFieldTrainer(
             loss_mask=valid_batch,
             **loss_args_to_kwargs(loss_args),
         )
+
+        if validation_times is not None:
+            losses = self._mean_over_validation_times(losses, validation_times)
 
         return losses
 

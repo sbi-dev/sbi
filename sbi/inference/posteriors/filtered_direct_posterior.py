@@ -42,7 +42,7 @@ class FilteredDirectPosterior(DirectPosterior):
         full_context_condition: Tensor,
         max_sampling_batch_size: int = 10_000,
         device: Optional[Union[str, torch.device]] = None,
-        x_shape: Optional[torch.Size] = None,
+        *,
         enable_transform: bool = True,
         filter_type: FilterType = "knn",
         filter_size: int = 2048,
@@ -56,12 +56,13 @@ class FilteredDirectPosterior(DirectPosterior):
             full_context_condition: Full set of context conditions (typically `x`).
             max_sampling_batch_size: Maximum number of samples drawn per internal batch.
             device: Device on which posterior computations are performed.
-            x_shape: Optional event shape for observations.
             enable_transform: Whether to use unconstrained-space transforms for MAP.
             filter_type: Context filtering strategy. Either `"knn"`, `"first"`,
-                or a callable returning selected indices. A callable must return the
-                same indices for the same `x`, because the leakage correction factor
-                is saved per `x`.
+                or a callable `(x_embedded, full_theta, full_x_embedded, k)` that
+                returns between two and `k` context indices, with `k` the
+                `filter_size` capped at the estimator's `max_context_size`. A
+                callable must return the same indices for the same `x`, because the
+                leakage correction factor is saved per `x`.
             filter_size: Maximum number of context points retained per observation.
         """
         if filter_size <= 1:
@@ -72,7 +73,6 @@ class FilteredDirectPosterior(DirectPosterior):
             prior=prior,
             max_sampling_batch_size=max_sampling_batch_size,
             device=device,
-            x_shape=x_shape,
             enable_transform=enable_transform,
         )
 
@@ -82,19 +82,25 @@ class FilteredDirectPosterior(DirectPosterior):
         self._full_context_condition = full_context_condition
         self._full_context_condition_embedded = estimator.embed(full_context_condition)
 
-    def _validate_filter_indices(self, indices: Tensor, num_context: int) -> Tensor:
+    def _validate_filter_indices(self, indices: Tensor, k: int) -> Tensor:
         """Validate and normalize context indices returned by a filter."""
-
-        if indices.numel() < 2:
-            raise ValueError("Filtering function must return at least two indices.")
 
         indices = indices.to(device=self._full_context_input.device, dtype=torch.long)
         unique_indices = torch.unique(indices, sorted=False)
+        if unique_indices.numel() < 2:
+            raise ValueError("Filtering function must return at least two indices.")
         if unique_indices.numel() < indices.numel():
             warnings.warn(
                 "Filtering function returned duplicate indices. Duplicates were "
                 "removed before setting context.",
                 stacklevel=2,
+            )
+        if unique_indices.numel() > k:
+            name = getattr(self.filtering, "__name__", repr(self.filtering))
+            raise ValueError(
+                f"Filtering function {name} returned {unique_indices.numel()} "
+                f"indices, but at most {k} are allowed (filter_size, capped at "
+                "max_context_size)."
             )
 
         return unique_indices
@@ -102,7 +108,10 @@ class FilteredDirectPosterior(DirectPosterior):
     def _select_context_indices(self, condition_embedded: Tensor) -> Tensor:
         """Select context indices according to the configured filtering strategy."""
         num_context = self._full_context_condition_embedded.shape[0]
-        k = min(self.filter_size, num_context)
+        # TabPFN takes at most `max_context_size` context points.
+        k = min(
+            self.filter_size, num_context, self.posterior_estimator.max_context_size
+        )
 
         if k >= num_context:
             return torch.arange(num_context, device=self._full_context_input.device)
@@ -117,7 +126,7 @@ class FilteredDirectPosterior(DirectPosterior):
             else:
                 raise RuntimeError(f"Unsupported filtering mode: {self.filtering}")
 
-            return self._validate_filter_indices(indices, num_context)
+            return self._validate_filter_indices(indices, k)
 
         indices = self.filtering(
             condition_embedded,
@@ -125,10 +134,11 @@ class FilteredDirectPosterior(DirectPosterior):
             self._full_context_condition_embedded,
             k,
         )
-        return self._validate_filter_indices(indices, num_context)
+        return self._validate_filter_indices(indices, k)
 
     def _set_context_for_x_o(self, x_o: Tensor) -> None:
         """Filter and set estimator context for a single queried observation."""
+        self._check_num_observations(x_o.shape[0])
         condition_embedded = self.posterior_estimator.embed(x_o)
         unique_indices = self._select_context_indices(condition_embedded)
 

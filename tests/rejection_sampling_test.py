@@ -12,6 +12,7 @@ from torch.distributions import (
     Categorical,
     Independent,
     MixtureSameFamily,
+    MultivariateNormal,
     Normal,
     Uniform,
 )
@@ -20,9 +21,13 @@ from sbi.inference import DirectPosterior
 from sbi.inference.posteriors.rejection_posterior import RejectionPosterior
 from sbi.inference.potentials.base_potential import CustomPotentialWrapper
 from sbi.neural_nets import posterior_nn
-from sbi.samplers.rejection import accept_reject_sample, rejection_sample
+from sbi.samplers.rejection import (
+    LowAcceptanceError,
+    accept_reject_sample,
+    rejection_sample,
+)
 from sbi.utils import BoxUniform, RestrictedPrior
-from sbi.utils.sbiutils import warn_if_outside_prior_support
+from sbi.utils.sbiutils import log_prob_or_potential, warn_if_outside_prior_support
 
 
 class DummyProposal:
@@ -87,6 +92,7 @@ def test_accept_reject_sample_timeout_blames_only_low_acceptance(
             suggest_sampling_options=suggest_options,
         )
     assert ("low acceptance" in str(error.value)) == blames
+    assert isinstance(error.value, LowAcceptanceError) == blames
     assert ("reject_outside_prior" in str(error.value)) == bypass
 
 
@@ -364,7 +370,9 @@ def test_accept_reject_sample_stops_without_progress():
     def accept_first_observation_only(theta):
         return torch.tensor([True, False]).expand(theta.shape[0], 2)
 
-    with pytest.raises(RuntimeError, match="no sample after 100000[0-9] draws"):
+    with pytest.raises(
+        LowAcceptanceError, match="no sample after 100000[0-9] draws"
+    ) as error:
         accept_reject_sample(
             proposal=lambda shape, **kwargs: torch.randn(shape[0], 2, 1),
             accept_reject_fn=accept_first_observation_only,
@@ -372,6 +380,11 @@ def test_accept_reject_sample_stops_without_progress():
             num_xos=2,
             max_sampling_batch_size=1000,
         )
+    assert not error.value.timed_out
+    assert error.value.num_accepted[1] == 0
+    assert error.value.acceptance_rate[1] == 0.0
+    assert error.value.num_drawn >= 1_000_000
+    assert error.value.num_samples == 1
 
 
 def test_warn_if_outside_prior_support():
@@ -408,3 +421,16 @@ def test_warn_if_outside_prior_support():
         warnings.simplefilter("always")
         warn_if_outside_prior_support(prior, samples_mixed, threshold=0.05)
         assert len(w) == 1
+
+
+def test_envelope_search_gets_gradients_from_a_posterior_proposal():
+    """Without the proposal's gradient, the search underestimates the envelope."""
+    prior = MultivariateNormal(torch.zeros(2), torch.eye(2))
+    theta, x = prior.sample((50,)), torch.randn(50, 2)
+    posterior = DirectPosterior(posterior_nn("maf")(theta, x), prior)
+    posterior.set_default_x(torch.zeros(1, 2))
+    theta = prior.sample((3,)).requires_grad_(True)
+
+    log_prob = log_prob_or_potential(posterior, theta, track_gradients=True)
+
+    assert log_prob.requires_grad

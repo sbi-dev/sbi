@@ -4,7 +4,6 @@
 from typing import Callable, List, Optional, cast
 
 import torch
-from nflows.utils import torchutils
 from torch import Tensor, nn
 from torch.distributions import Categorical
 from torch.nn import functional as F
@@ -115,15 +114,38 @@ class CategoricalMADE(MADE):
             self.num_variables, self.max_num_categories, dtype=dtype
         )
         for i, categorical_vals in enumerate(self.categorical_values_per_var):
-            sorted_vals = torch.sort(categorical_vals).values
+            sorted_vals = torch.sort(categorical_vals).values.to(dtype)
             c = int(self.num_categories_per_var[i])
-            values_lookup[i, :c] = sorted_vals.to(dtype)
+            if len(sorted_vals) > c:
+                raise ValueError(
+                    f"Variable {i} has {len(sorted_vals)} distinct values, but "
+                    f"num_categories_per_variable allows only {c}."
+                )
+            # Pad unseen values with repeats: loading trained weights completes the
+            # lookup, and `_check_lookup_complete` rejects its use until then.
+            padding = sorted_vals[-1:].expand(c - len(sorted_vals))
+            values_lookup[i, :c] = torch.cat((sorted_vals, padding))
 
         # Register buffers for proper device moves and state_dict handling.
         self.register_buffer("values_lookup", values_lookup)
 
+    def _check_lookup_complete(self) -> None:
+        """Raise if a variable has fewer known values than categories."""
+        lookup = self.values_lookup
+        padded = (lookup[:, 1:] == lookup[:, :-1]) & self.mask[:, 1:].bool()
+        if padded.any():
+            i = int(padded.any(dim=1).nonzero()[0])
+            c = int(self.num_categories_per_var[i])
+            raise ValueError(
+                f"Variable {i} has {c} categories, but the training data showed "
+                f"only the values {lookup[i, :c].unique().tolist()}. Train with data "
+                "that contains every value, or load trained weights into this "
+                "estimator."
+            )
+
     def _map_values_to_indices(self, input: Tensor) -> Tensor:
         """Map user categorical values to 0-based indices."""
+        self._check_lookup_complete()
         lookup_values = input.to(self.values_lookup.dtype)
         mapped = lookup_values.clone()
         for i in range(self.num_variables):
@@ -151,12 +173,21 @@ class CategoricalMADE(MADE):
 
     def _map_indices_to_values(self, indices: Tensor) -> Tensor:
         """Map 0-based indices back to original categorical values."""
+        self._check_lookup_complete()
         mapped = indices.to(self.values_lookup.dtype, copy=True)
         for i in range(self.num_variables):
             c = int(self.num_categories_per_var[i])
             lookup = self.values_lookup[i, :c]
             mapped[..., i] = lookup[indices[..., i].long()]
         return mapped
+
+    def _logits_from_embedded(
+        self, input: Tensor, embedded_condition: Optional[Tensor]
+    ) -> Tensor:
+        """Run MADE on flat inputs with pre-embedded context and apply category mask."""
+        out = super().forward(input, context=embedded_condition)
+        # masks out logits i.e. for variables with num_categories < max(num_categories)
+        return out.masked_fill(~self.mask.bool().flatten(), float("-inf"))
 
     def forward(self, input: Tensor, condition: Optional[Tensor] = None) -> Tensor:
         r"""Forward pass of the categorical density estimator network to compute the
@@ -170,10 +201,10 @@ class CategoricalMADE(MADE):
             Predicted categorical logits. `(batch_size, *input_shape,
                 num_categories)`
         """
-        embedded_condition = self.embedding_net.forward(condition)
-        out = super().forward(input, context=embedded_condition)
-        # masks out logits i.e. for variables with num_categories < max(num_categories)
-        return out.masked_fill(~self.mask.bool().flatten(), float("-inf"))
+        embedded_condition = (
+            self.embedding_net(condition) if condition is not None else None
+        )
+        return self._logits_from_embedded(input, embedded_condition)
 
     def log_prob(self, input: Tensor, condition: Optional[Tensor] = None) -> Tensor:
         r"""Return log-probability of samples.
@@ -212,36 +243,49 @@ class CategoricalMADE(MADE):
             context: Conditioning variable. `(batch_dim, *condition_shape)`.
 
         Returns:
-            Samples of shape `(*sample_shape, batch_dim)`.
-        """
-        num_samples = int(torch.prod(torch.tensor(sample_shape)))
+            Samples of shape `(*sample_shape, batch_dim, num_variables)`.
 
-        # Prepare context
-        if context is not None:
-            batch_dim = context.shape[0]
-            if context.ndim == 2:
-                context = context.unsqueeze(0)
-            if batch_dim == 1:
-                context = torchutils.repeat_rows(context, num_samples)
-        else:
-            context_dim = 0 if self.context_features is None else self.context_features
-            context = torch.zeros(num_samples, context_dim)
-            batch_dim = 1
+        Raises:
+            ValueError: If the net uses batch norm and is in training mode.
+        """
+        num_samples = torch.Size(sample_shape).numel()
+        batch_dim = context.shape[0] if context is not None else 1
+        device = context.device if context is not None else self.mask.device
+        # BatchNorm1d needs 2D `(N, features)` inputs; without it, each observation's
+        # context broadcasts over the draws instead of being copied for every draw.
+        flatten = any(isinstance(m, nn.BatchNorm1d) for m in self.blocks.modules())
+        if flatten and self.training:
+            raise ValueError(
+                "Sampling with batch norm needs evaluation mode, else every "
+                "autoregressive step updates the running statistics. Call `.eval()` "
+                "before `.sample()`."
+            )
+        batch_shape = (
+            (num_samples * batch_dim,) if flatten else (num_samples, batch_dim)
+        )
 
         # Autoregressively sample from the conditional categorical distribution.
         # for i = 1, ..., num_variables:
         #   x_i ~ Categorical(logits=f_i(x_1, ..., x_{i-1}, c))
         with torch.no_grad():
+            embedded_context = None
+            if context is not None:
+                embedded_context = self.embedding_net(context)
+                if flatten:
+                    embedded_context = embedded_context.repeat(num_samples, 1)
+
             # Zeros is fine here because values will be masked out anyway.
             samples = torch.zeros(
-                num_samples, batch_dim, self.num_variables, device=context.device
+                *batch_shape, self.num_variables, device=device, dtype=self.mask.dtype
             )
             for i in range(self.num_variables):
                 # generate outputs given all previously sampled variables.
-                outputs = self.forward(samples, context)
-                outputs = outputs.reshape(*samples.shape, self.max_num_categories)
+                outputs = self._logits_from_embedded(samples, embedded_context)
+                outputs = outputs.reshape(
+                    *batch_shape, self.num_variables, self.max_num_categories
+                )
                 # Select logits and sample only for variable i
-                samples[:, :, i] = Categorical(logits=outputs[:, :, i, :]).sample()
+                samples[..., i] = Categorical(logits=outputs[..., i, :]).sample()
 
         # Map sampled indices back to original categorical values if needed
         if self._needs_mapping:
@@ -307,10 +351,7 @@ class CategoricalMassEstimator(ConditionalDensityEstimator):
                 `(batch_dim_condition, *event_shape_condition)`.
 
         Returns:
-            Samples of shape `(*sample_shape, batch_dim_condition)`. Note that the
-            `CategoricalMassEstimator` is defined to have `event_shape=()` and
-            therefore `.sample()` does not return a trailing dimension for
-            `event_shape`.
+            Samples of shape `(*sample_shape, batch_dim_condition, num_variables)`.
         """
         return self.net.sample(sample_shape, condition, **kwargs)
 

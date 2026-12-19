@@ -15,6 +15,8 @@ from sklearn.model_selection import KFold, cross_val_score
 from sklearn.neural_network import MLPClassifier
 from torch import Tensor
 
+from sbi.utils.sbiutils import _is_constant
+
 
 class MLPClassifierModule(nn.Module):
     """PyTorch implementation of a fully-connected multilayer perceptron (MLP)"""
@@ -100,6 +102,9 @@ def c2st(
     (<classifier> = 'mlp'). For a small study on the pros and cons for this
     choice see [4].
 
+    If <X> and <Y> differ in size, the larger set is randomly subsampled to the size
+    of the smaller one, so that the classifier does not favour the larger set.
+
     Note: Both set of samples are normalized (z scored) using the mean and std
     of the samples in <X>. If <z_score> is set to False, no normalization is
     done. If features in <X> are close to constant with std close to zero, the
@@ -143,6 +148,17 @@ def c2st(
         https://github.com/psteinb/c2st/
     """
     X, Y = _as_2d_samples(X, Y)
+    n = min(len(X), len(Y))
+    if max(len(X), len(Y)) > 2 * n:
+        warnings.warn(
+            f"c2st got {len(X)} and {len(Y)} samples; it uses {n} random samples of "
+            "the larger set.",
+            stacklevel=2,
+        )
+    rng = np.random.default_rng(seed)
+    X, Y = (s[rng.permutation(len(s))[:n]] if len(s) > n else s for s in (X, Y))
+    # Integer samples, e.g. Categorical draws, need floats for z-scoring and noise.
+    X, Y = (s if s.is_floating_point() else s.float() for s in (X, Y))
 
     # the default configuration
     if classifier == "rf":
@@ -181,8 +197,8 @@ def c2st(
     if z_score:
         X_mean = torch.mean(X, dim=0)
         X_std = torch.std(X, dim=0)
-        # Set std to 1 if it is close to zero.
-        X_std[X_std < 1e-14] = 1
+        # Set std to 1 for constant features, and where the std underflows.
+        X_std[_is_constant(X) | (X_std == 0)] = 1
         assert not torch.any(torch.isnan(X_mean)), "X_mean contains NaNs"
         assert not torch.any(torch.isnan(X_std)), "X_std contains NaNs"
         X = (X - X_mean) / X_std
@@ -607,12 +623,13 @@ def posterior_zscore(
     if len(post_samples) == 0:
         raise ValueError("Input samples are empty")
 
-    if not isinstance(true_theta, torch.Tensor):
-        true_theta = torch.tensor(true_theta, dtype=torch.float32)
     if not isinstance(post_samples, torch.Tensor):
         post_samples = torch.tensor(post_samples, dtype=torch.float32)
-
-    true_theta = np.atleast_1d(true_theta)
+    # Keep `true_theta` in torch and on the device of the samples: converting it
+    # to numpy fails for tensors on a GPU or tensors that require grad.
+    true_theta = torch.atleast_1d(
+        torch.as_tensor(true_theta, device=post_samples.device)
+    )
     if post_samples.ndim == 1:
         post_samples = post_samples[:, None]
 

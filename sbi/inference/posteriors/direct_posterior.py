@@ -65,7 +65,7 @@ class DirectPosterior(NeuralPosterior):
         prior: Distribution,
         max_sampling_batch_size: int = 10_000,
         device: Optional[Union[str, torch.device]] = None,
-        x_shape: Optional[torch.Size] = None,
+        *,
         enable_transform: bool = True,
     ):
         """
@@ -76,7 +76,6 @@ class DirectPosterior(NeuralPosterior):
                 the proposal at every iteration.
             device: Training device, e.g., "cpu", "cuda" or "cuda:0". If None,
                 `potential_fn.device` is used.
-            x_shape: Deprecated, should not be passed.
             enable_transform: Whether to transform parameters to unconstrained space
                 during MAP optimization. When False, an identity transform will be
                 returned for `theta_transform`.
@@ -86,18 +85,17 @@ class DirectPosterior(NeuralPosterior):
         # obtaining the MAP.
         check_prior(prior)
         self.enable_transform = enable_transform
-        self.x_shape = x_shape
         potential_fn, theta_transform = posterior_estimator_based_potential(
             posterior_estimator,
             prior,
             enable_transform=enable_transform,
+            device=device,
         )
 
         super().__init__(
             potential_fn=potential_fn,
             theta_transform=theta_transform,
             device=device,
-            x_shape=x_shape,
         )
 
         self.device = device
@@ -153,6 +151,14 @@ class DirectPosterior(NeuralPosterior):
                 return the samples collected so far instead of raising a RuntimeError.
                 A warning will be issued. Only applies when `reject_outside_prior=True`
                 (default).
+
+        Raises:
+            LowAcceptanceError: Without `max_sampling_time`, if an observation
+                has no sample within the prior bounds after a million draws. With
+                `max_sampling_time`, if the time runs out while less than 1% of the
+                draws are accepted; a timeout at a higher acceptance rate raises a
+                plain `RuntimeError`. See `sbi.samplers.rejection.LowAcceptanceError`,
+                a subclass of `RuntimeError`.
         """
         num_samples = torch.Size(sample_shape).numel()
         x = self._x_else_default_x(x)
@@ -229,6 +235,14 @@ class DirectPosterior(NeuralPosterior):
             return_partial_on_timeout: If True and `max_sampling_time` is exceeded,
                 return the samples collected so far instead of raising a RuntimeError.
                 A warning will be issued. Only applies when `reject_outside_prior=True`.
+
+        Raises:
+            LowAcceptanceError: Without `max_sampling_time`, if an observation
+                has no sample within the prior bounds after a million draws. With
+                `max_sampling_time`, if the time runs out while less than 1% of the
+                draws are accepted; a timeout at a higher acceptance rate raises a
+                plain `RuntimeError`. See `sbi.samplers.rejection.LowAcceptanceError`,
+                a subclass of `RuntimeError`.
 
         Returns:
             Samples from the posteriors of shape (*sample_shape, B, *input_shape)
@@ -455,7 +469,8 @@ class DirectPosterior(NeuralPosterior):
         `max_num_draws` draws are made. Without any draw inside, the factor is 0, with
         a warning, and `log_prob()` is NaN inside the prior support. The factor is
         saved for the last `x` and re-estimated whenever `x`, `num_rejection_samples`
-        or `max_num_draws` changes. It is 1 for unbounded priors.
+        or `max_num_draws` changes. It is 1 for unbounded priors without a
+        `RestrictedPrior` restriction.
 
         Arguments:
             x: Observation at which to estimate the factor.

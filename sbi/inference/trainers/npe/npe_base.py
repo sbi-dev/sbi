@@ -18,7 +18,6 @@ from typing import (
 
 from torch import Tensor, ones
 from torch.distributions import Distribution, MultivariateNormal, Uniform
-from torch.utils.tensorboard.writer import SummaryWriter
 
 from sbi.inference.posteriors import DirectPosterior
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
@@ -93,8 +92,9 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
             None,
         ] = None,
         device: str = "cpu",
-        logging_level: Union[int, str] = "WARNING",
-        summary_writer: Optional[SummaryWriter] = None,
+        logging_level: Optional[Union[int, str]] = None,
+        *,
+        summary_writer: None = None,
         tracker: Optional[Tracker] = None,
         show_progress_bars: bool = True,
     ):
@@ -142,7 +142,8 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
                     f"{density_estimator!r}. {pretrained._REJECTION_HINT}"
                 )
             warnings.warn(
-                "Passing a string for `density_estimator` is deprecated. "
+                "Passing a string for `density_estimator` is deprecated and will be "
+                "removed in sbi v0.30.0. "
                 "Use a per-model config instead, e.g. "
                 "`from sbi.neural_nets import MAFConfig`.",
                 FutureWarning,
@@ -204,7 +205,8 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
 
         Stores $\theta$, $x$, prior_masks (indicating if simulations are coming from the
         prior or not) and an index indicating which round the batch of simulations came
-        from.
+        from. Consecutive calls with the same proposal object add to one round, so the
+        simulations of a round can be appended in several calls.
 
         Args:
             theta: Parameter sets.
@@ -241,6 +243,8 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
                 # This catches a pretty specific case: if, in the first round, one
                 # passes data that does not come from the prior.
                 current_round = 1
+            elif proposal is self._proposal_roundwise[-1]:
+                current_round = self._data_round_index[-1]
             else:
                 current_round = max(self._data_round_index) + 1
 
@@ -267,12 +271,21 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
             f"{'Multiround' if current_round > 0 else 'Single-round'} "
             f"{type(self).__name__}"
         )
-        if current_round > 0 and not self._multiround_loss_is_per_row(proposal):
+        nan_padding = self._nan_tolerant_x_embedding() is not None
+        # Kept NaN padding drops no simulation, so it cannot bias the atomic loss.
+        keeps_nan_padding = nan_padding and num_infs == 0 and not exclude_invalid_x
+        if (
+            current_round > 0
+            and not self._multiround_loss_is_per_row(proposal)
+            and not keeps_nan_padding
+        ):
             nle_nre_apt_msg_on_invalid_x(
                 num_nans, num_infs, exclude_invalid_x, algorithm
             )
         else:
-            npe_msg_on_invalid_x(num_nans, num_infs, exclude_invalid_x, algorithm)
+            npe_msg_on_invalid_x(
+                num_nans, num_infs, exclude_invalid_x, algorithm, nan_padding
+            )
 
         self._check_proposal(proposal)
 
@@ -296,10 +309,7 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
                     "run single-round inference with "
                     "`append_simulations(..., proposal=None)`."
                 )
-            theta_prior = self.get_simulations()[0].to(self._device)
-            self._prior = ImproperEmpirical(
-                theta_prior, ones(theta_prior.shape[0], device=self._device)
-            )
+            self._set_improper_prior_from_simulations()
 
         return self
 
@@ -429,16 +439,18 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
         sample_with: Literal[
             "mcmc", "rejection", "vi", "importance", "direct"
         ] = "direct",
-        mcmc_method: Literal[
-            "slice_np",
-            "slice_np_vectorized",
-            "hmc_pyro",
-            "nuts_pyro",
-            "slice_pymc",
-            "hmc_pymc",
-            "nuts_pymc",
-        ] = "slice_np_vectorized",
-        vi_method: Literal["rKL", "fKL", "IW", "alpha"] = "rKL",
+        mcmc_method: Optional[
+            Literal[
+                "slice_np",
+                "slice_np_vectorized",
+                "hmc_pyro",
+                "nuts_pyro",
+                "slice_pymc",
+                "hmc_pymc",
+                "nuts_pymc",
+            ]
+        ] = None,
+        vi_method: Optional[Literal["rKL", "fKL", "IW", "alpha"]] = None,
         direct_sampling_parameters: Optional[Dict[str, Any]] = None,
         mcmc_parameters: Optional[Dict[str, Any]] = None,
         vi_parameters: Optional[Dict[str, Any]] = None,
@@ -470,7 +482,9 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
             prior: Prior distribution.
             sample_with: Method to use for sampling from the posterior. Must be one of
                 [`direct` | `mcmc` | `rejection` | `vi` | `importance`].
-            mcmc_method: Method used for MCMC sampling, one of `slice_np`,
+            mcmc_method: Deprecated, removed in sbi v0.29.0: pass
+                `MCMCPosteriorParameters(method=...)` instead. Method used for MCMC
+                sampling (default `slice_np_vectorized`), one of `slice_np`,
                 `slice_np_vectorized`, `hmc_pyro`, `nuts_pyro`, `slice_pymc`,
                 `hmc_pymc`, `nuts_pymc`. `slice_np` is a custom
                 numpy implementation of slice sampling. `slice_np_vectorized` is
@@ -478,7 +492,9 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
                 vectorized for `slice_np_vectorized` whereas they are run sequentially
                 for `slice_np`. The samplers ending on `_pyro` are using Pyro, and
                 likewise the samplers ending on `_pymc` are using PyMC.
-            vi_method: Method used for VI, one of [`rKL`, `fKL`, `IW`, `alpha`]. Note
+            vi_method: Deprecated, removed in sbi v0.29.0: pass
+                `VIPosteriorParameters(vi_method=...)` instead. Method used for VI
+                (default `rKL`), one of [`rKL`, `fKL`, `IW`, `alpha`]. Note
                 some of the methods admit a `mode seeking` property (e.g. rKL) whereas
                 some admit a `mass covering` one (e.g fKL).
             direct_sampling_parameters: Additional kwargs passed to `DirectPosterior`.

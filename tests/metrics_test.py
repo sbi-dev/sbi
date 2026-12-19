@@ -151,6 +151,17 @@ def test_c2st_invalid_classifier_raises(classifier):
         c2st(torch.randn(50, 2), torch.randn(50, 2), classifier=classifier)
 
 
+def test_c2st_chance_level_with_unequal_sample_counts():
+    with pytest.warns(UserWarning, match="random samples"):
+        assert 0.4 < c2st(torch.zeros(100, 1), torch.zeros(1000, 1)) < 0.6
+
+
+def test_c2st_with_integer_samples():
+    x = torch.randint(0, 3, (200, 1))
+    y = torch.randint(0, 3, (200, 1))
+    assert c2st(x, y) == c2st(x.float(), y.float())
+
+
 def test_c2st_keeps_inputs_unchanged():
     x = torch.randn(100, 2, requires_grad=True)
     y = torch.randn(100, 2)
@@ -368,6 +379,22 @@ def test_posterior_zscore(true_theta, post_samples, expected_zscore, raises_exce
         assert torch.allclose(
             posterior_zscore(true_theta, post_samples), expected_zscore
         )
+
+
+def test_posterior_zscore_keeps_torch_device():
+    """posterior_zscore must not convert to numpy, which fails on a GPU.
+
+    Tensors on the "meta" device cannot be converted to numpy either, so they
+    stand in for GPU tensors here.
+    """
+    post_samples = torch.zeros(10, 2, device="meta")
+    for true_theta in ([2.0, 4.0], torch.tensor([2.0, 4.0])):
+        assert posterior_zscore(true_theta, post_samples).device.type == "meta"
+
+    post_samples = torch.tensor([[1.0, 2.0], [2.0, 3.0], [3.0, 4.0]])
+    true_theta = torch.tensor([2.0, 4.0], requires_grad=True)
+    zscore = posterior_zscore(true_theta, post_samples.requires_grad_())
+    assert torch.allclose(zscore, torch.tensor([0.0, 1.0]))
 
 
 @pytest.mark.parametrize(

@@ -1,10 +1,13 @@
-from typing import Union
+from typing import Optional, Union
 
 import torch
 from torch import Tensor
 from torch.distributions import Binomial, Distribution, InverseGamma
 
-from sbi.inference.potentials.base_potential import BasePotential
+from sbi.inference.potentials.base_potential import (
+    BasePotential,
+    resolve_track_gradients,
+)
 from sbi.utils.torchutils import atleast_2d
 
 
@@ -21,13 +24,10 @@ class BinomialGammaPotential(BasePotential):
         # A float, or one value per trial of the bound `x_o`.
         self.concentration_scaling = concentration_scaling
 
-    def __call__(self, theta: Tensor, track_gradients: bool = True) -> Tensor:
-        theta = atleast_2d(theta)
-
-        with torch.set_grad_enabled(track_gradients):
-            iid_ll = self.iid_likelihood(theta)
-
-        return iid_ll + self.prior.log_prob(theta)
+    def __call__(self, theta: Tensor, track_gradients: Optional[bool] = None) -> Tensor:
+        with torch.set_grad_enabled(resolve_track_gradients(track_gradients)):
+            theta = atleast_2d(theta)
+            return self.iid_likelihood(theta) + self.prior.log_prob(theta)
 
     def iid_likelihood(self, theta: Tensor) -> Tensor:
         batch_size = theta.shape[0]
@@ -61,7 +61,7 @@ class BinomialGammaPotential(BasePotential):
         ).log_prob(self.x_o[:, :1].reshape(1, num_trials, -1))
 
         # sum across parameter dimensions.
-        joint_likelihood = torch.sum(logprob_choices, dim=-1) + logprob_rts.squeeze()
+        joint_likelihood = torch.sum(logprob_choices, dim=-1) + logprob_rts.squeeze(-1)
 
         assert joint_likelihood.shape == torch.Size([theta.shape[0], self.x_o.shape[0]])
         assert joint_likelihood.isfinite().all(), (

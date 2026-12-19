@@ -212,7 +212,6 @@ def test_checkpoint_loading_rejects_invalid_compose_affine(
         ("map", "MAP"),
         ("bind_iid", "iid"),
         ("bind_guidance", "guided"),
-        ("sample_batched", "sample_batched"),
     ],
 )
 def test_unsupported_entrypoints_raise(entrypoint, error_match):
@@ -236,15 +235,14 @@ def test_unsupported_entrypoints_raise(entrypoint, error_match):
             posterior.map(show_progress_bars=False)
         elif entrypoint == "bind_iid":
             potential.bind(x_iid, x_is_iid=True)
-        elif entrypoint == "bind_guidance":
+        else:
             potential.bind(
                 torch.zeros(1, NUM_DIM),
                 guidance_method="classifier_free",
             )
-        else:
-            posterior.sample_batched(torch.Size([2]), x=x_iid)
 
 
+@pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize(
     "config_cls,sample_with",
     [
@@ -252,20 +250,22 @@ def test_unsupported_entrypoints_raise(entrypoint, error_match):
         (VEScoreConfig, "sde"),
     ],
 )
-def test_samples_are_returned_in_theta_space(config_cls, sample_with):
+def test_samples_are_returned_in_theta_space(config_cls, sample_with, batched):
     posterior = _posterior(
         config_cls=config_cls,
         sample_with=sample_with,
     )
-    samples = posterior.sample(
+    sample = posterior.sample_batched if batched else posterior.sample
+    num_xs = 2 if batched else 1
+    samples = sample(
         (5,),
-        x=torch.zeros(1, NUM_DIM),
+        x=torch.zeros(num_xs, NUM_DIM),
         steps=3,
         reject_outside_prior=False,
         show_progress_bars=False,
     )
 
-    assert samples.shape == (5, NUM_DIM)
+    assert samples.shape == ((5, num_xs, NUM_DIM) if batched else (5, NUM_DIM))
     assert torch.isfinite(samples).all()
     assert samples.abs().mean() > 10.0
 
@@ -285,6 +285,18 @@ def test_single_observation_log_prob_jacobian_exact():
     assert torch.allclose(
         potential(torch.zeros(1, dim)).flatten(), expected.reshape(-1)
     )
+
+
+def test_log_prob_batched_matches_log_prob_per_observation():
+    posterior = _posterior()
+    x = torch.randn(2, NUM_DIM)
+    theta = 100.0 + 5.0 * torch.randn(4, 2, NUM_DIM)
+
+    batched = posterior.log_prob_batched(theta, x=x)
+    single = torch.stack(
+        [posterior.log_prob(theta[:, i], x=x[i : i + 1]) for i in range(2)], dim=1
+    )
+    assert torch.allclose(batched, single, atol=1e-3)
 
 
 def test_pre_compose_pickled_posterior_samples():

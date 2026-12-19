@@ -13,6 +13,7 @@ from sbi.inference.potentials.base_potential import (
     _UNSET,
     BasePotential,
     _DeprecatedXo,
+    resolve_track_gradients,
     unpaired_batch_error,
 )
 from sbi.neural_nets.estimators import ConditionalDensityEstimator
@@ -25,7 +26,11 @@ from sbi.utils.sbiutils import (
     mcmc_transform,
     within_support,
 )
-from sbi.utils.torchutils import ensure_theta_batched, infer_module_device
+from sbi.utils.torchutils import (
+    ensure_theta_batched,
+    infer_module_device,
+    process_device,
+)
 
 
 def posterior_estimator_based_potential(
@@ -33,6 +38,7 @@ def posterior_estimator_based_potential(
     prior: Distribution,
     x_o: _DeprecatedXo = _UNSET,
     enable_transform: bool = True,
+    device: Optional[Union[str, torch.device]] = None,
 ) -> Tuple[PosteriorBasedPotential, TorchTransform]:
     r"""Returns the potential for posterior-based methods.
 
@@ -48,13 +54,19 @@ def posterior_estimator_based_potential(
         x_o: Deprecated, will be removed in sbi 0.29. Use `potential_fn.bind(x_o)`.
         enable_transform: Whether to transform parameters to unconstrained space.
             When False, an identity transform will be returned for `theta_transform`.
+        device: Device of the potential and the transform. If None, the device of
+            `posterior_estimator` is used.
 
     Returns:
         The potential function and a transformation that maps
         to unconstrained space.
     """
 
-    device = infer_module_device(posterior_estimator, fallback="cpu")
+    device = (
+        infer_module_device(posterior_estimator, fallback="cpu")
+        if device is None
+        else process_device(device)
+    )
 
     potential_fn = PosteriorBasedPotential(
         posterior_estimator, prior, x_o, device=device
@@ -156,18 +168,18 @@ class PosteriorBasedPotential(BasePotential):
         self._x_o = bound._x_o
         self._x_is_iid = bound._x_is_iid
 
-    def __call__(self, theta: Tensor, track_gradients: bool = True) -> Tensor:
+    def __call__(self, theta: Tensor, track_gradients: Optional[bool] = None) -> Tensor:
         r"""Returns the potential for posterior-based methods.
 
         Args:
             theta: The parameter set at which to evaluate the potential function.
-            track_gradients: Whether to track the gradients.
+            track_gradients: Whether to track the gradients. `None` keeps the
+                caller's grad mode.
 
         Returns:
             The potential.
         """
-
-        with torch.set_grad_enabled(track_gradients):
+        with torch.set_grad_enabled(resolve_track_gradients(track_gradients)):
             # Force probability to be zero outside prior support.
             in_prior_support = within_support(self.prior, theta)
             theta = ensure_theta_batched(torch.as_tensor(theta)).to(self.device)
