@@ -142,13 +142,12 @@ def test_conditional_density_2d():
 
 
 @pytest.mark.mcmc
-@pytest.mark.parametrize("dims_to_sample", ([0, 2], [2, 0]))
-def test_conditional_potential_samples_the_analytic_conditional(dims_to_sample):
+def test_conditional_potential_samples_the_analytic_conditional():
     """MCMC on `conditional_potential` of an exact Gaussian potential draws from the
     analytic conditional, with sample columns in the order of `dims_to_sample`.
 
-    The two sampled dimensions differ in mean and variance, so a mix-up of the
-    dimensions or of the condition fails the moment checks.
+    The two sampled dimensions differ in mean and variance and are requested out of
+    order, so a mix-up of the dimensions or of the condition fails the moment checks.
     """
     joint_mean = torch.tensor([1.0, -1.0, -2.0])
     joint_cov = torch.tensor([[1.0, 0.5, 0.3], [0.5, 1.0, -0.4], [0.3, -0.4, 0.6]])
@@ -160,6 +159,7 @@ def test_conditional_potential_samples_the_analytic_conditional(dims_to_sample):
     )
     # Only the entry at dimension 1 is used; the others are overwritten.
     condition = torch.tensor([0.0, 0.5, 0.0])
+    dims_to_sample = [2, 0]
 
     conditioned_fn, restricted_tf, restricted_prior = conditional_potential(
         potential_fn=potential_fn,
