@@ -68,6 +68,7 @@ jobs:
       with:
         env_vars: OS,PYTHON
         files: ./coverage.xml
+        disable_search: true
         flags: slow
         name: codecov-sbi-slow-cpu
       env:

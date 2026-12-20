@@ -74,7 +74,8 @@ jobs:
       uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
       with:
         env_vars: OS,PYTHON
-        file: ./coverage.xml
+        files: ./coverage.xml
+        disable_search: true
         flags: fast
         name: codecov-sbi-fast-cpu
       env:
