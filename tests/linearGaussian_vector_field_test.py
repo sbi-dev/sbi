@@ -461,7 +461,11 @@ def train_vector_field_model(vf_estimator, vector_field_type, prior_type):
         inference = cast(NPSE | FMPE, inference)
         inference.append_simulations(theta, x)
 
-    estimator = inference.train()
+    if vf_estimator == "Simformer":
+        # Uncapped, the Simformer trains for over an hour on CPU.
+        estimator = inference.train(max_num_epochs=100)
+    else:
+        estimator = inference.train()
 
     # Restore RNG (see above).
     random.setstate(rng_state[0])
@@ -499,8 +503,8 @@ def test_vector_field_sde_ode_sampling_equivalence(
     vf_estimator, vector_field_type, prior_type
 ):
     """
-    Test whether SDE and ODE sampling are equivalent
-    for FMPE, NPSE and Simformer.
+    Test whether SDE and ODE sampling are equivalent and each match the true
+    posterior, for FMPE, NPSE and Simformer.
     """
     vector_field_trained_model = train_vector_field_model(
         vf_estimator, vector_field_type, prior_type
@@ -523,6 +527,21 @@ def test_vector_field_sde_ode_sampling_equivalence(
         alg=f"sample_methods_equivalence-{vector_field_type}",
         tol=0.07,
     )
+
+    gt_posterior = true_posterior_linear_gaussian_mvn_prior(
+        x_o,
+        vector_field_trained_model["likelihood_shift"],
+        vector_field_trained_model["likelihood_cov"],
+        vector_field_trained_model["prior_mean"],
+        vector_field_trained_model["prior_cov"],
+    )
+    target_samples = gt_posterior.sample((num_samples,))
+    for sample_with, samples in (("sde", sde_samples), ("ode", ode_samples)):
+        check_c2st(
+            samples,
+            target_samples,
+            alg=f"{vf_estimator}-{vector_field_type}-{sample_with}",
+        )
 
 
 @pytest.mark.slow
