@@ -72,7 +72,12 @@ def run_sbc(
         >>> ranks, dap_samples = run_sbc(
         ...     thetas, xs, posterior, num_posterior_samples=1000
         ... )
-        >>> checks = check_sbc(ranks, thetas, dap_samples, num_posterior_samples=1000)
+        >>> # run_sbc drops simulations with NaN or inf, so draw as many prior
+        >>> # samples as there are DAP samples.
+        >>> prior_samples = prior.sample((len(dap_samples),))
+        >>> checks = check_sbc(
+        ...     ranks, prior_samples, dap_samples, num_posterior_samples=1000
+        ... )
     """
     # Remove NaNs and infinities from the input data.
     thetas, xs = remove_nans_and_infs_in_x(thetas, xs)
@@ -324,7 +329,12 @@ def check_sbc(
         >>> ranks, dap_samples = run_sbc(
         ...     thetas, xs, posterior, num_posterior_samples=1000
         ... )
-        >>> checks = check_sbc(ranks, thetas, dap_samples, num_posterior_samples=1000)
+        >>> # run_sbc drops simulations with NaN or inf, so draw as many prior
+        >>> # samples as there are DAP samples.
+        >>> prior_samples = prior.sample((len(dap_samples),))
+        >>> checks = check_sbc(
+        ...     ranks, prior_samples, dap_samples, num_posterior_samples=1000
+        ... )
         >>> ks_pvals = checks["ks_pvals"]  # values below 0.05 suggest miscalibration
         >>> c2st_dap = checks["c2st_dap"]  # values near 0.5 are good
     """
