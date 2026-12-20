@@ -457,14 +457,11 @@ def train_vector_field_model(vf_estimator, vector_field_type, prior_type):
         # First unsqueeze to make the feature dimension appear (F), then concat
         inputs = torch.cat([theta.unsqueeze(1), x.unsqueeze(1)], dim=1)
         inference.append_simulations(inputs)
-    else:
-        inference = cast(NPSE | FMPE, inference)
-        inference.append_simulations(theta, x)
-
-    if vf_estimator == "Simformer":
         # Uncapped, the Simformer trains for over an hour on CPU.
         estimator = inference.train(max_num_epochs=100)
     else:
+        inference = cast(NPSE | FMPE, inference)
+        inference.append_simulations(theta, x)
         estimator = inference.train()
 
     # Restore RNG (see above).
