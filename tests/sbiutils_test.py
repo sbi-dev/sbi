@@ -19,6 +19,7 @@ from torch.distributions.transforms import IndependentTransform, identity_transf
 from zuko.flows import UnconditionalTransform
 
 from sbi.analysis import (
+    ConditionedMDN,
     conditional_corrcoeff,
     conditional_pairplot,
     conditional_potential,
@@ -26,7 +27,7 @@ from sbi.analysis import (
     sensitivity_analysis,
 )
 from sbi.analysis.sensitivity_analysis import Destandardize
-from sbi.inference import NPE, MCMCPosterior
+from sbi.inference import NPE, DirectPosterior, MCMCPosterior
 from sbi.inference.potentials.base_potential import CustomPotentialWrapper
 from sbi.neural_nets import classifier_nn, likelihood_nn, posterior_nn
 from sbi.neural_nets.net_builders.vector_field_nets import (
@@ -190,6 +191,32 @@ def test_conditional_potential_samples_the_analytic_conditional():
     assert ((sample_cov.diag().sqrt() / std - 1).abs() < 0.15).all()
     sample_corr = sample_cov[0, 1] / sample_cov.diag().prod().sqrt()
     assert (sample_corr - cov[0, 1] / std.prod()).abs() < 0.05
+
+
+def test_conditioned_mdn_is_proportional_to_the_joint_along_the_slice():
+    """The `ConditionedMDN` log-density differs from the posterior's joint
+    log-density at the filled-in theta only by a constant. An untrained MDN has
+    correlated components, so a mix-up of the dimensions or of the condition breaks
+    the constant; theta of unequal scales exercises the z-scoring inverse."""
+    prior = MultivariateNormal(zeros(3), torch.diag(torch.tensor([1.0, 4.0, 9.0])))
+    theta = prior.sample((100,))
+    x = theta + torch.randn_like(theta)
+    estimator = posterior_nn("mdn")(theta, x)
+    posterior = DirectPosterior(posterior_estimator=estimator, prior=prior)
+    x_o = torch.randn(1, 3)
+    condition = torch.tensor([[0.0, 6.0, 0.0]])
+    dims_to_sample = [0, 2]
+    free = torch.randn(10, 2) * torch.tensor([1.0, 3.0])
+    filled_in = condition.repeat(10, 1)
+    filled_in[:, dims_to_sample] = free
+
+    conditioned = ConditionedMDN(estimator, x_o, condition, dims_to_sample)
+
+    difference = conditioned.log_prob(free) - posterior.log_prob(
+        filled_in, x=x_o, norm_posterior=False
+    )
+    # float32 noise of the two routes is below 5e-4; an ignored condition gives 1e-2.
+    assert torch.allclose(difference, difference[0], atol=3e-3)
 
 
 def test_conditional_pairplot():

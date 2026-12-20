@@ -14,7 +14,6 @@ from torch.distributions import MultivariateNormal
 
 from sbi import analysis as analysis
 from sbi import utils as utils
-from sbi.analysis import ConditionedMDN
 from sbi.inference import (
     NPE_A,
     NPE_B,
@@ -48,7 +47,6 @@ from sbi.utils import RestrictedPrior, get_density_thresholder
 from sbi.utils.metrics import check_c2st
 from sbi.utils.user_input_checks import process_prior, process_simulator
 
-from .sbiutils_test import conditional_of_mvn
 from .test_utils import (
     get_dkl_gaussian_prior,
     get_normalization_uniform_prior,
@@ -649,73 +647,6 @@ def test_api_force_first_round_loss(
         )
         posterior = inference.build_posterior().set_default_x(x_o)
         proposal = posterior
-
-
-def test_mdn_conditional_density(num_dim: int = 3, cond_dim: int = 1):
-    """Test whether the conditional density inferred from MDN parameters of a
-    `DirectPosterior` matches analytical results for MVN. This uses a n-D joint and
-    conditions on the last m values to generate a conditional.
-
-    Gaussian prior used for easier ground truthing of conditional posterior.
-
-    Args:
-        num_dim: Dimensionality of the MVM.
-        cond_dim: Dimensionality of the condition.
-    """
-
-    assert num_dim > cond_dim, (
-        "The number of dimensions needs to be greater than that of the condition!"
-    )
-
-    x_o = zeros(1, num_dim)
-    num_samples = 1000
-    num_simulations = 2700
-    condition = 0.1 * ones(1, num_dim)
-
-    dims = list(range(num_dim))
-    dims2condition = dims[:-cond_dim]
-
-    # likelihood_mean will be likelihood_shift+theta
-    likelihood_shift = -1.0 * ones(num_dim)
-    likelihood_cov = 0.3 * eye(num_dim)
-
-    prior_mean = zeros(num_dim)
-    prior_cov = eye(num_dim)
-    prior = MultivariateNormal(loc=prior_mean, covariance_matrix=prior_cov)
-
-    joint_posterior = true_posterior_linear_gaussian_mvn_prior(
-        x_o[0], likelihood_shift, likelihood_cov, prior_mean, prior_cov
-    )
-    joint_cov = joint_posterior.covariance_matrix
-    joint_mean = joint_posterior.loc
-
-    conditional_mean, conditional_cov = conditional_of_mvn(
-        joint_mean, joint_cov, condition[0, dims2condition]
-    )
-    conditional_dist_gt = MultivariateNormal(conditional_mean, conditional_cov)
-
-    conditional_samples_gt = conditional_dist_gt.sample((num_samples,))
-
-    def simulator(theta):
-        return linear_gaussian(theta, likelihood_shift, likelihood_cov)
-
-    inference = NPE_C(density_estimator="mdn", show_progress_bars=False)
-
-    theta = prior.sample((num_simulations,))
-    x = simulator(theta)
-
-    posterior_mdn = inference.append_simulations(theta, x).train(
-        training_batch_size=100
-    )
-    conditioned_mdn = ConditionedMDN(
-        posterior_mdn, x_o, condition=condition, dims_to_sample=[0]
-    )
-    conditional_samples_sbi = conditioned_mdn.sample((num_samples,))
-    check_c2st(
-        conditional_samples_sbi,
-        conditional_samples_gt,
-        alg="analytic_mdn_conditioning_of_direct_posterior",
-    )
 
 
 @pytest.mark.parametrize("npe_method", [NPE_A, NPE_B, NPE_C])
