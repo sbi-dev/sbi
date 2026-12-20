@@ -217,6 +217,7 @@ def test_conditioned_mdn_is_proportional_to_the_joint_along_the_slice():
     )
     # float32 noise of the two routes is below 5e-4; an ignored condition gives 1e-2.
     assert torch.allclose(difference, difference[0], atol=3e-3)
+    assert conditioned.sample((4,)).shape == (4, 2)
 
 
 def test_conditional_pairplot():
