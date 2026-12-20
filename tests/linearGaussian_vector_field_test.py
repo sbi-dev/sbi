@@ -435,7 +435,8 @@ def train_vector_field_model(vector_field_type, prior_type):
     theta = prior.sample((num_simulations,))
     x = linear_gaussian(theta, likelihood_shift, likelihood_cov)
     inference.append_simulations(theta, x)
-    estimator = inference.train()
+    # A fixed budget keeps the runtime independent of the stopping rule.
+    estimator = inference.train(max_num_epochs=100)
 
     # Restore RNG (see above).
     random.setstate(rng_state[0])
