@@ -31,7 +31,7 @@ from sbi.neural_nets.net_builders.vector_field_nets import (
     _compute_theta_standardization,
     _finite_z_score_stats,
 )
-from sbi.utils import BoxUniform, get_kde
+from sbi.utils import BoxUniform, MultipleIndependent, RestrictedPrior, get_kde
 from sbi.utils.sbiutils import (
     ImproperEmpirical,
     Standardize,
@@ -42,9 +42,11 @@ from sbi.utils.sbiutils import (
     standardizing_transform,
     standardizing_transform_zuko,
     warn_if_invalid_for_zscoring,
+    within_support,
     z_score_parser,
     z_standardization,
 )
+from sbi.utils.user_input_checks import process_prior
 
 
 def test_conditional_density_1d():
@@ -474,6 +476,55 @@ def test_build_z_scored_embedding_net(z_score):
         torch.testing.assert_close(net[0](batch), expected(batch))
 
 
+def _padded_trials(num_sims=300, max_trials=6, num_dim=2, min_trials=2):
+    """Trials with mean 3 and std 2 per feature, NaN-padded after a random count
+    between `min_trials` and `max_trials - 1`, so no simulation is complete."""
+    x = 3.0 + 2.0 * torch.randn(num_sims, max_trials, num_dim)
+    num_trials = torch.randint(min_trials, max_trials, (num_sims,))
+    x[torch.arange(max_trials)[None, :] >= num_trials[:, None]] = float("nan")
+    return x
+
+
+def _trial_embedding(num_dim=2):
+    from sbi.neural_nets.embedding_nets import (
+        FCEmbedding,
+        PermutationInvariantEmbedding,
+    )
+
+    return PermutationInvariantEmbedding(
+        FCEmbedding(num_dim, 8), trial_net_output_dim=8, output_dim=4
+    )
+
+
+@pytest.mark.parametrize("wrapped", (False, True))
+@pytest.mark.parametrize("z_score", ("independent", "structured"))
+def test_z_scored_trial_embedding_ignores_trial_order_and_count(z_score, wrapped):
+    """With z-scoring built from padded trials without a complete simulation, the
+    statistics come from the real trials, and the trial embedding stays invariant
+    to the order of the trials and accepts another number of trials than in
+    training, also inside an `nn.Sequential`."""
+    from sbi.utils.sbiutils import build_z_scored_embedding_net
+
+    torch.manual_seed(0)
+    embedding = _trial_embedding()
+    if wrapped:
+        embedding = torch.nn.Sequential(embedding, torch.nn.Identity())
+    x = _padded_trials()
+    net = build_z_scored_embedding_net(x, z_score, embedding)
+    trials = x.flatten(0, 1)
+    trials = trials[~trials.isnan().any(-1)]
+    real = trials.flatten() if z_score == "structured" else trials
+    torch.testing.assert_close(net[0].mean.squeeze(), real.mean(0))
+    torch.testing.assert_close(net[0].std.squeeze(), real.std(0))
+
+    x_o = 3.0 + 2.0 * torch.randn(1, 6, 2)
+    x_o[:, 4:] = float("nan")
+
+    shuffled = x_o[:, torch.tensor([5, 0, 4, 1, 2, 3])]
+    torch.testing.assert_close(net(shuffled), net(x_o))
+    assert net(3.0 + 2.0 * torch.randn(1, 15, 2)).shape == (1, 4)
+
+
 def test_z_scored_embedding_net_old_import_paths():
     """The classifier and restriction-estimator names keep working."""
     from sbi.neural_nets.net_builders.classifier import (
@@ -623,9 +674,9 @@ def test_z_scoring_structured(z_x, z_theta, build_fn):
         models = ["linear", "mlp", "resnet"]
 
     # `transform_to_unconstrained` is only implemented on the modeled side of
-    # the conditional Zuko builders and the MDN. The factories build a per-model
-    # config, which offers the option only there and raises everywhere else,
-    # rather than letting `z_score_parser` turn it into a silent no-op. The
+    # the conditional Zuko and nflows builders and the MDN. The factories build a
+    # per-model config, which offers the option only there and raises everywhere
+    # else, rather than letting `z_score_parser` turn it into a silent no-op. The
     # factories map the *modeled* variable's z-scoring to the builder's
     # z_score_x: theta for posterior_nn and classifier_nn, x for likelihood_nn.
     modeled_z = z_x if build_fn == likelihood_nn else z_theta
@@ -638,7 +689,7 @@ def test_z_scoring_structured(z_x, z_theta, build_fn):
         else:
             model_x = x
 
-        implements_transform = model.startswith("zuko") or model == "mdn"
+        implements_transform = model not in ("linear", "mlp", "resnet")
 
         # The factories reject a setting the chosen model does not use, so only
         # the ones this model has are passed.
@@ -654,7 +705,14 @@ def test_z_scoring_structured(z_x, z_theta, build_fn):
                 kwargs["num_transforms"] = 1
             # `x_dist` is read only by the unconstrained transform.
             if modeled_z == "transform_to_unconstrained" and implements_transform:
-                kwargs["x_dist"] = dist
+                # MNLE transforms only the continuous columns.
+                kwargs["x_dist"] = (
+                    BoxUniform(
+                        -2 * torch.ones(num_dim - 1), 2 * torch.ones(num_dim - 1)
+                    )
+                    if model == "mnle"
+                    else dist
+                )
 
         # NCSF models data on [-pi, pi), so its config offers no z-score. An
         # argument left at the factory default gives way to that.
@@ -731,20 +789,15 @@ def test_structured_z_scoring_gives_unit_variance(event_shape):
 @pytest.mark.parametrize(
     "builder_name",
     [
-        "build_made",
-        "build_maf",
-        "build_maf_rqs",
-        "build_nsf",
         "build_linear_classifier",
         "build_mlp_classifier",
         "build_resnet_classifier",
     ],
 )
 def test_transform_to_unconstrained_raises_for_unsupported_builders(builder_name):
-    """nflows and ratio-classifier builders raise a clear error for
+    """Ratio-classifier builders raise a clear error for
     `transform_to_unconstrained` instead of silently building a model without the
-    reparametrization. MDN supports it and is excluded."""
-    from sbi.neural_nets.net_builders import flow as flow_builders
+    reparametrization."""
     from sbi.neural_nets.net_builders.classifier import (
         build_linear_classifier,
         build_mlp_classifier,
@@ -752,10 +805,6 @@ def test_transform_to_unconstrained_raises_for_unsupported_builders(builder_name
     )
 
     builders = {
-        "build_made": flow_builders.build_made,
-        "build_maf": flow_builders.build_maf,
-        "build_maf_rqs": flow_builders.build_maf_rqs,
-        "build_nsf": flow_builders.build_nsf,
         "build_linear_classifier": build_linear_classifier,
         "build_mlp_classifier": build_mlp_classifier,
         "build_resnet_classifier": build_resnet_classifier,
@@ -1094,6 +1143,53 @@ def test_z_scoring_keeps_float32_resolution():
     assert nflows(x_mean[None])[0] == 0 and zuko_t(x_mean[None]) == 0
 
 
+@pytest.mark.parametrize("structured", (False, True))
+def test_z_scoring_standardizes_tiny_scale_data(structured: bool):
+    """Data at a tiny scale (e.g. strain ~1e-22) gets its own std, not a floor."""
+    torch.manual_seed(0)
+    x = torch.randn(1000, 3)
+    tiny = 1e-22 * x
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        warn_if_invalid_for_zscoring(tiny)
+        for stats_fn in (z_standardization, _finite_z_score_stats):
+            mean, std = stats_fn(x, structured)
+            mean_tiny, std_tiny = stats_fn(tiny, structured)
+            # Compare rescaled stats, since any absolute tolerance dwarfs 1e-22.
+            assert torch.allclose(mean_tiny / 1e-22, mean, rtol=1e-5, atol=0)
+            assert torch.allclose(std_tiny / 1e-22, std, rtol=1e-5, atol=0)
+
+
+def test_z_scoring_large_constant_feature_keeps_unit_std():
+    """A large constant feature gets std one, not the relative floor."""
+    x = torch.cat([torch.randn(100, 1), torch.full((100, 1), 1e16)], dim=1)
+    assert z_standardization(x)[1][1] == 1
+    assert _finite_z_score_stats(x, structured=False)[1][1] == 1
+
+
+def test_z_scoring_explicit_min_std_is_absolute():
+    """An explicit `min_std` floors the std absolutely, as before."""
+    x = 10 + 0.1 * torch.randn(100, 2)
+    assert (z_standardization(x, min_std=0.5)[1] == 0.5).all()
+
+
+def test_warn_if_invalid_for_zscoring_flags_tiny_constant():
+    """A tiny constant feature is flagged, although rounding gives it a nonzero
+    std."""
+    x = torch.cat([torch.randn(10, 1), torch.full((10, 1), 3.3333e-22)], dim=1)
+    with pytest.warns(UserWarning, match="constant values"):
+        warn_if_invalid_for_zscoring(x)
+
+
+def test_warn_if_invalid_for_zscoring_flags_huge_outlier():
+    """One huge outlier is flagged; it must not switch off its own check."""
+    torch.manual_seed(0)
+    x = torch.randn(100, 2)
+    x[0, 0] = 1e15
+    with pytest.warns(UserWarning, match="outlier"):
+        warn_if_invalid_for_zscoring(x)
+
+
 def test_flows_load_z_scoring_of_older_sbi():
     """State dicts of older sbi, which stored the z-scoring as `x * scale + shift`,
     load and give the same outputs."""
@@ -1136,3 +1232,18 @@ def test_mcmc_transform_keeps_the_scale_of_a_constant_parameter():
     probe = torch.tensor([[0.5, 0.3]])
 
     assert torch.allclose(transform(probe)[:, 1], probe[:, 1] - 0.1)
+
+
+@pytest.mark.parametrize("wrap", ["process_prior_float64", "multiple_independent"])
+def test_within_support_finds_a_wrapped_restriction(wrap: str):
+    """The restriction also applies inside sbi's prior wrappers."""
+    if wrap == "process_prior_float64":
+        normal = MultivariateNormal(zeros(2).double(), torch.eye(2).double())
+        prior, *_ = process_prior(RestrictedPrior(normal, lambda t: t[..., 0] > 0))
+    else:
+        normal = MultivariateNormal(zeros(1), torch.eye(1))
+        restricted = RestrictedPrior(normal, lambda t: t[..., 0] > 0)
+        prior = MultipleIndependent([restricted, BoxUniform(-ones(1), ones(1))])
+    theta = torch.tensor([[-1.0, 0.5], [1.0, 0.5]])
+
+    assert within_support(prior, theta).tolist() == [False, True]

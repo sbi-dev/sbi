@@ -17,6 +17,7 @@ from sbi.inference import (
     MCMCPosterior,
     MarginalTrainer,
     RejectionPosterior,
+    Simformer,
     VectorFieldPosterior,
     infer,
 )
@@ -257,34 +258,80 @@ def test_vector_field_posterior_ode_rejects_iid_and_guidance():
     assert posterior.potential_fn is potential_fn, "A rejected call keeps the binding."
 
 
+def _trainer_with_scripted_validation(losses, method=NPE):
+    """A trainer whose validation losses follow `losses`, then repeat the last one."""
+    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
+    theta = prior.sample((200,))
+    x = theta + 0.1 * torch.randn_like(theta)
+
+    inference = method(prior=prior, show_progress_bars=False)
+    inference.append_simulations(theta, x)
+
+    scripted = iter(losses)
+    inference._validate_epoch = lambda *_a, **_kw: next(scripted, losses[-1])
+    return inference
+
+
+def test_max_num_epochs_is_the_number_of_epochs_trained():
+    """`max_num_epochs` caps the epochs trained in total, also across a resume."""
+    inference = _trainer_with_scripted_validation([10.0, 9.0, 8.0, 7.0, 6.0, 5.0])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        inference.train(max_num_epochs=3, training_batch_size=50)
+        inference.train(max_num_epochs=5, resume_training=True)
+
+    assert inference.summary["epochs_trained"] == [3, 5]
+    assert len(inference.summary["training_loss"]) == 5
+
+
+def test_resume_training_keeps_the_patience_of_an_improving_last_epoch():
+    """A resumed run allows `stop_after_epochs` fruitless epochs after its best one.
+
+    The first run ends on its best epoch, 5, so `stop_after_epochs=3` stops the
+    resumed run after epoch 8.
+    """
+    inference = _trainer_with_scripted_validation([10.0, 9.0, 8.0, 7.0, 6.0])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        inference.train(max_num_epochs=5, stop_after_epochs=3, training_batch_size=50)
+        inference.train(max_num_epochs=20, stop_after_epochs=3, resume_training=True)
+
+    assert inference.epoch == 8
+
+
+def test_resume_training_after_convergence_stays_converged():
+    """A resumed run whose patience is already used up trains no further epochs."""
+    # Best at epoch 2, so patience 2 runs out on epoch 4.
+    inference = _trainer_with_scripted_validation([10.0, 9.0, 9.5])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        inference.train(max_num_epochs=10, stop_after_epochs=2, training_batch_size=50)
+        inference.train(max_num_epochs=10, stop_after_epochs=2, resume_training=True)
+
+    assert inference.epoch == 4
+    assert inference.summary["converged"] == [True, True]
+    assert not any("max_num_epochs" in str(w.message) for w in caught)
+
+
 @pytest.mark.parametrize(
     "losses",
     (
-        [10.0, 9.0, 8.0, 7.0, 6.0, 5.0],
-        [10.0, 9.0, 8.0, 7.0, 6.0, 6.0],
+        [10.0, 9.0, 8.0, 7.0, 6.0],
+        [10.0, 9.0, 8.0, 7.0, 7.0],
     ),
     ids=("best-is-the-last-epoch", "best-is-an-earlier-epoch"),
 )
 def test_exhausted_epoch_budget_returns_the_best_weights(losses):
     """A run that hits `max_num_epochs` must end on the weights of its best epoch.
 
-    Both shapes matter. The loop condition short-circuits, so `_converged` never
-    scores the final epoch: a run still improving at the budget must not roll back
-    to an earlier, worse checkpoint, and a run that got worse must roll back.
+    Both shapes matter: a run still improving at the budget must not roll back to
+    an earlier, worse checkpoint, and a run that got worse must roll back.
     """
-    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
-    theta = prior.sample((200,))
-    x = theta + 0.1 * torch.randn_like(theta)
-
-    inference = NPE(prior=prior, show_progress_bars=False)
-    inference.append_simulations(theta, x)
-
-    scripted = iter(losses)
-    inference._validate_epoch = lambda *_a, **_kw: next(scripted, losses[-1])
+    inference = _trainer_with_scripted_validation(losses)
     # `stop_after_epochs` is large so the run cannot converge early.
     inference.train(max_num_epochs=5, stop_after_epochs=50, training_batch_size=50)
 
-    assert inference.epoch > 5, "the budget must have run out for this to test anything"
+    assert inference.epoch == 5
     assert inference._best_val_loss == min(losses)
     final = inference._neural_net.state_dict()
     assert all(
@@ -297,22 +344,16 @@ def test_exhausted_epoch_budget_returns_the_best_weights(losses):
     (
         # Flat after the first epoch, so the run converges long before the budget.
         ([1.0], 20, True),
+        # Best at epoch 2, so patience 2 runs out on epoch 4, the last of the budget.
+        ([10.0, 9.0, 9.5], 4, True),
         # Improving every epoch, so only the budget can stop it.
-        ([10.0, 9.0, 8.0, 7.0], 3, False),
+        ([10.0, 9.0, 8.0], 3, False),
     ),
-    ids=("converged", "max-num-epochs-reached"),
+    ids=("converged", "converged-on-the-last-epoch", "max-num-epochs-reached"),
 )
 def test_summary_records_why_training_stopped(losses, max_num_epochs, converged):
     """`summary["converged"]` says whether early stopping or the budget ended a run."""
-    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
-    theta = prior.sample((200,))
-    x = theta + 0.1 * torch.randn_like(theta)
-
-    inference = NPE(prior=prior, show_progress_bars=False)
-    inference.append_simulations(theta, x)
-
-    scripted = iter(losses)
-    inference._validate_epoch = lambda *_a, **_kw: next(scripted, losses[-1])
+    inference = _trainer_with_scripted_validation(losses)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         inference.train(
@@ -353,13 +394,15 @@ def test_converged_message_is_plain_when_captured(monkeypatch, capsys):
     monkeypatch.setenv("TQDM_DISABLE", "1")
     prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
 
-    NPE(prior=prior)._report_convergence_at_end(epoch=3, max_num_epochs=10)
+    NPE(prior=prior)._report_convergence_at_end(
+        converged=True, epoch=3, max_num_epochs=10
+    )
 
     expected = "Neural network successfully converged after 3 epochs.\n"
     assert capsys.readouterr().out == expected
 
 
-def test_vector_field_converged_resets_between_runs():
+def test_best_val_loss_resets_between_runs():
     """A stale best-val-loss from run one must not leak into run two.
 
     Otherwise run two can converge immediately and restore run one's weights.
@@ -370,13 +413,97 @@ def test_vector_field_converged_resets_between_runs():
 
     inference = FMPE(prior=prior, show_progress_bars=False)
     inference.append_simulations(theta, x)
-    inference.train(max_num_epochs=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        inference.train(max_num_epochs=1)
+        # A best that no later epoch can beat.
+        inference._best_val_loss = float("-inf")
+        inference.train(max_num_epochs=1, force_first_round_loss=True)
 
-    stale_best = inference._best_val_loss
-    inference._val_loss = stale_best + 10.0
-    inference._converged(epoch=0, stop_after_epochs=20)
+    assert inference._best_val_loss > float("-inf")
 
-    assert inference._best_val_loss == pytest.approx(stale_best + 10.0)
+
+def test_noisy_loss_stopping_judges_the_smoothed_validation_loss():
+    """The vector field trainers' stopping rule compares the moving average of the
+    validation loss, the series it takes the spread from, not the raw loss.
+
+    One raw outlier (1.0) is the raw best; the moving average never gets near it.
+    """
+    inference = _trainer_with_scripted_validation([10.0, 1.0, 10.0], method=FMPE)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        inference.train(max_num_epochs=20, stop_after_epochs=2, ema_loss_decay=0.5)
+
+    smoothed = inference.summary["validation_loss"]
+    assert inference.summary["best_validation_loss"] == [min(smoothed)]
+
+
+def test_noisy_loss_stopping_restarts_the_smoothed_loss_on_a_new_run():
+    """A new training run starts its moving average afresh.
+
+    Carried over from run one's 1.0, the average would rise over run two's falling
+    raw losses, and run two would return the weights of its worst epoch.
+    """
+    inference = _trainer_with_scripted_validation(
+        [1.0, 1.0, 1.0, 10.0, 9.0, 8.0], method=FMPE
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        inference.train(max_num_epochs=3, ema_loss_decay=0.5)
+        inference.train(
+            max_num_epochs=3,
+            stop_after_epochs=50,
+            ema_loss_decay=0.5,
+            force_first_round_loss=True,
+        )
+
+    assert inference.summary["validation_loss"][-3:] == [10.0, 9.5, 8.75]
+    assert inference.summary["best_validation_loss"][-1] == 8.75
+
+
+# NPSE shares `_get_losses` with FMPE, so FMPE covers it.
+@pytest.mark.parametrize("method", (FMPE, Simformer))
+@pytest.mark.parametrize("validation_times", (3, torch.tensor([0.2, 0.5, 0.9])))
+def test_vector_field_validation_loss_is_averaged_over_times(
+    monkeypatch, method, validation_times
+):
+    """The validation loss is a mean over samples and validation times.
+
+    With a per-sample loss equal to its time, the validation loss must be the mean
+    of the validation times, not their sum: the training loss is a mean, too.
+    """
+    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
+    theta = prior.sample((100,))
+    if method is Simformer:
+        inference = Simformer(posterior_latent_idx=[0], posterior_observed_idx=[1])
+        inference.append_simulations(theta)
+    else:
+        inference = method(prior=prior, show_progress_bars=False)
+        inference.append_simulations(theta, theta)
+
+    def loss_equal_to_time(times=None, **kwargs):
+        batch = kwargs.get("theta", kwargs.get("inputs"))
+        # Zero-valued, but keeps the loss differentiable for the training step.
+        zero = 0.0 * sum(p.sum() for p in inference._neural_net.parameters())
+        return (torch.zeros(batch.shape[0]) if times is None else times) + zero
+
+    monkeypatch.setattr(inference, "_loss", loss_equal_to_time)
+    nugget = 0.1
+    inference.train(
+        max_num_epochs=1,
+        validation_times=validation_times,
+        validation_times_nugget=nugget,
+    )
+
+    if isinstance(validation_times, int):
+        net = inference._neural_net
+        validation_times = net.solve_schedule(
+            validation_times, t_min=net.t_min + nugget, t_max=net.t_max - nugget
+        )
+    # The summary's first validation loss is not smoothed by the moving average.
+    assert inference.summary["validation_loss"][0] == pytest.approx(
+        validation_times.mean().item()
+    )
 
 
 @pytest.mark.parametrize(

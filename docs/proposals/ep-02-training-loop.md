@@ -160,9 +160,8 @@ estimator = inference.train(
 - `.train()` keeps all its arguments and effective defaults.
 - `inference.epoch` and `inference.optimizer` stay readable.
 - Old pickled trainers load and resume.
-- A few known quirks of today's loop are fixed in separate, documented commits: the
-  logged losses of NRE and the vector field trainers are mis-scaled, and a run with
-  `max_num_epochs=n` trains `n + 1` epochs.
+- A known quirk of today's loop is fixed in separate, documented commits: the logged
+  losses of NRE and the vector field trainers are mis-scaled.
 
 ## Implementation plan
 

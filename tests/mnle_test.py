@@ -12,6 +12,7 @@ from torch.distributions import (
     Beta,
     Binomial,
     Distribution,
+    Exponential,
     Gamma,
     Independent,
     MultivariateNormal,
@@ -26,7 +27,7 @@ from sbi.inference.potentials.likelihood_based_potential import (
     _log_likelihood_over_iid_trials_and_local_theta,
     likelihood_estimator_based_potential,
 )
-from sbi.neural_nets import likelihood_nn
+from sbi.neural_nets import FlowMatchingConfig, MixedConfig, likelihood_nn
 from sbi.neural_nets.embedding_nets import FCEmbedding
 from sbi.utils import BoxUniform, mcmc_transform
 from sbi.utils.metrics import check_c2st
@@ -73,6 +74,11 @@ def mnle_trained_accurate(request, mnle_prior):
     trainer = MNLE(mnle_prior, density_estimator=density_estimator)
     trainer.append_simulations(theta, x).train(training_batch_size=200)
     return trainer
+
+
+def test_mnle_rejects_vector_field_continuous_part():
+    with pytest.raises(ValueError, match="flow or score matching"):
+        MNLE(density_estimator=MixedConfig(continuous=FlowMatchingConfig()))
 
 
 @pytest.mark.mcmc
@@ -501,6 +507,22 @@ def test_conditioned_potential_adds_prior_of_global_theta(mnle_with_conditions, 
         conditioned_potential_fn(global_theta),
         log_likelihood + expected_prior.log_prob(global_theta),
     )
+
+
+def test_conditioned_potential_is_minus_inf_outside_prior_support(
+    mnle_with_conditions,
+):
+    """The conditioned potential respects the support of the global prior (#2395)."""
+    proposal, estimator, theta_o, x_o = mnle_with_conditions
+    potential_fn, _ = likelihood_estimator_based_potential(estimator, proposal)
+    prior, *_ = process_prior(Independent(Exponential(torch.ones(1)), 1))
+    conditioned_potential_fn = potential_fn.bind(x_o).condition_on_theta(
+        theta_o[:, 1:], [0], prior=prior
+    )
+
+    potential = conditioned_potential_fn(torch.tensor([[0.5], [-3.0]]))
+    assert torch.isfinite(potential[0])
+    assert potential[1] == -torch.inf
 
 
 def test_conditioned_potential_without_marginal_prior_raises(mnle_with_conditions):

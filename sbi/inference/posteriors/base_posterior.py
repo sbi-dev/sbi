@@ -21,6 +21,7 @@ from sbi.utils.sbiutils import (
     _apply_to_transform,
     _stacklevel_to_caller,
     gradient_ascent,
+    has_prior_restriction,
     load_with_version,
     nan_tolerant_input_net,
     prior_support_is_bounded,
@@ -394,10 +395,11 @@ class NeuralPosterior:
         """Return the leakage correction factor for `x`, from saved or new counts.
 
         The factor is the share of the draws of `count_fn` inside the prior support,
-        or 1 for priors with unbounded support. The counts are saved for the last `x`
-        and `key`, unless `use_cache=False`. A low share warns with `hint`.
+        or 1 if the prior supports the whole parameter space. The counts are saved
+        for the last `x` and `key`, unless `use_cache=False`.
         """
-        if prior_support_is_bounded(prior) is False:
+        restricted = has_prior_restriction(prior)
+        if prior_support_is_bounded(prior) is False and not restricted:
             return torch.ones((), device=self._device)
         counts = None
         if use_cache and not force_update:
