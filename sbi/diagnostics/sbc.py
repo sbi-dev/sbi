@@ -65,8 +65,8 @@ def run_sbc(
             between calls unless the torch seed is fixed.
         dap_samples: Samples from the data-averaged posterior.
     """
-    # Remove NaNs and infinities from the input data.
-    thetas, xs = remove_nans_and_infs_in_x(thetas, xs)
+    # Remove NaNs and infinities from the input data, but keep NaN-padded trials.
+    thetas, xs = remove_nans_and_infs_in_x(thetas, xs, posterior)
 
     num_sbc_samples = thetas.shape[0]
 

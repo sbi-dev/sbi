@@ -94,6 +94,11 @@ class NeuralPosterior:
         self._x = x_o
         self._x_from_potential = x_o is not None
 
+    @property
+    def _accepts_nan_x(self) -> bool:
+        """Whether the net embedding `x` accepts NaN, e.g., as padded trials."""
+        return nan_tolerant_input_net(self.potential_fn.x_embedding_net) is not None
+
     def _assert_finite_x(self, x: Tensor) -> None:
         """Raise if `x` contains Inf, or NaN that the net embedding `x` does not
         accept (e.g., a NaN-padding-aware `PermutationInvariantEmbedding`)."""

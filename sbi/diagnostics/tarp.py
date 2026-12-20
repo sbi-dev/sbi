@@ -18,11 +18,11 @@ from torch import Tensor
 
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.utils.diagnostics_utils import (
+    find_valid_x,
     get_posterior_samples_on_batch,
     remove_nans_and_infs_in_x,
 )
 from sbi.utils.metrics import l2
-from sbi.utils.sbiutils import handle_invalid_x
 
 
 def run_tarp(
@@ -53,9 +53,10 @@ def run_tarp(
             Given its x, draw each reference independently of its theta and of the
             posterior samples, e.g. from the prior or from a distribution that depends
             on x. Rows where ``xs`` is NaN or Inf are dropped from ``references``
-            alongside ``thetas`` and ``xs``. If ``None``, they are drawn uniformly
-            from a box that treats ``thetas`` and posterior samples alike, see
-            ``get_tarp_references``.
+            alongside ``thetas`` and ``xs``, except for NaN that the posterior's
+            embedding net accepts, e.g., as padded trials. If ``None``, they are drawn
+            uniformly from a box that treats ``thetas`` and posterior samples alike,
+            see ``get_tarp_references``.
         num_posterior_samples: number of approximate posterior samples used for ranking.
         num_workers: number of CPU cores to use for running inference in parallel.
         show_progress_bar: whether to display a progress over sbc runs.
@@ -97,10 +98,10 @@ def run_tarp(
             )
         # Drop the same rows that are dropped from thetas and xs below, so that
         # each reference stays paired with its theta.
-        is_valid_x, _, _ = handle_invalid_x(xs, exclude_invalid_x=True)
+        is_valid_x, _, _ = find_valid_x(xs, posterior)
         references = references[is_valid_x.to(references.device)]
 
-    thetas, xs = remove_nans_and_infs_in_x(thetas, xs)
+    thetas, xs = remove_nans_and_infs_in_x(thetas, xs, posterior)
 
     num_tarp_samples, dim_theta = thetas.shape
 

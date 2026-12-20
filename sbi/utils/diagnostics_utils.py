@@ -2,7 +2,7 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 import warnings
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 from joblib import Parallel, delayed
@@ -96,17 +96,34 @@ def get_posterior_samples_on_batch(
     return posterior_samples
 
 
-def remove_nans_and_infs_in_x(thetas: Tensor, xs: Tensor) -> Tuple[Tensor, Tensor]:
+def find_valid_x(
+    xs: Tensor, posterior: Optional[NeuralPosterior] = None
+) -> Tuple[Tensor, int, int]:
+    """Return the mask of valid rows in x, and the numbers of NaN and Inf rows.
+
+    NaN is valid, and not counted, if the posterior's embedding net accepts it, e.g.,
+    as padded trials for a `PermutationInvariantEmbedding`. Inf is always invalid.
+    """
+    if getattr(posterior, "_accepts_nan_x", False):
+        xs = xs.masked_fill(xs.isnan(), 0.0)
+    return handle_invalid_x(xs, exclude_invalid_x=True)
+
+
+def remove_nans_and_infs_in_x(
+    thetas: Tensor, xs: Tensor, posterior: Optional[NeuralPosterior] = None
+) -> Tuple[Tensor, Tensor]:
     """Remove NaNs and Infs entries in x from both the theta and x.
 
     Args:
         thetas: Tensor of shape (num_samples, dim_parameters).
         xs: Tensor of shape (num_samples, dim_observations).
+        posterior: Posterior to be checked on `xs`. Rows with NaN are kept if its
+            embedding net accepts NaN, see `find_valid_x`.
 
     Returns:
         Tuple of filtered thetas and xs, both of shape (num_valid_samples, ...).
     """
-    is_valid_x, num_nans, num_infs = handle_invalid_x(xs, exclude_invalid_x=True)
+    is_valid_x, num_nans, num_infs = find_valid_x(xs, posterior)
     if num_nans > 0 or num_infs > 0:
         warnings.warn(
             f"Found {num_nans} NaNs and {num_infs} Infs in the data. "
