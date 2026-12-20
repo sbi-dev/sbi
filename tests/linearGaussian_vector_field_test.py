@@ -452,7 +452,6 @@ def train_vector_field_model(vector_field_type, prior_type):
         "prior_mean": prior_mean if prior_type == "gaussian" else None,
         "prior_cov": prior_cov if prior_type == "gaussian" else None,
         "num_dim": num_dim,
-        "vector_field_type": vector_field_type,
     }
 
     # Cache the result
