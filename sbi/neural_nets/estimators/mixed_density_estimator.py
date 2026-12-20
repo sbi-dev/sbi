@@ -342,5 +342,5 @@ def _separate_input(
 
 
 def _is_discrete(input: Tensor) -> Tensor:
-    """Infer discrete columns in input data."""
+    """Infer discrete columns in input data using exact integer equality."""
     return (input == input.round()).all(dim=0)
