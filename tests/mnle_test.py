@@ -546,3 +546,21 @@ def test_is_discrete_ignores_continuous_column_scale(scale):
     data = torch.cat([continuous, discrete], dim=1)
 
     assert _is_discrete(data).tolist() == [False, True]
+
+
+@pytest.mark.parametrize(
+    "batch_x",
+    [
+        # No exact-integer column at all.
+        torch.tensor([[0.3, 1.000001], [0.8, 2.000001]]),
+        # Discrete column not in a trailing block.
+        torch.tensor([[0.3, 0.0, 1.000001], [0.8, 1.0, 2.000001]]),
+    ],
+)
+def test_build_mnle_rejects_invalid_inferred_discrete_mask(batch_x):
+    """Automatic inference must reject empty or non-trailing discrete masks."""
+    from sbi.neural_nets.net_builders.mixed_nets import build_mnle
+
+    batch_y = torch.zeros(len(batch_x), 1)
+    with pytest.raises(ValueError, match="num_categories_per_variable"):
+        build_mnle(batch_x, batch_y)
