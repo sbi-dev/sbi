@@ -53,6 +53,7 @@ from sbi.inference.potentials.vector_field_potential import VectorFieldBasedPote
 from sbi.neural_nets import (
     classifier_nn,
     likelihood_nn,
+    posterior_flow_nn,
     posterior_nn,
     posterior_score_nn,
 )
@@ -398,6 +399,37 @@ def test_conditioned_potential(condition: Tensor):
     )
 
     ConditionedPotential(potential_fn, condition=condition, dims_to_sample=[0])
+
+
+@pytest.mark.parametrize("potential_type", ["posterior", "vector_field"])
+def test_bound_conditioned_potential_is_the_potential_at_the_filled_in_theta(
+    potential_type: str,
+):
+    """After `bind`, the conditioned potential at the free entries equals the
+    wrapped potential at the condition with those entries filled in, also for
+    `dims_to_sample` out of order. Training does not matter for this identity."""
+    prior = BoxUniform(zeros(3), ones(3))
+    theta = prior.sample((20,))
+    x = torch.randn(20, 2)
+    if potential_type == "vector_field":
+        potential = VectorFieldBasedPotential(posterior_flow_nn()(theta, x), prior)
+    else:
+        potential = PosteriorBasedPotential(posterior_nn("mdn")(theta, x), prior)
+    condition = torch.tensor([[0.2, 0.5, 0.8]])
+    dims_to_sample = [2, 0]
+    free = torch.rand(5, 2)
+    filled_in = condition.repeat(5, 1)
+    filled_in[:, dims_to_sample] = free
+    x_o = torch.randn(1, 2)
+
+    conditioned = ConditionedPotential(potential, condition, dims_to_sample)
+    bound = conditioned.bind(x_o, x_is_iid=False)
+
+    with torch.no_grad():
+        expected = potential.bind(x_o, x_is_iid=False)(filled_in)
+        actual = bound(free)
+    assert torch.allclose(actual, expected)
+    assert torch.equal(bound.x_o, x_o)
 
 
 def _build_potential(potential_type: str, **kwargs) -> BasePotential:
