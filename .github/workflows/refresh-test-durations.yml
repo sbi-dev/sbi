@@ -28,7 +28,8 @@ jobs:
   refresh:
     name: Regenerate .test_durations
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    # The unsharded suite takes about 4 h; 6 h is the GitHub-hosted maximum.
+    timeout-minutes: 360
     steps:
     - name: Checkout
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
