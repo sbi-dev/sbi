@@ -53,7 +53,8 @@ def run_sbc(
             string `"marginals"`. Sample-based expected coverage can be recovered
             by setting it to `posterior.log_prob` (as a Callable), or to
             `posterior.potential` for MCMC and rejection posteriors.
-        num_workers: Number of CPU cores to use in parallel.
+        num_workers: Number of CPU cores to use in parallel. Ignored for a callable
+            `reduce_fns` with a `VIPosterior` that is not amortized.
         show_progress_bar: Whether to display a progress bar over SBC runs.
         use_batched_sampling: Whether to use batched sampling for posterior samples.
 
@@ -73,6 +74,23 @@ def run_sbc(
     # Validate input parameters.
     _validate_sbc_inputs(thetas, xs, num_sbc_samples, num_posterior_samples)
 
+    # A single-x VIPosterior holds the fit to one x at a time, so a reduce function
+    # that reads it, such as `posterior.log_prob`, needs the fit that drew the samples.
+    if (
+        isinstance(posterior, VIPosterior)
+        and posterior._mode != "amortized"
+        and not isinstance(reduce_fns, str)
+    ):
+        if num_workers != 1:
+            warnings.warn(
+                "`num_workers` is ignored for a callable `reduce_fns` with a "
+                "`VIPosterior` that is not amortized.",
+                stacklevel=2,
+            )
+        return _run_sbc_one_fit_per_x(
+            thetas, xs, posterior, num_posterior_samples, reduce_fns, show_progress_bar
+        )
+
     # Get posterior samples, batched or parallelized.
     posterior_samples = get_posterior_samples_on_batch(
         xs,
@@ -87,34 +105,60 @@ def run_sbc(
     dap_samples = posterior_samples[0, :, :]
     assert dap_samples.shape == (num_sbc_samples, thetas.shape[1]), "Wrong DAP shape."
 
-    # Create wrapper for reduce_fns if using a VIPosterior that ensures it is trained
-    # before applying the reduce function.
-    if isinstance(posterior, VIPosterior):
-
-        def make_vipost_wrapper(original_reduce_fn: Callable) -> Callable:
-            """Returns a wrapped reduce function for VIPosterior."""
-
-            def wrapped_reduce_fn(theta: Tensor, x: Tensor) -> Tensor:
-                """Wrap reduce function to ensure VIPosterior is trained."""
-                # An amortized q covers every x; training would replace it.
-                if posterior._mode != "amortized":
-                    posterior.set_default_x(x)
-                    posterior.train(show_progress_bar=False)
-                return original_reduce_fn(theta, x)
-
-            return wrapped_reduce_fn
-
-        # Apply wrapper if reduce_fns is a single callable
-        if callable(reduce_fns) and not isinstance(reduce_fns, str):
-            reduce_fns = make_vipost_wrapper(reduce_fns)
-        # Apply wrapper if reduce_fns is a list of callables
-        elif isinstance(reduce_fns, list):
-            reduce_fns = [make_vipost_wrapper(fn) for fn in reduce_fns]
-
     # Calculate ranks
     ranks = _run_sbc(thetas, xs, posterior_samples, reduce_fns, show_progress_bar)
 
     return ranks, dap_samples
+
+
+def _run_sbc_one_fit_per_x(
+    thetas: Tensor,
+    xs: Tensor,
+    posterior: VIPosterior,
+    num_posterior_samples: int,
+    reduce_fns: Union[
+        Callable[[Tensor, Tensor], Tensor],
+        List[Callable[[Tensor, Tensor], Tensor]],
+    ],
+    show_progress_bar: bool,
+) -> Tuple[Tensor, Tensor]:
+    """Sample and rank each x before the fit to the next x replaces `q`.
+
+    Trains `posterior` in place, so it is left fit to the last x.
+
+    Args:
+        thetas: Ground-truth parameters.
+        xs: Observed data corresponding to thetas.
+        posterior: A `VIPosterior` that is not amortized.
+        num_posterior_samples: Number of posterior samples used for ranking.
+        reduce_fns: Functions to reduce parameter space to 1D.
+        show_progress_bar: Whether to show progress bar.
+
+    Returns:
+        Ranks and samples from the data-averaged posterior, as in `run_sbc`.
+    """
+    ranks, dap_samples = [], []
+    for theta, x in tqdm(
+        zip(thetas, xs, strict=True),
+        total=len(thetas),
+        disable=not show_progress_bar,
+        desc=f"Fitting and ranking {len(thetas)} SBC samples",
+    ):
+        posterior.set_default_x(x)
+        posterior.train(show_progress_bar=False)
+        samples = posterior.sample((num_posterior_samples,), show_progress_bars=False)
+        ranks.append(
+            _run_sbc(
+                theta[None],
+                x[None],
+                samples[:, None],
+                reduce_fns,
+                show_progress_bar=False,
+            )
+        )
+        dap_samples.append(samples[0])
+
+    return torch.cat(ranks), torch.stack(dap_samples)
 
 
 def _validate_sbc_inputs(
