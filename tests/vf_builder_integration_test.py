@@ -146,7 +146,7 @@ def test_compose_standardization_rejects_the_gaussian_baseline():
 @pytest.mark.parametrize("z_score_theta", ["structured", "independent"])
 def test_theta_z_scoring_mode_sets_the_data_statistics(factory, z_score_theta):
     """`"structured"` uses one mean and std over all theta entries, `"independent"`
-    one per dimension."""
+    one per dimension, and the estimator's loss runs with either."""
     theta = torch.randn(200, 2) * torch.tensor([1.0, 10.0]) + torch.tensor([0.0, 5.0])
     x = torch.randn(200, 3)
 
@@ -158,6 +158,8 @@ def test_theta_z_scoring_mode_sets_the_data_statistics(factory, z_score_theta):
         mean, std = theta.mean(0), theta.std(0)
     torch.testing.assert_close(estimator.mean_0.expand(2), mean)
     torch.testing.assert_close(estimator.std_0.expand(2), std)
+    loss = estimator.loss(theta, x)
+    assert loss.shape == (200,) and torch.isfinite(loss).all()
 
 
 @pytest.mark.parametrize("config_cls", ALL_CONFIGS)
