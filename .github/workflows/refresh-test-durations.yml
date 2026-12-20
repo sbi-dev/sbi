@@ -3,9 +3,9 @@ name: Refresh test durations
 # cd.yml shards the test suite with pytest-split, balanced by the committed
 # .test_durations. This job regenerates that file by running the FULL suite
 # UNSHARDED with --store-durations (so pytest-split writes complete, correct
-# timings with no per-shard merge), then opens a PR. Run monthly (durations
-# drift slowly) plus on demand. A PR is used because main requires review, so a
-# job cannot push to it directly.
+# timings with no per-shard merge), then opens a PR. Run weekly plus on demand:
+# stale timings unbalance the shards. A PR is used because main requires
+# review, so a job cannot push to it directly.
 #
 # NOTE: requires "Allow GitHub Actions to create and approve pull requests" in
 # repo settings. GITHUB_TOKEN-created PRs do not trigger CI; close/reopen (or
@@ -13,7 +13,7 @@ name: Refresh test durations
 
 on:
   schedule:
-    - cron: '0 4 1 * *'  # monthly, 1st at 04:00 UTC
+    - cron: '0 4 * * 1'  # weekly, Monday at 04:00 UTC
   workflow_dispatch:
 
 permissions:
