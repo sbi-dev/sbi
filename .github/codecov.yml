@@ -23,8 +23,8 @@ coverage:
         if_ci_failed: error # will set the status to success only if the CI is successful, alternative: success
 
 # Flag configuration for carryforward
-# - 'fast': coverage from fast tests (run on every PR)
-# - 'full': coverage from full test suite including slow tests (run on main)
+# - 'fast': coverage from the fast tests (ci.yml: every PR and every push to main)
+# - 'slow': coverage from the slow tests (cd.yml: every push to main)
 #   carryforward ensures slow test coverage from main is included in PR reports
 flag_management:
   individual_flags:
@@ -32,7 +32,7 @@ flag_management:
       paths:
         - sbi/
       carryforward: false
-    - name: full
+    - name: slow
       paths:
         - sbi/
       carryforward: true
