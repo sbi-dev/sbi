@@ -533,3 +533,16 @@ def test_conditioned_potential_without_marginal_prior_raises(mnle_with_condition
     )
     with pytest.raises(ValueError, match="Pass `prior`"):
         potential_fn.condition_on_theta(theta_o[:, 2:], [0, 1])
+
+
+@pytest.mark.parametrize("scale", [1e-9, 1.0, 1e4, 1e5, 1e6])
+def test_is_discrete_ignores_continuous_column_scale(scale):
+    """Continuous columns with large or tiny magnitudes must not look discrete."""
+    from sbi.neural_nets.estimators.mixed_density_estimator import _is_discrete
+
+    torch.manual_seed(0)
+    continuous = (torch.rand(64, 1) + 0.25) * scale
+    discrete = torch.randint(0, 3, (64, 1)).to(continuous.dtype)
+    data = torch.cat([continuous, discrete], dim=1)
+
+    assert _is_discrete(data).tolist() == [False, True]
