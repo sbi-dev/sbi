@@ -961,6 +961,17 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
         marginal_precisions = m**2 / std**2 * Ident + precisions_posteriors
         return marginal_precisions
 
+    def combined_precision_floor(self, time: Tensor) -> Optional[Tensor]:
+        r"""Lower bound for the eigenvalues of the combined precision `Lam`, or None.
+
+        Args:
+            time: Time tensor.
+
+        Returns:
+            None: `Lam` is only made positive definite.
+        """
+        return None
+
     def marginal_prior_score_fn(self, time: Tensor, inputs: Tensor) -> Tensor:
         r"""Computes the score of the marginal prior distribution.
 
@@ -1062,6 +1073,7 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
                 posterior_precisions,
                 N,
                 precision_nugget=self.lam_psd_nugget,
+                eigenvalue_floor=self.combined_precision_floor(time),
             )
 
         # Total precision
@@ -1351,6 +1363,12 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
     however, it requires the computation of the Jacobian of the score function at each
     iteration which can be computationally expensive and lead to numerical instabilities
     in some cases.
+
+    Two guards keep errors of a trained Jacobian from producing huge scores: a trial
+    whose estimated covariance has a negative eigenvalue gets the prior's precision
+    along it, and with `ensure_lam_psd` the combined precision `Lam` is floored at
+    :math:`m^2 / s^2` (see `combined_precision_floor`). Both leave exact scores of
+    Gaussian models unchanged.
     """
 
     def posterior_precision_est_fn(self, conditions: Tensor) -> Tensor:
@@ -1392,25 +1410,66 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
         std = self.vector_field_estimator.std_fn(time)
         cov0 = std**2 * jac + torch.eye(d, device=self.device)[None, None, :, :]
 
-        # Narrow posteriors cancel I + s^2 J below float rounding. Those matrices get an
-        # eigenvalue floor, without gradient (eigh's is NaN at repeated eigenvalues).
+        # cov0 is a covariance up to a positive factor, so positive semidefinite, but
+        # near the noise end it is a near-cancellation of I and s^2 J. Narrow
+        # posteriors cancel it below float rounding; those eigenvalues get a floor.
+        # A clearly negative eigenvalue is an error of the trained Jacobian; along it
+        # the trial gets the prior's precision (including its couplings to the other
+        # directions), so it adds no information there. Both without gradient (eigh's
+        # is NaN at repeated eigenvalues).
         floor = 10 * torch.finfo(cov0.dtype).eps
-        # A nonfinite matrix makes only its score NaN; eigvalsh would fail the batch.
+        # A nonfinite matrix makes only its score NaN; eigvalsh or inv would fail the
+        # batch.
         finite = cov0.isfinite().all((-2, -1))
-        singular = torch.zeros_like(finite)
-        singular[finite] = (torch.linalg.eigvalsh(cov0[finite]).abs() < floor).any(-1)
-        inverse_cov0 = torch.zeros_like(cov0)
-        inverse_cov0[~singular] = torch.linalg.inv(cov0[~singular])
-        if singular.any():
-            eigenvalues, eigenvectors = torch.linalg.eigh(cov0[singular].detach())
-            eigenvalues = torch.where(eigenvalues.abs() < floor, floor, eigenvalues)
-            inverse_cov0[singular] = (
-                eigenvectors / eigenvalues[..., None, :]
-            ) @ eigenvectors.mT
+        irregular = torch.zeros_like(finite)
+        irregular[finite] = (torch.linalg.eigvalsh(cov0[finite]) < floor).any(-1)
+        regular = finite & ~irregular
+        inverse_cov0 = torch.full_like(cov0, torch.nan)
+        inverse_cov0[regular] = torch.linalg.inv(cov0[regular])
+        if irregular.any():
+            eigenvalues, eigenvectors = torch.linalg.eigh(cov0[irregular].detach())
+            rotated = torch.diag_embed(1 / eigenvalues.clamp(min=floor))
+            invalid = eigenvalues <= -floor
+            if invalid.any():
+                prior_precision = self.marginal_denoising_prior_precision_fn(
+                    time, inputs
+                ).to(cov0)
+                if prior_precision.ndim == inputs.ndim:
+                    prior_precision = torch.diag_embed(prior_precision)
+                prior_inverse_cov0 = torch.broadcast_to(
+                    prior_precision * std**2 / m**2, cov0.shape
+                )[irregular].detach()
+                touches_invalid = invalid[..., :, None] | invalid[..., None, :]
+                rotated = torch.where(
+                    touches_invalid,
+                    eigenvectors.mT @ prior_inverse_cov0 @ eigenvectors,
+                    rotated,
+                )
+            inverse_cov0[irregular] = eigenvectors @ rotated @ eigenvectors.mT
 
         denoising_posterior_precision = m**2 / std**2 * inverse_cov0
 
         return denoising_posterior_precision
+
+    def combined_precision_floor(self, time: Tensor) -> Tensor:
+        r"""Lower bound :math:`m^2 / s^2` for the eigenvalues of `Lam`.
+
+        `Lam` estimates the denoising precision of the posterior given all trials,
+        which is at least :math:`m^2 / s^2` (the precision of the noise alone) for a
+        log-concave posterior. Trained Jacobians near the noise end can leave `Lam`
+        far below it, and solving with it then gives a huge score. The floor leaves
+        exact scores of Gaussian models unchanged; where `Lam` is only approximate,
+        e.g. for non-Gaussian priors or multimodal posteriors, it can change them.
+
+        Args:
+            time: Time tensor.
+
+        Returns:
+            The floor, of shape `(-1, 1, 1)`.
+        """
+        m = self.vector_field_estimator.mean_t_fn(time)
+        std = self.vector_field_estimator.std_fn(time)
+        return (m**2 / std**2).reshape(-1, 1, 1)
 
 
 def compute_score(p: Distribution, inputs: Tensor) -> Tensor:
@@ -1450,6 +1509,7 @@ def ensure_lam_positive_definite(
     denoising_posterior_precision: torch.Tensor,
     N: int,
     precision_nugget: float = 0.1,
+    eigenvalue_floor: Optional[Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""
     Make the combined precision `Lam` positive definite where it is not.
@@ -1460,6 +1520,9 @@ def ensure_lam_positive_definite(
     precision gets the eigenvalue's magnitude divided by `N - 1`, plus a nugget. The
     other directions stay unchanged, so exact precisions give exact scores.
 
+    With `eigenvalue_floor`, every eigenvalue of the corrected `Lam` below the floor
+    is raised to it, again split equally over the posterior precisions.
+
     Args:
         denoising_prior_precision: The prior precision tensor.
         denoising_posterior_precision: The posterior precision tensor.
@@ -1468,6 +1531,8 @@ def ensure_lam_positive_definite(
             posterior precision, so that it does not depend on the scale of the
             parameters. It is at least the rounding tolerance of `Lam` divided by
             `N`. For a diagonal `Lam`, the scales are taken per diagonal entry.
+        eigenvalue_floor: Optional lower bound for the eigenvalues of `Lam`,
+            broadcastable to the batch shape of `Lam` with one trailing dimension.
 
     Returns:
         A tuple of (denoising_prior_precision, denoising_posterior_precision) where the
@@ -1515,10 +1580,24 @@ def ensure_lam_positive_definite(
         eigenvalues.abs() / (N - 1) + nugget.clamp(min=finfo.tiny),
         torch.zeros_like(eigenvalues),
     )
+    slopes = torch.where(corrected, eigenvalues.sign() / (N - 1), 0.0)
+    # 0: unchanged, 1: made positive, 2: floored; the map jumps between 0 and 1.
+    pieces = corrected.long()
+    if eigenvalue_floor is not None:
+        # One floor per batch entry, aligned with the eigenvalues of any layout.
+        eigenvalue_floor = torch.as_tensor(eigenvalue_floor).to(eigenvalues)
+        eigenvalue_floor = eigenvalue_floor.reshape(
+            *eigenvalue_floor.shape, *[1] * (eigenvalues.ndim - eigenvalue_floor.ndim)
+        )
+        floored = eigenvalues + N * correction < eigenvalue_floor
+        correction = torch.where(
+            floored, (eigenvalue_floor - eigenvalues) / N, correction
+        )
+        slopes = torch.where(floored, -1.0 / N, slopes)
+        pieces = torch.where(floored, 2, pieces)
     if dense:
-        slopes = torch.where(corrected, eigenvalues.sign() / (N - 1), 0.0)
         correction = _EigenvalueMap.apply(
-            Lam, eigenvalues, eigenvectors, correction, slopes, corrected
+            Lam, eigenvalues, eigenvectors, correction, slopes, pieces
         )
         correction = torch.where(finite, correction, torch.nan)
     denoising_posterior_precision = add_diag_or_dense(
