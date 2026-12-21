@@ -45,6 +45,10 @@ def simulate_in_batches(
         stacklevel=2,
     )
     seed_random_states(seed)
+    if theta.ndim == 1:
+        # A scalar parameter: the simulator still gets batches of shape (batch_size,).
+        base = simulator
+        simulator, theta = (lambda batch: base(batch[:, 0])), theta[:, None]
     x = simulate_from_theta(
         simulator,
         theta,
