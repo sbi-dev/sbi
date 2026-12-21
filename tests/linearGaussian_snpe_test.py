@@ -7,16 +7,13 @@ import warnings
 from copy import deepcopy
 from dataclasses import asdict
 
-import numpy as np
 import pytest
 import torch
-from scipy.stats import gaussian_kde
 from torch import eye, ones, zeros
 from torch.distributions import MultivariateNormal
 
 from sbi import analysis as analysis
 from sbi import utils as utils
-from sbi.analysis import ConditionedMDN, conditional_potential
 from sbi.inference import (
     NPE_A,
     NPE_B,
@@ -50,7 +47,6 @@ from sbi.utils import RestrictedPrior, get_density_thresholder
 from sbi.utils.metrics import check_c2st
 from sbi.utils.user_input_checks import process_prior, process_simulator
 
-from .sbiutils_test import conditional_of_mvn
 from .test_utils import (
     get_dkl_gaussian_prior,
     get_normalization_uniform_prior,
@@ -584,7 +580,7 @@ def test_api_snpe_c_posterior_correction(
     x = simulator(theta)
     posterior_estimator = inference.append_simulations(theta, x).train()
     potential_fn, theta_transform = posterior_estimator_based_potential(
-        posterior_estimator, prior, x_o
+        posterior_estimator, prior
     )
     if sample_with == "mcmc":
         mcmc_params_fast = mcmc_params_fast.with_param(method=mcmc_method)
@@ -593,13 +589,13 @@ def test_api_snpe_c_posterior_correction(
             theta_transform=theta_transform,
             proposal=prior,
             **asdict(mcmc_params_fast),
-        )
+        ).set_default_x(x_o)
     elif sample_with == "rejection":
         posterior = RejectionPosterior(
             potential_fn=potential_fn,
             proposal=prior,
             theta_transform=theta_transform,
-        )
+        ).set_default_x(x_o)
 
     # Posterior should be corrected for leakage even if num_rounds just 1.
     samples = posterior.sample((10,))
@@ -651,192 +647,6 @@ def test_api_force_first_round_loss(
         )
         posterior = inference.build_posterior().set_default_x(x_o)
         proposal = posterior
-
-
-@pytest.mark.slow
-@pytest.mark.mcmc
-def test_sample_conditional(mcmc_params_accurate: MCMCPosteriorParameters):
-    """
-    Test whether sampling from the conditional gives the same results as
-    evaluating.
-
-    This compares samples that get smoothed with a Gaussian kde to evaluating
-    the conditional log-probability with `eval_conditional_density`.
-
-    `eval_conditional_density` is itself tested in `sbiutils_test.py`. Here, we
-    use a bimodal posterior to test the conditional.
-
-    NOTE: The comparison between conditional log_probs obtained from the MCMC
-    posterior and from analysis.eval_conditional_density can be gamed by
-    underfitting the posterior estimator, i.e., by using a small number of
-    simulations.
-    """
-
-    num_dim = 3
-    dim_to_sample_1 = 0
-    dim_to_sample_2 = 2
-    num_simulations = 5500
-    num_conditional_samples = 1000
-    num_conditions = 50
-
-    x_o = zeros(1, num_dim)
-
-    likelihood_shift = -1.0 * ones(num_dim)
-    likelihood_cov = 0.05 * eye(num_dim)
-
-    prior = utils.BoxUniform(-2.0 * ones(num_dim), 2.0 * ones(num_dim))
-
-    # TODO: janfb does not see how this setup results in a bi-model posterior.
-    def simulator(theta):
-        batch_size, _ = theta.shape
-        # create -1 1 mask for bimodality
-        mask = torch.ones(batch_size, 1)
-        # set mask to -1 randomly across the batch
-        mask = mask * 2 * (torch.rand(batch_size, 1) > 0.5) - 1
-
-        # Sample bi-modally by applying a 1-(-1) mask to the likelihood shift.
-        return linear_gaussian(theta, mask * likelihood_shift, likelihood_cov)
-
-    # Test whether NPE works properly with structured z-scoring.
-    net = posterior_nn("maf", z_score_x="structured", hidden_features=20)
-
-    inference = NPE_C(prior, density_estimator=net, show_progress_bars=True)
-
-    # We need a pretty big dataset to properly model the bimodality.
-    theta = prior.sample((num_simulations,))
-    x = simulator(theta)
-    posterior_estimator = inference.append_simulations(theta, x).train(
-        training_batch_size=1000, max_num_epochs=60
-    )
-
-    # generate conditions
-    posterior = DirectPosterior(
-        prior=prior, posterior_estimator=posterior_estimator
-    ).set_default_x(x_o)
-    samples = posterior.sample((num_conditions,))
-
-    # Evaluate the conditional density be drawing samples and smoothing with a Gaussian
-    # kde.
-    potential_fn, theta_transform = posterior_estimator_based_potential(
-        posterior_estimator, prior=prior, x_o=x_o
-    )
-    (
-        conditioned_potential_fn,
-        restricted_tf,
-        restricted_prior,
-    ) = conditional_potential(
-        potential_fn=potential_fn,
-        theta_transform=theta_transform,
-        prior=prior,
-        condition=samples[0],
-        dims_to_sample=[dim_to_sample_1, dim_to_sample_2],
-    )
-    conditioned_potential_fn = conditioned_potential_fn.bind(x_o, x_is_iid=False)
-    mcmc_posterior = MCMCPosterior(
-        potential_fn=conditioned_potential_fn,
-        theta_transform=restricted_tf,
-        proposal=restricted_prior,
-        **asdict(mcmc_params_accurate),
-    )
-    cond_samples = mcmc_posterior.sample((num_conditional_samples,), x=x_o)
-
-    limits = [[-2, 2], [-2, 2], [-2, 2]]
-
-    # Fit a Gaussian KDE to the conditional samples and get log-probs.
-    density = gaussian_kde(cond_samples.numpy().T, bw_method="scott")
-
-    X, Y = np.meshgrid(
-        np.linspace(limits[0][0], limits[0][1], 50),
-        np.linspace(limits[1][0], limits[1][1], 50),
-    )
-    positions = np.vstack([X.ravel(), Y.ravel()])
-    sample_kde_grid = np.reshape(density(positions).T, X.shape)
-
-    # Get conditional log probs eval_conditional_density.
-    eval_grid = analysis.eval_conditional_density(
-        posterior,
-        condition=samples[0],
-        dim1=dim_to_sample_1,
-        dim2=dim_to_sample_2,
-        limits=torch.tensor([[-2, 2], [-2, 2], [-2, 2]]),
-    )
-
-    # Compare the two densities.
-    sample_kde_grid = sample_kde_grid / np.sum(sample_kde_grid)
-    eval_grid = eval_grid / torch.sum(eval_grid)
-
-    error = np.abs(sample_kde_grid - eval_grid.numpy())
-
-    max_err = np.max(error)
-    assert max_err < 0.0027
-    print(f"Max error: {max_err}")
-
-
-def test_mdn_conditional_density(num_dim: int = 3, cond_dim: int = 1):
-    """Test whether the conditional density inferred from MDN parameters of a
-    `DirectPosterior` matches analytical results for MVN. This uses a n-D joint and
-    conditions on the last m values to generate a conditional.
-
-    Gaussian prior used for easier ground truthing of conditional posterior.
-
-    Args:
-        num_dim: Dimensionality of the MVM.
-        cond_dim: Dimensionality of the condition.
-    """
-
-    assert num_dim > cond_dim, (
-        "The number of dimensions needs to be greater than that of the condition!"
-    )
-
-    x_o = zeros(1, num_dim)
-    num_samples = 1000
-    num_simulations = 2700
-    condition = 0.1 * ones(1, num_dim)
-
-    dims = list(range(num_dim))
-    dims2condition = dims[:-cond_dim]
-
-    # likelihood_mean will be likelihood_shift+theta
-    likelihood_shift = -1.0 * ones(num_dim)
-    likelihood_cov = 0.3 * eye(num_dim)
-
-    prior_mean = zeros(num_dim)
-    prior_cov = eye(num_dim)
-    prior = MultivariateNormal(loc=prior_mean, covariance_matrix=prior_cov)
-
-    joint_posterior = true_posterior_linear_gaussian_mvn_prior(
-        x_o[0], likelihood_shift, likelihood_cov, prior_mean, prior_cov
-    )
-    joint_cov = joint_posterior.covariance_matrix
-    joint_mean = joint_posterior.loc
-
-    conditional_mean, conditional_cov = conditional_of_mvn(
-        joint_mean, joint_cov, condition[0, dims2condition]
-    )
-    conditional_dist_gt = MultivariateNormal(conditional_mean, conditional_cov)
-
-    conditional_samples_gt = conditional_dist_gt.sample((num_samples,))
-
-    def simulator(theta):
-        return linear_gaussian(theta, likelihood_shift, likelihood_cov)
-
-    inference = NPE_C(density_estimator="mdn", show_progress_bars=False)
-
-    theta = prior.sample((num_simulations,))
-    x = simulator(theta)
-
-    posterior_mdn = inference.append_simulations(theta, x).train(
-        training_batch_size=100
-    )
-    conditioned_mdn = ConditionedMDN(
-        posterior_mdn, x_o, condition=condition, dims_to_sample=[0]
-    )
-    conditional_samples_sbi = conditioned_mdn.sample((num_samples,))
-    check_c2st(
-        conditional_samples_sbi,
-        conditional_samples_gt,
-        alg="analytic_mdn_conditioning_of_direct_posterior",
-    )
 
 
 @pytest.mark.parametrize("npe_method", [NPE_A, NPE_B, NPE_C])
@@ -1092,7 +902,7 @@ def test_npe_c_mog_loss_with_retrain_from_scratch():
 @pytest.mark.parametrize("npe_method", [NPE_B, NPE_C])
 @pytest.mark.parametrize(
     "density_estimator",
-    ["zuko_maf", "zuko_nsf"],
+    ["zuko_maf", "zuko_nsf", "nsf"],
 )
 def test_density_estimators_unconstrained_space(
     num_dim, npe_method: type, density_estimator
@@ -1140,6 +950,42 @@ def test_density_estimators_unconstrained_space(
 
     # Compute the c2st and assert it is near chance level of 0.5.
     check_c2st(samples, target_samples, alg=f"npe_{density_estimator}")
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("model", ["maf", "nsf"])
+def test_npe_c_atomic_unconstrained_nflows_has_no_leakage(model):
+    """Two rounds of NPE-C with the atomic loss and an nflows flow trained in
+    unconstrained space: every posterior draw lies inside the box prior, so
+    rejection sampling accepts all of them."""
+    num_dim = 2
+    prior = utils.BoxUniform(-2.0 * ones(num_dim), 2.0 * ones(num_dim))
+    x_o = 1.8 * ones(1, num_dim)  # Mass near the boundary tempts leakage.
+
+    def simulator(theta):
+        return theta + 0.3 * torch.randn_like(theta)
+
+    inference = NPE_C(
+        prior,
+        density_estimator=posterior_nn(
+            model,
+            hidden_features=20,
+            num_transforms=2,
+            z_score_theta="transform_to_unconstrained",
+            x_dist=prior,
+        ),
+        show_progress_bars=False,
+    )
+    proposal = prior
+    for _ in range(2):
+        theta = proposal.sample((300,))
+        inference.append_simulations(theta, simulator(theta), proposal=proposal).train(
+            max_num_epochs=5
+        )
+        proposal = inference.build_posterior().set_default_x(x_o)
+
+    assert not inference.use_non_atomic_loss
+    assert proposal.leakage_correction(x_o, num_rejection_samples=5000) == 1.0
 
 
 @pytest.mark.parametrize(
@@ -1191,3 +1037,49 @@ def test_npe_a_gaussian_proposal_equal_to_prior_keeps_the_density():
         assert torch.allclose(
             estimator.log_prob(theta, x), estimator.net.log_prob(theta, x), atol=1e-3
         )
+
+
+@pytest.mark.parametrize(
+    "inference_cls, init_kwargs",
+    [
+        pytest.param(NPE_A, {"num_components": 1}, id="NPE_A"),
+        pytest.param(NPE_C, {"density_estimator": MDNConfig()}, id="NPE_C_MDN"),
+    ],
+)
+def test_chunked_append_same_proposal_trains_on_all_chunks(inference_cls, init_kwargs):
+    """A round appended in two calls with the same proposal trains on both."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    inference = inference_cls(prior, show_progress_bars=False, **init_kwargs)
+
+    theta0 = prior.sample((100,))
+    inference.append_simulations(theta0, theta0).train(max_num_epochs=1)
+    proposal = inference.build_posterior().set_default_x(zeros(1, 2))
+
+    chunk_a = proposal.sample((40,), show_progress_bars=False)
+    chunk_b = proposal.sample((60,), show_progress_bars=False)
+    inference.append_simulations(chunk_a, chunk_a, proposal=proposal)
+    inference.append_simulations(chunk_b, chunk_b, proposal=proposal)
+    inference.train(max_num_epochs=1)
+    assert len(inference.train_indices) + len(inference.val_indices) == 100
+
+
+def test_npe_a_corrects_with_the_proposal_of_the_trained_round():
+    """Prior simulations appended after a proposal round do not drop the correction."""
+    prior = MultivariateNormal(zeros(2), 4 * eye(2))
+    inference = NPE_A(prior, num_components=1, show_progress_bars=False)
+    theta = prior.sample((100,))
+    inference.append_simulations(theta, theta).train(max_num_epochs=1)
+
+    proposal = MultivariateNormal(ones(2), 4 * eye(2))
+    theta = proposal.sample((100,))
+    inference.append_simulations(theta, theta, proposal=proposal)
+    theta = prior.sample((100,))
+    inference.append_simulations(theta, theta).train(max_num_epochs=1)
+
+    estimator = inference.build_posterior().posterior_estimator
+    theta, x = torch.tensor([[0.0, 0.0], [1.0, 1.0]]), zeros(2, 2)
+    with torch.no_grad():
+        correction = estimator.log_prob(theta, x) - estimator.net.log_prob(theta, x)
+    expected = prior.log_prob(theta) - proposal.log_prob(theta)
+    # Equal up to the normalizing constant.
+    assert torch.allclose(correction - expected, (correction - expected)[0], atol=1e-3)

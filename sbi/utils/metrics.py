@@ -4,7 +4,7 @@
 import inspect
 import warnings
 from functools import partial
-from typing import Any, Callable, Dict, Optional, Sequence, Union
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -14,6 +14,8 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import KFold, cross_val_score
 from sklearn.neural_network import MLPClassifier
 from torch import Tensor
+
+from sbi.utils.sbiutils import _is_constant
 
 
 class MLPClassifierModule(nn.Module):
@@ -55,6 +57,26 @@ class MLPClassifierModule(nn.Module):
         return self.sequential(X.to(self.sequential[0].weight.dtype))
 
 
+def _as_2d_samples(x: Tensor, y: Tensor) -> Tuple[Tensor, Tensor]:
+    """Return two sample sets as (num_samples, num_features), 1D input as one feature.
+
+    Raises:
+        ValueError: If an input is not 1D or 2D, or the numbers of features differ.
+    """
+    x = x.unsqueeze(1) if x.ndim == 1 else x
+    y = y.unsqueeze(1) if y.ndim == 1 else y
+    if x.ndim != 2 or y.ndim != 2:
+        raise ValueError(
+            "Expected samples of shape (n,) or (n, d), got shapes "
+            f"{tuple(x.shape)} and {tuple(y.shape)}."
+        )
+    if x.shape[1] != y.shape[1]:
+        raise ValueError(
+            f"Expected the same number of features, got {x.shape[1]} and {y.shape[1]}."
+        )
+    return x, y
+
+
 def c2st(
     X: Tensor,
     Y: Tensor,
@@ -80,14 +102,17 @@ def c2st(
     (<classifier> = 'mlp'). For a small study on the pros and cons for this
     choice see [4].
 
+    If <X> and <Y> differ in size, the larger set is randomly subsampled to the size
+    of the smaller one, so that the classifier does not favour the larger set.
+
     Note: Both set of samples are normalized (z scored) using the mean and std
     of the samples in <X>. If <z_score> is set to False, no normalization is
     done. If features in <X> are close to constant with std close to zero, the
     std is set to 1 to avoid division by zero.
 
     Args:
-        X: Samples from one distribution.
-        Y: Samples from another distribution.
+        X: Samples from one distribution, of shape (m, d) or (m,).
+        Y: Samples from another distribution, of shape (n, d) or (n,).
         seed: Seed for the sklearn classifier and the KFold cross-validation.
         n_folds: Number of folds to use.
         metric: sklearn compliant metric to use for the scoring parameter of
@@ -122,6 +147,18 @@ def c2st(
         https://scikit-learn.org/stable/modules/cross_validation.html [4]:
         https://github.com/psteinb/c2st/
     """
+    X, Y = _as_2d_samples(X, Y)
+    n = min(len(X), len(Y))
+    if max(len(X), len(Y)) > 2 * n:
+        warnings.warn(
+            f"c2st got {len(X)} and {len(Y)} samples; it uses {n} random samples of "
+            "the larger set.",
+            stacklevel=2,
+        )
+    rng = np.random.default_rng(seed)
+    X, Y = (s[rng.permutation(len(s))[:n]] if len(s) > n else s for s in (X, Y))
+    # Integer samples, e.g. Categorical draws, need floats for z-scoring and noise.
+    X, Y = (s if s.is_floating_point() else s.float() for s in (X, Y))
 
     # the default configuration
     if classifier == "rf":
@@ -160,8 +197,8 @@ def c2st(
     if z_score:
         X_mean = torch.mean(X, dim=0)
         X_std = torch.std(X, dim=0)
-        # Set std to 1 if it is close to zero.
-        X_std[X_std < 1e-14] = 1
+        # Set std to 1 for constant features, and where the std underflows.
+        X_std[_is_constant(X) | (X_std == 0)] = 1
         assert not torch.any(torch.isnan(X_mean)), "X_mean contains NaNs"
         assert not torch.any(torch.isnan(X_std)), "X_std contains NaNs"
         X = (X - X_mean) / X_std
@@ -223,8 +260,8 @@ def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
     implementation only features a Gaussian kernel with lengthscale `scale`.
 
     Args:
-        x: Data of shape (m, d)
-        y: Data of shape (n, d)
+        x: Data of shape (m, d) or (m,)
+        y: Data of shape (n, d) or (n,)
         scale: Lengthscale of the exponential kernel, must be positive. If not
             specified, the lengthscale is chosen based on a median heuristic.
 
@@ -234,6 +271,7 @@ def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
     References:
         [1] Gretton, A., et al. (2012). A kernel two-sample test.
     """
+    x, y = _as_2d_samples(x, y)
     nx, ny = x.shape[0], y.shape[0]
     assert nx != 1 and ny != 1, (
         "The unbiased MMD estimator is not defined "
@@ -276,8 +314,8 @@ def biased_mmd(x: Tensor, y: Tensor, scale: Optional[float] = None):
     implementation only features a Gaussian kernel with lengthscale `scale`.
 
     Args:
-        x: Data of shape (m, d)
-        y: Data of shape (n, d)
+        x: Data of shape (m, d) or (m,)
+        y: Data of shape (n, d) or (n,)
         scale: Lengthscale of the exponential kernel, must be positive. If not
             specified, the lengthscale is chosen based on a median heuristic.
 
@@ -288,6 +326,7 @@ def biased_mmd(x: Tensor, y: Tensor, scale: Optional[float] = None):
     References:
         [1] Gretton, A., et al. (2012). A kernel two-sample test.
     """
+    x, y = _as_2d_samples(x, y)
     nx, ny = x.shape[0], y.shape[0]
 
     def f(a, b):
@@ -346,8 +385,8 @@ def wasserstein_2_squared(
     'relative_epsilon' to 0, the squared Wasserstein-2 distance is recovered.
 
     Args:
-        x: Data of shape (B, m, d) or (m, d)
-        y: Data of shape (B, n, d) or (n, d)
+        x: Data of shape (B, m, d), (m, d) or (m,)
+        y: Data of shape (B, n, d), (n, d) or (n,)
         relative_epsilon: Entropic regularization, relative to the mean squared
             distance between the points of x and y. See `regularized_ot_dual`.
         max_iter: Maximum number of Sinkhorn iterations. See `regularized_ot_dual`.
@@ -360,6 +399,8 @@ def wasserstein_2_squared(
         [1] Peyré, G., & Cuturi, M. (2019). Computational optimal transport:
             With applications to data science.
     """
+    x = x.unsqueeze(1) if x.ndim == 1 else x
+    y = y.unsqueeze(1) if y.ndim == 1 else y
     assert x.ndim == y.ndim, (
         "Please make sure that 'x' and 'y' are both either batched or not."
     )
@@ -379,8 +420,8 @@ def wasserstein_2_squared(
         b = torch.ones((batch_size, ny), dtype=x.dtype, device=x.device) / ny
     else:
         raise ValueError(
-            "This implementation of Wasserstein is only implemented, "
-            "if x.ndim=2 or x.ndim=3."
+            "This implementation of Wasserstein is only implemented for inputs of "
+            "shape (m,), (m, d) or (B, m, d)."
         )
     if x.shape[-1] != y.shape[-1]:
         raise ValueError(
@@ -522,9 +563,9 @@ def posterior_shrinkage(
 
     Parameters
     ----------
-    prior_samples : array_like or torch.Tensor [n_samples, n_params]
+    prior_samples : array_like or torch.Tensor [n_samples, n_params] or [n_samples]
         Samples from the prior distribution.
-    post_samples : array-like or torch.Tensor [n_samples, n_params]
+    post_samples : array-like or torch.Tensor [n_samples, n_params] or [n_samples]
         Samples from the posterior distribution.
 
     Returns
@@ -545,6 +586,11 @@ def posterior_shrinkage(
         prior_samples = prior_samples[:, None]
     if post_samples.ndim == 1:
         post_samples = post_samples[:, None]
+    if prior_samples.shape[1:] != post_samples.shape[1:]:
+        raise ValueError(
+            "Expected the same shape per sample, got "
+            f"{tuple(prior_samples.shape[1:])} and {tuple(post_samples.shape[1:])}."
+        )
 
     prior_std = torch.std(prior_samples, dim=0)
     post_std = torch.std(post_samples, dim=0)
@@ -577,12 +623,13 @@ def posterior_zscore(
     if len(post_samples) == 0:
         raise ValueError("Input samples are empty")
 
-    if not isinstance(true_theta, torch.Tensor):
-        true_theta = torch.tensor(true_theta, dtype=torch.float32)
     if not isinstance(post_samples, torch.Tensor):
         post_samples = torch.tensor(post_samples, dtype=torch.float32)
-
-    true_theta = np.atleast_1d(true_theta)
+    # Keep `true_theta` in torch and on the device of the samples: converting it
+    # to numpy fails for tensors on a GPU or tensors that require grad.
+    true_theta = torch.atleast_1d(
+        torch.as_tensor(true_theta, device=post_samples.device)
+    )
     if post_samples.ndim == 1:
         post_samples = post_samples[:, None]
 

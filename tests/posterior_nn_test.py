@@ -277,11 +277,11 @@ def test_importance_posterior_uses_constructor_sampling_arguments(monkeypatch):
     prior = MultivariateNormal(loc=zeros(num_dim), covariance_matrix=eye(num_dim))
     theta = prior.sample((10,))
     potential_fn, _ = posterior_estimator_based_potential(
-        posterior_nn("mdn")(theta, theta), prior, x_o=ones(1, num_dim)
+        posterior_nn("mdn")(theta, theta), prior
     )
     posterior = ImportanceSamplingPosterior(
         potential_fn, proposal=prior, oversampling_factor=5, max_sampling_batch_size=40
-    )
+    ).set_default_x(ones(1, num_dim))
     calls = _spy_on_sampler(
         monkeypatch,
         "sbi.inference.posteriors.importance_posterior.sampling_importance_resampling",
@@ -864,18 +864,26 @@ def test_posterior_based_potential_iid_log_prob(iid_batch_size: int):
         x_o, likelihood_shift, likelihood_cov, prior_mean, prior_cov
     )
 
-    potential_fn, _ = posterior_estimator_based_potential(
-        posterior_estimator, prior, x_o=None
-    )
+    potential_fn, _ = posterior_estimator_based_potential(posterior_estimator, prior)
     potential_fn = potential_fn.bind(x_o, x_is_iid=True)
 
     posterior_samples = true_posterior.sample((num_posterior_samples,))
-    true_prob = true_posterior.log_prob(posterior_samples)
     approx_prob = potential_fn(posterior_samples, track_gradients=False)
 
-    assert approx_prob.shape == true_prob.shape
-    diff = torch.abs(true_prob - approx_prob)
-    assert diff.mean() < 0.5 * iid_batch_size, (
+    # The iid potential sum_i log q(theta|x_i) - (n-1) log p(theta) is unnormalized.
+    # Build the same expression from the exact per-trial posteriors. By Bayes' rule
+    # it equals the true iid log posterior plus sum_i log p(x_i) - log p(x_1..n),
+    # the constant that the potential also carries, so no offset needs removing.
+    reference = sum(
+        true_posterior_linear_gaussian_mvn_prior(
+            x_i, likelihood_shift, likelihood_cov, prior_mean, prior_cov
+        ).log_prob(posterior_samples)
+        for x_i in x_o
+    ) - (iid_batch_size - 1) * prior.log_prob(posterior_samples)
+
+    assert approx_prob.shape == reference.shape
+    diff = torch.abs(reference - approx_prob)
+    assert diff.mean() < max(0.5, 0.25 * iid_batch_size), (
         f"Mean log-prob diff {diff.mean():.4f} too large for "
         f"iid_batch_size={iid_batch_size}"
     )
@@ -1021,11 +1029,8 @@ def test_ensemble_mixture_takes_one_observation(method, estimator, request):
         calls[method]()
 
 
-@pytest.mark.parametrize(
-    "method", ["sample", "log_prob", "potential", "map_individually"]
-)
 def test_ensemble_raises_when_its_posteriors_use_different_observations(
-    method, npe_for_iid_x
+    npe_for_iid_x,
 ):
     """Without an x of its own, the ensemble would mix posteriors of different
     observations."""
@@ -1034,15 +1039,14 @@ def test_ensemble_raises_when_its_posteriors_use_different_observations(
     components[0].set_default_x(zeros(1, 2))
     components[1].set_default_x(ones(1, 2))
     posterior = EnsemblePosterior(components)
-    theta = zeros(4, 2)
-    calls = {
-        "sample": lambda: posterior.sample((5,), show_progress_bars=False),
-        "log_prob": lambda: posterior.log_prob(theta),
-        "potential": lambda: posterior.potential(theta),
-        "map_individually": lambda: posterior.map(individually=True, num_iter=2),
-    }
     with pytest.raises(ValueError, match="do not all use the same observation"):
-        calls[method]()
+        posterior.sample((5,), show_progress_bars=False)
+    with pytest.raises(ValueError, match="do not all use the same observation"):
+        posterior.log_prob(zeros(4, 2))
+    with pytest.raises(ValueError, match="do not all use the same observation"):
+        posterior.potential(zeros(4, 2))
+    with pytest.raises(ValueError, match="do not all use the same observation"):
+        posterior.map(individually=True, num_iter=2)
 
 
 def test_ensemble_evaluates_its_posteriors_at_its_default_x(npe_for_iid_x):

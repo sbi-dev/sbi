@@ -1,14 +1,12 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
-import os
 import time
 import warnings
 from abc import ABC, abstractmethod
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
-from inspect import currentframe
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -28,7 +26,7 @@ from typing import (
 from warnings import warn
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 from torch.distributions import Distribution
 from torch.nn.utils.clip_grad import clip_grad_norm_
 from torch.optim.adam import Adam
@@ -84,8 +82,11 @@ from sbi.utils.pbar import end_progress_line, print_progress
 from sbi.utils.removed_names import RENAMED_METHODS
 from sbi.utils.sbiutils import (
     ImproperEmpirical,
+    _split_train_validation,
+    _stacklevel_to_caller,
     get_simulations_since_round,
     load_with_version,
+    nan_tolerant_input_net,
     save_with_version,
 )
 from sbi.utils.simulation_utils import simulate_for_sbi
@@ -101,33 +102,6 @@ from sbi.utils.user_input_checks import (
     process_simulator,
 )
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
-
-_SBI_ROOT = str(Path(__file__).parents[2]) + os.sep
-
-
-def _stacklevel_to_caller(default: int = 2) -> int:
-    """Return the `warnings.warn` stacklevel of the first frame outside sbi.
-
-    Trainers reach the training loop through a different number of internal frames
-    each, so no constant is right for all of them. A constant also makes Python's
-    "once per location" filter collapse every training run in a process into one
-    warning. (`warn(skip_file_prefixes=...)` would do this, but needs Python 3.12.)
-
-    Args:
-        default: Stacklevel to fall back to if every frame is inside sbi.
-
-    Returns:
-        Stacklevel that attributes the warning to the caller's own code.
-    """
-    frame = currentframe()
-    frame = frame.f_back if frame is not None else None
-    level = 1
-    while frame is not None:
-        if not frame.f_code.co_filename.startswith(_SBI_ROOT):
-            return level
-        frame = frame.f_back
-        level += 1
-    return default
 
 
 def infer(
@@ -271,6 +245,20 @@ def infer(
     return posterior
 
 
+# Posteriors that sample the estimator itself, so the improper prior suffices.
+_PARAMETERS_ACCEPTING_IMPROPER_PRIOR = (
+    DirectPosteriorParameters,
+    FilteredDirectPosteriorParameters,
+    VectorFieldPosteriorParameters,
+)
+_SAMPLER_NAMES = {
+    MCMCPosteriorParameters: "MCMC",
+    VIPosteriorParameters: "VI",
+    RejectionPosteriorParameters: "rejection sampling",
+    ImportanceSamplingPosteriorParameters: "importance sampling",
+}
+
+
 class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
     "Mixin for NeuralInference objects"
 
@@ -288,8 +276,9 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         self,
         prior: Optional[Distribution] = None,
         device: str = "cpu",
-        logging_level: Union[int, str] = "WARNING",
-        summary_writer: Optional[SummaryWriter] = None,
+        logging_level: Optional[Union[int, str]] = None,
+        *,
+        summary_writer: None = None,
         tracker: Optional[Tracker] = None,
         show_progress_bars: bool = True,
     ):
@@ -301,10 +290,10 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
                 distribution, see FAQ for details on how to use custom distributions.
             device: torch device on which to train the neural net and on which to
                 perform all posterior operations, e.g. gpu or cpu.
-            logging_level: Minimum severity of messages to log. One of the strings
-               "INFO", "WARNING", "DEBUG", "ERROR" and "CRITICAL".
-            summary_writer: Deprecated alias for the TensorBoard summary writer.
-                Use ``tracker`` instead.
+            logging_level: Deprecated, it has no effect and goes in sbi v0.29.0.
+                Use `logging.getLogger("sbi").setLevel(...)` instead.
+            summary_writer: Removed in sbi v0.28.0; passing it raises a `TypeError`.
+                Use `tracker=TensorBoardTracker(summary_writer)` instead.
             tracker: Tracking adapter used to log training metrics. If None, a
                 TensorBoard tracker is used with a default log directory.
             show_progress_bars: Whether to show a progressbar during simulation and
@@ -334,15 +323,20 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         self._best_model_state_dict = None
         self._epochs_since_last_improvement = 0
 
-        if summary_writer is not None:
+        if logging_level is not None:
             warn(
-                "summary_writer is deprecated. Use tracker instead.",
+                "`logging_level` has no effect and will be removed in sbi v0.29.0. "
+                "Set the level of sbi's loggers instead, e.g. "
+                '`logging.getLogger("sbi").setLevel("INFO")`.',
                 FutureWarning,
-                stacklevel=2,
+                stacklevel=_stacklevel_to_caller(),
             )
-            if tracker is not None:
-                raise ValueError("Pass only one of summary_writer or tracker.")
-            tracker = TensorBoardTracker(summary_writer)
+        if summary_writer is not None:
+            raise TypeError(
+                "`summary_writer` was removed in sbi v0.28.0. Pass "
+                "`tracker=TensorBoardTracker(summary_writer)` instead, with "
+                "`from sbi.utils.tracking import TensorBoardTracker`."
+            )
 
         self._tracker = self._default_tracker() if tracker is None else tracker
 
@@ -368,7 +362,22 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
                 return builder.build(batch_input=batch_theta, batch_condition=batch_x)
             return builder.build(batch_input=batch_x, batch_condition=batch_theta)
 
+        # Lets trainers check the condition's embedding before the net is built.
+        build_fn.condition_embedding_net = getattr(builder, "embedding_net", None)
         return build_fn
+
+    def _nan_tolerant_x_embedding(self) -> Optional[nn.Module]:
+        """Return the embedding net of `x` if it accepts NaN input, else None.
+
+        For posterior estimators, whose condition is `x`. Before the net is built,
+        the embedding net is read from the builder, which the `posterior_*_nn`
+        factories and the estimator configs expose.
+        """
+        if self._neural_net is not None:
+            net = getattr(self._neural_net, "embedding_net", None)
+        else:
+            net = getattr(self._build_neural_net, "condition_embedding_net", None)
+        return nan_tolerant_input_net(net)
 
     @abstractmethod
     def append_simulations(
@@ -417,7 +426,7 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
 
         Raises:
             ValueError: If `resume_training` is True but the samples differ from those
-                of the last call.
+                of the last call, or if the training or validation split is empty.
         """
 
         #
@@ -429,12 +438,8 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         num_examples = simulation_data[0].size(0)
 
         if not resume_training:
-            # Separate indices for training and validation
-            num_training_examples = int((1 - validation_fraction) * num_examples)
-            permuted_indices = torch.randperm(num_examples)
-            self.train_indices, self.val_indices = (
-                permuted_indices[:num_training_examples],
-                permuted_indices[num_training_examples:],
+            self.train_indices, self.val_indices = _split_train_validation(
+                num_examples, validation_fraction, "append_simulations"
             )
             self._split_starting_round = starting_round
         else:
@@ -509,40 +514,59 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
     def _resolve_prior(
         self,
         prior: Optional[Distribution],
-        sample_with: Literal[
-            "mcmc", "rejection", "vi", "importance", "direct", "sde", "ode"
-        ],
+        posterior_parameters: PosteriorParameters,
     ) -> Distribution:
-        """
-        Resolves the prior distribution to use.
+        """Return the prior for the posterior: the passed one, else the stored one.
 
-        If a prior is passed, it is validated and returned.
-        If not passed, attempts to use the stored `self._prior`.
-        Raises a ValueError if no valid prior is available.
+        Without a passed prior, NPE and the vector field methods fall back to the
+        improper prior that `append_simulations()` stores, with a warning. Samplers
+        that draw from the prior or evaluate it need a real one.
 
         Args:
-            prior: Optional prior distribution to resolve.
+            prior: Prior passed to `build_posterior()`, if any.
+            posterior_parameters: Parameters of the posterior to build.
 
         Returns:
-            A valid prior distribution.
+            The prior.
+
+        Raises:
+            ValueError: If there is no prior, or only the improper one and the
+                sampler needs a real prior.
         """
-
-        if prior is None:
-            if self._prior is None or (
-                isinstance(self._prior, ImproperEmpirical)
-                and sample_with not in {'direct', 'sde', 'ode'}
-            ):
-                cls_name = self.__class__.__name__
-                raise ValueError(
-                    f"""You did not pass a prior. You have to pass the prior either at
-                    initialization `inference = {cls_name}(prior)` or to `
-                    .build_posterior (prior=prior)` for
-                    sample_with not in {'direct', 'sde', 'ode'}."""
-                )
-            prior = self._prior
-        else:
+        passed = prior is not None
+        if passed:
             check_prior(prior)
+        else:
+            prior = self._prior
 
+        improper_prior_works = isinstance(
+            posterior_parameters, _PARAMETERS_ACCEPTING_IMPROPER_PRIOR
+        )
+        if prior is None or (
+            isinstance(prior, ImproperEmpirical) and not improper_prior_works
+        ):
+            cls_name = self.__class__.__name__
+            sampler = _SAMPLER_NAMES.get(type(posterior_parameters), "this posterior")
+            problem = (
+                f"The improper prior does not work for {sampler}."
+                if passed
+                else f"No prior was passed. {cls_name} needs one for {sampler}."
+            )
+            raise ValueError(
+                f"{problem} Pass the prior you simulated from at initialization, "
+                f"`{cls_name}(prior)`, or to `build_posterior(prior=prior)`."
+            )
+        if not passed and isinstance(prior, ImproperEmpirical):
+            warnings.warn(
+                "No prior was passed, so the posterior uses an improper prior that is "
+                "flat and unbounded. Its samples are not restricted to the bounds of "
+                "the prior you simulated from, and its log_prob is not corrected for "
+                "leakage. That is fine for a prior whose support is all real numbers. "
+                "Otherwise, pass the prior at initialization or to "
+                "`build_posterior(prior=prior)`.",
+                UserWarning,
+                stacklevel=_stacklevel_to_caller(),
+            )
         return prior
 
     def _resolve_estimator(
@@ -628,8 +652,17 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
             self._validate_posterior_parameters_consistency(
                 posterior_parameters, **kwargs
             )
-        else:
-            self._raise_deprecation_warning(deprecated_params, **kwargs)
+        self._raise_deprecation_warning(deprecated_params, **kwargs)
+        # An unset `vi_method` in the parameters takes the one passed directly.
+        if (
+            isinstance(posterior_parameters, VIPosteriorParameters)
+            and posterior_parameters.vi_method is None
+            and kwargs.get("vi_method") is not None
+        ):
+            posterior_parameters = replace(
+                posterior_parameters, vi_method=kwargs["vi_method"]
+            )
+        if posterior_parameters is None:
             posterior_parameters = self._build_posterior_parameters(
                 sample_with, **kwargs
             )
@@ -670,8 +703,9 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
             posterior_parameters = FilteredDirectPosteriorParameters(**params)
         elif sample_with == "mcmc":
             params = kwargs.get("mcmc_parameters", {}) or {}
+            method = kwargs.get("mcmc_method")
             posterior_parameters = MCMCPosteriorParameters(
-                method=kwargs.get("mcmc_method", "slice_np_vectorized"), **params
+                **params, **({} if method is None else {"method": method})
             )
         elif sample_with in ("ode", "sde"):
             params = kwargs.get("vectorfield_sampling_parameters", {}) or {}
@@ -681,8 +715,9 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
             posterior_parameters = RejectionPosteriorParameters(**params)
         elif sample_with == "vi":
             params = kwargs.get("vi_parameters", {}) or {}
+            vi_method = kwargs.get("vi_method")
             posterior_parameters = VIPosteriorParameters(
-                vi_method=kwargs.get("vi_method", "rKL"), **params
+                **params, **({} if vi_method is None else {"vi_method": vi_method})
             )
         elif sample_with == "importance":
             params = kwargs.get("importance_sampling_parameters", {}) or {}
@@ -728,39 +763,31 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         self, deprecated_params: List[str], **kwargs
     ) -> None:
         """
-        Raise a deprecation warning if a deprecated posterior parameters or
-        non-default arguments are used.
+        Raise a deprecation warning if deprecated posterior parameters are used.
+
+        `mcmc_method` and `vi_method` count as used whenever they are set, also to
+        their old default values.
 
         Args:
             deprecated_params: List of deprecated posterior parameter names provided.
             **kwargs: Additional keyword arguments.
         """
 
-        deprecated_params = deprecated_params.copy()
-        default_mcmc_method = "slice_np_vectorized"
-        default_vi_method = "rKL"
-
-        # Check if deprecated parameters are used
-        if (
-            kwargs.get("mcmc_method") is not None
-            and kwargs.get("mcmc_method") != default_mcmc_method
-        ):
-            deprecated_params.append("mcmc_method")
-        if (
-            kwargs.get("vi_method") is not None
-            and kwargs.get("vi_method") != default_vi_method
-        ):
-            deprecated_params.append("vi_method")
+        deprecated_params = deprecated_params + [
+            name
+            for name in ("mcmc_method", "vi_method")
+            if kwargs.get(name) is not None
+        ]
 
         if deprecated_params:
             warnings.warn(
                 f"The following arguments are deprecated and"
-                " will be removed in a future version: "
+                " will be removed in sbi v0.29.0: "
                 f"{', '.join(deprecated_params)}. Please use `posterior_parameters`"
                 " instead. Refer to this guide for details:\n"
                 "https://sbi.readthedocs.io/en/latest/how_to_guide/19_posterior_parameters.html#",
                 FutureWarning,
-                stacklevel=2,
+                stacklevel=_stacklevel_to_caller(),
             )
 
     def _validate_no_duplicate_parameters(self, deprecated_params: List[str]) -> None:
@@ -803,22 +830,20 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
             )
         elif isinstance(posterior_parameters, MCMCPosteriorParameters):
             mcmc_method = kwargs.get("mcmc_method")
-            if (
-                mcmc_method != "slice_np_vectorized"
-                and posterior_parameters.method != mcmc_method
-            ):
+            if mcmc_method is not None and posterior_parameters.method != mcmc_method:
                 warnings.warn(
                     f"Conflicting mcmc_method='{mcmc_method}' ignored in favor of "
                     f"posterior_parameters.method='{posterior_parameters.method}'",
-                    stacklevel=2,
+                    stacklevel=_stacklevel_to_caller(),
                 )
         elif isinstance(posterior_parameters, VIPosteriorParameters):
             vi_method = kwargs.get("vi_method")
-            if vi_method != "rKL" and posterior_parameters.vi_method != vi_method:
+            set_method = posterior_parameters.vi_method
+            if vi_method is not None and set_method not in (None, vi_method):
                 warnings.warn(
                     f"Conflicting vi_method='{vi_method}' ignored in favor of "
                     f"posterior_parameters.vi_method='{posterior_parameters.vi_method}'",
-                    stacklevel=2,
+                    stacklevel=_stacklevel_to_caller(),
                 )
 
     def _create_posterior(
@@ -984,10 +1009,16 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
                 )
             self.optimizer = Adam(parameters, lr=train_config.learning_rate)
             self.epoch, self._val_loss = 0, float("Inf")
+            self._best_val_loss = float("Inf")
+            self._epochs_since_last_improvement = 0
+            self._best_model_state_dict = None
 
-        while self.epoch <= train_config.max_num_epochs and not self._converged(
-            self.epoch, train_config.stop_after_epochs
-        ):
+        # A resumed run whose patience is already used up has nothing left to train.
+        converged = (
+            train_config.resume_training
+            and self._epochs_since_last_improvement >= train_config.stop_after_epochs
+        )
+        while not converged and self.epoch < train_config.max_num_epochs:
             # Train for a single epoch.
             self._neural_net.train()
             epoch_start_time = time.time()
@@ -1007,17 +1038,13 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
             self.epoch += 1
             self._maybe_show_progress(self._show_progress_bars, self.epoch)
 
-        if self.epoch > train_config.max_num_epochs:
-            # The `and` above short-circuits on the last check, so `_converged` never
-            # saw the final epoch. Score it here before choosing the weights to keep.
-            if self._val_loss < self._best_val_loss:
-                self._best_val_loss = self._val_loss
-                self._best_model_state_dict = deepcopy(self._neural_net.state_dict())
-            elif self._best_model_state_dict is not None:
-                self._neural_net.load_state_dict(self._best_model_state_dict)
+            converged = self._converged(train_config.stop_after_epochs)
 
-        converged = self._report_convergence_at_end(
-            self.epoch, train_config.max_num_epochs
+        if not converged and self._best_model_state_dict is not None:
+            self._neural_net.load_state_dict(self._best_model_state_dict)
+
+        self._report_convergence_at_end(
+            converged, self.epoch, train_config.max_num_epochs
         )
 
         # Update summary.
@@ -1146,13 +1173,12 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         self._summary["validation_loss"].append(val_loss)
         self._summary["epoch_durations_sec"].append(time.time() - epoch_start_time)
 
-    def _converged(self, epoch: int, stop_after_epochs: int) -> bool:
+    def _converged(self, stop_after_epochs: int) -> bool:
         """Return whether the training converged yet and save best model state so far.
 
         Checks for improvement in validation performance over previous epochs.
 
         Args:
-            epoch: Current epoch in training.
             stop_after_epochs: How many fruitless epochs to let pass before stopping.
 
         Returns:
@@ -1163,8 +1189,8 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         assert self._neural_net is not None
         neural_net = self._neural_net
 
-        # (Re)-start the epoch count with the first epoch or any improvement.
-        if epoch == 0 or self._val_loss < self._best_val_loss:
+        # (Re)-start the epoch count with any improvement.
+        if self._val_loss < self._best_val_loss:
             self._best_val_loss = self._val_loss
             self._epochs_since_last_improvement = 0
             self._best_model_state_dict = deepcopy(neural_net.state_dict())
@@ -1173,7 +1199,8 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
 
         # If no validation improvement over many epochs, stop training.
         if self._epochs_since_last_improvement > stop_after_epochs - 1:
-            neural_net.load_state_dict(self._best_model_state_dict)
+            if self._best_model_state_dict is not None:
+                neural_net.load_state_dict(self._best_model_state_dict)
             converged = True
 
         return converged
@@ -1187,19 +1214,17 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         )
         return TensorBoardTracker(SummaryWriter(logdir))
 
-    def _report_convergence_at_end(self, epoch: int, max_num_epochs: int) -> bool:
+    def _report_convergence_at_end(
+        self, converged: bool, epoch: int, max_num_epochs: int
+    ) -> None:
         """Report why the training loop stopped.
 
         Args:
+            converged: True if validation loss stopped improving, False if the
+                budget ran out.
             epoch: Epoch counter as the training loop left it.
             max_num_epochs: The epoch budget the loop was given.
-
-        Returns:
-            True if validation loss stopped improving, False if the budget ran out.
         """
-        # Not `_converged()`: it advances the counter it reads, so a second call can
-        # flip its own verdict.
-        converged = epoch <= max_num_epochs
         end_progress_line()
         if converged:
             print(f"Neural network successfully converged after {epoch} epochs.")
@@ -1209,7 +1234,6 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
                 "but network has not yet fully converged. Consider increasing it.",
                 stacklevel=_stacklevel_to_caller(),
             )
-        return converged
 
     @property
     def summary(self):
@@ -1400,8 +1424,9 @@ class NeuralInference(
         self,
         prior: Optional[Distribution] = None,
         device: str = "cpu",
-        logging_level: Union[int, str] = "WARNING",
-        summary_writer: Optional[SummaryWriter] = None,
+        logging_level: Optional[Union[int, str]] = None,
+        *,
+        summary_writer: None = None,
         tracker: Optional[Tracker] = None,
         show_progress_bars: bool = True,
     ):
@@ -1510,6 +1535,13 @@ class NeuralInference(
 
         return theta, x, prior_masks
 
+    def _set_improper_prior_from_simulations(self) -> None:
+        """Use an improper prior built from all simulated parameters."""
+        theta = self.get_simulations()[0].to(self._device)
+        self._prior = ImproperEmpirical(
+            theta, torch.ones(theta.shape[0], device=self._device)
+        )
+
     def build_posterior(
         self,
         estimator: Optional[ConditionalEstimator],
@@ -1545,13 +1577,12 @@ class NeuralInference(
             NeuralPosterior object.
         """
 
-        prior = self._resolve_prior(prior, sample_with)
-        estimator, device = self._resolve_estimator(estimator)
-        estimator = deepcopy(estimator)
-
         posterior_parameters = self._resolve_posterior_parameters(
             sample_with, posterior_parameters, **kwargs
         )
+        prior = self._resolve_prior(prior, posterior_parameters)
+        estimator, device = self._resolve_estimator(estimator)
+        estimator = deepcopy(estimator)
 
         self._posterior = self._create_posterior(
             estimator,
@@ -1606,8 +1637,9 @@ class MaskedNeuralInference(
         posterior_observed_idx: Optional[list | Tensor] = None,
         prior: Optional[Distribution] = None,
         device: str = "cpu",
-        logging_level: Union[int, str] = "WARNING",
-        summary_writer: Optional[SummaryWriter] = None,
+        logging_level: Optional[Union[int, str]] = None,
+        *,
+        summary_writer: None = None,
         tracker: Optional[Tracker] = None,
         show_progress_bars: bool = True,
     ):
@@ -1624,10 +1656,10 @@ class MaskedNeuralInference(
                 support and by the iid sampling methods. Training does not use it.
             device: torch device on which to train the neural net and on which to
                 perform all posterior operations, e.g. gpu or cpu.
-            logging_level: Minimum severity of messages to log. One of the strings
-               "INFO", "WARNING", "DEBUG", "ERROR" and "CRITICAL".
-            summary_writer: A `SummaryWriter` to control, among others, log
-                file location (default is `<current working directory>/logs`.)
+            logging_level: Deprecated, it has no effect and goes in sbi v0.29.0.
+                Use `logging.getLogger("sbi").setLevel(...)` instead.
+            summary_writer: Removed in sbi v0.28.0; passing it raises a `TypeError`.
+                Use `tracker=TensorBoardTracker(summary_writer)` instead.
             show_progress_bars: Whether to show a progressbar during simulation and
                 sampling.
         """

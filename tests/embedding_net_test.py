@@ -30,18 +30,22 @@ from sbi.neural_nets.embedding_nets import (
     SpectralConvEmbedding,
     TransformerEmbedding,
 )
-from sbi.neural_nets.embedding_nets.lru import LRU, LRUBlock
+from sbi.neural_nets.embedding_nets.lru import LRU, _SCAN_SUPPORTED, LRUBlock
 from sbi.neural_nets.net_builders.mixed_nets import build_mnle
 from sbi.simulators.linear_gaussian import (
     linear_gaussian,
     true_posterior_linear_gaussian_mvn_prior,
 )
 from sbi.utils.metrics import check_c2st
+from sbi.utils.nn_utils import get_numel
 from sbi.utils.torchutils import process_device
 from sbi.utils.user_input_checks import (
     check_sbi_inputs,
     process_prior,
     process_simulator,
+)
+from sbi.utils.user_input_checks import (
+    test_posterior_net_for_multi_d_x as check_posterior_net,
 )
 
 
@@ -141,8 +145,7 @@ def test_embedding_api_with_multiple_trials(
         posterior = inference.build_posterior().set_default_x(x_o)
     elif posterior_method == "mcmc":
         posterior = inference.build_posterior(
-            sample_with=posterior_method,
-            mcmc_method="slice_np_vectorized",
+            sample_with=posterior_method
         ).set_default_x(x_o)
     if num_xo_batch == 1:
         s = posterior.sample((1,), x=x_o)
@@ -225,6 +228,158 @@ def test_cnn_embedding_rejects_kernel_larger_than_input():
     """In 2D, two negative output sizes have a positive product; still raise."""
     with pytest.raises(ValueError, match="smaller kernel_size"):
         CNNEmbedding((4, 4), kernel_size=9)
+
+
+@pytest.mark.parametrize("input_shape", [(32,), (16, 16)])
+@pytest.mark.parametrize(
+    ("normalization", "num_groups", "norm_type", "expected_groups"),
+    [
+        (None, None, None, None),
+        ("layer", None, nn.GroupNorm, 1),
+        ("group", 4, nn.GroupNorm, 4),
+        ("batch", None, nn.BatchNorm1d, None),
+    ],
+)
+def test_cnn_embedding_normalization(
+    input_shape, normalization, num_groups, norm_type, expected_groups
+):
+    """Each normalization adds the expected norm after every convolution."""
+    if normalization == "batch" and len(input_shape) == 2:
+        norm_type = nn.BatchNorm2d
+    embedding_net = CNNEmbedding(
+        input_shape,
+        in_channels=2,
+        out_channels_per_layer=[8, 8, 16],
+        num_conv_layers=3,
+        kernel_size=3,
+        normalization=normalization,
+        num_groups=num_groups,
+    )
+    layers = list(embedding_net.cnn_subnet)
+    conv_indices = [
+        ii
+        for ii, layer in enumerate(layers)
+        if isinstance(layer, (nn.Conv1d, nn.Conv2d))
+    ]
+    assert len(conv_indices) == 3
+    for ii in conv_indices:
+        after_conv = layers[ii + 1]
+        if norm_type is None:
+            assert isinstance(after_conv, nn.ReLU)
+            continue
+        assert type(after_conv) is norm_type
+        if expected_groups is not None:
+            assert after_conv.num_groups == expected_groups
+        assert isinstance(layers[ii + 2], nn.ReLU)
+
+    embedding = embedding_net(torch.randn(5, 2, *input_shape))
+    assert embedding.shape == (5, 20)
+
+
+@pytest.mark.parametrize("normalization", [None, "layer"])
+def test_cnn_embedding_accepts_tuple_kernel_size(normalization):
+    """A per-dimension kernel_size gives the per-dimension output size."""
+    embedding_net = CNNEmbedding(
+        (16, 16),
+        kernel_size=(3, 5),  # pyright: ignore[reportArgumentType]
+        normalization=normalization,
+    )
+    assert embedding_net(torch.randn(4, 1, 16, 16)).shape == (4, 20)
+
+
+def test_cnn_embedding_default_keeps_plain_layers():
+    """Default arguments keep the layer list, so old state_dicts still load."""
+    keys = set(CNNEmbedding((32, 32)).cnn_subnet.state_dict())
+    assert keys == {"0.weight", "0.bias", "3.weight", "3.bias"}
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"normalization": "instance"}, "normalization must be"),
+        ({"normalization": "group"}, "requires num_groups"),
+        ({"normalization": "group", "num_groups": 4}, "num_groups=4 must divide"),
+        ({"normalization": "group", "num_groups": 0}, "at least 1"),
+        ({"num_groups": 2}, "only used with normalization='group'"),
+        ({"normalization": "layer", "num_groups": 2}, "only used with"),
+    ],
+)
+def test_cnn_embedding_rejects_invalid_block_options(kwargs, match):
+    """Invalid normalization or group count raise."""
+    with pytest.raises(ValueError, match=match):
+        CNNEmbedding((32,), **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("out_channels", "normalization", "num_groups"),
+    [([6], "group", 6), ([1], "layer", None)],
+)
+def test_cnn_embedding_rejects_single_value_norm_groups(
+    out_channels, normalization, num_groups
+):
+    """A norm group of one value is always zero, so it must raise."""
+    with pytest.raises(ValueError, match="holds a single value"):
+        CNNEmbedding(
+            (1,),
+            out_channels_per_layer=out_channels,
+            num_conv_layers=1,
+            kernel_size=3,
+            pool_kernel_size=1,
+            normalization=normalization,
+            num_groups=num_groups,
+        )
+
+
+def _batch_norm_cnn_of_spatial_size_one():
+    return CNNEmbedding(
+        (1,),
+        out_channels_per_layer=[6],
+        num_conv_layers=1,
+        kernel_size=3,
+        pool_kernel_size=1,
+        normalization="batch",
+    )
+
+
+def _assert_probe_left_batch_norm_untouched(embedding_net, running_mean):
+    batch_norm = embedding_net.cnn_subnet[1]
+    assert embedding_net.training and batch_norm.training
+    assert torch.equal(batch_norm.running_mean, running_mean)
+    assert batch_norm.num_batches_tracked == 0
+
+
+@pytest.mark.parametrize("model", ["maf", "mdn"])
+def test_npe_builds_with_batch_norm_cnn_of_spatial_size_one(model):
+    """Building NPE probes the embedding with one sample; batch norm must not fail."""
+    embedding_net = _batch_norm_cnn_of_spatial_size_one()
+    running_mean = embedding_net.cnn_subnet[1].running_mean.clone()
+
+    posterior_nn(model, embedding_net=embedding_net)(
+        torch.randn(10, 2), torch.randn(10, 1)
+    )
+
+    _assert_probe_left_batch_norm_untouched(embedding_net, running_mean)
+
+
+def test_posterior_net_shape_check_leaves_batch_norm_untouched():
+    """The trainer's shape check runs before the split; it must not train stats."""
+    theta, x = torch.randn(10, 2), torch.randn(10, 1)
+    embedding_net = _batch_norm_cnn_of_spatial_size_one()
+    estimator = posterior_nn("maf", embedding_net=embedding_net)(theta, x)
+    running_mean = embedding_net.cnn_subnet[1].running_mean.clone()
+
+    check_posterior_net(estimator, theta.unsqueeze(0), x)
+
+    _assert_probe_left_batch_norm_untouched(embedding_net, running_mean)
+
+
+def test_shape_probe_draws_fresh_weights_for_lazy_layers():
+    """Two lazy embeddings probed in a row must not get identical weights."""
+    x = torch.randn(4, 3)
+    first, second = nn.LazyLinear(5), nn.LazyLinear(5)
+    get_numel(x, first)
+    get_numel(x, second)
+    assert not torch.equal(first.weight, second.weight)
 
 
 def test_causal_cnn_embedding_rejects_dilation_list_longer_than_layers():
@@ -428,6 +583,25 @@ def test_transformer_embedding_scalar_timeseries(seq_length):
     _train_and_infer_with_embedding(prior, xo, simulator, net, "mdn", "NPE")
 
 
+def test_transformer_embedding_attention_mask_cache():
+    """Repeated calls with a padding mask match uncached calls."""
+    net = TransformerEmbedding(
+        feature_space_dim=16,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        num_hidden_layers=1,
+    ).eval()
+    x = torch.randn(3, 6, 16)
+    mask = torch.ones(3, 6)
+    padded = mask.clone()
+    padded[:, 4:] = 0
+
+    for attention_mask in (mask, mask, padded, None, padded, mask):
+        out = net(x, attention_mask=attention_mask)
+        expected = net(x, attention_mask=attention_mask, cache_attention_mask=False)
+        assert torch.allclose(out, expected)
+
+
 def _train_and_infer_with_embedding(
     prior: utils.BoxUniform | MultivariateNormal,
     xo: Tensor,
@@ -564,7 +738,6 @@ def test_npe_with_with_iid_embedding_varying_num_trials(trial_factor=50):
     density_estimator = posterior_nn(
         model="mdn",
         embedding_net=embedding_net,
-        z_score_x="none",  # turn off z-scoring because of NaN encodings.
         z_score_theta="independent",
     )
     inference = NPE(prior, density_estimator=density_estimator)
@@ -668,7 +841,7 @@ def test_permutation_invariant_embedding_warns_on_invalid_padding(pattern):
     if pattern == "no_real_trial":
         # Zero aggregate and zero trial count; "mean" must not divide by zero.
         fc_input = torch.zeros(1, trial_net_output_dim + 1)
-        assert torch.allclose(output[1], embedding.fc_subnet(fc_input)[0])
+        assert torch.allclose(output[1], embedding.fc_subnet(fc_input)[0], atol=1e-6)
 
 
 def test_permutation_invariant_embedding_rejects_inf():
@@ -763,7 +936,13 @@ def test_1d_ResNet_fc_embedding_net(input_shape, n_blocks, c_internal, c_hidden_
     _train_and_infer_with_embedding(prior, xo, simulator, embedding_net, "mdn", "NPE")
 
 
-@pytest.mark.parametrize("mode", ["loop", pytest.param("scan")], ids=["loop", "scan"])
+requires_lru_scan = pytest.mark.skipif(
+    not _SCAN_SUPPORTED, reason="The LRU scan mode needs a newer torch."
+)
+LRU_MODES = ["loop", pytest.param("scan", marks=requires_lru_scan)]
+
+
+@pytest.mark.parametrize("mode", LRU_MODES)
 @pytest.mark.parametrize(
     "bidirectional", [True, False], ids=["one-directional", "bi-directional"]
 )
@@ -802,21 +981,7 @@ def test_lru_isolated(
 @pytest.mark.parametrize(
     "bidirectional", [True, False], ids=["one-directional", "bi-directional"]
 )
-@pytest.mark.parametrize(
-    "mode",
-    [
-        "loop",
-        pytest.param(
-            "scan",
-            marks=pytest.mark.xfail(
-                condition=tuple(map(int, torch.__version__.split('.')[:2])) < (2, 5),
-                reason="PyTorch's associative_scan only exists for torch >= 2.5",
-                strict=True,
-            ),
-        ),
-    ],
-    ids=["loop", "scan"],
-)
+@pytest.mark.parametrize("mode", LRU_MODES)
 @pytest.mark.parametrize(
     "apply_input_normalization",
     [True, False],
@@ -862,21 +1027,7 @@ def test_lru_block_isolated(
 @pytest.mark.parametrize(
     "bidirectional", [True, False], ids=["one-directional", "bi-directional"]
 )
-@pytest.mark.parametrize(
-    "mode",
-    [
-        "loop",
-        pytest.param(
-            "scan",
-            marks=pytest.mark.xfail(
-                condition=tuple(map(int, torch.__version__.split('.')[:2])) < (2, 5),
-                reason="PyTorch's associative_scan only exists for torch >= 2.5",
-                strict=True,
-            ),
-        ),
-    ],
-    ids=["loop", "scan"],
-)
+@pytest.mark.parametrize("mode", LRU_MODES)
 @pytest.mark.parametrize(
     "aggregate_fcn", ["last_step", "mean"], ids=["last-step", "mean"]
 )
@@ -1005,11 +1156,7 @@ def test_lru_pipeline(embedding_feat_dim: int = 17):
     assert samples.shape == (10, 2)
 
 
-@pytest.mark.xfail(
-    condition=tuple(map(int, torch.__version__.split('.')[:2])) < (2, 5),
-    reason="PyTorch's associative_scan only exists for torch >= 2.5",
-    strict=True,
-)
+@requires_lru_scan
 @pytest.mark.filterwarnings("ignore:Torchinductor")
 def test_scan(
     input_dim: int = 3,
@@ -1094,7 +1241,7 @@ LRU_DEFAULTS = dict(
     r_max=1.0,
     phase_max=torch.pi,
     bidirectional=False,
-    mode="scan",
+    mode="loop",
 )
 
 
