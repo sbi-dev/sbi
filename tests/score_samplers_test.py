@@ -479,8 +479,9 @@ def test_iid_score_is_exact_for_linear_gaussian(sde_type, iid_method):
     times, atol = [estimator.t_min, 0.01, 0.1, 0.5, 0.9, estimator.t_max], 1e-8
     if iid_method == "fnpe":
         score_fn = FactorizedNPEScoreFunction(estimator, prior)
+        times = [0.0]
         # VE keeps a noise std of 1e-4 at t = 0.
-        times, atol = [0.0], 1e-6
+        atol = 1e-6 if sde_type == "ve" else 1e-8
     elif iid_method == "gauss":
         score_fn = GaussCorrectedScoreFn(
             estimator,
