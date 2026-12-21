@@ -1058,7 +1058,10 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
         prior_score = self.marginal_prior_score_fn(time, inputs)
 
         # Marginal prior precision
-        prior_precision = self.marginal_denoising_prior_precision_fn(time, inputs)
+        # The prior may be float64 while the score is float32.
+        prior_precision = self.marginal_denoising_prior_precision_fn(time, inputs).to(
+            inputs.dtype
+        )
         # Marginal posterior variance estimates
         posterior_precisions = self.marginal_denoising_posterior_precision_est_fn(
             time,
