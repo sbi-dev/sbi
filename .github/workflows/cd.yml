@@ -25,8 +25,6 @@ jobs:
       matrix:
         # Same version as refresh-test-durations.yml, which records the timings.
         python-version: ['3.12']
-        # 8 jobs here plus the 12 of ci.yml on the same push fit the 20 concurrent
-        # jobs of the GitHub Free plan.
         split_size: [8]
         group_number: [1, 2, 3, 4, 5, 6, 7, 8]
 
@@ -55,13 +53,12 @@ jobs:
     - name: Show the CPU model
       run: lscpu | grep -E '^(Model name|CPU\(s\)):'
 
-    - name: Run the slow CPU tests with coverage
-      # ci.yml runs the fast tests on every push to main. Shard the suite across
-      # runners with pytest-split, balanced by the committed .test_durations
-      # (refreshed by refresh-test-durations.yml).
+    - name: Run the fast and the slow CPU tests with coverage
+      # Shard the suite across runners with pytest-split, balanced by the
+      # committed .test_durations (refreshed by refresh-test-durations.yml).
       env:
         COVERAGE_CORE: sysmon
-      run: uv run pytest -v -x -n auto -m "slow and not gpu" --cov=sbi --cov-report=xml --junitxml=junit.xml -o junit_family=legacy --splitting-algorithm least_duration --splits ${{ matrix.split_size }} --group ${{ matrix.group_number }} tests/
+      run: uv run pytest -v -x -n auto -m "not gpu" --cov=sbi --cov-report=xml --junitxml=junit.xml -o junit_family=legacy --splitting-algorithm least_duration --splits ${{ matrix.split_size }} --group ${{ matrix.group_number }} tests/
 
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
@@ -69,8 +66,8 @@ jobs:
         env_vars: OS,PYTHON
         files: ./coverage.xml
         disable_search: true
-        flags: slow
-        name: codecov-sbi-slow-cpu
+        flags: full
+        name: codecov-sbi-all-cpu
       env:
         CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 

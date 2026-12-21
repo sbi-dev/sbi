@@ -1,8 +1,6 @@
 name: Continuous Integration
 
 on:
-  push:
-    branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
@@ -22,7 +20,7 @@ jobs:
   ci:
     name: Continuous Integration
     runs-on: ubuntu-latest
-    # Skip draft PRs; run on push and on manual dispatch.
+    # Skip draft PRs; run on manual dispatch.
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     strategy:
       fail-fast: false
