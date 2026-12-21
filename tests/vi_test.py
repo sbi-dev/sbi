@@ -2195,3 +2195,114 @@ def test_gaussian_vi_accepts_singleton_batch_prior_from_trainer():
     posterior.train(x=x_o, warm_up_rounds=0, **TRAIN_KWARGS)
 
     assert posterior.log_prob(theta[:5], x=x_o).shape == (5,)
+
+
+@pytest.mark.parametrize(
+    "vi_method, extra_kwargs, initial_q, new_q",
+    [
+        ("rKL", {"stick_the_landing": True}, "gaussian", "nsf"),
+        ("rKL", {"stick_the_landing": True}, "nsf", "gaussian"),
+        ("IW", {"dreg": True}, "gaussian", "gaussian_diag"),
+        ("alpha", {"dreg": True, "alpha": 0.5}, "gaussian", "gaussian_diag"),
+    ],
+)
+def test_set_q_resets_optimizer_and_supports_stl_and_dreg(
+    vi_method, extra_kwargs, initial_q, new_q
+):
+    """Switching q via `set_q()` resets the optimizer so path-gradient methods
+    (`stick_the_landing`, `dreg`) rebuild `_surrogate_q` for the new family."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    posterior = VIPosterior(
+        _CenteredPotential(prior),
+        prior,
+        q=initial_q,
+        vi_method=vi_method,
+        num_transforms=1,
+        hidden_features=8,
+    )
+    x_o = zeros(1, 2)
+    train_kwargs = dict(
+        max_num_iters=2,
+        n_particles=16,
+        warm_up_rounds=1,
+        check_for_convergence=False,
+        quality_control=False,
+        show_progress_bar=False,
+        **extra_kwargs,
+    )
+    posterior.train(x=x_o, **train_kwargs)
+
+    posterior.set_q(new_q)
+    assert posterior._optimizer is None
+
+    posterior.train(x=x_o, **train_kwargs)
+    assert posterior._optimizer is not None
+    assert type(posterior._optimizer._surrogate_q) is type(posterior.q)
+    assert [p.shape for p in posterior._optimizer._surrogate_q.parameters()] == [
+        p.shape for p in posterior.q.parameters()
+    ]
+    samples = posterior.sample((5,), x=x_o)
+    assert samples.shape == (5, 2)
+    assert torch.isfinite(samples).all()
+
+
+def test_set_q_runs_warmup_for_fresh_q(monkeypatch):
+    """A newly set q should run warmup on `train()` instead of inheriting
+    `warm_up_was_done=True` from a previous q's optimizer."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    posterior = VIPosterior(_CenteredPotential(prior), prior, q="gaussian")
+    x_o = zeros(1, 2)
+    posterior.train(x=x_o, warm_up_rounds=1, **TRAIN_KWARGS)
+
+    warmup_calls = []
+    orig_warm_up = ElboOptimizer.warm_up
+
+    def spy_warm_up(self, num_steps, method="prior"):
+        warmup_calls.append(num_steps)
+        return orig_warm_up(self, num_steps, method=method)
+
+    monkeypatch.setattr(ElboOptimizer, "warm_up", spy_warm_up)
+
+    posterior.set_q("gaussian_diag")
+    posterior.train(x=x_o, warm_up_rounds=2, **TRAIN_KWARGS)
+    assert warmup_calls == [2]
+
+
+def test_elbo_optimizer_update_rebuilds_surrogate_q():
+    """`ElboOptimizer.update()` rebuilds `_surrogate_q` when `q` is replaced."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    pot = _CenteredPotential(prior)
+    x_o = zeros(1, 2)
+    q1 = LearnableGaussian(dim=2, full_covariance=True)
+    opt = ElboOptimizer(
+        pot, q1, prior=prior, n_particles=8, stick_the_landing=True, gamma=0.999
+    )
+    opt.step(x_o)
+
+    q2 = LearnableGaussian(dim=2, full_covariance=False)
+    opt.update({
+        "self": SimpleNamespace(q=q2, potential_fn=pot, _prior=prior),
+        "gamma": 0.999,
+    })
+    assert isinstance(opt._surrogate_q, LearnableGaussian)
+    assert opt._surrogate_q._full_cov is False
+    opt.step(x_o)
+
+
+def test_elbo_optimizer_to_moves_surrogate_q(monkeypatch):
+    """`ElboOptimizer.to()` forwards device moves to `_surrogate_q`."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    pot = _CenteredPotential(prior)
+    q = LearnableGaussian(dim=2, full_covariance=True)
+    opt = ElboOptimizer(pot, q, prior=prior, n_particles=8, gamma=0.999)
+
+    moved_to = []
+    orig_to = opt._surrogate_q.to
+
+    def spy_to(device):
+        moved_to.append(device)
+        return orig_to(device)
+
+    monkeypatch.setattr(opt._surrogate_q, "to", spy_to)
+    opt.to("cpu")
+    assert moved_to == ["cpu"]
