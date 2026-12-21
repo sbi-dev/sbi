@@ -467,26 +467,15 @@ def train_vector_field_model(vector_field_type, prior_type):
         ("subvp", "uniform"),
     ],
 )
-@pytest.mark.parametrize(
-    "iid_method, num_trials",
-    [
-        pytest.param("fnpe", 5, id="fnpe-5trials"),
-        pytest.param("gauss", 5, id="gauss-5trials"),
-        pytest.param("auto_gauss", 5, id="auto_gauss-5trials"),
-        pytest.param("jac_gauss", 5, id="jac_gauss-5trials"),
-    ],
-)
-def test_vector_field_iid_inference(
-    vector_field_type, prior_type, iid_method, num_trials
-):
-    """
-    Test whether NPSE and FMPE infers well a simple example with available ground truth.
+@pytest.mark.parametrize("iid_method", ["gauss", "auto_gauss", "jac_gauss"])
+def test_vector_field_iid_inference(vector_field_type, prior_type, iid_method):
+    """Trained NPSE and FMPE iid posteriors must match the true posterior.
 
-    Args:
-        vector_field_type: The type of vector field ("ve", "fmpe", etc.).
-        prior_type: The type of prior distribution ("gaussian" or "uniform").
-        iid_method: The IID method to use for sampling.
-        num_trials: The number of trials to run.
+    Two observations on opposite sides of the expected one, so the trials disagree:
+    a sampler that drops one of them scores c2st 0.74 to 0.82 against the reference.
+    More trials add up the training error of each trial in the composed score.
+    `fnpe` is left out: it is biased by construction without a corrector, and its
+    composition is checked exactly in `test_iid_score_is_exact_for_linear_gaussian`.
     """
 
     vector_field_trained_model = train_vector_field_model(vector_field_type, prior_type)
@@ -503,7 +492,7 @@ def test_vector_field_iid_inference(
 
     num_samples = 1000
 
-    x_o = zeros(num_trials, num_dim)
+    x_o = likelihood_shift + 1.25 * torch.tensor([[1.0, 1.0], [-1.0, -1.0]])
 
     posterior = inference.build_posterior(
         estimator,
@@ -528,17 +517,10 @@ def test_vector_field_iid_inference(
     else:
         raise ValueError(f"Invalid prior type: {prior_type}")
 
-    # Compute the c2st and assert it is near chance level of 0.5.
-    # Some degradation is expected, also because posterior get tighter which
-    # usually makes the c2st worse.
     check_c2st(
         samples,
         target_samples,
-        alg=(
-            f"{vector_field_type}-{prior_type}-"
-            f"{num_dim}-{iid_method}-{num_trials}iid-trials"
-        ),
-        tol=0.07 * max(num_trials, 2),
+        alg=f"{vector_field_type}-{prior_type}-{num_dim}-{iid_method}-2iid-trials",
     )
 
 
