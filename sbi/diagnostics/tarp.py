@@ -125,6 +125,10 @@ def run_tarp(
         dim_theta,
     ), f"Wrong posterior samples shape for TARP: {posterior_samples.shape}"
 
+    thetas = thetas.to(posterior_samples.device)
+    if references is not None:
+        references = references.to(posterior_samples.device)
+
     # Sample reference points uniformly if not provided
     if references is None:
         references = get_tarp_references(thetas, posterior_samples)
@@ -186,9 +190,6 @@ def _run_tarp(
     assert references.shape == thetas.shape, (
         "references must have the same shape as thetas"
     )
-
-    thetas = thetas.to(input_device)
-    references = references.to(input_device)
 
     if num_bins is None:
         num_bins = num_tarp_samples
@@ -265,7 +266,6 @@ def _get_tarp_bounds(
     Bounds that depend on each theta and its posterior samples alike keep them
     exchangeable, so the coverage values stay uniform under calibration.
     """
-    thetas = thetas.to(posterior_samples.device)
     lo = torch.minimum(thetas.amin(dim=0), posterior_samples.amin(dim=(0, 1)))
     hi = torch.maximum(thetas.amax(dim=0), posterior_samples.amax(dim=(0, 1)))
     return lo, hi
