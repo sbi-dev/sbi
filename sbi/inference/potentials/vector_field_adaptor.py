@@ -1442,12 +1442,13 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
                 prior_inverse_cov0 = torch.broadcast_to(
                     prior_precision * std**2 / m**2, cov0.shape
                 )[irregular].detach()
+                prior_rotated = eigenvectors.mT @ prior_inverse_cov0 @ eigenvectors
                 touches_invalid = invalid[..., :, None] | invalid[..., None, :]
-                rotated = torch.where(
-                    touches_invalid,
-                    eigenvectors.mT @ prior_inverse_cov0 @ eigenvectors,
-                    rotated,
-                )
+                rotated = torch.where(touches_invalid, prior_rotated, rotated)
+                # The mix of prior couplings and valid directions can be indefinite;
+                # then the whole trial gets the prior's precision.
+                indefinite = (torch.linalg.eigvalsh(rotated) <= 0).any(-1)
+                rotated[indefinite] = prior_rotated[indefinite]
             inverse_cov0[irregular] = eigenvectors @ rotated @ eigenvectors.mT
 
         denoising_posterior_precision = m**2 / std**2 * inverse_cov0
