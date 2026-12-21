@@ -637,6 +637,7 @@ def test_iid_log_prob(vector_field_type, prior_type, iid_batch_size):
         for x_i in x_o
     ) - (iid_batch_size - 1) * prior.log_prob(posterior_samples)
 
+    assert approx_prob.shape == reference.shape
     diff = torch.abs(reference - approx_prob)
     assert diff.mean() < 0.2 * iid_batch_size, (
         f"Mean log-prob diff {diff.mean():.4f} too large for "
