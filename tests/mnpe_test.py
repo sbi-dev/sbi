@@ -1,16 +1,23 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
+import inspect
+
 import pytest
 import torch
 from torch import nn
 from torch.distributions import Bernoulli, Normal
 
-from sbi.inference import MNPE
+from sbi.inference import MNPE, NPE_C
 from sbi.inference.posteriors.rejection_posterior import RejectionPosterior
 from sbi.inference.posteriors.vi_posterior import VIPosterior
-from sbi.neural_nets import posterior_nn
+from sbi.neural_nets import MixedConfig, posterior_nn
 from sbi.neural_nets.embedding_nets import FCEmbedding
+from sbi.neural_nets.estimators.mixed_density_estimator import _VectorFieldDensity
+from sbi.neural_nets.net_builders.vector_field_nets import (
+    FlowMatchingConfig,
+    VEScoreConfig,
+)
 from sbi.utils import BoxUniform
 from sbi.utils.metrics import check_c2st
 from sbi.utils.torchutils import process_device
@@ -111,7 +118,10 @@ def test_mnpe_indices(
     assert samples[:, dim_theta_continuous:].min() >= discrete_low
 
 
-def test_batched_sampling(num_simulations: int = 100):
+@pytest.mark.parametrize(
+    "continuous", (None, FlowMatchingConfig()), ids=("nsf", "flow_matching")
+)
+def test_batched_sampling(continuous, num_simulations: int = 100):
     """Test MNPE API with batched sampling."""
     batch_size = 5
     num_samples = 10
@@ -135,7 +145,8 @@ def test_batched_sampling(num_simulations: int = 100):
     theta = prior.sample((num_simulations,))
     x = mixed_simulator(theta)
 
-    trainer = MNPE(prior=prior)
+    config = MixedConfig() if continuous is None else MixedConfig(continuous=continuous)
+    trainer = MNPE(prior=prior, density_estimator=config)
     trainer.append_simulations(theta, x).train(max_num_epochs=1)
 
     # Test batched sampling
@@ -196,6 +207,49 @@ def test_mnpe_api(
         posterior.sample((1,))
     else:
         posterior.sample((1,))
+
+
+def test_later_round_with_vector_field_needs_first_round_loss():
+    prior = MultipleIndependent(
+        [
+            BoxUniform(low=-torch.ones(2), high=torch.ones(2)),
+            Bernoulli(probs=0.8 * torch.ones(1)),
+        ],
+    )
+    theta = prior.sample((50,))
+    trainer = MNPE(
+        prior=prior, density_estimator=MixedConfig(continuous=FlowMatchingConfig())
+    )
+    trainer.append_simulations(theta, mixed_simulator(theta)).train(max_num_epochs=1)
+    proposal = trainer.build_posterior().set_default_x(mixed_simulator(theta[:1]))
+    trainer.append_simulations(theta, mixed_simulator(theta), proposal=proposal)
+
+    with pytest.raises(NotImplementedError, match="force_first_round_loss"):
+        trainer.train(max_num_epochs=1)
+    trainer.train(max_num_epochs=1, force_first_round_loss=True)
+
+
+def test_mnpe_train_signature_matches_npe_c():
+    """MNPE.train exposes every NPE_C.train argument with the same default. The
+    arguments MNPE lacked before are keyword-only, so positional calls such as
+    `train(64)` keep their meaning."""
+    mnpe_params = inspect.signature(MNPE.train).parameters
+    npe_c_params = inspect.signature(NPE_C.train).parameters
+    assert {name: p.default for name, p in mnpe_params.items()} == {
+        name: p.default for name, p in npe_c_params.items()
+    }
+
+    keyword_only = {
+        "num_atoms",
+        "calibration_kernel",
+        "force_first_round_loss",
+        "use_combined_loss",
+    }
+    assert {
+        name for name, p in mnpe_params.items() if p.kind == p.KEYWORD_ONLY
+    } == keyword_only
+    positional = [name for name, p in mnpe_params.items() if name not in keyword_only]
+    assert positional == [name for name in npe_c_params if name not in keyword_only]
 
 
 def reference_posterior_mog(tau2, sigma2, mu_0, mu_1, x_o, q, num_posterior_samples):
@@ -261,8 +315,13 @@ def reference_posterior_mog(tau2, sigma2, mu_0, mu_1, x_o, q, num_posterior_samp
 
 
 @pytest.mark.slow
-def test_mnpe_accuracy():
-    """Test MNPE accuracy."""
+@pytest.mark.parametrize(
+    "continuous",
+    (None, FlowMatchingConfig(), VEScoreConfig()),
+    ids=("nsf", "flow_matching", "ve_score"),
+)
+def test_mnpe_accuracy(continuous):
+    """Test MNPE accuracy, with a density or a vector field continuous part."""
     num_simulations = 1000
     num_posterior_samples = 1000
 
@@ -296,7 +355,8 @@ def test_mnpe_accuracy():
     theta = prior.sample((num_simulations,))
     x = mixed_simulator(theta, sigma2)
 
-    trainer = MNPE()
+    config = MixedConfig() if continuous is None else MixedConfig(continuous=continuous)
+    trainer = MNPE(density_estimator=config)
     trainer.append_simulations(theta, x).train()
 
     posterior_mnpe = trainer.build_posterior(prior=prior)
@@ -310,3 +370,72 @@ def test_mnpe_accuracy():
         posterior_ref_samples,
         alg="MNPE",
     )
+    # C2ST misses a wrong width, so also check the discrete marginal and the
+    # spread of the mean that the more likely class makes active.
+    z, z_ref = posterior_mnpe_samples[:, 2], posterior_ref_samples[:, 2]
+    assert abs(z.mean() - z_ref.mean()) < 0.05
+    k = int(z_ref.mean() > 0.5)
+    std = posterior_mnpe_samples[z == k, k].std()
+    std_ref = posterior_ref_samples[z_ref == k, k].std()
+    assert 0.8 < std / std_ref < 1.25
+
+
+class _ZeroVectorField(nn.Module):
+    """Zero output that stays in the input's graph, as the ODE's exact trace needs."""
+
+    def forward(self, input, condition, time):
+        return 0.0 * input
+
+
+@pytest.mark.parametrize("config", ("gaussian_baseline", "compose_standardization"))
+def test_vector_field_density_matches_closed_form_gaussian(config):
+    """With a zero network, the adapter's density and samples are a known Gaussian."""
+    theta = 3.0 + 2.0 * torch.randn(500, 2)
+    condition = torch.randn(500, 3)
+    estimator = FlowMatchingConfig(**{config: True}).build(theta, condition)
+    estimator.net = _ZeroVectorField()
+    if config == "gaussian_baseline":
+        loc, scale = estimator.mean_0, estimator.std_0
+    else:
+        loc = estimator.from_z(torch.zeros(1, 2))[0]
+        scale = estimator.from_z(torch.ones(1, 2))[0] - loc
+    expected = Normal(loc.reshape(2), scale.reshape(2))
+    density = _VectorFieldDensity(estimator)
+
+    inputs = expected.sample((20, 4))
+    log_probs = density.log_prob(inputs, condition[:4])
+    assert log_probs.shape == (20, 4)
+    assert torch.allclose(log_probs, expected.log_prob(inputs).sum(-1), atol=1e-3)
+
+    samples = density.sample((2000,), condition[:3])
+    assert samples.shape == (2000, 3, 2)
+    assert torch.allclose(samples.mean((0, 1)), expected.mean, atol=0.1)
+    assert torch.allclose(samples.std((0, 1)), expected.stddev, rtol=0.05)
+
+
+def test_mnpe_rejects_unconstrained_transform_with_log_transform():
+    """The log-transform would hide the support of `x_dist` from the transform."""
+    with pytest.raises(ValueError, match="log_transform_x"):
+        posterior_nn(
+            "mnpe",
+            z_score_theta="transform_to_unconstrained",
+            x_dist=BoxUniform(0.5 * torch.ones(2), torch.ones(2)),
+            log_transform_x=True,
+        )
+
+
+def test_mnpe_rejects_x_dist_of_the_full_mixed_prior():
+    """`x_dist` must cover only the continuous parameters, not the full prior."""
+    prior = MultipleIndependent([
+        BoxUniform(-torch.ones(2), torch.ones(2)),
+        Bernoulli(probs=0.8 * torch.ones(1)),
+    ])
+    theta = prior.sample((20,))
+    density_estimator = posterior_nn(
+        "mnpe", z_score_theta="transform_to_unconstrained", x_dist=prior
+    )
+    trainer = MNPE(density_estimator=density_estimator)
+    with pytest.raises(ValueError, match="continuous columns"):
+        trainer.append_simulations(theta, mixed_simulator(theta)).train(
+            max_num_epochs=1
+        )

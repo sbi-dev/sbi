@@ -154,7 +154,8 @@ class FilteredDirectPosteriorParameters(PosteriorParameters):
             returned for `theta_transform`.
         filter_size: Number of context simulations retained after filtering.
         filter_type: Filtering strategy. Either `"knn"`, `"first"`, or a
-            callable returning context indices.
+            callable returning at most `filter_size` context indices (see
+            `FilteredDirectPosterior`).
     """
 
     max_sampling_batch_size: int = 10_000
