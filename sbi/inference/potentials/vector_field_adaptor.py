@@ -1041,13 +1041,16 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
         if time is None:
             time = torch.tensor([self.vector_field_estimator.t_min])
 
+        inputs_single = inputs[:, :1, :]
         base_score = self.vector_field_estimator.score(
             inputs, conditions, time, **kwargs
         )
-        prior_score = self.marginal_prior_score_fn(time, inputs)
+        prior_score = self.marginal_prior_score_fn(time, inputs_single)
 
         # Marginal prior precision
-        prior_precision = self.marginal_denoising_prior_precision_fn(time, inputs)
+        prior_precision = self.marginal_denoising_prior_precision_fn(
+            time, inputs_single
+        )
         # Marginal posterior variance estimates
         posterior_precisions = self.marginal_denoising_posterior_precision_est_fn(
             time,
@@ -1077,15 +1080,15 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
             posterior_precisions, base_score, batch_dims=2
         )
 
-        # Accumulate the scores
-        score = (1 - N) * weighted_prior_score.sum(dim=1) + torch.sum(
+        # Accumulate the scores (`weighted_prior_score` has size 1 along dim=1)
+        score = (1 - N) * weighted_prior_score.squeeze(1) + torch.sum(
             weighted_posterior_scores, dim=1
         )
 
         # Solve the linear system
         score = solve_diag_or_dense(Lam.squeeze(1), score, batch_dims=1)
 
-        return score.reshape(inputs.shape)
+        return score.unsqueeze(1).expand(inputs.shape)
 
 
 @register_iid_method("gauss")
@@ -1383,7 +1386,7 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
                 lambda x: self.vector_field_estimator.score(x, conditions, time)
             )
             jac_fn = torch.func.vmap(torch.func.vmap(jac_fn))  # type: ignore
-            jac = jac_fn(inputs).squeeze(1)
+            jac = jac_fn(inputs[:, :1, :]).squeeze(1)
 
         # Must be symmetrical
         jac = 0.5 * (jac + jac.transpose(-1, -2))
