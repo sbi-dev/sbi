@@ -625,13 +625,22 @@ def test_iid_log_prob(vector_field_type, prior_type, iid_batch_size):
 
     approx_posterior = inference.build_posterior(vf_estimator, prior=prior)
     posterior_samples = true_posterior.sample((num_posterior_samples,))
-    true_prob = true_posterior.log_prob(posterior_samples)
     approx_prob = approx_posterior.log_prob(posterior_samples, x=x_o)
 
-    diff = torch.abs(true_prob - approx_prob)
-    assert diff.mean() < 0.3 * iid_batch_size, (
-        f"Probs diff: {diff.mean()} too big "
-        f"for number of samples {num_posterior_samples}"
+    # The iid log_prob sum_i log q(theta|x_i) - (n-1) log p(theta) is unnormalized.
+    # The same expression from the exact per-trial posteriors carries the same
+    # constant (Bayes' rule), so no offset needs removing.
+    reference = sum(
+        true_posterior_linear_gaussian_mvn_prior(
+            x_i, likelihood_shift, likelihood_cov, prior_mean, prior_cov
+        ).log_prob(posterior_samples)
+        for x_i in x_o
+    ) - (iid_batch_size - 1) * prior.log_prob(posterior_samples)
+
+    diff = torch.abs(reference - approx_prob)
+    assert diff.mean() < 0.2 * iid_batch_size, (
+        f"Mean log-prob diff {diff.mean():.4f} too large for "
+        f"iid_batch_size={iid_batch_size}"
     )
 
 
