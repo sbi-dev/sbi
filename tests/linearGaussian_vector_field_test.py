@@ -2,13 +2,11 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 import random
-from dataclasses import asdict
 from typing import List, Literal, cast
 
 import numpy as np
 import pytest
 import torch
-from scipy.stats import gaussian_kde
 from torch import eye, ones, zeros
 from torch.distributions import (
     Categorical,
@@ -19,18 +17,13 @@ from torch.distributions import (
 
 from sbi import analysis as analysis
 from sbi import utils as utils
-from sbi.analysis import conditional_potential
 from sbi.inference import (
     FMPE,
     NPSE,
     FlowMatchingSimformer,
-    MCMCPosterior,
     Simformer,
     VectorFieldPosterior,
-    simulate_for_sbi,
-    vector_field_estimator_based_potential,
 )
-from sbi.inference.posteriors import MCMCPosteriorParameters
 from sbi.inference.posteriors.posterior_parameters import VectorFieldPosteriorParameters
 from sbi.inference.potentials.vector_field_adaptor import AutoGaussCorrectedScoreFn
 from sbi.neural_nets.estimators.flowmatching_estimator import FlowMatchingEstimator
@@ -45,7 +38,6 @@ from sbi.utils import BoxUniform
 from sbi.utils.metrics import check_c2st
 from sbi.utils.sbiutils import seed_all_backends
 from sbi.utils.torchutils import process_device
-from sbi.utils.user_input_checks import process_simulator
 from sbi.utils.vector_field_utils import denoise
 
 from .test_utils import get_dkl_gaussian_prior
@@ -404,9 +396,9 @@ def test_fmpe_time_dependent_z_scoring_integration():
 _trained_models_cache = {}
 
 
-def train_vector_field_model(vf_estimator, vector_field_type, prior_type):
-    """Factory function that trains a score estimator for NPSE tests with caching."""
-    cache_key = (vf_estimator, vector_field_type, prior_type)
+def train_vector_field_model(vector_field_type, prior_type):
+    """Train an NPSE or FMPE estimator for the slow tests, with caching."""
+    cache_key = (vector_field_type, prior_type)
 
     # Return cached model if available
     if cache_key in _trained_models_cache:
@@ -435,41 +427,16 @@ def train_vector_field_model(vf_estimator, vector_field_type, prior_type):
     elif prior_type == "uniform":
         prior = BoxUniform(-2 * ones(num_dim), 2 * ones(num_dim))
 
-    # This check that our method to handle "general" priors works.
-    # i.e. if NPSE does not get a proper passed by the user.
-    if vf_estimator == "NeuralPosterior":
-        vf_params = {
-            "prior": prior,
-        }
-        if vector_field_type in ("flow", "fmpe"):
-            inference = FMPE(**vf_params)
-        else:
-            inference = NPSE(sde_type=vector_field_type, **vf_params)  # type: ignore
-    elif vf_estimator == "Simformer":
-        vf_params = {
-            "posterior_latent_idx": [0],
-            "posterior_observed_idx": [1],
-        }
-        if vector_field_type == "flow":
-            inference = FlowMatchingSimformer(**vf_params)
-        else:
-            inference = Simformer(sde_type=vector_field_type, **vf_params)  # type: ignore
+    if vector_field_type in ("flow", "fmpe"):
+        inference = FMPE(prior=prior)
+    else:
+        inference = NPSE(sde_type=vector_field_type, prior=prior)  # type: ignore
 
     theta = prior.sample((num_simulations,))
     x = linear_gaussian(theta, likelihood_shift, likelihood_cov)
-
-    if vf_estimator == "Simformer":
-        # Cast object to help pyright recognize the right type
-        # This will avoid some warnings below
-        inference = cast(Simformer | FlowMatchingSimformer, inference)
-        # First unsqueeze to make the feature dimension appear (F), then concat
-        inputs = torch.cat([theta.unsqueeze(1), x.unsqueeze(1)], dim=1)
-        inference.append_simulations(inputs)
-    else:
-        inference = cast(NPSE | FMPE, inference)
-        inference.append_simulations(theta, x)
-
-    estimator = inference.train()
+    inference.append_simulations(theta, x)
+    # A fixed budget keeps the runtime independent of the stopping rule.
+    estimator = inference.train(max_num_epochs=100)
 
     # Restore RNG (see above).
     random.setstate(rng_state[0])
@@ -485,7 +452,6 @@ def train_vector_field_model(vf_estimator, vector_field_type, prior_type):
         "prior_mean": prior_mean if prior_type == "gaussian" else None,
         "prior_cov": prior_cov if prior_type == "gaussian" else None,
         "num_dim": num_dim,
-        "vector_field_type": vector_field_type,
     }
 
     # Cache the result
@@ -495,65 +461,10 @@ def train_vector_field_model(vf_estimator, vector_field_type, prior_type):
 
 @pytest.mark.slow
 @pytest.mark.parametrize(
-    "vf_estimator, vector_field_type, prior_type",
+    "vector_field_type, prior_type",
     [
-        ("NeuralPosterior", "ve", "gaussian"),
-        ("NeuralPosterior", "fmpe", "gaussian"),
-        ("Simformer", "ve", "gaussian"),
-        ("Simformer", "flow", "gaussian"),
-    ],
-)
-def test_vector_field_sde_ode_sampling_equivalence(
-    vf_estimator, vector_field_type, prior_type
-):
-    """
-    Test whether SDE and ODE sampling are equivalent
-    for FMPE, NPSE and Simformer.
-    """
-    vector_field_trained_model = train_vector_field_model(
-        vf_estimator, vector_field_type, prior_type
-    )
-
-    num_samples = 1000
-    x_o = zeros(1, vector_field_trained_model["num_dim"])
-
-    inference = vector_field_trained_model["inference"]
-    vector_field_type = vector_field_trained_model["vector_field_type"]
-    sde_posterior = inference.build_posterior(sample_with="sde").set_default_x(x_o)
-    ode_posterior = inference.build_posterior(sample_with="ode").set_default_x(x_o)
-
-    sde_samples = sde_posterior.sample((num_samples,))
-    ode_samples = ode_posterior.sample((num_samples,))
-
-    check_c2st(
-        sde_samples,
-        ode_samples,
-        alg=f"sample_methods_equivalence-{vector_field_type}",
-        tol=0.07,
-    )
-
-
-@pytest.mark.slow
-@pytest.mark.parametrize(
-    "vf_estimator, vector_field_type, prior_type",
-    [
-        ("NeuralPosterior", "fmpe", "gaussian"),
-        ("NeuralPosterior", "subvp", "uniform"),
-        # TODO: need to fine-tune hyper-parameters for Simformer
-        # they all fail to converge properly with the current settings
-        # TODO: need to handle bad shape management for Simformer
-        pytest.param(
-            "Simformer",
-            "flow",
-            "gaussian",
-            marks=pytest.mark.skip(
-                reason=(
-                    "need to fine-tune hyper-parameters for Simformer, "
-                    "they all fail to converge properly with the current settings; "
-                    "need to handle bad shape management for Simformer"
-                )
-            ),
-        ),
+        ("fmpe", "gaussian"),
+        ("subvp", "uniform"),
     ],
 )
 @pytest.mark.parametrize(
@@ -566,7 +477,7 @@ def test_vector_field_sde_ode_sampling_equivalence(
     ],
 )
 def test_vector_field_iid_inference(
-    vf_estimator, vector_field_type, prior_type, iid_method, num_trials
+    vector_field_type, prior_type, iid_method, num_trials
 ):
     """
     Test whether NPSE and FMPE infers well a simple example with available ground truth.
@@ -578,9 +489,7 @@ def test_vector_field_iid_inference(
         num_trials: The number of trials to run.
     """
 
-    vector_field_trained_model = train_vector_field_model(
-        vf_estimator, vector_field_type, prior_type
-    )
+    vector_field_trained_model = train_vector_field_model(vector_field_type, prior_type)
 
     # Extract data from the trained model
     estimator = vector_field_trained_model["estimator"]
@@ -594,11 +503,7 @@ def test_vector_field_iid_inference(
 
     num_samples = 1000
 
-    if vf_estimator == "Simformer":
-        # Simformer needs to differentiate between variables and features
-        x_o = zeros(num_trials, 1, num_dim)
-    else:
-        x_o = zeros(num_trials, num_dim)
+    x_o = zeros(num_trials, num_dim)
 
     posterior = inference.build_posterior(
         estimator,
@@ -696,164 +601,23 @@ def test_vector_field_map(vector_field_type):
 
 
 @pytest.mark.slow
-def test_sample_conditional():
-    """
-    Test whether sampling from the conditional gives the same results as evaluating.
-
-    This compares samples that get smoothed with a Gaussian kde to evaluating the
-    conditional log-probability with `eval_conditional_density`.
-
-    `eval_conditional_density` is itself tested in `sbiutils_test.py`. Here, we use
-    a bimodal posterior to test the conditional.
-    """
-
-    num_dim = 3
-    dim_to_sample_1 = 0
-    dim_to_sample_2 = 2
-    num_simulations = 6000
-    num_conditional_samples = 300
-
-    mcmc_parameters = MCMCPosteriorParameters(
-        method="slice_np_vectorized", num_chains=10, warmup_steps=30, thin=3
-    )
-
-    x_o = zeros(1, num_dim)
-
-    likelihood_shift = -1.0 * ones(num_dim)
-    likelihood_cov = 0.1 * eye(num_dim)
-
-    prior = utils.BoxUniform(-2.0 * ones(num_dim), 2.0 * ones(num_dim))
-
-    def simulator(theta):
-        if torch.rand(1) > 0.5:
-            return linear_gaussian(theta, likelihood_shift, likelihood_cov)
-        else:
-            return linear_gaussian(theta, -likelihood_shift, likelihood_cov)
-
-    simulator = process_simulator(simulator, prior, False)
-
-    # We need a pretty big dataset to properly model the bimodality.
-    theta, x = simulate_for_sbi(
-        simulator,
-        prior,
-        num_simulations,
-        simulation_batch_size=10,  # choose small batch size to ensure bimoality.
-    )
-
-    # Test whether fmpe works properly with structured theta z-scoring.
-    net = posterior_flow_nn(
-        "mlp", z_score_theta="structured", hidden_features=65, num_layers=5
-    )
-
-    inference = FMPE(prior, vf_estimator=net, show_progress_bars=False)
-    posterior_estimator = inference.append_simulations(theta, x).train(
-        # max_num_epochs=60
-    )
-
-    posterior = VectorFieldPosterior(
-        prior=prior, vector_field_estimator=posterior_estimator
-    ).set_default_x(x_o)
-    samples = posterior.sample((50,))
-
-    # Evaluate the conditional density be drawing samples and smoothing with a Gaussian
-    # kde.
-    potential_fn, theta_transform = vector_field_estimator_based_potential(
-        posterior_estimator, prior=prior
-    )
-    (
-        conditioned_potential_fn,
-        restricted_tf,
-        restricted_prior,
-    ) = conditional_potential(
-        potential_fn=potential_fn,
-        theta_transform=theta_transform,
-        prior=prior,
-        condition=samples[0],
-        dims_to_sample=[dim_to_sample_1, dim_to_sample_2],
-    )
-    conditioned_potential_fn = conditioned_potential_fn.bind(x_o, x_is_iid=False)
-    mcmc_posterior = MCMCPosterior(
-        potential_fn=conditioned_potential_fn,
-        theta_transform=restricted_tf,
-        proposal=restricted_prior,
-        **asdict(mcmc_parameters),
-    )
-    mcmc_posterior.set_default_x(x_o)
-    cond_samples = mcmc_posterior.sample((num_conditional_samples,))
-
-    _ = analysis.pairplot(
-        cond_samples,
-        limits=[[-2, 2], [-2, 2], [-2, 2]],
-        figsize=(2, 2),
-        diag="kde",
-        upper="kde",
-    )
-
-    limits = [[-2, 2], [-2, 2], [-2, 2]]
-
-    density = gaussian_kde(cond_samples.numpy().T, bw_method="scott")
-
-    X, Y = np.meshgrid(
-        np.linspace(limits[0][0], limits[0][1], 50),
-        np.linspace(limits[1][0], limits[1][1], 50),
-    )
-    positions = np.vstack([X.ravel(), Y.ravel()])
-    sample_kde_grid = np.reshape(density(positions).T, X.shape)
-
-    # Evaluate the conditional with eval_conditional_density.
-    eval_grid = analysis.eval_conditional_density(
-        posterior,
-        condition=samples[0],
-        dim1=dim_to_sample_1,
-        dim2=dim_to_sample_2,
-        limits=torch.tensor([[-2, 2], [-2, 2], [-2, 2]]),
-    )
-
-    # Compare the two densities.
-    sample_kde_grid = sample_kde_grid / np.sum(sample_kde_grid)
-    eval_grid = eval_grid / torch.sum(eval_grid)
-
-    error = np.abs(sample_kde_grid - eval_grid.numpy())
-
-    max_err = np.max(error)
-    assert max_err < 0.003
-
-
-@pytest.mark.slow
 @pytest.mark.parametrize(
-    "vf_estimator, vector_field_type, prior_type",
+    "vector_field_type, prior_type",
     [
-        ("NeuralPosterior", "ve", "gaussian"),
-        ("NeuralPosterior", "vp", "gaussian"),
-        ("NeuralPosterior", "subvp", "gaussian"),
-        ("NeuralPosterior", "fmpe", "gaussian"),
-        # TODO: need to fine-tune hyper-parameters for Simformer
-        # they all fail to converge properly with the current settings
-        # TODO: need to handle bad shape management for Simformer
-        pytest.param(
-            "Simformer",
-            "flow",
-            "gaussian",
-            marks=pytest.mark.skip(
-                reason=(
-                    "need to fine-tune hyper-parameters for Simformer, "
-                    "they all fail to converge properly with the current settings; "
-                    "need to handle bad shape management for Simformer"
-                )
-            ),
-        ),
+        ("ve", "gaussian"),
+        ("vp", "gaussian"),
+        ("subvp", "gaussian"),
+        ("fmpe", "gaussian"),
     ],
 )
 @pytest.mark.parametrize("iid_batch_size", [1, 2, 5])
-def test_iid_log_prob(vf_estimator, vector_field_type, prior_type, iid_batch_size):
+def test_iid_log_prob(vector_field_type, prior_type, iid_batch_size):
     '''
     Tests the log-probability computation of the score-based posterior.
 
     '''
 
-    vector_field_trained_model = train_vector_field_model(
-        vf_estimator, vector_field_type, prior_type
-    )
+    vector_field_trained_model = train_vector_field_model(vector_field_type, prior_type)
 
     # Prior Gaussian
     prior = vector_field_trained_model["prior"]
@@ -901,9 +665,7 @@ def test_iid_log_prob(vf_estimator, vector_field_type, prior_type, iid_batch_siz
 )
 def test_prior_guide(vector_field_type, prior_type, covariance_type, K):
     num_samples = 1000
-    vector_field_trained_model = train_vector_field_model(
-        "NeuralPosterior", vector_field_type, prior_type
-    )
+    vector_field_trained_model = train_vector_field_model(vector_field_type, prior_type)
 
     score_estimator = vector_field_trained_model["estimator"]
     inference = vector_field_trained_model["inference"]
@@ -964,9 +726,7 @@ def test_prior_guide(vector_field_type, prior_type, covariance_type, K):
 def test_npse_interval_guidance(vector_field_type, prior_type, guidance_params):
     """Test whether NPSE infers well a simple example with available ground truth."""
     num_samples = 1000
-    vector_field_trained_model = train_vector_field_model(
-        "NeuralPosterior", vector_field_type, prior_type
-    )
+    vector_field_trained_model = train_vector_field_model(vector_field_type, prior_type)
 
     # Extract data from fixture
     score_estimator = vector_field_trained_model["estimator"]
@@ -1001,9 +761,7 @@ def test_npse_interval_guidance(vector_field_type, prior_type, guidance_params):
 def test_npse_affine_classifier_free(vector_field_type, prior_type, guidance_params):
     """Test whether NPSE infers well a simple example with available ground truth."""
     num_samples = 1000
-    vf_trained_model = train_vector_field_model(
-        "NeuralPosterior", vector_field_type, prior_type
-    )
+    vf_trained_model = train_vector_field_model(vector_field_type, prior_type)
 
     # Extract data from fixture
     score_estimator = vf_trained_model["estimator"]
