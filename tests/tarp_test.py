@@ -2,10 +2,12 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 import math
+import warnings
 
 import pytest
 from torch import (
     allclose,
+    arange,
     device,
     equal,
     exp,
@@ -23,8 +25,9 @@ from torch.nn import L1Loss
 
 from sbi.analysis.plot import plot_tarp
 from sbi.diagnostics.tarp import _run_tarp, check_tarp, get_tarp_references, run_tarp
-from sbi.inference import NPE
+from sbi.inference import NPE, EnsemblePosterior
 from sbi.neural_nets import MAFConfig
+from sbi.neural_nets.embedding_nets import FCEmbedding, PermutationInvariantEmbedding
 from sbi.simulators import linear_gaussian
 from sbi.utils import BoxUniform
 from sbi.utils.metrics import l1, l2
@@ -468,6 +471,157 @@ def test_run_tarp_with_references_and_invalid_x():
     is_valid = ~isnan(xs).any(dim=1) & ~isinf(xs).any(dim=1)
     assert equal(seen[0], thetas[is_valid])
     assert ecp.shape == alpha.shape
+
+
+def _train_padded_trial_posterior(accepts_nan: bool = True, max_trials: int = 4):
+    """Train a tiny NPE posterior on variable-length NaN-padded trials."""
+
+    class _StrictEmbedding(PermutationInvariantEmbedding):
+        accepts_nan_input = False
+
+    prior = MultivariateNormal(zeros(2), eye(2))
+    embedding_cls = PermutationInvariantEmbedding if accepts_nan else _StrictEmbedding
+    embedding = embedding_cls(
+        FCEmbedding(input_dim=2, output_dim=4, num_hiddens=8, num_layers=1),
+        trial_net_output_dim=4,
+        num_hiddens=8,
+        output_dim=4,
+    )
+    theta = prior.sample((60,))
+    n_trials = randint(1, max_trials + 1, (60,))
+    x = theta[:, None] + randn(60, max_trials, 2)
+    x[arange(max_trials)[None] >= n_trials[:, None]] = float("nan")
+    trainer = NPE(
+        prior,
+        density_estimator=MAFConfig(embedding_net=embedding),
+        show_progress_bars=False,
+    )
+    trainer.append_simulations(theta, x, exclude_invalid_x=False).train(
+        max_num_epochs=1
+    )
+    return prior, trainer.build_posterior()
+
+
+def _simulate_padded_trials(
+    prior, num_sims: int, max_trials: int = 4, all_padded=False
+):
+    theta = prior.sample((num_sims,))
+    high = max_trials if all_padded else max_trials + 1
+    n_trials = randint(1, high, (num_sims,))
+    x = theta[:, None] + randn(num_sims, max_trials, 2)
+    x[arange(max_trials)[None] >= n_trials[:, None]] = float("nan")
+    return theta, x
+
+
+def test_run_tarp_keeps_nan_padded_and_pairs_references_on_inf():
+    """NaN-padded rows stay (including references); only Inf rows are dropped."""
+    prior, posterior = _train_padded_trial_posterior(accepts_nan=True)
+    thetas, xs = _simulate_padded_trials(prior, num_sims=12, all_padded=True)
+    xs[0, 0, 0] = float("inf")
+
+    references = thetas.clone()
+    seen = []
+
+    def recording_distance(refs, thetas_):
+        if not seen:
+            seen.append(refs.clone())
+        return l2(refs, thetas_)
+
+    with pytest.warns(UserWarning, match="Found 1 Infs in the data"):
+        ecp, alpha = run_tarp(
+            thetas,
+            xs,
+            posterior=posterior,
+            references=references,
+            num_posterior_samples=10,
+            show_progress_bar=False,
+            distance=recording_distance,
+            z_score_theta=False,
+        )
+
+    assert equal(seen[0], thetas[1:])
+    assert ecp.shape == alpha.shape
+
+
+def test_run_tarp_all_padded_no_warning():
+    """run_tarp succeeds without warnings when every observation is NaN-padded."""
+    prior, posterior = _train_padded_trial_posterior(accepts_nan=True)
+    thetas, xs = _simulate_padded_trials(prior, num_sims=10, all_padded=True)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ecp, alpha = run_tarp(
+            thetas,
+            xs,
+            posterior=posterior,
+            num_posterior_samples=10,
+            show_progress_bar=False,
+        )
+
+    assert ecp.shape == alpha.shape
+    assert not any("ignored below" in str(w.message) for w in caught)
+
+
+@pytest.mark.parametrize("invalid_kind", ["all_nan", "partial_nan"])
+def test_run_tarp_nan_tolerant_raises_on_invalid_nan(invalid_kind):
+    """Invalid NaN patterns raise ValueError instead of being silently dropped."""
+    prior, posterior = _train_padded_trial_posterior(accepts_nan=True)
+    thetas, xs = _simulate_padded_trials(prior, num_sims=6, all_padded=False)
+    if invalid_kind == "all_nan":
+        xs[0] = float("nan")
+    else:
+        xs[0, 0, 0] = float("nan")
+        xs[0, 0, 1] = 0.0
+
+    with pytest.raises(ValueError):
+        run_tarp(
+            thetas,
+            xs,
+            posterior=posterior,
+            num_posterior_samples=10,
+            show_progress_bar=False,
+        )
+
+
+def test_run_tarp_ensemble_nan_tolerance():
+    """Ensembles keep NaN-padded rows only when every component accepts NaN."""
+    prior, tolerant = _train_padded_trial_posterior(accepts_nan=True)
+    _, strict = _train_padded_trial_posterior(accepts_nan=False)
+    thetas, xs = _simulate_padded_trials(prior, num_sims=10, all_padded=False)
+    xs[0, -1] = float("nan")
+    xs[1] = randn(*xs[1].shape)
+    seen = []
+
+    def recording_distance(refs, thetas_):
+        seen.append(thetas_.shape[0])
+        return l2(refs, thetas_)
+
+    all_tolerant = EnsemblePosterior([tolerant, tolerant])
+    run_tarp(
+        thetas,
+        xs,
+        posterior=all_tolerant,
+        references=thetas.clone(),
+        num_posterior_samples=10,
+        show_progress_bar=False,
+        distance=recording_distance,
+        z_score_theta=False,
+    )
+    assert seen[-1] == 10
+
+    mixed = EnsemblePosterior([tolerant, strict])
+    with pytest.warns(UserWarning, match="Found .* NaNs and 0 Infs"):
+        run_tarp(
+            thetas,
+            xs,
+            posterior=mixed,
+            references=thetas.clone(),
+            num_posterior_samples=10,
+            show_progress_bar=False,
+            distance=recording_distance,
+            z_score_theta=False,
+        )
+    assert seen[-1] < 10
 
 
 @pytest.mark.slow

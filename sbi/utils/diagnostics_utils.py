@@ -96,23 +96,59 @@ def get_posterior_samples_on_batch(
     return posterior_samples
 
 
-def remove_nans_and_infs_in_x(thetas: Tensor, xs: Tensor) -> Tuple[Tensor, Tensor]:
-    """Remove NaNs and Infs entries in x from both the theta and x.
+def _posterior_accepts_nan_x(posterior: NeuralPosterior) -> bool:
+    """Return whether `posterior` accepts NaN-padded observations."""
+    return bool(getattr(posterior, "_accepts_nan_x", False))
+
+
+def _drop_invalid_x(
+    thetas: Tensor, xs: Tensor, allow_nan: bool = False
+) -> Tuple[Tensor, Tensor, Tensor]:
+    """Drop rows where `xs` is invalid and return `(thetas, xs, is_valid_x)`.
+
+    When `allow_nan` is True, only rows containing Inf are dropped so that
+    NaN-padded observations reach the posterior for validation.
+    """
+    if allow_nan:
+        x_is_inf = (
+            torch.isinf(xs.reshape(xs.shape[0], -1)).any(dim=1)
+            if xs.numel() > 0
+            else torch.zeros(xs.shape[0], dtype=torch.bool, device=xs.device)
+        )
+        num_nans = 0
+        num_infs = int(x_is_inf.sum().item())
+        is_valid_x = ~x_is_inf
+        assert is_valid_x.sum() > 0, "No valid data entries left after excluding Infs."
+    else:
+        is_valid_x, num_nans, num_infs = handle_invalid_x(xs, exclude_invalid_x=True)
+
+    if num_nans > 0 or num_infs > 0:
+        dropped = (
+            f"{num_infs} Infs" if allow_nan else f"{num_nans} NaNs and {num_infs} Infs"
+        )
+        warnings.warn(
+            f"Found {dropped} in the data. "
+            f"These will be ignored below. Beware that only {is_valid_x.sum()} "
+            f"/ {len(xs)} samples are left.",
+            stacklevel=3,
+        )
+
+    return thetas[is_valid_x.to(thetas.device)], xs[is_valid_x], is_valid_x
+
+
+def remove_nans_and_infs_in_x(
+    thetas: Tensor, xs: Tensor, allow_nan: bool = False
+) -> Tuple[Tensor, Tensor]:
+    """Remove invalid entries in x from both theta and x.
 
     Args:
         thetas: Tensor of shape (num_samples, dim_parameters).
         xs: Tensor of shape (num_samples, dim_observations).
+        allow_nan: If True, keep rows containing NaN (e.g., when the posterior's
+            embedding net accepts NaN-padded trials) and only drop rows with Inf.
 
     Returns:
         Tuple of filtered thetas and xs, both of shape (num_valid_samples, ...).
     """
-    is_valid_x, num_nans, num_infs = handle_invalid_x(xs, exclude_invalid_x=True)
-    if num_nans > 0 or num_infs > 0:
-        warnings.warn(
-            f"Found {num_nans} NaNs and {num_infs} Infs in the data. "
-            f"These will be ignored below. Beware that only {is_valid_x.sum()} "
-            f"/ {len(xs)} samples are left.",
-            stacklevel=2,
-        )
-
-    return thetas[is_valid_x], xs[is_valid_x]
+    thetas, xs, _ = _drop_invalid_x(thetas, xs, allow_nan=allow_nan)
+    return thetas, xs

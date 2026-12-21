@@ -157,6 +157,11 @@ class EnsemblePosterior(NeuralPosterior):
             device=self.device,
         )
 
+    @property
+    def _accepts_nan_x(self) -> bool:
+        """Whether every component accepts NaN input (e.g., padded trials)."""
+        return all(posterior._accepts_nan_x for posterior in self.posteriors)
+
     def _assert_finite_x(self, x: Tensor) -> None:
         """Raise unless every component accepts `x`."""
         for posterior in self.posteriors:

@@ -12,6 +12,7 @@ from sbi.inference import DirectPosterior, VectorFieldPosterior
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.inference.posteriors.vi_posterior import VIPosterior
 from sbi.utils.diagnostics_utils import (
+    _posterior_accepts_nan_x,
     get_posterior_samples_on_batch,
     remove_nans_and_infs_in_x,
 )
@@ -45,7 +46,11 @@ def run_sbc(
 
     Args:
         thetas: Ground-truth parameters for SBC, simulated from the prior.
-        xs: Observed data for SBC, simulated from thetas.
+        xs: Observed data for SBC, simulated from thetas. Rows containing Inf are
+            dropped with a warning. Rows containing NaN are also dropped unless the
+            posterior's embedding net accepts NaN input (e.g., NaN-padded trials in
+            `PermutationInvariantEmbedding`; for ensembles, every component must), in
+            which case invalid NaN patterns raise a `ValueError`.
         posterior: A posterior obtained from sbi.
         num_posterior_samples: Number of approximate posterior samples used for ranking.
         reduce_fns: Function used to reduce the parameter space into 1D.
@@ -65,8 +70,10 @@ def run_sbc(
             between calls unless the torch seed is fixed.
         dap_samples: Samples from the data-averaged posterior.
     """
-    # Remove NaNs and infinities from the input data.
-    thetas, xs = remove_nans_and_infs_in_x(thetas, xs)
+    # Remove invalid rows from the input data (keep NaN when posterior accepts it).
+    thetas, xs = remove_nans_and_infs_in_x(
+        thetas, xs, allow_nan=_posterior_accepts_nan_x(posterior)
+    )
 
     num_sbc_samples = thetas.shape[0]
 

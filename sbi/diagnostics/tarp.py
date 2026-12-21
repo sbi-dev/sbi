@@ -18,11 +18,11 @@ from torch import Tensor
 
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.utils.diagnostics_utils import (
+    _drop_invalid_x,
+    _posterior_accepts_nan_x,
     get_posterior_samples_on_batch,
-    remove_nans_and_infs_in_x,
 )
 from sbi.utils.metrics import l2
-from sbi.utils.sbiutils import handle_invalid_x
 
 
 def run_tarp(
@@ -47,13 +47,17 @@ def run_tarp(
 
     Args:
         thetas: ground-truth parameters for tarp, simulated from the prior.
-        xs: observed data for tarp, simulated from thetas.
+        xs: observed data for tarp, simulated from thetas. Rows containing Inf are
+            dropped with a warning. Rows containing NaN are also dropped unless the
+            posterior's embedding net accepts NaN input (e.g., NaN-padded trials in
+            ``PermutationInvariantEmbedding``; for ensembles, every component must), in
+            which case invalid NaN patterns raise a ``ValueError``.
         posterior: a posterior obtained from sbi.
         references: reference points, one per theta, of shape ``thetas.shape``.
             Given its x, draw each reference independently of its theta and of the
             posterior samples, e.g. from the prior or from a distribution that depends
-            on x. Rows where ``xs`` is NaN or Inf are dropped from ``references``
-            alongside ``thetas`` and ``xs``. If ``None``, they are drawn uniformly
+            on x. Rows dropped from ``thetas`` and ``xs`` are dropped from
+            ``references`` as well. If ``None``, they are drawn uniformly
             from a box that treats ``thetas`` and posterior samples alike, see
             ``get_tarp_references``.
         num_posterior_samples: number of approximate posterior samples used for ranking.
@@ -87,20 +91,21 @@ def run_tarp(
             distance is NaN, e.g. for NaN posterior samples.
     """
 
-    if references is not None:
-        if references.shape != thetas.shape:
-            raise ValueError(
-                f"references must have the same shape as thetas, but got "
-                f"{tuple(references.shape)} and {tuple(thetas.shape)}. Pass one "
-                f"reference per theta, also for thetas whose xs contain NaN or Inf: "
-                f"run_tarp drops these rows itself."
-            )
-        # Drop the same rows that are dropped from thetas and xs below, so that
-        # each reference stays paired with its theta.
-        is_valid_x, _, _ = handle_invalid_x(xs, exclude_invalid_x=True)
-        references = references[is_valid_x.to(references.device)]
+    if references is not None and references.shape != thetas.shape:
+        raise ValueError(
+            f"references must have the same shape as thetas, but got "
+            f"{tuple(references.shape)} and {tuple(thetas.shape)}. Pass one "
+            f"reference per theta, also for thetas whose xs contain NaN or Inf: "
+            f"run_tarp drops these rows itself."
+        )
 
-    thetas, xs = remove_nans_and_infs_in_x(thetas, xs)
+    thetas, xs, is_valid_x = _drop_invalid_x(
+        thetas, xs, allow_nan=_posterior_accepts_nan_x(posterior)
+    )
+    if references is not None:
+        # Drop the same rows that were dropped from thetas and xs, so that
+        # each reference stays paired with its theta.
+        references = references[is_valid_x.to(references.device)]
 
     num_tarp_samples, dim_theta = thetas.shape
 
@@ -279,8 +284,9 @@ def check_tarp(
             i.e. first output of ``run_tarp``.
         alpha: credibility levels $\alpha$, i.e. second output of ``run_tarp``.
         num_tarp_samples: number of simulations ``run_tarp`` used: the number of
-            ``thetas`` minus those it dropped because their ``xs`` contain NaN or
-            inf (it warns when it drops any). Needed for the p-value.
+            ``thetas`` minus those it dropped (it warns when it drops any; rows with
+            Inf are always dropped, and rows with NaN are dropped unless the posterior
+            accepts NaN input). Needed for the p-value.
 
     Returns:
         atc: area to curve, the area between the ecp curve and the diagonal for

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import Callable, Dict, Optional
 
 import pytest
@@ -12,12 +13,14 @@ from torch.distributions import Bernoulli, Independent, MultivariateNormal, Unif
 
 from sbi.analysis import sbc_rank_plot
 from sbi.diagnostics import check_sbc, get_nltp, run_sbc
-from sbi.inference import NLE, NPE, NPSE, VIPosterior
+from sbi.inference import NLE, NPE, NPSE, EnsemblePosterior, VIPosterior
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.inference.posteriors.posterior_parameters import (
     MCMCPosteriorParameters,
     VIPosteriorParameters,
 )
+from sbi.neural_nets import MAFConfig
+from sbi.neural_nets.embedding_nets import FCEmbedding, PermutationInvariantEmbedding
 from sbi.simulators.linear_gaussian import linear_gaussian
 from sbi.utils import BoxUniform, MultipleIndependent
 from tests.test_utils import PosteriorPotential, TractablePosterior
@@ -393,3 +396,150 @@ def test_sbc_keeps_an_amortized_vi_posterior():
     )
 
     assert posterior._amortized_q is amortized_q
+
+
+def _train_padded_trial_posterior(accepts_nan: bool = True, max_trials: int = 4):
+    """Train a tiny NPE posterior on variable-length NaN-padded trials."""
+
+    class _StrictEmbedding(PermutationInvariantEmbedding):
+        accepts_nan_input = False
+
+    torch.manual_seed(0)
+    prior = MultivariateNormal(zeros(2), eye(2))
+    embedding_cls = PermutationInvariantEmbedding if accepts_nan else _StrictEmbedding
+    embedding = embedding_cls(
+        FCEmbedding(input_dim=2, output_dim=4, num_hiddens=8, num_layers=1),
+        trial_net_output_dim=4,
+        num_hiddens=8,
+        output_dim=4,
+    )
+    theta = prior.sample((60,))
+    n_trials = torch.randint(1, max_trials + 1, (60,))
+    x = theta[:, None] + torch.randn(60, max_trials, 2)
+    x[torch.arange(max_trials)[None] >= n_trials[:, None]] = float("nan")
+    trainer = NPE(
+        prior,
+        density_estimator=MAFConfig(embedding_net=embedding),
+        show_progress_bars=False,
+    )
+    trainer.append_simulations(theta, x, exclude_invalid_x=False).train(
+        max_num_epochs=1
+    )
+    return prior, trainer.build_posterior()
+
+
+def _simulate_padded_trials(
+    prior, num_sims: int, max_trials: int = 4, all_padded=False
+):
+    theta = prior.sample((num_sims,))
+    high = max_trials if all_padded else max_trials + 1
+    n_trials = torch.randint(1, high, (num_sims,))
+    x = theta[:, None] + torch.randn(num_sims, max_trials, 2)
+    x[torch.arange(max_trials)[None] >= n_trials[:, None]] = float("nan")
+    return theta, x
+
+
+@pytest.mark.parametrize("all_padded", [False, True])
+@pytest.mark.parametrize("use_batched_sampling", [True, False])
+def test_run_sbc_keeps_nan_padded_observations(all_padded, use_batched_sampling):
+    """run_sbc keeps NaN-padded rows when the embedding accepts NaN input."""
+    prior, posterior = _train_padded_trial_posterior(accepts_nan=True)
+    thetas, xs = _simulate_padded_trials(prior, num_sims=12, all_padded=all_padded)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ranks, dap = run_sbc(
+            thetas,
+            xs,
+            posterior,
+            num_posterior_samples=10,
+            show_progress_bar=False,
+            use_batched_sampling=use_batched_sampling,
+        )
+
+    assert ranks.shape == (12, 2)
+    assert dap.shape == (12, 2)
+    assert not any("ignored below" in str(w.message) for w in caught)
+
+
+def test_run_sbc_nan_padded_with_log_prob_reduce_fn():
+    """Expected coverage (reduce_fns=posterior.log_prob) works on NaN-padded rows."""
+    prior, posterior = _train_padded_trial_posterior(accepts_nan=True)
+    thetas, xs = _simulate_padded_trials(prior, num_sims=6, all_padded=True)
+
+    ranks, _ = run_sbc(
+        thetas,
+        xs,
+        posterior,
+        num_posterior_samples=10,
+        reduce_fns=posterior.log_prob,
+        show_progress_bar=False,
+    )
+
+    assert ranks.shape == (6, 1)
+
+
+def test_run_sbc_nan_tolerant_drops_only_inf_rows():
+    """For NaN-tolerant posteriors, Inf rows (including NaN+Inf) are still dropped."""
+    prior, posterior = _train_padded_trial_posterior(accepts_nan=True)
+    thetas, xs = _simulate_padded_trials(prior, num_sims=10, all_padded=True)
+    xs[0, 0, 0] = float("inf")
+    xs[1, 0, 1] = float("-inf")  # row 1 also has NaN padding trials
+
+    with pytest.warns(UserWarning, match="Found 2 Infs in the data"):
+        ranks, dap = run_sbc(
+            thetas,
+            xs,
+            posterior,
+            num_posterior_samples=10,
+            show_progress_bar=False,
+        )
+
+    assert ranks.shape == (8, 2)
+    assert dap.shape == (8, 2)
+
+
+@pytest.mark.parametrize("invalid_kind", ["all_nan", "partial_nan"])
+@pytest.mark.parametrize("use_batched_sampling", [True, False])
+def test_run_sbc_nan_tolerant_raises_on_invalid_nan(invalid_kind, use_batched_sampling):
+    """Invalid NaN patterns raise ValueError instead of being silently dropped."""
+    prior, posterior = _train_padded_trial_posterior(accepts_nan=True)
+    thetas, xs = _simulate_padded_trials(prior, num_sims=6, all_padded=False)
+    if invalid_kind == "all_nan":
+        xs[0] = float("nan")
+    else:
+        xs[0, 0, 0] = float("nan")
+        xs[0, 0, 1] = 0.0
+
+    with pytest.raises(ValueError):
+        run_sbc(
+            thetas,
+            xs,
+            posterior,
+            num_posterior_samples=10,
+            show_progress_bar=False,
+            use_batched_sampling=use_batched_sampling,
+        )
+
+
+def test_run_sbc_ensemble_nan_tolerance():
+    """Ensembles keep NaN-padded rows only when every component accepts NaN."""
+    prior, tolerant = _train_padded_trial_posterior(accepts_nan=True)
+    _, strict = _train_padded_trial_posterior(accepts_nan=False)
+    thetas, xs = _simulate_padded_trials(prior, num_sims=10, all_padded=False)
+    # Guarantee at least one padded and one full observation.
+    xs[0, -1] = float("nan")
+    xs[1] = torch.randn_like(xs[1])
+
+    all_tolerant = EnsemblePosterior([tolerant, tolerant])
+    ranks, _ = run_sbc(
+        thetas, xs, all_tolerant, num_posterior_samples=10, show_progress_bar=False
+    )
+    assert ranks.shape == (10, 2)
+
+    mixed = EnsemblePosterior([tolerant, strict])
+    with pytest.warns(UserWarning, match="Found .* NaNs and 0 Infs"):
+        ranks_mixed, _ = run_sbc(
+            thetas, xs, mixed, num_posterior_samples=10, show_progress_bar=False
+        )
+    assert ranks_mixed.shape[0] < 10
