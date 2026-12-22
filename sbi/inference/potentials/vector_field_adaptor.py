@@ -1397,12 +1397,21 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
             Estimated marginal posterior precision.
         """
         d = inputs.shape[-1]
+
+        def trial_score(input: Tensor, condition: Tensor) -> Tensor:
+            return self.vector_field_estimator.score(input, condition[None], time)[0]
+
         with torch.enable_grad():
             # NOTE: torch.func can be relatively unstable...
-            jac_fn = torch.func.jacrev(  # type: ignore
-                lambda x: self.vector_field_estimator.score(x, conditions, time)
+            # One Jacobian per trial: over all trials at once, reverse mode would take
+            # a pass per trial and dimension, each through all trials.
+            trial_jac_fn = torch.func.vmap(
+                torch.func.jacrev(trial_score),
+                in_dims=(None, 0),
             )
-            jac_fn = torch.func.vmap(torch.func.vmap(jac_fn))  # type: ignore
+            jac_fn = torch.func.vmap(
+                torch.func.vmap(lambda x: trial_jac_fn(x, conditions))
+            )
             jac = jac_fn(inputs).squeeze(1)
 
         # Must be symmetrical
