@@ -409,7 +409,7 @@ def test_ensure_lam_positive_definite_keeps_well_conditioned_tall_data():
 
 def test_ensure_lam_positive_definite_floor():
     """With `eigenvalue_floor`, a positive `Lam` eigenvalue below it is raised to it,
-    and the other eigenvalue stays."""
+    the other eigenvalue stays, and every trial gets the same correction."""
     num_trials = 2
     basis = torch.linalg.qr(torch.randn(2, 2, dtype=torch.float64)).Q
     lam = basis @ torch.diag(torch.tensor([0.2, 3.0], dtype=torch.float64)) @ basis.mT
@@ -426,6 +426,9 @@ def test_ensure_lam_positive_definite_floor():
     corrected_lam = corrected.sum(1) - (num_trials - 1) * prior_precision[:, 0]
     eigenvalues = torch.linalg.eigvalsh(corrected_lam)
     assert torch.allclose(eigenvalues, torch.tensor([[1.0, 3.0]], dtype=torch.float64))
+    # The correction is split equally over the trials.
+    correction = corrected - posterior_precision
+    assert torch.allclose(correction[:, 0], correction[:, 1])
 
 
 @pytest.mark.parametrize("eigenvalue_floor", (None, 1.0))

@@ -1561,9 +1561,7 @@ def ensure_lam_positive_definite(
         eigenvalues.abs() / (N - 1) + nugget.clamp(min=finfo.tiny),
         torch.zeros_like(eigenvalues),
     )
-    slopes = torch.where(corrected, eigenvalues.sign() / (N - 1), 0.0)
-    # 0: unchanged, 1: made positive, 2: floored; the map jumps between 0 and 1.
-    pieces = corrected.long()
+    floored = torch.zeros_like(corrected)
     if eigenvalue_floor is not None:
         # One floor per batch entry, aligned with the eigenvalues of any layout.
         eigenvalue_floor = torch.as_tensor(eigenvalue_floor).to(eigenvalues)
@@ -1574,9 +1572,11 @@ def ensure_lam_positive_definite(
         correction = torch.where(
             floored, (eigenvalue_floor - eigenvalues) / N, correction
         )
-        slopes = torch.where(floored, -1.0 / N, slopes)
-        pieces = torch.where(floored, 2, pieces)
     if dense:
+        slopes = torch.where(corrected, eigenvalues.sign() / (N - 1), 0.0)
+        slopes = torch.where(floored, -1.0 / N, slopes)
+        # 0: unchanged, 1: made positive, 2: floored; the map jumps between 0 and 1.
+        pieces = torch.where(floored, 2, corrected.long())
         correction = _EigenvalueMap.apply(
             Lam, eigenvalues, eigenvectors, correction, slopes, pieces
         )
