@@ -1370,7 +1370,8 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
     With `ensure_lam_psd`, the combined precision `Lam` is floored at :math:`m^2 / s^2`
     (see `combined_precision_floor`), so that errors of a trained Jacobian near the
     noise end do not produce huge scores. The floor leaves exact scores of Gaussian
-    models unchanged.
+    models unchanged. With trained estimators and more than about 10 iid
+    observations, a few samples can still land far outside the posterior.
     """
 
     def posterior_precision_est_fn(self, conditions: Tensor) -> Tensor:

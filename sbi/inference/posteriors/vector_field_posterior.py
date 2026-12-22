@@ -210,7 +210,9 @@ class VectorFieldPosterior(NeuralPosterior):
                 approximation of the correct marginal score in the iid case. This
                 however requires estimating some hyperparamters, which is done in a
                 systematic way in the "auto_gauss" (initial overhead) and "jac_gauss"
-                (iterative jacobian computations are expensive). We default to
+                (iterative jacobian computations are expensive). With trained
+                estimators and more than about 10 iid observations, "jac_gauss" can
+                place a few samples far outside the posterior. We default to
                 "auto_gauss" for these reasons. Note that in order to use the iid
                 method, the vector field estimator must support it and have
                 SCORE_DEFINED and MARGINALS_DEFINED class attributes set to True.
