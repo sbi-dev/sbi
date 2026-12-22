@@ -791,9 +791,14 @@ class IIDScoreFunction(ABC):
 class FactorizedNPEScoreFunction(IIDScoreFunction):
     r"""Factorized Neural Posterior Estimation for score-based models.
 
-    Accumulates per-observation scores with a weighted prior subtraction. Does not
-    apply corrections for the marginal score at :math:`t > 0`, so post-hoc adjustment
-    (e.g., predictor-corrector samplers) may be needed for many observations.
+    Sums the per-observation scores and adds the prior score with weight
+    :math:`(1 - N)(1 - t / t_{max})` (Geffner et al., 2023, Eq. 7). This is the
+    score of the iid posterior only at :math:`t = 0`; for :math:`t > 0` it is not
+    the score of the diffused iid posterior, so reverse diffusion with it gives
+    samples that are too narrow, more so for many observations and in higher
+    dimensions. Geffner et al. sample it with annealed Langevin dynamics; sbi's
+    `langevin` corrector uses a fixed step size and makes the bias worse with
+    trained estimators. `auto_gauss` is more accurate.
 
     Example
     --------

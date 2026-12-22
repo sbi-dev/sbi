@@ -203,17 +203,19 @@ class VectorFieldPosterior(NeuralPosterior):
                 `sample_with` is "ode", this is ignored.
             iid_method: Which method to use for computing the score in the iid setting.
                 We currently support "fnpe", "gauss", "auto_gauss", "jac_gauss". The
-                fnpe method is simple and generally applicable. However, it can become
-                inaccurate already for quite a few iid samples (as it based on heuristic
-                approximations), and should be used at best only with a `corrector`. The
-                "gauss" methods are more accurate, by aiming for an efficient
-                approximation of the correct marginal score in the iid case. This
-                however requires estimating some hyperparamters, which is done in a
-                systematic way in the "auto_gauss" (initial overhead) and "jac_gauss"
-                (iterative jacobian computations are expensive). With trained
+                "gauss" methods approximate the correct marginal score in the iid case.
+                This requires estimating some hyperparameters, which is done
+                systematically in "auto_gauss" (initial overhead) and "jac_gauss"
+                (iterative Jacobian computations are expensive). With trained
                 estimators and more than about 10 iid observations, "jac_gauss" can
                 place a few samples far outside the posterior. We default to
-                "auto_gauss" for these reasons. Note that in order to use the iid
+                "auto_gauss" for these reasons. "fnpe" is simpler but combines the
+                scores exactly only at the end of the diffusion, so its samples are
+                too narrow, increasingly so with more observations and dimensions. A
+                `corrector` does not reliably fix this with trained estimators:
+                "langevin" makes it worse (and collapses the samples of NPSE with
+                sde_type "ve"), "gibbs" reduces the bias for NPSE but increases it for
+                FMPE. Note that in order to use the iid
                 method, the vector field estimator must support it and have
                 SCORE_DEFINED and MARGINALS_DEFINED class attributes set to True.
                 iid methods need a posterior built with `sample_with="sde"`. An override
