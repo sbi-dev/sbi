@@ -1066,13 +1066,12 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
             conditions,
         )
 
-        # The prior and the estimator may differ in dtype: combine in the wider one
-        # and return the estimator's.
-        score_dtype = base_score.dtype
-        terms = (base_score, prior_score, prior_precision, posterior_precisions)
-        dtype = functools.reduce(torch.promote_types, (term.dtype for term in terms))
-        base_score, prior_score, prior_precision, posterior_precisions = (
-            term.to(dtype) for term in terms
+        # The prior may differ in dtype from the estimator, whose scores set the
+        # precision (and the guard's rounding tolerance) of the combination.
+        dtype = base_score.dtype
+        prior_score, prior_precision, posterior_precisions = (
+            term.to(dtype)
+            for term in (prior_score, prior_precision, posterior_precisions)
         )
 
         # One observation has nothing to combine, and the guard divides by N - 1.
@@ -1106,7 +1105,7 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
         # Solve the linear system
         score = solve_diag_or_dense(Lam.squeeze(1), score, batch_dims=1)
 
-        return score.reshape(inputs.shape).to(score_dtype)
+        return score.reshape(inputs.shape)
 
 
 @register_iid_method("gauss")
