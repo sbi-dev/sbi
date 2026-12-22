@@ -611,6 +611,7 @@ class PriorGuide(ScoreAdaptation):
                 "Marginals are not defined for this vector field estimator."
             )
         self.config = config
+        raise_under_inference_mode("Prior guidance")
         self.weights, self.means, self.cov = fit_gmm_ratio(
             config.train_prior,
             config.test_prior,

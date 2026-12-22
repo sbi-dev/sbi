@@ -351,7 +351,18 @@ def test_guidance_adjusts_the_combined_iid_posterior_once(iid_method):
             False,
         ),
         (3, {"x_is_iid": True, "iid_method": "fnpe"}, True),
-        (1, {"guidance_method": "affine_classifier_free"}, True),
+        (
+            1,
+            {
+                "guidance_method": "prior_guide",
+                "guidance_params": {
+                    "train_prior": MultivariateNormal(torch.zeros(1), torch.eye(1)),
+                    "test_prior": MultivariateNormal(torch.ones(1), torch.eye(1)),
+                    "num_steps": 10,
+                },
+            },
+            True,
+        ),
     ),
 )
 def test_autograd_scores_refuse_inference_mode(num_trials, bind_kwargs, raises):
