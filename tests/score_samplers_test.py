@@ -336,6 +336,30 @@ def test_guidance_adjusts_the_combined_iid_posterior_once(iid_method):
 
 
 @pytest.mark.parametrize(
+    "num_trials, bind_kwargs",
+    (
+        (3, {"x_is_iid": True, "iid_method": "fnpe"}),
+        (1, {"guidance_method": "affine_classifier_free"}),
+    ),
+)
+def test_autograd_scores_refuse_inference_mode(num_trials, bind_kwargs):
+    """`torch.inference_mode()` silently drops the autograd steps of iid and guided
+    scores, so they must raise instead; plain scores do not differentiate."""
+    estimator = _build_estimator("vp", torch.randn(100, 1), torch.randn(100, 1))
+    _use_exact_gaussian_score(estimator, posterior_var=0.5)
+    potential, _ = vector_field_estimator_based_potential(
+        estimator, MultivariateNormal(torch.zeros(1), torch.eye(1))
+    )
+    theta, time = torch.randn(4, 1, 1), torch.tensor([0.4])
+    with torch.inference_mode():
+        potential.bind(torch.randn(1, 1)).gradient(theta, time)
+        with pytest.raises(RuntimeError, match="no_grad"):
+            potential.bind(torch.randn(num_trials, 1), **bind_kwargs).gradient(
+                theta, time
+            )
+
+
+@pytest.mark.parametrize(
     "num_trials, magnitude, prior_scale",
     (
         pytest.param(5, 1e7, 1.0, id="large-lam"),
