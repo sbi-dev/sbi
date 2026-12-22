@@ -1058,15 +1058,21 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
         prior_score = self.marginal_prior_score_fn(time, inputs)
 
         # Marginal prior precision
-        # The prior may be float64 while the score is float32.
-        prior_precision = self.marginal_denoising_prior_precision_fn(time, inputs).to(
-            inputs.dtype
-        )
+        prior_precision = self.marginal_denoising_prior_precision_fn(time, inputs)
         # Marginal posterior variance estimates
         posterior_precisions = self.marginal_denoising_posterior_precision_est_fn(
             time,
             inputs,
             conditions,
+        )
+
+        # The prior and the estimator may differ in dtype: combine in the wider one
+        # and return the estimator's.
+        score_dtype = base_score.dtype
+        terms = (base_score, prior_score, prior_precision, posterior_precisions)
+        dtype = functools.reduce(torch.promote_types, (term.dtype for term in terms))
+        base_score, prior_score, prior_precision, posterior_precisions = (
+            term.to(dtype) for term in terms
         )
 
         # One observation has nothing to combine, and the guard divides by N - 1.
@@ -1100,7 +1106,7 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
         # Solve the linear system
         score = solve_diag_or_dense(Lam.squeeze(1), score, batch_dims=1)
 
-        return score.reshape(inputs.shape)
+        return score.reshape(inputs.shape).to(score_dtype)
 
 
 @register_iid_method("gauss")
