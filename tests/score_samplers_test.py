@@ -384,6 +384,28 @@ def test_autograd_scores_refuse_inference_mode(num_trials, bind_kwargs, raises):
         torch.testing.assert_close(score, potential.gradient(theta, time))
 
 
+def test_jac_gauss_refuses_inference_mode_without_prior_score(monkeypatch):
+    """For a prior that cannot be marginalized, the prior score is zero and the
+    Jacobian is jac_gauss's only autograd step; `torch.func.vjp` gets it wrong
+    under `torch.inference_mode()` without an error on older torch versions."""
+
+    def cannot_marginalize(*args):
+        raise NotImplementedError
+
+    monkeypatch.setattr(
+        "sbi.inference.potentials.vector_field_adaptor.marginalize",
+        cannot_marginalize,
+    )
+    estimator = _build_estimator("vp", torch.randn(100, 1), torch.randn(100, 1))
+    _use_exact_gaussian_score(estimator, posterior_var=0.5)
+    potential, _ = vector_field_estimator_based_potential(
+        estimator, MultivariateNormal(torch.zeros(1), torch.eye(1))
+    )
+    potential = potential.bind(torch.randn(3, 1), x_is_iid=True, iid_method="jac_gauss")
+    with torch.inference_mode(), pytest.raises(RuntimeError, match="jac_gauss"):
+        potential.gradient(torch.randn(4, 1, 1), torch.tensor([0.4]))
+
+
 @pytest.mark.parametrize(
     "num_trials, magnitude, prior_scale",
     (
