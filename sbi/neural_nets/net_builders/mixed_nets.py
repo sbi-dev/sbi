@@ -72,7 +72,16 @@ def _build_mixed_density_estimator(
 
     # Separate continuous and discrete data.
     if config.num_categories_per_variable is None:
-        num_disc = int(torch.sum(_is_discrete(batch_x)))
+        is_disc = _is_discrete(batch_x)
+        num_disc = int(torch.sum(is_disc))
+        if num_disc == 0 or not bool(is_disc[-num_disc:].all()):
+            raise ValueError(
+                "Could not infer discrete columns as a non-empty trailing block "
+                f"(inferred discrete mask: {is_disc.tolist()}). Automatic inference "
+                "requires exact integer values in the last k columns; pass "
+                "`num_categories_per_variable` to specify the discrete columns "
+                "explicitly."
+            )
     else:
         num_disc = len(config.num_categories_per_variable)
     cont_x, disc_x = _separate_input(batch_x, num_discrete_columns=num_disc)
