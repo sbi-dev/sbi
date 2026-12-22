@@ -795,10 +795,10 @@ class FactorizedNPEScoreFunction(IIDScoreFunction):
     :math:`(1 - N)(1 - t / t_{max})` (Geffner et al., 2023, Eq. 7). This is the
     score of the iid posterior only at :math:`t = 0`; for :math:`t > 0` it is not
     the score of the diffused iid posterior, so reverse diffusion with it gives
-    samples that are too narrow, more so for many observations and in higher
-    dimensions. Geffner et al. sample it with annealed Langevin dynamics; sbi's
-    `langevin` corrector uses a fixed step size and makes the bias worse with
-    trained estimators. `auto_gauss` is more accurate.
+    biased samples; on linear Gaussian benchmarks they came out too narrow, more so
+    for many observations and in higher dimensions. Geffner et al. sample it with
+    annealed Langevin dynamics; sbi's `langevin` corrector uses a fixed step size
+    and made the bias worse with trained estimators. `auto_gauss` is more accurate.
 
     Example
     --------
@@ -1072,11 +1072,12 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
         )
 
         # The prior may differ in dtype from the estimator, whose scores set the
-        # precision (and the guard's rounding tolerance) of the combination.
-        dtype = base_score.dtype
-        prior_score, prior_precision, posterior_precisions = (
+        # precision (and the guard's rounding tolerance) of the combination; at
+        # least float32, which the linear solves need.
+        dtype = torch.promote_types(base_score.dtype, torch.float32)
+        base_score, prior_score, prior_precision, posterior_precisions = (
             term.to(dtype)
-            for term in (prior_score, prior_precision, posterior_precisions)
+            for term in (base_score, prior_score, prior_precision, posterior_precisions)
         )
 
         # One observation has nothing to combine, and the guard divides by N - 1.
@@ -1398,7 +1399,9 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
         Estimates the marginal posterior precision using the Jacobian of the score
         function.
 
-        Based on Tweedie's denoising covariance estimator.
+        Based on Tweedie's denoising covariance estimator. Assumes that the score
+        network treats each row of its input batch independently, as sbi's networks
+        do.
 
         Args:
             time: Time tensor.
