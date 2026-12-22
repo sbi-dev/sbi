@@ -473,7 +473,9 @@ def test_vector_field_iid_inference(vector_field_type, prior_type, iid_method):
 
     Two observations on opposite sides of the expected one, so the trials disagree:
     a sampler that drops one of them scores c2st 0.74 to 0.82 against the reference.
-    More trials add up the training error of each trial in the composed score.
+    More trials add up the training error of each trial in the composed score. With
+    the Gaussian prior the per-dimension std must also match the analytic one: a few
+    far outliers (as `jac_gauss` threw with FMPE) leave c2st near 0.5.
     `fnpe` is left out: it is biased by construction without a corrector, and its
     composition is checked exactly in `test_iid_score_is_exact_for_linear_gaussian`.
     """
@@ -522,6 +524,9 @@ def test_vector_field_iid_inference(vector_field_type, prior_type, iid_method):
         target_samples,
         alg=f"{vector_field_type}-{prior_type}-{num_dim}-{iid_method}-2iid-trials",
     )
+    if prior_type == "gaussian":
+        std_ratio = samples.std(0) / gt_posterior.covariance_matrix.diagonal().sqrt()
+        assert ((std_ratio > 0.7) & (std_ratio < 1.4)).all(), std_ratio
 
 
 @pytest.mark.slow
