@@ -336,27 +336,41 @@ def test_guidance_adjusts_the_combined_iid_posterior_once(iid_method):
 
 
 @pytest.mark.parametrize(
-    "num_trials, bind_kwargs",
+    "num_trials, bind_kwargs, raises",
     (
-        (3, {"x_is_iid": True, "iid_method": "fnpe"}),
-        (1, {"guidance_method": "affine_classifier_free"}),
+        (1, {}, False),
+        (
+            1,
+            {
+                "guidance_method": "universal",
+                "guidance_params": {
+                    "guidance_fn": lambda x, c, m, s: -(x**2),
+                    "guidance_fn_score": lambda x, c, m, s: -2 * x,
+                },
+            },
+            False,
+        ),
+        (3, {"x_is_iid": True, "iid_method": "fnpe"}, True),
+        (1, {"guidance_method": "affine_classifier_free"}, True),
     ),
 )
-def test_autograd_scores_refuse_inference_mode(num_trials, bind_kwargs):
-    """`torch.inference_mode()` silently drops the autograd steps of iid and guided
-    scores, so they must raise instead; plain scores do not differentiate."""
+def test_autograd_scores_refuse_inference_mode(num_trials, bind_kwargs, raises):
+    """`torch.inference_mode()` silently drops autograd steps, so scores that need
+    them (iid prior scores, autograd guidance) must raise; the others must work."""
     estimator = _build_estimator("vp", torch.randn(100, 1), torch.randn(100, 1))
     _use_exact_gaussian_score(estimator, posterior_var=0.5)
     potential, _ = vector_field_estimator_based_potential(
         estimator, MultivariateNormal(torch.zeros(1), torch.eye(1))
     )
+    potential = potential.bind(torch.randn(num_trials, 1), **bind_kwargs)
     theta, time = torch.randn(4, 1, 1), torch.tensor([0.4])
-    with torch.inference_mode():
-        potential.bind(torch.randn(1, 1)).gradient(theta, time)
-        with pytest.raises(RuntimeError, match="no_grad"):
-            potential.bind(torch.randn(num_trials, 1), **bind_kwargs).gradient(
-                theta, time
-            )
+    if raises:
+        with torch.inference_mode(), pytest.raises(RuntimeError, match="no_grad"):
+            potential.gradient(theta, time)
+    else:
+        with torch.inference_mode():
+            score = potential.gradient(theta, time)
+        torch.testing.assert_close(score, potential.gradient(theta, time))
 
 
 @pytest.mark.parametrize(

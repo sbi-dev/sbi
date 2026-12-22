@@ -20,6 +20,7 @@ from sbi.inference.potentials.vector_field_adaptor import (
     CombinedIIDScore,
     get_guidance_method,
     get_iid_method,
+    raise_under_inference_mode,
 )
 from sbi.neural_nets.estimators import ConditionalVectorFieldEstimator
 from sbi.neural_nets.estimators.shape_handling import (
@@ -30,16 +31,6 @@ from sbi.samplers.ode_solvers import build_neural_ode
 from sbi.sbi_types import TorchTransform
 from sbi.utils.sbiutils import ImproperEmpirical, mcmc_transform, within_support
 from sbi.utils.torchutils import ensure_theta_batched
-
-
-def _raise_under_inference_mode(purpose: str) -> None:
-    """`torch.enable_grad()` does not override `torch.inference_mode()`, so the
-    autograd calls of `purpose` would silently return wrong values or fail."""
-    if torch.is_inference_mode_enabled():
-        raise RuntimeError(
-            f"{purpose} needs autograd, which torch.inference_mode() disables. "
-            "Use torch.no_grad() instead."
-        )
 
 
 class VectorFieldBasedPotential(BasePotential):
@@ -302,7 +293,7 @@ class VectorFieldBasedPotential(BasePotential):
                 "Potential evaluation for guidance is not supported yet."
             )
         x_o = self.x_o  # Raises if no `x_o` is bound.
-        _raise_under_inference_mode("The log-probability of a vector field posterior")
+        raise_under_inference_mode("The log-probability of a vector field posterior")
 
         with torch.set_grad_enabled(resolve_track_gradients(track_gradients)):
             theta = ensure_theta_batched(torch.as_tensor(theta))
@@ -397,8 +388,6 @@ class VectorFieldBasedPotential(BasePotential):
             time = torch.tensor([self.vector_field_estimator.t_min])
         time = time.to(device)
 
-        if self.guidance_method is not None or self.num_iid_observations > 1:
-            _raise_under_inference_mode("Sampling with iid observations or guidance")
         if self.guidance_method is None:
             vf_estimator = self._combined_estimator(device)
         else:

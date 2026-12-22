@@ -338,6 +338,7 @@ class UniversalGuidance(ScoreAdaptation):
             def guidance_fn_score(
                 input: Tensor, condition: Tensor, m: Tensor, std: Tensor
             ) -> Tensor:
+                raise_under_inference_mode("Guidance without `guidance_fn_score`")
                 with torch.enable_grad():
                     input = input.detach().clone().requires_grad_(True)
                     score = torch.autograd.grad(
@@ -632,6 +633,7 @@ class PriorGuide(ScoreAdaptation):
         d = input.shape[-1]
         # The Jacobian of the score, one backward pass per dimension. Each particle's
         # score depends only on that particle, for any layout of inputs and conditions.
+        raise_under_inference_mode("Prior guidance")
         with torch.enable_grad():
             input_ = input.detach().requires_grad_(True)
             score = self.vf_estimator.score(input_, condition, time)
@@ -1413,6 +1415,7 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
         """
         d = inputs.shape[-1]
         N = conditions.shape[0]
+        raise_under_inference_mode("jac_gauss")
         with torch.enable_grad():
             # Each trial gets its own copy of the inputs, so one backward pass per
             # dimension gives that row of every trial's Jacobian. A Jacobian against
@@ -1476,6 +1479,16 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
         return (m**2 / std**2).reshape(-1, 1, 1)
 
 
+def raise_under_inference_mode(purpose: str) -> None:
+    """`torch.enable_grad()` does not override `torch.inference_mode()`, so the
+    autograd calls of `purpose` would silently return wrong values or fail."""
+    if torch.is_inference_mode_enabled():
+        raise RuntimeError(
+            f"{purpose} needs autograd, which torch.inference_mode() disables. "
+            "Use torch.no_grad() instead."
+        )
+
+
 def compute_score(p: Distribution, inputs: Tensor) -> Tensor:
     """Computes the score (gradient of log-probability) of a distribution.
 
@@ -1491,6 +1504,7 @@ def compute_score(p: Distribution, inputs: Tensor) -> Tensor:
     """
     # Differentiable in `inputs` when they require grad, so that the Jacobian of a
     # combined iid score (prior_guide) includes the prior term.
+    raise_under_inference_mode("The prior score of iid and guided sampling")
     keep_graph = inputs.requires_grad
     try:
         with torch.enable_grad():
