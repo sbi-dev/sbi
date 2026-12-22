@@ -11,7 +11,7 @@ from matplotlib.axes import Axes
 from matplotlib.colors import to_hex
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
-from matplotlib.pyplot import close, figure, subplots
+from matplotlib.pyplot import close, figure, get_fignums, subplots
 from scipy.stats import binom
 from torch.utils.tensorboard.writer import SummaryWriter
 
@@ -454,14 +454,41 @@ def test_sbc_rank_plot(num_parameters, num_cols, custom_figure, plot_type):
 
 
 def test_sbc_rank_plot_into_passed_axes():
-    """1D ranks in a list plot into a passed Axes and leave the list unchanged."""
+    """1D ranks in a list plot into a passed Axes and leave the list unchanged.
+
+    The Axes belong to a figure made without pyplot: pyplot must not take it over,
+    which fails on Matplotlib 3.10.
+    """
     ranks = [torch.randint(0, 101, (100,))]
-    _, ax = subplots()
+    ax = Figure().subplots()
+    fignums = get_fignums()
 
     sbc_rank_plot(ranks, 100, plot_type="hist", ax=ax)
 
     assert len(ax.patches) > 0
+    assert get_fignums() == fignums
     assert isinstance(ranks[0], torch.Tensor)
+
+
+@pytest.mark.parametrize("plot_type", ("hist", "cdf"))
+def test_sbc_rank_plot_into_passed_fig(plot_type):
+    """A passed fig without ax gets the subplots."""
+    fig = figure()
+    ranks = np.random.default_rng(0).integers(0, 101, size=(100, 2))
+
+    fig_out, ax = sbc_rank_plot(ranks, 100, plot_type=plot_type, fig=fig)
+
+    assert fig_out is fig
+    assert all(axis.figure is fig for axis in np.atleast_1d(ax))
+    close()
+
+
+def test_sbc_rank_plot_hist_keeps_y_ticks_of_shared_axes():
+    """Hiding the histogram's y ticks must not clear them on axes sharing its y."""
+    fig, ax = subplots(1, 2, sharey=True)
+    ranks = np.random.default_rng(0).integers(0, 101, size=(100, 1))
+    sbc_rank_plot(ranks, 100, plot_type="hist", fig=fig, ax=ax[:1])
+    assert len(ax[1].get_yticks()) > 0
     close()
 
 
@@ -487,6 +514,8 @@ def test_sbc_rank_plot_bins_over_full_rank_range(plot_type):
         assert ax.get_xlim() == (0, num_posterior_samples) == (x.min(), x.max())
         if plot_type == "cdf":
             assert np.all(y[: len(y) // 4] == 0)
+            # The curve runs from 0 at rank 0 to 1 at rank N.
+            assert (y[0], y[-1]) == (0, 1)
         else:
             assert np.abs(y).max() > 0.2
     close()
@@ -508,8 +537,9 @@ def test_sbc_rank_plot_bands_for_uniform_integer_ranks(plot_type):
         expected = binom(num_sbc_runs, np.array([1, 2]) / 11).ppf([0.005, 0.995])
         assert (band[:, 1].min(), band[:, 1].max()) == tuple(expected)
     else:
-        # In bin 8 (8 < x < 9), the CDF of uniform integer ranks is 9 / 11.
-        in_bin_8 = band[(band[:, 0] > 8) & (band[:, 0] < 9), 1]
+        # At the right edge of bin 8 (x = 9), the CDF of uniform integer ranks is
+        # 9 / 11.
+        in_bin_8 = band[band[:, 0] == 9, 1]
         expected = binom(num_sbc_runs, 9 / 11).ppf([0.005, 0.995]) / num_sbc_runs
         if plot_type == "cdf-diff":
             expected -= 9 / 11
@@ -537,15 +567,46 @@ def test_sbc_rank_plot_cdf_diff_axis_fits_large_deviations(params_in_subplots):
     close()
 
 
-def test_sbc_rank_plot_cdf_diff_axis_keeps_default_for_small_deviations():
+@pytest.mark.parametrize("plot_type", ("cdf", "cdf-diff"))
+def test_sbc_rank_plot_single_axis_shows_y_tick_labels(plot_type):
+    """All parameters in one axis: hiding labels for earlier curves must not hide
+    the y tick labels of the axis."""
+    ranks = np.random.default_rng(0).integers(0, 101, size=(100, 2))
+    fig, ax = sbc_rank_plot(ranks, 100, plot_type=plot_type)
+    fig.canvas.draw()
+    assert any(label.get_visible() for label in ax.get_yticklabels())
+    close()
+
+
+@pytest.mark.parametrize("params_in_subplots", (False, True))
+def test_sbc_rank_plot_cdf_hides_y_labels_on_request(params_in_subplots):
+    ranks = np.random.default_rng(0).integers(0, 101, size=(100, 2))
+    fig, ax = sbc_rank_plot(
+        ranks, 100, params_in_subplots=params_in_subplots, show_ylabel=False
+    )
+    fig.canvas.draw()
+    for axis in np.atleast_1d(ax):
+        assert axis.get_ylabel() == ""
+        assert not any(label.get_visible() for label in axis.get_yticklabels())
+    close()
+
+
+def test_sbc_rank_plot_cdf_diff_axis_fits_small_deviations():
+    """Small deviations and the band fill the axis instead of a fixed (-0.5, 0.5)."""
     ranks = np.random.default_rng(0).integers(0, 101, size=(1000, 2))
     _, ax = sbc_rank_plot(ranks, 100, plot_type="cdf-diff")
-    assert ax.get_ylim() == (-0.5, 0.5)
+    band = ax.collections[0].get_paths()[0].vertices[:, 1]
+    largest = max(
+        np.abs(band).max(), *(np.abs(line.get_ydata()).max() for line in ax.lines)
+    )
+    _, top = ax.get_ylim()
+    assert largest < top <= 1.1 * largest + 0.05
     close()
 
 
 def test_sbc_rank_plot_cdf_diff_axis_ignores_hidden_band():
-    # With 5 runs the band reaches beyond 0.5; the curve deviates by 0.4.
+    # With 5 runs the band reaches beyond 0.5; the curve deviates by 0.4, which
+    # gets 10% headroom and rounds up to 0.45.
     _, ax = sbc_rank_plot(
         np.full((5, 1), 50.0),
         100,
@@ -553,7 +614,7 @@ def test_sbc_rank_plot_cdf_diff_axis_ignores_hidden_band():
         plot_type="cdf-diff",
         show_uniform_region=False,
     )
-    assert ax.get_ylim() == (-0.5, 0.5)
+    assert ax.get_ylim() == (-0.45, 0.45)
     close()
 
 
@@ -609,6 +670,20 @@ def test_sbc_rank_plot_legend_kwargs_override_entries(
     _, ax = sbc_rank_plot(ranks, 100, plot_type=plot_type, legend_kwargs=legend_kwargs)
     legend_texts = [text.get_text() for text in ax[0].get_legend().get_texts()]
     assert legend_texts == expected
+    close()
+
+
+@pytest.mark.parametrize("num_parameters, above", ((3, True), (1, False)))
+def test_sbc_rank_plot_legend_above_only_when_it_fits(num_parameters, above):
+    """The legend row goes above the subplots, or inside when it would leave the
+    figure, as for one parameter in the default figure size."""
+    rng = np.random.default_rng(0)
+    ranks = [rng.integers(0, 101, size=(100, num_parameters)) for _ in range(4)]
+    fig, ax = sbc_rank_plot(ranks, 100, plot_type="hist")
+    legend = ax[0].get_legend().get_window_extent()
+    axes = ax[0].get_window_extent()
+    assert fig.bbox.contains(legend.x1, legend.y1)
+    assert (legend.y0 >= axes.y1) == above
     close()
 
 
