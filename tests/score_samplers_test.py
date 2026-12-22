@@ -527,9 +527,9 @@ def test_iid_score_is_exact_for_linear_gaussian(sde_type, iid_method):
 
 def test_jac_gauss_bounds_score_for_wrong_jacobian():
     """A trained Jacobian near the noise end can make one trial's I + s^2 J slightly
-    negative, so that `Lam` nearly cancels to a small positive eigenvalue. The floor
-    m^2 / s^2 on `Lam` caps the solve's magnification at s^2 / m^2, where `Lam` = 1e-4
-    would magnify by 1e4."""
+    negative, so that `Lam` nearly cancels to a small positive eigenvalue (1e-4 here).
+    The floor raises it to m^2 / s^2, split equally over the trials' precisions; the
+    score then follows in closed form."""
     num_dim, posterior_var = 2, 0.5
     prior = MultivariateNormal(torch.zeros(num_dim), torch.eye(num_dim))
     estimator = posterior_flow_nn()(prior.sample((100,)), torch.randn(100, num_dim))
@@ -557,7 +557,20 @@ def test_jac_gauss_bounds_score_for_wrong_jacobian():
     estimator.score = wrong_score
     scores = JacCorrectedScoreFn(estimator, prior)(inputs, x_o, time)
 
-    assert scores.norm(dim=-1).max() < (s / m).item() ** 2 * expected.norm(dim=-1).max()
+    # Along e1: trial precisions m^2 / s^2 / cov0 (cov0 = -delta for trial 0), each
+    # raised by half the floor's lift, and the prior's 1 + m^2 / s^2.
+    m2, s2, theta = (m**2).item(), (s**2).item(), inputs[:, 0, 0]
+    floor = m2 / s2
+    lift = (floor - 1e-4) / 2
+    slope = -1 / (m2 * posterior_var + s2)
+    trial0 = (floor / -delta + lift) * (slope - (exact_cov0 + delta) / s2)
+    trial1 = (floor / exact_cov0 + lift) * slope
+    residuals = theta[:, None] - m.item() * x_o[:, 0]
+    prior_term = (1 + floor) * -theta / (m2 + s2)
+    rhs = trial0 * residuals[:, 0] + trial1 * residuals[:, 1] - prior_term
+    along_e1 = rhs / floor
+    torch.testing.assert_close(scores[:, 0, 0], along_e1, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(scores[:, 0, 1], expected[:, 0, 1])
 
 
 def test_jac_gauss_survives_float32_cancellation():

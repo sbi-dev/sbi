@@ -1374,9 +1374,10 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
     in some cases.
 
     With `ensure_lam_psd`, the combined precision `Lam` is floored at :math:`m^2 / s^2`
-    (see `combined_precision_floor`), so that errors of a trained Jacobian near the
-    noise end do not produce huge scores. The floor leaves exact scores of Gaussian
-    models unchanged. With trained estimators and more than about 10 iid
+    (see `combined_precision_floor`). This limits how much the solve with `Lam`
+    amplifies errors of a trained Jacobian near the noise end; a trial with a wrong
+    precision still enters the weighted scores. The floor leaves exact scores of
+    Gaussian models unchanged. With trained estimators and more than about 10 iid
     observations, a few samples can still land far outside the posterior.
     """
 
