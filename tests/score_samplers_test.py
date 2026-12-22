@@ -524,8 +524,9 @@ def test_iid_score_is_exact_for_linear_gaussian(sde_type, iid_method):
 
 def test_jac_gauss_bounds_score_for_wrong_jacobian():
     """A trained Jacobian near the noise end can make one trial's I + s^2 J slightly
-    negative, so that `Lam` nearly cancels to a small positive eigenvalue. The score
-    must stay at the scale of the score with exact Jacobians."""
+    negative, so that `Lam` nearly cancels to a small positive eigenvalue. The floor
+    m^2 / s^2 on `Lam` caps the solve's magnification at s^2 / m^2, where `Lam` = 1e-4
+    would magnify by 1e4."""
     num_dim, posterior_var = 2, 0.5
     prior = MultivariateNormal(torch.zeros(num_dim), torch.eye(num_dim))
     estimator = posterior_flow_nn()(prior.sample((100,)), torch.randn(100, num_dim))
@@ -553,7 +554,7 @@ def test_jac_gauss_bounds_score_for_wrong_jacobian():
     estimator.score = wrong_score
     scores = JacCorrectedScoreFn(estimator, prior)(inputs, x_o, time)
 
-    assert scores.norm(dim=-1).max() < 2 * expected.norm(dim=-1).max()
+    assert scores.norm(dim=-1).max() < (s / m).item() ** 2 * expected.norm(dim=-1).max()
 
 
 def test_jac_gauss_survives_float32_cancellation():

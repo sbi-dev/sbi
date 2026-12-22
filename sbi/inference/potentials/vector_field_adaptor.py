@@ -1367,11 +1367,10 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
     iteration which can be computationally expensive and lead to numerical instabilities
     in some cases.
 
-    Two guards keep errors of a trained Jacobian from producing huge scores: a trial
-    whose estimated covariance has a negative eigenvalue gets the prior's precision
-    along it, and with `ensure_lam_psd` the combined precision `Lam` is floored at
-    :math:`m^2 / s^2` (see `combined_precision_floor`). Both leave exact scores of
-    Gaussian models unchanged.
+    With `ensure_lam_psd`, the combined precision `Lam` is floored at :math:`m^2 / s^2`
+    (see `combined_precision_floor`), so that errors of a trained Jacobian near the
+    noise end do not produce huge scores. The floor leaves exact scores of Gaussian
+    models unchanged.
     """
 
     def posterior_precision_est_fn(self, conditions: Tensor) -> Tensor:
@@ -1413,43 +1412,21 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
         std = self.vector_field_estimator.std_fn(time)
         cov0 = std**2 * jac + torch.eye(d, device=self.device)[None, None, :, :]
 
-        # cov0 is a covariance up to a positive factor, so positive semidefinite, but
-        # near the noise end it is a near-cancellation of I and s^2 J. Narrow
-        # posteriors cancel it below float rounding; those eigenvalues get a floor.
-        # A clearly negative eigenvalue is an error of the trained Jacobian; along it
-        # the trial gets the prior's precision (including its couplings to the other
-        # directions), so it adds no information there. Both without gradient (eigh's
-        # is NaN at repeated eigenvalues).
+        # Narrow posteriors cancel I + s^2 J below float rounding. Those matrices get an
+        # eigenvalue floor, without gradient (eigh's is NaN at repeated eigenvalues).
         floor = 10 * torch.finfo(cov0.dtype).eps
-        # A nonfinite matrix makes only its score NaN; eigvalsh or inv would fail the
-        # batch.
+        # A nonfinite matrix makes only its score NaN; eigvalsh would fail the batch.
         finite = cov0.isfinite().all((-2, -1))
-        irregular = torch.zeros_like(finite)
-        irregular[finite] = (torch.linalg.eigvalsh(cov0[finite]) < floor).any(-1)
-        regular = finite & ~irregular
-        inverse_cov0 = torch.full_like(cov0, torch.nan)
-        inverse_cov0[regular] = torch.linalg.inv(cov0[regular])
-        if irregular.any():
-            eigenvalues, eigenvectors = torch.linalg.eigh(cov0[irregular].detach())
-            rotated = torch.diag_embed(1 / eigenvalues.clamp(min=floor))
-            invalid = eigenvalues <= -floor
-            if invalid.any():
-                prior_precision = self.marginal_denoising_prior_precision_fn(
-                    time, inputs
-                ).to(cov0)
-                if prior_precision.ndim == inputs.ndim:
-                    prior_precision = torch.diag_embed(prior_precision)
-                prior_inverse_cov0 = torch.broadcast_to(
-                    prior_precision * std**2 / m**2, cov0.shape
-                )[irregular].detach()
-                prior_rotated = eigenvectors.mT @ prior_inverse_cov0 @ eigenvectors
-                touches_invalid = invalid[..., :, None] | invalid[..., None, :]
-                rotated = torch.where(touches_invalid, prior_rotated, rotated)
-                # The mix of prior couplings and valid directions can be indefinite;
-                # then the whole trial gets the prior's precision.
-                indefinite = (torch.linalg.eigvalsh(rotated) <= 0).any(-1)
-                rotated[indefinite] = prior_rotated[indefinite]
-            inverse_cov0[irregular] = eigenvectors @ rotated @ eigenvectors.mT
+        singular = torch.zeros_like(finite)
+        singular[finite] = (torch.linalg.eigvalsh(cov0[finite]).abs() < floor).any(-1)
+        inverse_cov0 = torch.zeros_like(cov0)
+        inverse_cov0[~singular] = torch.linalg.inv(cov0[~singular])
+        if singular.any():
+            eigenvalues, eigenvectors = torch.linalg.eigh(cov0[singular].detach())
+            eigenvalues = torch.where(eigenvalues.abs() < floor, floor, eigenvalues)
+            inverse_cov0[singular] = (
+                eigenvectors / eigenvalues[..., None, :]
+            ) @ eigenvectors.mT
 
         denoising_posterior_precision = m**2 / std**2 * inverse_cov0
 
