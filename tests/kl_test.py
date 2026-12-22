@@ -1,15 +1,17 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
+import math
+
 import pytest
 import torch
 from torch import eye, ones, zeros
 from torch.distributions import MultivariateNormal, Normal, kl_divergence
 
 from sbi.diagnostics import kl_divergence_mc
-from sbi.inference import VectorFieldPosterior
+from sbi.inference import DirectPosterior, VectorFieldPosterior
 from sbi.inference.posteriors.mcmc_posterior import MCMCPosterior
-from sbi.neural_nets import posterior_flow_nn
+from sbi.neural_nets import posterior_flow_nn, posterior_nn
 from sbi.utils import BoxUniform
 
 from .test_utils import PosteriorPotential
@@ -42,6 +44,35 @@ def test_kl_divergence_mc_is_zero_for_identical_distributions():
 
     assert estimate == 0.0
     assert sem == 0.0
+
+
+@pytest.mark.parametrize("sample_form", ("drawn", "flat", "column"))
+def test_kl_divergence_mc_from_scalar_distribution_to_posterior(sample_form):
+    prior = Normal(0.0, 1.0)
+    theta = torch.linspace(-2.0, 2.0, 32).unsqueeze(-1)
+    posterior = DirectPosterior(
+        posterior_nn("mdn", num_components=2)(theta, theta), prior
+    )
+    x = zeros(1)
+    with torch.random.fork_rng(devices=[]):
+        samples = prior.sample((16,))
+
+    column_samples = samples.unsqueeze(-1)
+    log_ratios = prior.log_prob(samples) - posterior.log_prob(column_samples, x=x)
+    if sample_form == "drawn":
+        estimate, sem = kl_divergence_mc(
+            prior, posterior, x=x, num_samples=len(samples)
+        )
+    else:
+        estimate, sem = kl_divergence_mc(
+            prior,
+            posterior,
+            x=x,
+            p_samples=samples if sample_form == "flat" else column_samples,
+        )
+
+    torch.testing.assert_close(estimate, log_ratios.mean())
+    torch.testing.assert_close(sem, log_ratios.std() / math.sqrt(len(samples)))
 
 
 def test_kl_divergence_mc_raises_outside_support():
