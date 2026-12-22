@@ -961,6 +961,17 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
         marginal_precisions = m**2 / std**2 * Ident + precisions_posteriors
         return marginal_precisions
 
+    def combined_precision_floor(self, time: Tensor) -> Optional[Tensor]:
+        r"""Lower bound for the eigenvalues of the combined precision `Lam`, or None.
+
+        Args:
+            time: Time tensor.
+
+        Returns:
+            None: `Lam` is only made positive definite.
+        """
+        return None
+
     def marginal_prior_score_fn(self, time: Tensor, inputs: Tensor) -> Tensor:
         r"""Computes the score of the marginal prior distribution.
 
@@ -1055,6 +1066,14 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
             conditions,
         )
 
+        # The prior may differ in dtype from the estimator, whose scores set the
+        # precision (and the guard's rounding tolerance) of the combination.
+        dtype = base_score.dtype
+        prior_score, prior_precision, posterior_precisions = (
+            term.to(dtype)
+            for term in (prior_score, prior_precision, posterior_precisions)
+        )
+
         # One observation has nothing to combine, and the guard divides by N - 1.
         if self.ensure_lam_psd and N > 1:
             prior_precision, posterior_precisions = ensure_lam_positive_definite(
@@ -1062,6 +1081,7 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
                 posterior_precisions,
                 N,
                 precision_nugget=self.lam_psd_nugget,
+                eigenvalue_floor=self.combined_precision_floor(time),
             )
 
         # Total precision
@@ -1351,6 +1371,13 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
     however, it requires the computation of the Jacobian of the score function at each
     iteration which can be computationally expensive and lead to numerical instabilities
     in some cases.
+
+    With `ensure_lam_psd`, the combined precision `Lam` is floored at :math:`m^2 / s^2`
+    (see `combined_precision_floor`). This limits how much the solve with `Lam`
+    amplifies errors of a trained Jacobian near the noise end; a trial with a wrong
+    precision still enters the weighted scores. The floor leaves exact scores of
+    Gaussian models unchanged. With trained estimators and more than about 10 iid
+    observations, a few samples can still land far outside the posterior.
     """
 
     def posterior_precision_est_fn(self, conditions: Tensor) -> Tensor:
@@ -1377,13 +1404,21 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
             Estimated marginal posterior precision.
         """
         d = inputs.shape[-1]
+        N = conditions.shape[0]
         with torch.enable_grad():
-            # NOTE: torch.func can be relatively unstable...
-            jac_fn = torch.func.jacrev(  # type: ignore
-                lambda x: self.vector_field_estimator.score(x, conditions, time)
+            # Each trial gets its own copy of the inputs, so one backward pass per
+            # dimension gives that row of every trial's Jacobian. A Jacobian against
+            # all trials at once would take a pass per trial and dimension.
+            scores, vjp_fn = torch.func.vjp(  # type: ignore
+                lambda x: self.vector_field_estimator.score(x, conditions, time),
+                inputs.expand(-1, N, -1),
             )
-            jac_fn = torch.func.vmap(torch.func.vmap(jac_fn))  # type: ignore
-            jac = jac_fn(inputs).squeeze(1)
+            rows = []
+            for i in range(d):
+                cotangent = torch.zeros_like(scores)
+                cotangent[..., i] = 1.0
+                rows.append(vjp_fn(cotangent)[0])
+            jac = torch.stack(rows, dim=-2)
 
         # Must be symmetrical
         jac = 0.5 * (jac + jac.transpose(-1, -2))
@@ -1411,6 +1446,26 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
         denoising_posterior_precision = m**2 / std**2 * inverse_cov0
 
         return denoising_posterior_precision
+
+    def combined_precision_floor(self, time: Tensor) -> Tensor:
+        r"""Lower bound :math:`m^2 / s^2` for the eigenvalues of `Lam`.
+
+        `Lam` estimates the denoising precision of the posterior given all trials,
+        which is at least :math:`m^2 / s^2` (the precision of the noise alone) for a
+        log-concave posterior. Trained Jacobians near the noise end can leave `Lam`
+        far below it, and solving with it then gives a huge score. The floor leaves
+        exact scores of Gaussian models unchanged; where `Lam` is only approximate,
+        e.g. for non-Gaussian priors or multimodal posteriors, it can change them.
+
+        Args:
+            time: Time tensor.
+
+        Returns:
+            The floor, of shape `(-1, 1, 1)`.
+        """
+        m = self.vector_field_estimator.mean_t_fn(time)
+        std = self.vector_field_estimator.std_fn(time)
+        return (m**2 / std**2).reshape(-1, 1, 1)
 
 
 def compute_score(p: Distribution, inputs: Tensor) -> Tensor:
@@ -1450,6 +1505,7 @@ def ensure_lam_positive_definite(
     denoising_posterior_precision: torch.Tensor,
     N: int,
     precision_nugget: float = 0.1,
+    eigenvalue_floor: Optional[Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""
     Make the combined precision `Lam` positive definite where it is not.
@@ -1460,6 +1516,9 @@ def ensure_lam_positive_definite(
     precision gets the eigenvalue's magnitude divided by `N - 1`, plus a nugget. The
     other directions stay unchanged, so exact precisions give exact scores.
 
+    With `eigenvalue_floor`, every eigenvalue of the corrected `Lam` below the floor
+    is raised to it, again split equally over the posterior precisions.
+
     Args:
         denoising_prior_precision: The prior precision tensor.
         denoising_posterior_precision: The posterior precision tensor.
@@ -1468,6 +1527,8 @@ def ensure_lam_positive_definite(
             posterior precision, so that it does not depend on the scale of the
             parameters. It is at least the rounding tolerance of `Lam` divided by
             `N`. For a diagonal `Lam`, the scales are taken per diagonal entry.
+        eigenvalue_floor: Optional lower bound for the eigenvalues of `Lam`,
+            broadcastable to the batch shape of `Lam` with one trailing dimension.
 
     Returns:
         A tuple of (denoising_prior_precision, denoising_posterior_precision) where the
@@ -1515,10 +1576,24 @@ def ensure_lam_positive_definite(
         eigenvalues.abs() / (N - 1) + nugget.clamp(min=finfo.tiny),
         torch.zeros_like(eigenvalues),
     )
+    floored = torch.zeros_like(corrected)
+    if eigenvalue_floor is not None:
+        # One floor per batch entry, aligned with the eigenvalues of any layout.
+        eigenvalue_floor = torch.as_tensor(eigenvalue_floor).to(eigenvalues)
+        eigenvalue_floor = eigenvalue_floor.reshape(
+            *eigenvalue_floor.shape, *[1] * (eigenvalues.ndim - eigenvalue_floor.ndim)
+        )
+        floored = eigenvalues + N * correction < eigenvalue_floor
+        correction = torch.where(
+            floored, (eigenvalue_floor - eigenvalues) / N, correction
+        )
     if dense:
         slopes = torch.where(corrected, eigenvalues.sign() / (N - 1), 0.0)
+        slopes = torch.where(floored, -1.0 / N, slopes)
+        # 0: unchanged, 1: made positive, 2: floored; the map jumps between 0 and 1.
+        pieces = torch.where(floored, 2, corrected.long())
         correction = _EigenvalueMap.apply(
-            Lam, eigenvalues, eigenvectors, correction, slopes, corrected
+            Lam, eigenvalues, eigenvectors, correction, slopes, pieces
         )
         correction = torch.where(finite, correction, torch.nan)
     denoising_posterior_precision = add_diag_or_dense(

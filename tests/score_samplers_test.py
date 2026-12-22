@@ -407,7 +407,32 @@ def test_ensure_lam_positive_definite_keeps_well_conditioned_tall_data():
     assert torch.allclose(corrected, posterior_precision, rtol=1e-6)
 
 
-def test_ensure_lam_positive_definite_gradient():
+def test_ensure_lam_positive_definite_floor():
+    """With `eigenvalue_floor`, a positive `Lam` eigenvalue below it is raised to it,
+    the other eigenvalue stays, and every trial gets the same correction."""
+    num_trials = 2
+    basis = torch.linalg.qr(torch.randn(2, 2, dtype=torch.float64)).Q
+    lam = basis @ torch.diag(torch.tensor([0.2, 3.0], dtype=torch.float64)) @ basis.mT
+    prior_precision = torch.eye(2, dtype=torch.float64).expand(1, 1, 2, 2)
+    posterior_precision = ((lam + prior_precision) / num_trials).expand(1, 2, 2, 2)
+
+    _, corrected = ensure_lam_positive_definite(
+        prior_precision,
+        posterior_precision,
+        num_trials,
+        eigenvalue_floor=torch.tensor([1.0]),
+    )
+
+    corrected_lam = corrected.sum(1) - (num_trials - 1) * prior_precision[:, 0]
+    eigenvalues = torch.linalg.eigvalsh(corrected_lam)
+    assert torch.allclose(eigenvalues, torch.tensor([[1.0, 3.0]], dtype=torch.float64))
+    # The correction is split equally over the trials.
+    correction = corrected - posterior_precision
+    assert torch.allclose(correction[:, 0], correction[:, 1])
+
+
+@pytest.mark.parametrize("eigenvalue_floor", (None, 1.0))
+def test_ensure_lam_positive_definite_gradient(eigenvalue_floor):
     """At a repeated eigenvalue of a mixed-sign `Lam`, the gradient of the correction
     matches central differences along a random symmetric perturbation (issue #2197).
     """
@@ -423,7 +448,10 @@ def test_ensure_lam_positive_definite_gradient():
         posterior_sum = lam + step * perturbation + (num_trials - 1) * prior_precision
         posterior_precision = (posterior_sum / num_trials).expand(1, num_trials, 3, 3)
         _, corrected = ensure_lam_positive_definite(
-            prior_precision, posterior_precision, num_trials
+            prior_precision,
+            posterior_precision,
+            num_trials,
+            eigenvalue_floor=eigenvalue_floor,
         )
         return ((corrected - posterior_precision) * perturbation).sum()
 
@@ -506,6 +534,54 @@ def test_iid_score_is_exact_for_linear_gaussian(sde_type, iid_method):
         assert torch.allclose(
             score_fn(theta, x_o, time), expected, rtol=1e-8, atol=atol
         ), t
+
+
+def test_jac_gauss_bounds_score_for_wrong_jacobian():
+    """A trained Jacobian near the noise end can make one trial's I + s^2 J slightly
+    negative, so that `Lam` nearly cancels to a small positive eigenvalue (1e-4 here).
+    The floor raises it to m^2 / s^2, split equally over the trials' precisions; the
+    score then follows in closed form."""
+    num_dim, posterior_var = 2, 0.5
+    prior = MultivariateNormal(torch.zeros(num_dim), torch.eye(num_dim))
+    estimator = posterior_flow_nn()(prior.sample((100,)), torch.randn(100, num_dim))
+    x_o = torch.tensor([[1.0, 1.0], [-1.0, -1.0]])
+    time = torch.tensor([0.9])
+    m, s = estimator.mean_t_fn(time), estimator.std_fn(time)
+    inputs = s * torch.randn(64, 1, num_dim)
+    _use_exact_gaussian_score(estimator, posterior_var)
+    exact_score = estimator.score
+    expected = JacCorrectedScoreFn(estimator, prior)(inputs, x_o, time)
+
+    # Along e1, Lam = 1 / posterior_var - 1 - (m / s)^2 / delta with the exact prior
+    # and second trial; delta puts it at 1e-4.
+    delta = (m / s).item() ** 2 / (1 / posterior_var - 1 - 1e-4)
+    exact_cov0 = (m**2 * posterior_var / (m**2 * posterior_var + s**2)).item()
+
+    def wrong_score(input: Tensor, condition: Tensor, t: Tensor) -> Tensor:
+        residual = (input - m * condition)[..., :1]
+        error = torch.zeros(condition.shape[0], 1)
+        error[0] = -(exact_cov0 + delta) / s.item() ** 2
+        return exact_score(input, condition, t) + torch.cat(
+            (error * residual, torch.zeros_like(residual)), dim=-1
+        )
+
+    estimator.score = wrong_score
+    scores = JacCorrectedScoreFn(estimator, prior)(inputs, x_o, time)
+
+    # Along e1: trial precisions m^2 / s^2 / cov0 (cov0 = -delta for trial 0), each
+    # raised by half the floor's lift, and the prior's 1 + m^2 / s^2.
+    m2, s2, theta = (m**2).item(), (s**2).item(), inputs[:, 0, 0]
+    floor = m2 / s2
+    lift = (floor - 1e-4) / 2
+    slope = -1 / (m2 * posterior_var + s2)
+    trial0 = (floor / -delta + lift) * (slope - (exact_cov0 + delta) / s2)
+    trial1 = (floor / exact_cov0 + lift) * slope
+    residuals = theta[:, None] - m.item() * x_o[:, 0]
+    prior_term = (1 + floor) * -theta / (m2 + s2)
+    rhs = trial0 * residuals[:, 0] + trial1 * residuals[:, 1] - prior_term
+    along_e1 = rhs / floor
+    torch.testing.assert_close(scores[:, 0, 0], along_e1, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(scores[:, 0, 1], expected[:, 0, 1])
 
 
 def test_jac_gauss_survives_float32_cancellation():
