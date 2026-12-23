@@ -3,7 +3,6 @@
 
 # pyright: reportIncompatibleMethodOverride=true
 
-import math
 from abc import ABC, abstractmethod
 from typing import Callable, Optional, Type
 
@@ -95,42 +94,73 @@ class LangevinCorrector(Corrector):
     def __init__(
         self,
         predictor: Predictor,
-        step_size: float = 1e-4,
+        step_size: Optional[float] = None,
         num_steps: int = 5,
+        step_scale: float = 0.15,
     ):
-        """Basic Langevin corrector.
+        """Unadjusted Langevin corrector.
 
-        See [1] for more details on unadjusted Langevin dynamics for sampling. This was
-        one of the samplers introduced in [2].
+        Runs `num_steps` steps of unadjusted Langevin dynamics [1],
+        `theta + eps * score + sqrt(2 * eps) * z`, on the marginal at the samples'
+        current time `t0`, as in the predictor-corrector samplers of [2].
+
+        By default, the step follows the diffusion time:
+        `eps = step_scale * g(t0)**2 * (t1 - t0)`, proportional to the noise variance
+        that the SDE adds over the time step, similar to the annealed Langevin
+        sampler of [3]. The score's scale changes by orders of magnitude over the
+        diffusion (for the VE SDE, the noise std grows from 1e-4 to 10), so one fixed
+        step is too large at low noise, where it moves the samples along the
+        estimator's error, and negligible at high noise. As the step is proportional
+        to `t1 - t0`, sampling with more time steps hardly strengthens the corrector.
+
+        With trained estimators, the corrector can still give worse samples than no
+        corrector, mainly for FMPE.
 
         Literature:
         - [1] https://en.wikipedia.org/wiki/Langevin_dynamics
         - [2] Score-Based Generative Modeling through Stochastic Differential Equations
             (https://arxiv.org/abs/2011.13456)
+        - [3] Compositional Score Modeling for Simulation-Based Inference
+            (https://arxiv.org/abs/2209.14249)
 
         Args:
             predictor: Associated predictor.
-            step_size: Unadjusted Langevin dynamics are only valid for small
-                step sizes. Defaults to 1e-4.
-            num_steps: Number of steps to correct. Defaults to 5.
+            step_size: Fixed step at every diffusion time. If None, the step follows
+                the diffusion time as described above. Defaults to None.
+            num_steps: Number of Langevin steps per time step. Defaults to 5.
+            step_scale: Langevin step relative to the SDE's noise variance over the
+                time step, used when `step_size` is None. Defaults to 0.15.
         """
         super().__init__(predictor)
         self.step_size = step_size
-        self.std = math.sqrt(2 * self.step_size)
+        self.step_scale = step_scale
         self.num_steps = num_steps
 
-    def correct(self, theta: Tensor, t0: Tensor, t1: Optional[Tensor] = None) -> Tensor:
+    def correct(self, theta: Tensor, t0: Tensor, t1: Tensor) -> Tensor:
         """Correct the samples using unadjusted Langevin dynamics.
 
-        Evaluates the score at the samples' current time ``t0``. Skips the correction
-        at ``t0 == 0``, where the VP and sub-VP scores diverge.
+        Evaluates the score at the samples' current time `t0`, which all samples
+        share. Skips the correction at `t0 == 0`, where the VP and sub-VP scores
+        diverge.
         """
-        if t0 == 0:
+        if torch.all(t0 == 0):
             return theta
+        if t0.numel() != 1 or t1.numel() != 1:
+            raise ValueError("The Langevin corrector needs one time for all samples.")
+        if self.step_size is None:
+            g = self.predictor.diffusion(theta, t0)
+            step = self.step_scale * g**2 * (t1 - t0)
+        else:
+            step = torch.as_tensor(self.step_size, device=theta.device)
+        if torch.any(step < 0):
+            raise ValueError(
+                "The Langevin step is negative: check the times and step settings."
+            )
+        noise_std = torch.sqrt(2 * step)
         for _ in range(self.num_steps):
             score = self.predictor.potential_fn.gradient(theta, t0)
-            eps = self.std * torch.randn_like(theta, device=self.device)
-            theta = theta + self.step_size * score + eps
+            noise = torch.randn_like(theta, device=self.device)
+            theta = theta + step * score + noise_std * noise
 
         return theta
 
