@@ -564,3 +564,68 @@ def test_lc2st_requires_a_null_trial():
     samples = torch.zeros(10, 2)
     with pytest.raises(ValueError, match="num_trials_null must be at least 1"):
         LC2ST(samples, samples, samples, num_trials_null=0)
+
+
+class _EpochLossTestDouble:
+    """Minimal object for testing epoch loss aggregation."""
+
+    from sbi.inference.trainers.base import BaseNeuralInference
+
+    _train_epoch = BaseNeuralInference._train_epoch
+    _validate_epoch = BaseNeuralInference._validate_epoch
+
+    def __init__(self, scalar_loss):
+        self._neural_net = torch.nn.Linear(1, 1)
+        self.optimizer = torch.optim.SGD(self._neural_net.parameters(), lr=0.0)
+        self.scalar_loss = scalar_loss
+
+    def _get_losses(self, batch, loss_args=None):
+        predictions = self._neural_net(batch[0])
+        losses = (predictions - batch[1]).square().squeeze(-1)
+        return losses.mean() if self.scalar_loss else losses
+
+
+@pytest.mark.parametrize("scalar_loss", [False, True], ids=["vector", "scalar"])
+def test_train_epoch_averages_losses_over_samples(scalar_loss):
+    """Training loss must be averaged over samples, including a partial batch."""
+    inference = _EpochLossTestDouble(scalar_loss)
+
+    inputs = torch.arange(5, dtype=torch.float32).reshape(-1, 1)
+    targets = torch.zeros_like(inputs)
+
+    loader = torch.utils.data.DataLoader(
+        torch.utils.data.TensorDataset(inputs, targets),
+        batch_size=2,
+        drop_last=False,
+    )
+
+    with torch.no_grad():
+        predictions = inference._neural_net(inputs)
+        expected = (predictions - targets).square().mean().item()
+
+    actual = inference._train_epoch(loader, clip_max_norm=None, loss_args=None)
+
+    assert actual == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("scalar_loss", [False, True], ids=["vector", "scalar"])
+def test_validate_epoch_averages_losses_over_samples(scalar_loss):
+    """Validation loss must be averaged over samples, including a partial batch."""
+    inference = _EpochLossTestDouble(scalar_loss)
+
+    inputs = torch.arange(5, dtype=torch.float32).reshape(-1, 1)
+    targets = torch.zeros_like(inputs)
+
+    loader = torch.utils.data.DataLoader(
+        torch.utils.data.TensorDataset(inputs, targets),
+        batch_size=2,
+        drop_last=False,
+    )
+
+    with torch.no_grad():
+        predictions = inference._neural_net(inputs)
+        expected = (predictions - targets).square().mean().item()
+
+    actual = inference._validate_epoch(loader, loss_args=None)
+
+    assert actual == pytest.approx(expected)
