@@ -24,6 +24,7 @@ import inspect
 import warnings
 from dataclasses import MISSING, dataclass, field, fields
 from typing import (
+    TYPE_CHECKING,
     Callable,
     ClassVar,
     Literal,
@@ -77,6 +78,10 @@ _BUILD_KWARG_ALIASES: dict = {
 }
 """Maps user-facing field names to the legacy kwarg names expected by the
 downstream ``build_*`` functions."""
+
+
+if TYPE_CHECKING:
+    from sbi.neural_nets.net_builders.vector_field_nets import VectorFieldConfigBase
 
 
 def _literal_values(tp) -> frozenset:
@@ -998,6 +1003,32 @@ _MIXED_CONTINUOUS_CONFIGS: frozenset = frozenset(
 )
 
 
+def _is_vector_field_config(config: object) -> bool:
+    """Whether `config` builds a vector field estimator (FMPE or NPSE model)."""
+    # Imported here: vector_field_nets imports this module.
+    from sbi.neural_nets.net_builders.vector_field_nets import VectorFieldConfigBase
+
+    return isinstance(config, VectorFieldConfigBase)
+
+
+def _mixed_continuous_width(continuous: object) -> object:
+    """Return the hidden width of a mixed estimator's continuous config.
+
+    Vector field configs keep it on their network config; a custom network has
+    none, so this returns None.
+    """
+    if _is_vector_field_config(continuous):
+        from sbi.neural_nets.net_builders.vector_field_nets import (
+            VectorFieldNetConfigBase,
+        )
+
+        net = continuous.net  # type: ignore[attr-defined]
+        return (
+            net.hidden_features if isinstance(net, VectorFieldNetConfigBase) else None
+        )
+    return continuous.hidden_features  # type: ignore[attr-defined]
+
+
 def _default_mixed_continuous() -> DensityConfigBase:
     """Return the continuous config MNLE and MNPE have always used.
 
@@ -1019,7 +1050,11 @@ class MixedConfig(_PerModelConfigBase):
     Args:
         continuous: Config of the model for the continuous variables.  With
             `z_score_input="transform_to_unconstrained"`, its `x_dist` must
-            cover only the continuous columns.
+            cover only the continuous columns.  MNPE also accepts a vector field
+            config such as `FlowMatchingConfig` or `VEScoreConfig`.  Its training
+            noise keeps a fixed scale in the units of the continuous variables,
+            which its `z_score_input` does not change, so for standard deviations
+            far from 1 set `compose_standardization=True` on it.
         z_score_condition: Whether to z-score the conditioning variable, one of
             `none`, `independent`, or `structured`.
         num_categories_per_variable: Number of categories of each discrete
@@ -1041,7 +1076,9 @@ class MixedConfig(_PerModelConfigBase):
             ``continuous.extra_kwargs`` instead.
     """
 
-    continuous: DensityConfigBase = field(default_factory=_default_mixed_continuous)
+    continuous: Union[DensityConfigBase, "VectorFieldConfigBase"] = field(
+        default_factory=_default_mixed_continuous
+    )
     z_score_condition: Literal["none", "independent", "structured"] = "independent"
     num_categories_per_variable: Optional[Tensor] = None
     embedding_net: nn.Module = field(default_factory=nn.Identity)
@@ -1054,12 +1091,14 @@ class MixedConfig(_PerModelConfigBase):
 
     def __post_init__(self):
         super().__post_init__()
-        if type(self.continuous) not in _MIXED_CONTINUOUS_CONFIGS:
+        if type(self.continuous) not in _MIXED_CONTINUOUS_CONFIGS and not (
+            _is_vector_field_config(self.continuous)
+        ):
             allowed = sorted(c.__name__ for c in _MIXED_CONTINUOUS_CONFIGS)
             raise TypeError(
                 f"{type(self.continuous).__name__} cannot estimate the "
                 f"continuous component of a mixed estimator. Use one of "
-                f"{allowed}."
+                f"{allowed}, or a vector field config such as FlowMatchingConfig."
             )
         # Both nets fall back to the continuous net's width, which can only be
         # read from a single number.
@@ -1067,12 +1106,13 @@ class MixedConfig(_PerModelConfigBase):
             self.combined_embedding_net is None
             and self.combined_embedding_features is None
         )
-        if falls_back and not isinstance(self.continuous.hidden_features, int):  # type: ignore[attr-defined]
+        if falls_back and not isinstance(_mixed_continuous_width(self.continuous), int):
             raise ValueError(
                 "The continuous config of a mixed estimator needs a single "
                 "`hidden_features` value, because `discrete_hidden_features` "
                 "and `combined_embedding_features` fall back to it. Set them "
-                "explicitly to pass a list of hidden-layer widths."
+                "explicitly to pass a list of hidden-layer widths or a custom "
+                "vector field network."
             )
         if (
             self.continuous.z_score_condition != "independent"

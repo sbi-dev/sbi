@@ -758,8 +758,8 @@ def standardizing_net(
     nan_in_stats = torch.logical_or(torch.isnan(t_mean).any(), torch.isnan(t_std).any())
     assert not nan_in_stats, """Training data mean or std for standardizing net must not
                             contain NaNs. In case you are encoding missing trials with
-                            NaNs, consider setting z_score_x='none' to disable
-                            z-scoring."""
+                            NaNs, use a `PermutationInvariantEmbedding`, which z-scores
+                            over the real trials, or set z_score_x='none'."""
 
     return Standardize(t_mean, t_std)
 
@@ -780,6 +780,10 @@ def build_z_scored_embedding_net(
             - `structured`: treat dimensions as related, therefore compute mean and std
             over the entire batch, instead of per-dimension. Should be used when each
             sample is, for example, a time series or an image.
+            For a `PermutationInvariantEmbedding`, the statistics come from all real
+            trials pooled over the trial axis, and trials with NaN or Inf, e.g.,
+            padded trials, are left out. The z-scoring then does not depend on
+            the order or the number of the trials.
         embedding_net: Embedding net that receives the (z-scored) inputs.
 
     Returns:
@@ -800,10 +804,37 @@ def build_z_scored_embedding_net(
         )
     z_score_bool, structured = z_score_parser(z_score)
     if z_score_bool:
-        embedding_net = nn.Sequential(
-            standardizing_net(batch, structured), embedding_net
-        )
+        if _receives_trials(embedding_net):
+            standardize = _trial_standardizing_net(batch, structured)
+        else:
+            standardize = standardizing_net(batch, structured)
+        embedding_net = nn.Sequential(standardize, embedding_net)
     return embedding_net
+
+
+def _receives_trials(embedding_net: nn.Module) -> bool:
+    """Return whether a `PermutationInvariantEmbedding` receives the raw input,
+    also inside an `nn.Sequential`."""
+    # Imported here: the embedding nets import this module.
+    from sbi.neural_nets.embedding_nets import PermutationInvariantEmbedding
+
+    net = nan_tolerant_input_net(embedding_net)
+    return isinstance(net, PermutationInvariantEmbedding)
+
+
+def _trial_standardizing_net(batch: Tensor, structured_dims: bool) -> Standardize:
+    """Z-scoring layer for iid trials along axis 1 of `batch`.
+
+    The statistics come from all real trials pooled over the trial axis, so they
+    broadcast over any number and order of trials. Trials with NaN or Inf, e.g.,
+    padded trials, are left out, so the statistics also exist when no simulation
+    is complete.
+    """
+    t_mean, t_std = z_standardization(batch.flatten(0, 1), structured_dims)
+    if not structured_dims:
+        # Add the trial axis to broadcast over the trials.
+        t_mean, t_std = t_mean.unsqueeze(0), t_std.unsqueeze(0)
+    return Standardize(t_mean, t_std)
 
 
 def handle_invalid_x(
@@ -840,8 +871,9 @@ def handle_invalid_x(
     if is_valid_x.sum() == 0:
         raise ValueError(
             "No valid data entries left after excluding NaNs and Infs. In case you "
-            "are encoding missing trials with NaNs consider setting "
-            "exclude_invalid_x=False and z_score_x = 'none' to disable z-scoring."
+            "are encoding missing trials with NaNs, set exclude_invalid_x=False and "
+            "use a `PermutationInvariantEmbedding`, which z-scores over the real "
+            "trials."
         )
 
     return is_valid_x, num_nans, num_infs
@@ -893,17 +925,38 @@ def handle_invalid_inputs_for_simformer(
 
 
 def npe_msg_on_invalid_x(
-    num_nans: int, num_infs: int, exclude_invalid_x: bool, algorithm: str
+    num_nans: int,
+    num_infs: int,
+    exclude_invalid_x: bool,
+    algorithm: str,
+    nan_padding: bool = False,
 ) -> None:
     """Warn if there are NaNs or Infs, appropriate to single-round NPE.
 
     NPE allows to discard invalid simulations. Thus, we simply warn if invalid
     simulations are found (and they are removed from the dataset in
     `append_simulations()`.
+
+    With `nan_padding=True`, the embedding net of `x` accepts NaN input, e.g.,
+    NaN-padded trials. Simulations with NaN are then valid input: keeping them
+    with `exclude_invalid_x=False` is not warned about, and excluding them is.
     """
 
     if num_nans + num_infs > 0:
-        if exclude_invalid_x:
+        if nan_padding and num_infs == 0:
+            if exclude_invalid_x:
+                logger.warning(
+                    f"Found {num_nans} simulations with NaN. They will be excluded "
+                    "from training, although the embedding net accepts NaN, e.g., "
+                    "as padded trials. Pass `exclude_invalid_x=False` to train on "
+                    "them."
+                )
+            else:
+                logger.info(
+                    f"Found {num_nans} simulations with NaN. They are kept, because "
+                    "the embedding net accepts NaN, e.g., as padded trials."
+                )
+        elif exclude_invalid_x:
             logger.warning(
                 f"Found {num_nans} NaN simulations and {num_infs} Inf simulations. "
                 "They will be excluded from training."

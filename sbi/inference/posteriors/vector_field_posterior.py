@@ -588,12 +588,6 @@ class VectorFieldPosterior(NeuralPosterior):
             the prior support.
         """
         x = self._x_else_default_x(x)
-        if self.vector_field_estimator.compose_enabled:
-            raise NotImplementedError(
-                "compose_standardization does not yet support log_prob_batched. Use "
-                "a single observation via log_prob(), or disable "
-                "compose_standardization."
-            )
         theta = self._theta_batched(theta).to(self._device)
         if theta.ndim == 2:
             theta = theta[None]
@@ -743,12 +737,6 @@ class VectorFieldPosterior(NeuralPosterior):
             Samples from the posteriors of shape (*sample_shape, B, *input_shape)
         """
         x = self._process_x(x)
-        if self.vector_field_estimator.compose_enabled:
-            raise NotImplementedError(
-                "compose_standardization does not yet support sample_batched "
-                "(batched / multi-observation sampling). Use a single observation "
-                "via sample(), or disable compose_standardization."
-            )
         num_samples = torch.Size(sample_shape).numel()
         condition_dim = len(self.vector_field_estimator.condition_shape)
         batch_shape = x.shape[:-condition_dim]

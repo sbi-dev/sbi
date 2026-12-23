@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Callable, Tuple
 
 import numpy as np
@@ -38,7 +39,12 @@ from sbi.inference.potentials.posterior_based_potential import (
 from sbi.inference.potentials.ratio_based_potential import (
     ratio_estimator_based_potential,
 )
-from sbi.neural_nets import classifier_nn, posterior_nn, posterior_score_nn
+from sbi.neural_nets import (
+    classifier_nn,
+    posterior_flow_nn,
+    posterior_nn,
+    posterior_score_nn,
+)
 from sbi.neural_nets.embedding_nets import (
     FCEmbedding,
     PermutationInvariantEmbedding,
@@ -1254,3 +1260,61 @@ def test_proposal_wrapping_the_trainers_network_raises():
 
     with pytest.raises(ValueError, match="same object"):
         inference.append_simulations(theta, theta, proposal=unsafe_proposal)
+
+
+def _padded_trial_data(num_sims=200, max_trials=5, num_dim=2):
+    """Parameters and NaN-padded iid trials, with some complete simulations."""
+    prior = BoxUniform(zeros(num_dim), ones(num_dim))
+    theta = prior.sample((num_sims,))
+    num_trials = torch.randint(1, max_trials + 1, size=(num_sims,))
+    x = theta[:, None, :] + 0.1 * torch.randn(num_sims, max_trials, num_dim)
+    x[torch.arange(max_trials)[None, :] >= num_trials[:, None]] = float("nan")
+    return prior, theta, x
+
+
+@pytest.mark.parametrize("method", ("npe", "fmpe"))
+@pytest.mark.parametrize("exclude_invalid_x", (False, True))
+def test_message_on_nan_padding(method, exclude_invalid_x, caplog):
+    """Keeping NaN-padded simulations for an embedding that accepts NaN is not
+    warned about; excluding them is."""
+    prior, theta, x = _padded_trial_data()
+    embedding_net = PermutationInvariantEmbedding(
+        trial_net=FCEmbedding(input_dim=2, output_dim=4),
+        trial_net_output_dim=4,
+        output_dim=4,
+    )
+    if method == "npe":
+        estimator = posterior_nn(model="mdn", embedding_net=embedding_net)
+        inference = NPE_C(prior=prior, density_estimator=estimator)
+    else:
+        estimator = posterior_flow_nn(model="mlp", embedding_net=embedding_net)
+        inference = FMPE(prior=prior, vf_estimator=estimator)
+
+    with caplog.at_level(logging.INFO, logger="sbi"):
+        inference.append_simulations(theta, x, exclude_invalid_x=exclude_invalid_x)
+
+    warnings = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
+    assert not any("likely fail" in m for m in warnings)
+    if exclude_invalid_x:
+        assert any("exclude_invalid_x=False" in m for m in warnings)
+    else:
+        assert not any("NaN" in m for m in warnings)
+
+
+def test_multiround_npe_keeps_nan_padding():
+    """Later rounds of atomic NPE-C accept NaN-padded trials for an embedding that
+    accepts NaN, since keeping them drops no simulation."""
+    prior, theta, x = _padded_trial_data()
+    embedding_net = PermutationInvariantEmbedding(
+        trial_net=FCEmbedding(input_dim=2, output_dim=4),
+        trial_net_output_dim=4,
+        output_dim=4,
+    )
+    estimator = posterior_nn(model="maf", embedding_net=embedding_net)
+    inference = NPE_C(prior=prior, density_estimator=estimator)
+    inference.append_simulations(theta, x, exclude_invalid_x=False).train(
+        max_num_epochs=1
+    )
+    proposal = inference.build_posterior().set_default_x(x[:1])
+
+    inference.append_simulations(theta, x, proposal=proposal, exclude_invalid_x=False)
