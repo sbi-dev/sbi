@@ -1204,6 +1204,28 @@ def test_gradient_ascent_raises_when_the_potential_is_nan_at_all_inits():
         gradient_ascent(_potential_nan_below_zero, torch.tensor([[-1.0], [-0.5]]))
 
 
+def test_gradient_ascent_warns_with_the_number_of_nan_inits():
+    with pytest.warns(UserWarning, match="NaN at 2 of 3 initial locations"):
+        gradient_ascent(
+            _potential_nan_below_zero,
+            torch.tensor([[-1.0], [-0.5], [2.0]]),
+            num_iter=0,
+        )
+
+
+def test_gradient_ascent_does_not_warn_for_neg_inf_inits():
+    """-inf is expected at inits outside the support, unlike NaN."""
+    values = torch.tensor([float("-inf"), 0.0])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        gradient_ascent(
+            lambda theta: values[theta[:, 0].long()],
+            torch.tensor([[0.0], [1.0]]),
+            num_iter=0,
+        )
+
+
 @pytest.mark.parametrize("nan_first", [False, True])
 def test_gradient_ascent_prefers_neg_inf_over_nan_at_inits(nan_first):
     """On a tie at -inf, an init where the potential is -inf is picked over one
