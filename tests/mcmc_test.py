@@ -334,6 +334,20 @@ def test_latest_sample_batched_continues_each_x_own_chains():
         )
 
 
+def test_zero_samples_return_empty_without_a_chain():
+    """An ensemble asks every posterior, also for zero samples: no chain may run."""
+    prior = BoxUniform(low=-2 * ones(2), high=2 * ones(2))
+
+    def potential_fn(theta, x):
+        raise AssertionError("A request for zero samples started a chain.")
+
+    posterior = build_from_potential(potential_fn, prior, x=zeros(1, 2))
+
+    assert posterior.sample((0,)).shape == (0, 2)
+    assert posterior.sample((3, 0)).shape == (3, 0, 2)
+    assert posterior.sample_batched((0,), x=zeros(4, 2)).shape == (0, 4, 2)
+
+
 @pytest.mark.mcmc
 def test_direct_mcmc_unconditional():
     "Test MCMCPosterior from user defined potential (unconditional)"
