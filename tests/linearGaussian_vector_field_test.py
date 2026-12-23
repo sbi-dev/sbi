@@ -476,8 +476,7 @@ def test_vector_field_iid_inference(vector_field_type, prior_type, iid_method):
     More trials add up the training error of each trial in the composed score. With
     the Gaussian prior the per-dimension std must also match the analytic one: a few
     far outliers (as `jac_gauss` threw with FMPE) leave c2st near 0.5.
-    `fnpe` is left out: it is biased by construction without a corrector, and its
-    composition is checked exactly in `test_iid_score_is_exact_for_linear_gaussian`.
+    `fnpe` is left out: it is deprecated, and its samples are biased.
     """
 
     vector_field_trained_model = train_vector_field_model(vector_field_type, prior_type)

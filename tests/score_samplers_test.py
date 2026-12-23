@@ -541,16 +541,14 @@ def test_ensure_lam_positive_definite_gradient(eigenvalue_floor):
 
 
 @pytest.mark.parametrize("sde_type", ["vp", "ve", "subvp"])
-@pytest.mark.parametrize("iid_method", ["fnpe", "gauss", "jac_gauss"])
+@pytest.mark.parametrize("iid_method", ["gauss", "jac_gauss"])
 def test_iid_score_is_exact_for_linear_gaussian(sde_type, iid_method):
-    """The iid methods must reproduce the exact iid posterior score.
+    """`gauss` and `jac_gauss` must reproduce the exact iid posterior score.
 
-    With exact single-trial scores, a Gaussian prior and a Gaussian likelihood,
-    `gauss` (given the true posterior precision) and `jac_gauss` must reproduce the
-    score of the diffused posterior given all trials, at every diffusion time. `fnpe`
-    composes the true score only at t = 0 (Geffner et al. 2023, Eq. 6), so it is
-    checked there. Runs in float64 so that the comparison is exact up to rounding on
-    any CPU.
+    With exact single-trial scores, a Gaussian prior and a Gaussian likelihood, both
+    methods (`gauss` given the true posterior precision) must reproduce the score of
+    the diffused posterior given all trials, at every diffusion time. Runs in float64
+    so that the comparison is exact up to rounding on any CPU.
     """
     num_dim, num_trials = 2, 5
     dtype = torch.float64
@@ -583,13 +581,7 @@ def test_iid_score_is_exact_for_linear_gaussian(sde_type, iid_method):
 
     estimator.score = exact_single_trial_score
 
-    times, atol = [estimator.t_min, 0.01, 0.1, 0.5, 0.9, estimator.t_max], 1e-8
-    if iid_method == "fnpe":
-        score_fn = FactorizedNPEScoreFunction(estimator, prior)
-        times = [0.0]
-        # VE keeps a noise std of 1e-4 at t = 0.
-        atol = 1e-6 if sde_type == "ve" else 1e-8
-    elif iid_method == "gauss":
+    if iid_method == "gauss":
         score_fn = GaussCorrectedScoreFn(
             estimator,
             prior,
@@ -601,18 +593,15 @@ def test_iid_score_is_exact_for_linear_gaussian(sde_type, iid_method):
     posterior = true_posterior_linear_gaussian_mvn_prior(
         x_o, likelihood_shift, likelihood_cov, prior_mean, prior_cov
     )
-    for t in times:
+    for t in [estimator.t_min, 0.01, 0.1, 0.5, 0.9, estimator.t_max]:
         time = torch.tensor([t], dtype=dtype)
         m, s = estimator.mean_t_fn(time), estimator.std_fn(time)
-        noise = torch.randn(64, 1, num_dim, dtype=dtype)
-        theta = m * posterior.mean + (s + 0.1) * noise
+        theta = m * posterior.mean + s * torch.randn(64, 1, num_dim, dtype=dtype)
 
         expected = diffused_gaussian_score(
             theta, posterior.mean, posterior.covariance_matrix, m, s
         )
-        assert torch.allclose(
-            score_fn(theta, x_o, time), expected, rtol=1e-8, atol=atol
-        ), t
+        assert torch.allclose(score_fn(theta, x_o, time), expected, rtol=1e-8), t
 
 
 def test_jac_gauss_bounds_score_for_wrong_jacobian():

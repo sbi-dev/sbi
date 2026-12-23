@@ -15,7 +15,7 @@ from torch import Tensor
 from torch.distributions import Distribution
 
 from sbi.neural_nets.estimators import ConditionalVectorFieldEstimator
-from sbi.utils.sbiutils import ImproperEmpirical
+from sbi.utils.sbiutils import ImproperEmpirical, within_support
 from sbi.utils.torchutils import ensure_theta_batched
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
 from sbi.utils.vector_field_utils import (
@@ -872,10 +872,14 @@ class FactorizedNPEScoreFunction(IIDScoreFunction):
         inputs = ensure_theta_batched(inputs)
         base_score = self.vector_field_estimator.score(inputs, conditions, time)
 
-        # Compute the prior score
-
-        prior_score = self.prior_score_weight_fn(time) * compute_score(
-            self.prior, inputs
+        # Compute the prior score, zero for the samples outside the prior's support.
+        flat_inputs = inputs.reshape(-1, inputs.shape[-1])
+        inside = within_support(self.prior, flat_inputs)
+        prior_score = torch.zeros_like(flat_inputs)
+        if inside.any():
+            prior_score[inside] = compute_score(self.prior, flat_inputs[inside])
+        prior_score = self.prior_score_weight_fn(time) * prior_score.reshape(
+            inputs.shape
         )
 
         # Accumulate
@@ -1488,8 +1492,8 @@ def raise_under_inference_mode(purpose: str) -> None:
 def compute_score(p: Distribution, inputs: Tensor) -> Tensor:
     """Computes the score (gradient of log-probability) of a distribution.
 
-    The score is zero if ``log_prob`` has no gradient (e.g., uniform priors), is not
-    implemented, or rejects inputs outside the support. Other errors propagate.
+    The score is zero if ``log_prob`` has no gradient (e.g., uniform priors) or is not
+    implemented. Other errors propagate.
 
     Args:
         p: The distribution to compute the score for.
@@ -1507,7 +1511,7 @@ def compute_score(p: Distribution, inputs: Tensor) -> Tensor:
             inputs = inputs.detach().clone().requires_grad_(True)
         try:
             log_prob = p.log_prob(inputs)
-        except (NotImplementedError, ValueError):
+        except NotImplementedError:
             return torch.zeros_like(inputs)
         if not log_prob.requires_grad:
             return torch.zeros_like(inputs)
