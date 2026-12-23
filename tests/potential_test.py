@@ -225,6 +225,7 @@ def test_importance_posterior_log_prob_of_a_column_potential():
         lambda theta, x_o: -(theta**2).sum(-1, keepdim=True), proposal=_GAUSS2
     )
     assert posterior.log_prob(zeros(3, 2), x=zeros(1, 2)).shape == (3,)
+    assert posterior.log_prob(zeros(4, 3, 2), x=zeros(1, 2)).shape == (4, 3)
 
 
 def test_importance_posterior_pickled_before_log_space_cache():
