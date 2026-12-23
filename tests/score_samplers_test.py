@@ -811,3 +811,8 @@ def test_langevin_corrector_scores_at_current_time():
     # Other batches would broadcast to wrong steps when the sizes happen to match.
     with pytest.raises(ValueError, match="one time"):
         corrector(theta, t0=torch.full((4,), 0.3), t1=torch.full((4,), 0.5))
+
+    # A negative step, from swapped times or settings, would give NaN samples.
+    corrector.step_size = -0.1
+    with pytest.raises(ValueError, match="negative"):
+        corrector(theta, t0=torch.tensor(0.3), t1=torch.tensor(0.5))

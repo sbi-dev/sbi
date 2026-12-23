@@ -110,7 +110,8 @@ class LangevinCorrector(Corrector):
         sampler of [3]. The score's scale changes by orders of magnitude over the
         diffusion (for the VE SDE, the noise std grows from 1e-4 to 10), so one fixed
         step is too large at low noise, where it moves the samples along the
-        estimator's error, and negligible at high noise.
+        estimator's error, and negligible at high noise. As the step is proportional
+        to `t1 - t0`, sampling with more time steps hardly strengthens the corrector.
 
         With trained estimators, the corrector can still give worse samples than no
         corrector, mainly for FMPE.
@@ -144,13 +145,17 @@ class LangevinCorrector(Corrector):
         """
         if torch.all(t0 == 0):
             return theta
-        if t0.numel() != 1:
+        if t0.numel() != 1 or t1.numel() != 1:
             raise ValueError("The Langevin corrector needs one time for all samples.")
         if self.step_size is None:
             g = self.predictor.diffusion(theta, t0)
             step = self.step_scale * g**2 * (t1 - t0)
         else:
             step = torch.as_tensor(self.step_size, device=theta.device)
+        if torch.any(step < 0):
+            raise ValueError(
+                "The Langevin step is negative: check the times and step settings."
+            )
         noise_std = torch.sqrt(2 * step)
         for _ in range(self.num_steps):
             score = self.predictor.potential_fn.gradient(theta, t0)
