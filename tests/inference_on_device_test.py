@@ -1185,3 +1185,25 @@ def test_torch_load_map_location_moves_restricted_prior_proposal():
     assert loaded.proposal.sample((10,)).device.type == "cpu"
     samples = loaded.sample((2,), x=zeros(1, 2), show_progress_bars=False)
     assert samples.device.type == "cpu"
+
+
+@pytest.mark.gpu
+def test_sbc_and_tarp_accept_cpu_inputs_for_posterior_on_gpu():
+    """Thetas, xs and references on the CPU work with a posterior on the GPU."""
+    from sbi.diagnostics import run_sbc, run_tarp
+
+    device = process_device("gpu")
+    prior = BoxUniform(-ones(2, device=device), ones(2, device=device))
+    theta = prior.sample((50,))
+    trainer = NPE(prior=prior, device=device, show_progress_bars=False)
+    trainer.append_simulations(theta, theta + 0.1 * torch.randn_like(theta))
+    posterior = trainer.build_posterior(trainer.train(max_num_epochs=1))
+
+    thetas = prior.sample((10,)).cpu()
+    xs = thetas + 0.1 * torch.randn_like(thetas)
+    kwargs = dict(num_posterior_samples=5, show_progress_bar=False)
+    ranks, dap_samples = run_sbc(thetas, xs, posterior, **kwargs)
+    ecp, _ = run_tarp(thetas, xs, posterior, references=zeros(10, 2), **kwargs)
+
+    assert ranks.shape == (10, 2) and ranks.max() <= 5
+    assert dap_samples.device.type == ecp.device.type == torch.device(device).type

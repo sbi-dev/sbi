@@ -83,6 +83,8 @@ def run_sbc(
         use_batched_sampling=use_batched_sampling,
     )
 
+    thetas = thetas.to(posterior_samples.device)
+
     # Take a random draw from each posterior to get data-averaged posterior samples.
     dap_samples = posterior_samples[0, :, :]
     assert dap_samples.shape == (num_sbc_samples, thetas.shape[1]), "Wrong DAP shape."

@@ -125,6 +125,10 @@ def run_tarp(
         dim_theta,
     ), f"Wrong posterior samples shape for TARP: {posterior_samples.shape}"
 
+    thetas = thetas.to(posterior_samples.device)
+    if references is not None:
+        references = references.to(posterior_samples.device)
+
     # Sample reference points uniformly if not provided
     if references is None:
         references = get_tarp_references(thetas, posterior_samples)
