@@ -81,9 +81,10 @@ class LRUEmbedding(nn.Module):
             hidden_dim: Number of hidden units in each layer of the embedding network.
             num_blocks: Number of LRU blocks in the embedding network. Must be >= 1.
             r_min: Minimum distance of the state-dynamics matrix' eigenvalues from
-                the origin in the complex plane.
+                the origin in the complex plane at initialization. Must be at least 0.
             r_max: Maximum distance of the state-dynamics matrix' eigenvalues from
-                the origin in the complex plane. Must be `< 1` to yield a stable system.
+                the origin in the complex plane at initialization. Must be greater than
+                `r_min` and at most 1.
             phase_max: Maximum value for the LRUs' phase initialization. When working
                 with longer sequences, a smaller value is advised, e.g. `< pi/10`.
             bidirectional: Whether the LRUs should be run bi-directionally. This is
