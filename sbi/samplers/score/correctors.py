@@ -112,6 +112,9 @@ class LangevinCorrector(Corrector):
         step is too large at low noise, where it moves the samples along the
         estimator's error, and negligible at high noise.
 
+        With trained estimators, the corrector can still give worse samples than no
+        corrector, mainly for FMPE.
+
         Literature:
         - [1] https://en.wikipedia.org/wiki/Langevin_dynamics
         - [2] Score-Based Generative Modeling through Stochastic Differential Equations
