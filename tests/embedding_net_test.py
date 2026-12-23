@@ -44,9 +44,6 @@ from sbi.utils.user_input_checks import (
     process_prior,
     process_simulator,
 )
-from sbi.utils.user_input_checks import (
-    test_posterior_net_for_multi_d_x as check_posterior_net,
-)
 
 
 @pytest.mark.parametrize(
@@ -357,18 +354,6 @@ def test_npe_builds_with_batch_norm_cnn_of_spatial_size_one(model):
     posterior_nn(model, embedding_net=embedding_net)(
         torch.randn(10, 2), torch.randn(10, 1)
     )
-
-    _assert_probe_left_batch_norm_untouched(embedding_net, running_mean)
-
-
-def test_posterior_net_shape_check_leaves_batch_norm_untouched():
-    """The trainer's shape check runs before the split; it must not train stats."""
-    theta, x = torch.randn(10, 2), torch.randn(10, 1)
-    embedding_net = _batch_norm_cnn_of_spatial_size_one()
-    estimator = posterior_nn("maf", embedding_net=embedding_net)(theta, x)
-    running_mean = embedding_net.cnn_subnet[1].running_mean.clone()
-
-    check_posterior_net(estimator, theta.unsqueeze(0), x)
 
     _assert_probe_left_batch_norm_untouched(embedding_net, running_mean)
 

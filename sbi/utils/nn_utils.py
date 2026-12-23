@@ -79,6 +79,63 @@ def get_numel(
     return numel
 
 
+def get_condition_numel(
+    batch_condition: Tensor, embedding_net: Optional[nn.Module] = None
+) -> int:
+    """Return the number of features of the embedded condition.
+
+    For networks that take a flat vector per simulation as condition. sbi does not
+    flatten a multi-dimensional condition on its own: the user chooses how to reduce
+    it.
+
+    Args:
+        batch_condition: Batch of conditions.
+        embedding_net: Optional embedding network.
+
+    Returns:
+        Number of features after optional embedding.
+
+    Raises:
+        ValueError: If the embedded condition is not one flat vector per simulation.
+    """
+    if embedding_net is None:
+        embedding_net = nn.Identity()
+    embedded = probe_module(embedding_net, batch_condition[:1])
+    if embedded.ndim != 2:
+        raise ValueError(
+            "The estimator needs one flat vector per simulation as condition, but got "
+            f"shape {tuple(embedded.shape[1:])} per simulation after the embedding "
+            "net. sbi does not flatten it for you. Pass an embedding net that returns "
+            "a flat vector: `nn.Flatten()` for a few values, or a network such as a "
+            'CNN for images, e.g. `posterior_nn("maf", embedding_net=nn.Flatten())`. '
+            "In `classifier_nn` for NRE, the arguments are `embedding_net_x` and "
+            "`embedding_net_theta`."
+        )
+    return embedded.numel()
+
+
+def check_flat_rows(x: Tensor, name: str = "x") -> None:
+    """Raise if samples whose density is modeled are not flat rows.
+
+    A trainable embedding cannot reduce a variable whose density is learned, so
+    these samples must have shape `(num_samples, num_features)`.
+
+    Args:
+        x: Samples.
+        name: Name of the variable, for the message.
+
+    Raises:
+        ValueError: If `x` has more than two dimensions.
+    """
+    if x.ndim > 2:
+        raise ValueError(
+            f"{name} must have shape (num_samples, num_features), but got shape "
+            f"{tuple(x.shape)}. Its density is modeled, so no embedding net can "
+            f"reduce it. Flatten it with `{name}.reshape(len({name}), -1)`, or pass "
+            "it through a trained, frozen embedding net first."
+        )
+
+
 def check_net_device(
     net: nn.Module, device: str, message: Optional[str] = None
 ) -> nn.Module:

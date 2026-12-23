@@ -20,7 +20,6 @@ from torch import Tensor, float32, nn
 from torch.distributions import Distribution, Independent, Uniform
 
 from sbi.sbi_types import Array, CustomPrior
-from sbi.utils.nn_utils import probe_module
 from sbi.utils.sbiutils import within_support
 from sbi.utils.torchutils import (
     BoxUniform,
@@ -815,7 +814,8 @@ def validate_theta_and_x(
 
     Raises:
         TypeError: If theta or x is not a float32 `torch.Tensor`.
-        ValueError: If theta and x have different numbers of rows, or if one row of
+        ValueError: If theta and x have different numbers of rows, if theta has
+            more than two dimensions, if the prior draws matrices, or if one row of
             theta does not hold one value per parameter of the prior.
 
     Args:
@@ -849,9 +849,24 @@ def validate_theta_and_x(
         theta = theta.unsqueeze(-1)
     if x.ndim == 1:
         x = x.unsqueeze(-1)
+    if theta.ndim > 2:
+        raise ValueError(
+            "theta must have shape (num_simulations, num_parameters), but got shape "
+            f"{tuple(theta.shape)}. Priors and samplers in sbi work on parameter "
+            "vectors: flatten theta with `theta.reshape(len(theta), -1)` and use a "
+            "prior over that many parameters. To keep the structure in NRE, start "
+            "`embedding_net_theta` with `nn.Unflatten`."
+        )
 
     if isinstance(prior, Distribution):
-        num_parameters = _prior_parameter_shape(prior).numel()
+        prior_shape = _prior_parameter_shape(prior)
+        num_parameters = prior_shape.numel()
+        if sum(size > 1 for size in prior_shape) > 1:
+            raise ValueError(
+                f"The prior draws parameter sets of shape {tuple(prior_shape)}, but "
+                "sbi works on parameter vectors. Use a prior over a flat vector of "
+                f"{num_parameters} parameters."
+            )
         num_values = theta.shape[1:].numel()
         if num_values != num_parameters:
             raise ValueError(
@@ -896,34 +911,3 @@ def validate_inputs(
             f"{tuple(inputs.shape)}."
         )
     return inputs
-
-
-def test_posterior_net_for_multi_d_x(net, theta: Tensor, x: Tensor) -> None:
-    """Test log prob method of the net.
-
-    This is done to make sure the net can handle multidimensional inputs via an
-    embedding net. If not, it usually fails with a RuntimeError. Here we catch the
-    error, append a debug hint and raise it again.
-
-    Args:
-        net: A `DensityEstimator`.
-    """
-    try:
-        # torch.nn.functional needs at least two inputs here.
-        if hasattr(net, "log_prob"):
-            # This only is checked for density estimators, not for classifiers and
-            # others
-            probe_module(net, theta[:, :2], x[:2], method="log_prob")
-
-    except RuntimeError as rte:
-        ndims = x.ndim
-        if ndims > 2:
-            hint = f"""Debug hint: The simulated data x has {ndims - 1} dimensions.
-            With default settings, sbi cannot deal with multidimensional simulations.
-            Make sure to use an embedding net that reduces the dimensionality, e.g., a
-            CNN in case of images, or change the simulator to return one-dimensional x.
-            """
-        else:
-            hint = "Error while testing posterior net with x/theta shapes."
-
-        raise RuntimeError(f"{hint}\nOriginal error: {rte}") from rte

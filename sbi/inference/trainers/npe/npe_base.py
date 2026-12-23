@@ -50,7 +50,6 @@ from sbi.neural_nets.estimators.mixture_density_estimator import (
 from sbi.neural_nets.estimators.mog import MoG
 from sbi.neural_nets.estimators.shape_handling import (
     reshape_to_batch_event,
-    reshape_to_sample_batch_event,
 )
 from sbi.neural_nets.net_builders.estimator_configs import (
     _DENSITY_CONFIGS,
@@ -66,7 +65,6 @@ from sbi.utils import (
     handle_invalid_x,
     nle_nre_apt_msg_on_invalid_x,
     npe_msg_on_invalid_x,
-    test_posterior_net_for_multi_d_x,
     validate_theta_and_x,
     warn_if_invalid_for_zscoring,
 )
@@ -733,11 +731,6 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
                 theta[self.train_indices].to("cpu"),
                 x[self.train_indices].to("cpu"),
             )
-            theta = reshape_to_sample_batch_event(
-                theta.to("cpu"), self._neural_net.input_shape
-            )
-            x = reshape_to_batch_event(x.to("cpu"), self._neural_net.condition_shape)
-            test_posterior_net_for_multi_d_x(self._neural_net, theta, x)
 
             del theta, x
 

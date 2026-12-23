@@ -499,7 +499,11 @@ class FlowMatchingEstimator(_FlowMatchingSDE, ConditionalVectorFieldEstimator):
 
         # Reshape for broadcasting
         theta_t_flat = theta_t.reshape(-1, *self.input_shape)
-        condition_emb_flat = condition_emb.reshape(-1, condition_emb.shape[-1])
+        # The embedded condition can be a sequence, for cross-attention.
+        num_batch_dims = condition.ndim - len(self.condition_shape)
+        condition_emb_flat = condition_emb.reshape(
+            -1, *condition_emb.shape[num_batch_dims:]
+        )
         vector_field_flat = vector_field.reshape(-1, *self.input_shape)
 
         # Normalize input for network using true marginal stats
