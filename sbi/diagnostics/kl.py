@@ -46,7 +46,9 @@ def kl_divergence_mc(
         num_samples: Number of samples drawn from `p`. Ignored if `p_samples` is
             given.
         p_samples: Samples from `p`. Reusing the same samples for several
-            divergences gives a paired comparison.
+            divergences gives a paired comparison. When comparing a scalar torch
+            distribution to a single-parameter posterior, samples can have shape
+            `(N,)` or `(N, 1)`.
 
     Returns:
         Estimate and its standard error, both scalar tensors. The standard error
@@ -102,7 +104,16 @@ def kl_divergence_mc(
     if len(p_samples) < 2:
         raise ValueError("At least two samples are needed for the standard error.")
 
-    log_ratio = _log_prob(p, p_samples, x) - _log_prob(q, p_samples, x)
+    samples_for_q = p_samples
+    if (
+        isinstance(p, Distribution)
+        and not p.event_shape
+        and isinstance(q, NeuralPosterior)
+        and p_samples.ndim == 1
+    ):
+        # A scalar torch distribution has no event axis. The posterior expects one.
+        samples_for_q = p_samples.unsqueeze(-1)
+    log_ratio = _log_prob(p, p_samples, x) - _log_prob(q, samples_for_q, x)
 
     num_nonfinite = int((~torch.isfinite(log_ratio)).sum())
     if num_nonfinite > 0:
