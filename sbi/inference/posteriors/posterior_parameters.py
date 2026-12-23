@@ -351,7 +351,8 @@ class VectorFieldPosteriorParameters(PosteriorParameters):
             during MAP optimization. When False, an identity transform will be
             returned for `theta_transform`. True is not supported yet.
         iid_method: Which method to use for computing the score in the iid setting.
-            We currently support "fnpe", "gauss", "auto_gauss", "jac_gauss".
+            We currently support "gauss", "auto_gauss", "jac_gauss" and "fnpe"
+            (deprecated, will be removed in sbi v0.30.0).
         iid_params: Parameters for the iid method, for arguments see
             `IIDScoreFunction`.
         neural_ode_backend: The backend to use for the neural ODE. Currently,

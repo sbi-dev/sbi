@@ -264,6 +264,10 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
         if data_device is None:
             data_device = self._device
 
+        if self._prior is None or isinstance(self._prior, ImproperEmpirical):
+            # The improper prior is fitted to all batches.
+            self._check_same_data_device(self._theta_roundwise, data_device)
+
         theta, x = validate_theta_and_x(
             theta,
             x,

@@ -40,7 +40,7 @@ from torch.optim.adam import Adam
 from sbi import __version__
 from sbi.sbi_types import TorchTransform
 from sbi.utils.pbar import end_progress_line, print_progress
-from sbi.utils.torchutils import unwrap_mixture_support
+from sbi.utils.torchutils import canonical_device, unwrap_mixture_support
 
 _T = TypeVar("_T")
 logger = logging.getLogger(__name__)
@@ -1030,12 +1030,22 @@ def get_simulations_since_round(
             indicates which round the data is from.
         starting_round_index: From which round onwards to return the data. We start
             counting from 0.
+
+    Raises:
+        ValueError: If the selected entries are stored on different devices.
     """
-    return torch.cat([
+    selected = [
         t
         for t, r in zip(data, data_round_indices, strict=False)
         if r >= starting_round_index
-    ])
+    ]
+    devices = sorted({canonical_device(t.device) for t in selected})
+    if len(devices) > 1:
+        raise ValueError(
+            "The selected simulations are stored on different devices: "
+            f"{', '.join(devices)}. Store all simulations on one device."
+        )
+    return torch.cat(selected)
 
 
 def mask_sims_from_prior(round_: int, num_simulations: int) -> Tensor:
@@ -1632,7 +1642,8 @@ class ImproperEmpirical(Distribution):
             The variance of the empirical distribution, zero for constant features.
         """
         if weights is None:
-            variance = torch.var(values, dim=0)
+            # A single sample has no spread: skip the bias correction, which warns.
+            variance = torch.var(values, dim=0, correction=min(1, len(values) - 1))
         else:
             normalized_weights = torch.nn.functional.softmax(weights, dim=0)
             variance = torch.sum(

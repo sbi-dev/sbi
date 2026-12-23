@@ -170,6 +170,7 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
         if data_device is None:
             data_device = self._device
 
+        self._check_same_data_device(self._theta_roundwise, data_device)
         theta, x = validate_theta_and_x(
             theta,
             x,
