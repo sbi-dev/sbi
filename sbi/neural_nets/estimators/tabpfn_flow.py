@@ -5,18 +5,18 @@ import logging
 import warnings
 from itertools import chain
 from pathlib import Path
-from typing import Mapping, Optional, Tuple, Union
+from typing import Mapping, Optional, Sequence, Tuple, Union
 
 import torch
 from torch import Tensor, nn
 
 try:
-    from tabpfn import TabPFNRegressor
-    from tabpfn.model_loading import prepend_cache_path
+    from tabpfn import TabPFNClassifier, TabPFNRegressor
+    from tabpfn.model_loading import ModelSource, prepend_cache_path
 
-    _TABPFN_AVAILABLE = True
-except ImportError:
-    _TABPFN_AVAILABLE = False
+    _TABPFN_IMPORT_ERROR: Optional[ImportError] = None
+except ImportError as e:
+    _TABPFN_IMPORT_ERROR = e
 
 from sbi.neural_nets.estimators.base import ConditionalDensityEstimator
 from sbi.neural_nets.estimators.shape_handling import reshape_to_batch_event
@@ -31,7 +31,10 @@ class TabPFNFlow(ConditionalDensityEstimator):
 
     This estimator keeps a context dataset and evaluates
     :math:`p(\theta \mid x)` by autoregressive factorization over dimensions of
-    :math:`\theta`.
+    :math:`\theta`. Continuous dimensions are modeled with `TabPFNRegressor`,
+    discrete dimensions (`discrete_dims`) with `TabPFNClassifier`; the returned
+    log-probability is then a density for continuous and a mass for discrete
+    dimensions.
     """
 
     def __init__(
@@ -41,6 +44,8 @@ class TabPFNFlow(ConditionalDensityEstimator):
         embedding_net: Optional[nn.Module] = None,
         regressor_init_kwargs: Optional[Mapping] = None,
         max_context_size: int = 10_000,
+        discrete_dims: Sequence[int] = (),
+        classifier_init_kwargs: Optional[Mapping] = None,
     ) -> None:
         r"""Initialize a TabPFN-based conditional density estimator.
 
@@ -55,12 +60,18 @@ class TabPFNFlow(ConditionalDensityEstimator):
                 (default), ``"v2.5"`` / ``"2.5"``, ``"v2.6"`` / ``"2.6"``, full
                 checkpoint filenames, or ``"auto"`` for the latest version.
             max_context_size: Maximum number of context pairs that can be stored.
+            discrete_dims: Indices of the flattened input dimensions that are
+                discrete. These are modeled with `TabPFNClassifier`, which supports
+                at most 10 classes per dimension.
+            classifier_init_kwargs: Optional keyword arguments forwarded to
+                `TabPFNClassifier`. By default, the classifier uses the same TabPFN
+                version and device as the regressor.
         """
-        if not _TABPFN_AVAILABLE:
+        if _TABPFN_IMPORT_ERROR is not None:
             raise ImportError(
-                "TabPFN is required for TabPFNFlow but is not installed. "
-                "Install it with: pip install 'sbi[tabpfn]'"
-            )
+                f"TabPFN is required for TabPFNFlow but could not be imported: "
+                f"{_TABPFN_IMPORT_ERROR}. Install it with: pip install 'sbi[tabpfn]'"
+            ) from _TABPFN_IMPORT_ERROR
         super().__init__(
             net=nn.Identity(),
             input_shape=input_shape,
@@ -85,6 +96,21 @@ class TabPFNFlow(ConditionalDensityEstimator):
             self._model.model_path, self.max_context_size
         )
         self._input_numel = int(torch.Size(input_shape).numel())
+        self.discrete_dims = sorted(int(dim) for dim in discrete_dims)
+        if any(not 0 <= dim < self._input_numel for dim in self.discrete_dims):
+            raise ValueError(
+                f"`discrete_dims` must lie in [0, {self._input_numel}), "
+                f"got {self.discrete_dims}."
+            )
+        # Built only when needed, so continuous problems never load its checkpoint.
+        self._classifier = None
+        if self.discrete_dims:
+            classifier_kwargs = dict(classifier_init_kwargs or {})
+            classifier_kwargs.setdefault(
+                "model_path", self._classifier_path_for(self._model.model_path)
+            )
+            classifier_kwargs.setdefault("device", self._model.device)
+            self._classifier = TabPFNClassifier(**classifier_kwargs)
         # Plain CPU tensors — not buffers. TabPFN's numpy API requires CPU, so these
         # must never be moved with the module to another device.
         self._context_input: Optional[Tensor] = None
@@ -108,6 +134,8 @@ class TabPFNFlow(ConditionalDensityEstimator):
         super().to(device)
         # Sync TabPFNRegressor so its next fit() call uses the correct device.
         self._model.device = device
+        if self._classifier is not None:
+            self._classifier.device = device
         return self
 
     def set_context(
@@ -214,6 +242,77 @@ class TabPFNFlow(ConditionalDensityEstimator):
         self._context_condition = condition_context_flat.to("cpu")
         return self
 
+    def _dim_sample_and_log_prob(
+        self,
+        dim_idx: int,
+        train_features: Tensor,
+        train_target: Tensor,
+        test_features: Tensor,
+        test_target: Optional[Tensor],
+        with_log_prob: bool,
+        eps: float,
+    ) -> Tuple[Tensor, Optional[Tensor]]:
+        r"""Fit TabPFN for one dimension, then sample and/or evaluate it.
+
+        Args:
+            dim_idx: Index of the modeled input dimension.
+            train_features: Context features of shape `(context_batch, features)`.
+            train_target: Context values of this dimension, shape `(context_batch,)`.
+            test_features: Query features of shape `(batch, features)`.
+            test_target: Values to evaluate, shape `(batch,)`. If `None`, values are
+                sampled instead.
+            with_log_prob: Whether to return the log-probabilities of the values.
+            eps: Small positive value used to replace `-inf` log-probabilities.
+
+        Returns:
+            A tuple `(values, log_probs)`, both of shape `(batch,)` and on CPU;
+            `log_probs` is `None` unless `with_log_prob=True`. Sampled values keep
+            the dtype of the context (discrete) or of TabPFN's output (continuous).
+        """
+        num_rows = test_features.shape[0]
+        log_eps = torch.log(torch.tensor(eps))
+
+        if (train_target == train_target[0]).all():
+            # A constant column is a point mass at that value, which TabPFN's bar
+            # distribution cannot represent; skip fitting it.
+            constant = train_target[0]
+            if test_target is None:
+                return constant.expand(num_rows), torch.zeros(num_rows)
+            return test_target, torch.where(
+                test_target == constant, torch.zeros(num_rows), log_eps
+            )
+
+        if dim_idx in self.discrete_dims:
+            assert self._classifier is not None
+            # Fit on class indices so that any discrete values, not just integers,
+            # map exactly back to the context values; `probs[:, k]` is `classes[k]`.
+            classes, labels = torch.unique(train_target, return_inverse=True)
+            self._classifier.fit(train_features, labels)
+            probs = torch.as_tensor(self._classifier.predict_proba(test_features))
+            if test_target is None:
+                values = classes[torch.multinomial(probs, 1).squeeze(1)]
+            else:
+                values = test_target
+            if not with_log_prob:
+                return values, None
+            # Values that never occur in the context get probability zero.
+            matches = values[:, None] == classes[None, :]
+            log_prob = torch.log((probs * matches).sum(dim=1).float())
+        else:
+            self._model.fit(train_features, train_target)
+            pred_dist = self._model.predict(
+                test_features, output_type="full", quantiles=[]
+            )
+            bar_dist = pred_dist["criterion"]
+            logits = pred_dist["logits"].to(bar_dist.borders.device)
+            values = bar_dist.sample(logits) if test_target is None else test_target
+            if not with_log_prob:
+                return values, None
+            log_prob = -bar_dist(logits, values.to(bar_dist.borders))
+            log_prob = log_prob.to("cpu", torch.float32)
+
+        return values, torch.where(log_prob == float("-inf"), log_eps, log_prob)
+
     def _autoregressive_log_prob(
         self, input_flat: Tensor, condition_flat: Tensor, eps: float = 1e-15
     ) -> Tensor:
@@ -232,42 +331,78 @@ class TabPFNFlow(ConditionalDensityEstimator):
         joint_data = torch.cat([context_condition, context_input], dim=1)
 
         # Conditions arrive on CPU from `_embed_condition`, inputs from the caller.
-        input_flat = input_flat.to("cpu")
+        test_joint = torch.cat([condition_flat, input_flat.to("cpu")], dim=1)
 
         dim_condition = context_condition.shape[1]
         log_prob = torch.zeros(input_flat.shape[0])
-        test_joint = torch.cat([condition_flat, input_flat], dim=1)
-        log_eps = torch.log(torch.tensor(eps))
-
         for dim_idx in range(self._input_numel):
-            features_end = dim_condition + dim_idx
             target_idx = dim_condition + dim_idx
-
-            self._model.fit(joint_data[:, :features_end], joint_data[:, target_idx])
-            pred_dist = self._model.predict(
-                test_joint[:, :features_end], output_type="full", quantiles=[]
+            _, dim_log_prob = self._dim_sample_and_log_prob(
+                dim_idx,
+                train_features=joint_data[:, :target_idx],
+                train_target=joint_data[:, target_idx],
+                test_features=test_joint[:, :target_idx],
+                test_target=test_joint[:, target_idx],
+                with_log_prob=True,
+                eps=eps,
             )
-
-            bar_dist = pred_dist["criterion"]
-            dim_log_prob = -bar_dist(
-                pred_dist["logits"].to(bar_dist.borders.device),
-                test_joint[:, target_idx].to(bar_dist.borders),
-            )
-            dim_log_prob = dim_log_prob.to(log_prob)
-
-            dim_log_prob = torch.where(
-                dim_log_prob == float("-inf"),
-                log_eps,
-                dim_log_prob,
-            )
+            assert dim_log_prob is not None
             log_prob += dim_log_prob
 
         return log_prob
 
     def _autoregressive_sample(
+        self,
+        condition_flat: Tensor,
+        with_log_prob: bool = False,
+        eps: float = 1e-15,
+        max_attempts: int = 10,
+    ) -> tuple[Tensor, Optional[Tensor]]:
+        r"""Draw finite autoregressive samples for flattened embedded conditions.
+
+        The bar distribution's tails are unbounded, so a draw can be infinite.
+        Rows with a non-finite draw are redrawn as a whole, which samples exactly
+        from the model conditioned on finite samples.
+
+        Args:
+            condition_flat: Flattened embedded conditions of shape
+                `(batch, condition_embed_numel)`.
+            with_log_prob: Whether to accumulate and return sample log-probabilities.
+            eps: Small positive value used to replace `-inf` log-probabilities.
+            max_attempts: Maximum number of draws for each row.
+
+        Returns:
+            A tuple `(samples_flat, log_probs)` where `samples_flat` has shape
+            `(batch, input_numel)` and `log_probs` is `None` unless
+            `with_log_prob=True`.
+
+        Raises:
+            RuntimeError: If some rows are still non-finite after `max_attempts`.
+        """
+        num_rows = condition_flat.shape[0]
+        samples = torch.empty(num_rows, self._input_numel, dtype=condition_flat.dtype)
+        log_prob = torch.zeros(num_rows) if with_log_prob else None
+        todo = torch.arange(num_rows)
+        for _ in range(max_attempts):
+            drawn, drawn_log_prob = self._autoregressive_draw(
+                condition_flat[todo], with_log_prob=with_log_prob, eps=eps
+            )
+            finite = drawn.isfinite().all(dim=1)
+            samples[todo[finite]] = drawn[finite].to(samples)
+            if log_prob is not None and drawn_log_prob is not None:
+                log_prob[todo[finite]] = drawn_log_prob[finite]
+            todo = todo[~finite]
+            if todo.numel() == 0:
+                return samples, log_prob
+        raise RuntimeError(
+            f"TabPFNFlow drew non-finite samples for {todo.numel()} rows in "
+            f"{max_attempts} attempts."
+        )
+
+    def _autoregressive_draw(
         self, condition_flat: Tensor, with_log_prob: bool = False, eps: float = 1e-15
-    ) -> tuple[Tensor, Tensor]:
-        r"""Draw autoregressive samples for flattened embedded conditions.
+    ) -> tuple[Tensor, Optional[Tensor]]:
+        r"""Draw one autoregressive sample per row; non-finite draws become NaN.
 
         Args:
             condition_flat: Flattened embedded conditions of shape
@@ -286,39 +421,27 @@ class TabPFNFlow(ConditionalDensityEstimator):
         dim_condition = context_condition.shape[1]
         autoregressive_inputs = condition_flat
         log_prob = torch.zeros(condition_flat.shape[0]) if with_log_prob else None
-        log_eps = torch.log(torch.tensor(eps))
-
         for dim_idx in range(self._input_numel):
-            features_end = dim_condition + dim_idx
             target_idx = dim_condition + dim_idx
-
-            self._model.fit(joint_data[:, :features_end], joint_data[:, target_idx])
-            pred_dist = self._model.predict(
-                autoregressive_inputs[:, :features_end],
-                output_type="full",
-                quantiles=[],
+            sampled_dim, dim_log_prob = self._dim_sample_and_log_prob(
+                dim_idx,
+                train_features=joint_data[:, :target_idx],
+                train_target=joint_data[:, target_idx],
+                test_features=autoregressive_inputs,
+                test_target=None,
+                with_log_prob=with_log_prob,
+                eps=eps,
             )
-
-            sampled_dim = pred_dist["criterion"].sample(pred_dist["logits"])
-
-            if with_log_prob and log_prob is not None:
-                bar_dist = pred_dist["criterion"]
-                dim_log_prob = -bar_dist(
-                    pred_dist["logits"].to(bar_dist.borders.device),
-                    sampled_dim.to(bar_dist.borders),
-                )
-                dim_log_prob = dim_log_prob.to(log_prob)
-
-                dim_log_prob = torch.where(
-                    dim_log_prob == float("-inf"),
-                    log_eps,
-                    dim_log_prob,
-                )
+            if log_prob is not None and dim_log_prob is not None:
                 log_prob += dim_log_prob
 
             # predict() needs CPU inputs; since tabpfn 9.1, samples keep the
-            # criterion's device and dtype.
+            # criterion's device and dtype. Convert before the finiteness check,
+            # since a finite draw can overflow in a narrower dtype (e.g. float16).
             sampled_dim = sampled_dim.to(autoregressive_inputs)
+            # predict() rejects inf features but treats NaN as missing, so later
+            # dims still get a draw; the caller redraws rows containing NaN.
+            sampled_dim = torch.where(sampled_dim.isfinite(), sampled_dim, torch.nan)
             autoregressive_inputs = torch.cat(
                 [autoregressive_inputs, sampled_dim[:, None]], dim=1
             )
@@ -334,8 +457,18 @@ class TabPFNFlow(ConditionalDensityEstimator):
 
         Returns:
             Tensor of shape `(sample_dim, batch_dim)`.
+
+        Raises:
+            NotImplementedError: If gradients are tracked for `input` or `condition`.
+                TabPFN provides none, so gradient-based methods such as `map()` are
+                not supported.
         """
 
+        if torch.is_grad_enabled() and (input.requires_grad or condition.requires_grad):
+            raise NotImplementedError(
+                "TabPFN provides no gradients, so gradient-based methods such as "
+                "`map()` are not supported for NPE-PFN."
+            )
         self._check_input_shape(input)
         condition_flat = self._embed_condition(condition)
 
@@ -378,9 +511,7 @@ class TabPFNFlow(ConditionalDensityEstimator):
 
         repeated_condition = condition_flat.repeat(num_samples, 1)
 
-        samples_flat, _ = self._autoregressive_sample(
-            repeated_condition, with_log_prob=False, eps=eps
-        )
+        samples_flat, _ = self._autoregressive_sample(repeated_condition, eps=eps)
 
         samples = samples_flat.reshape((*sample_shape, batch_dim, *self.input_shape))
         return samples.to(device=condition.device)
@@ -470,6 +601,31 @@ class TabPFNFlow(ConditionalDensityEstimator):
         if resolved != "auto" and not Path(resolved).is_absolute():
             return prepend_cache_path(resolved)
         return resolved
+
+    @staticmethod
+    def _classifier_path_for(regressor_path: str | Path) -> str:
+        """Return the classifier checkpoint of the regressor's TabPFN version.
+
+        Uses the classifier with the regressor's name when TabPFN has one (e.g. both
+        `..._default.ckpt`), otherwise that version's default classifier. v3.5
+        checkpoints hold both heads, so the regressor's own file is reused. A
+        regressor of unknown version (`"auto"`, a custom file) gets `"auto"`.
+        """
+        name = Path(regressor_path).name
+        for get_joint in ("get_v3_5", "get_v3_5_fast"):
+            joint = getattr(ModelSource, get_joint, None)
+            if joint is not None and name in joint().filenames:
+                return str(regressor_path)
+        for version in ("v2", "v2_5", "v2_6", "v3"):
+            get_regressor = getattr(ModelSource, f"get_regressor_{version}", None)
+            if get_regressor is None or name not in get_regressor().filenames:
+                continue
+            classifier = getattr(ModelSource, f"get_classifier_{version}")()
+            same_named = name.replace("regressor", "classifier")
+            if same_named in classifier.filenames:
+                return prepend_cache_path(same_named)
+            return prepend_cache_path(classifier.default_filename)
+        return "auto"
 
     def _log_license(self, model_path: str | Path) -> None:
         # remove ckpt suffix if present for cleaner logging

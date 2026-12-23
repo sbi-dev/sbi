@@ -5,9 +5,14 @@ from typing import Tuple
 
 import torch
 from torch import Tensor, nn
+from torch.distributions import Distribution
 
-from sbi.neural_nets.estimators.base import ConditionalDensityEstimator
+from sbi.neural_nets.estimators.base import (
+    ConditionalDensityEstimator,
+    ConditionalVectorFieldEstimator,
+)
 from sbi.neural_nets.estimators.categorical_net import CategoricalMassEstimator
+from sbi.samplers.ode_solvers import build_neural_ode
 
 
 class MixedDensityEstimator(ConditionalDensityEstimator):
@@ -185,7 +190,10 @@ class MixedDensityEstimator(ConditionalDensityEstimator):
         return log_probs_combined.reshape(sample_dim, batch_dim)
 
     def loss(self, input: Tensor, condition: Tensor, **kwargs) -> Tensor:
-        r"""Return the loss for training the density estimator.
+        r"""Return the loss for training the mixed estimator.
+
+        The negative joint log probability; with a vector field continuous part,
+        the discrete net's loss plus the vector field's own training loss.
 
         Args:
             input: Inputs of shape `(batch_dim, *input_event_shape)`.
@@ -194,7 +202,133 @@ class MixedDensityEstimator(ConditionalDensityEstimator):
         Returns:
             Loss of shape `(batch_dim,)`
         """
-        return -self.log_prob(input.unsqueeze(0), condition)[0]
+        if not isinstance(self.continuous_net, _VectorFieldDensity):
+            return -self.log_prob(input.unsqueeze(0), condition)[0]
+
+        num_discrete_variables = self.discrete_net.net.num_variables
+        cont_input, disc_input = _separate_input(input, num_discrete_variables)
+        embedded_condition = self.condition_embedding(condition)
+        combined_condition = torch.cat((disc_input, embedded_condition), dim=-1)
+        cont_loss = self.continuous_net.loss(
+            torch.log(cont_input) if self.log_transform_input else cont_input,
+            combined_condition,
+        )
+        return self.discrete_net.loss(disc_input, condition) + cont_loss
+
+
+class _VectorFieldDensity(ConditionalDensityEstimator):
+    """Density view of a vector field estimator, for the continuous part of MNPE.
+
+    `sample` and `log_prob` solve the probability flow ODE; `loss` is the vector
+    field estimator's own loss. In eval mode, i.e., on the validation set, the loss
+    is averaged over a fixed grid of times instead of random ones, which makes the
+    validation loss far less noisy, as in the vector field trainers.
+    """
+
+    def __init__(
+        self,
+        vector_field_estimator: ConditionalVectorFieldEstimator,
+        num_validation_times: int = 10,
+        validation_times_nugget: float = 0.05,
+    ):
+        """Wrap a vector field estimator.
+
+        Args:
+            vector_field_estimator: The trained or untrained vector field estimator.
+            num_validation_times: Number of times on the validation grid.
+            validation_times_nugget: Distance of the validation grid from the
+                boundaries of the time range, where the loss has a high variance.
+        """
+        super().__init__(
+            net=vector_field_estimator,
+            input_shape=vector_field_estimator.input_shape,
+            condition_shape=vector_field_estimator.condition_shape,
+        )
+        validation_times = vector_field_estimator.solve_schedule(
+            num_validation_times,
+            t_min=vector_field_estimator.t_min + validation_times_nugget,
+            t_max=vector_field_estimator.t_max - validation_times_nugget,
+        )
+        self.register_buffer("_validation_times", validation_times, persistent=False)
+
+    def _flow(self, condition: Tensor) -> Distribution:
+        """Return the distribution of the probability flow ODE given `condition`.
+
+        It lives in the estimator's internal coordinates, i.e., in standardized
+        coordinates when composed standardization is enabled.
+        """
+        vf = self.net
+        neural_ode = build_neural_ode(
+            vf.ode_fn,
+            vf.net,
+            vf.mean_base,
+            vf.std_base,
+            vf.condition_shape,
+            t_min=vf.t_min,
+            t_max=vf.t_max,
+        )
+        return neural_ode(condition)
+
+    def log_prob(self, input: Tensor, condition: Tensor, **kwargs) -> Tensor:
+        r"""Return the log probability of the inputs from the probability flow ODE.
+
+        Args:
+            input: Inputs of shape `(sample_dim, batch_dim, *input_shape)` or
+                `(batch_dim, *input_shape)`.
+            condition: Conditions of shape `(batch_dim, *condition_shape)` or
+                `(sample_dim, batch_dim, *condition_shape)`.
+
+        Returns:
+            Log probabilities of shape `(sample_dim, batch_dim)`.
+        """
+        input, condition, batch_dim = self._broadcast_and_align(input, condition)
+        sample_dim = input.shape[0]
+        input = input.reshape(sample_dim * batch_dim, *self.input_shape)
+        condition = condition.reshape(sample_dim * batch_dim, *self.condition_shape)
+        vf = self.net
+        if vf.compose_enabled:
+            input = vf.to_z(input)
+        log_probs = self._flow(condition).log_prob(input)
+        if vf.compose_enabled:
+            log_probs = log_probs - vf.log_abs_det()
+        return log_probs.reshape(sample_dim, batch_dim)
+
+    def sample(self, sample_shape: torch.Size, condition: Tensor, **kwargs) -> Tensor:
+        r"""Return samples from the probability flow ODE.
+
+        Args:
+            sample_shape: Shape of the samples to return.
+            condition: Conditions of shape `(batch_dim, *condition_shape)`.
+
+        Returns:
+            Samples of shape `(*sample_shape, batch_dim, *input_shape)`.
+        """
+        self._check_condition_shape(condition)
+        samples = self._flow(condition).sample(torch.Size(sample_shape))
+        if self.net.compose_enabled:
+            samples = self.net.from_z(samples)
+        return samples
+
+    def loss(self, input: Tensor, condition: Tensor, **kwargs) -> Tensor:
+        r"""Return the vector field estimator's loss.
+
+        Args:
+            input: Inputs of shape `(batch_dim, *input_shape)`.
+            condition: Conditions of shape `(batch_dim, *condition_shape)`.
+
+        Returns:
+            Loss of shape `(batch_dim,)`, at random times in training mode and
+            averaged over the fixed validation times in eval mode.
+        """
+        if self.training:
+            return self.net.loss(input, condition)
+        num_times, batch_dim = self._validation_times.shape[0], input.shape[0]
+        losses = self.net.loss(
+            input.repeat(num_times, *([1] * (input.dim() - 1))),
+            condition.repeat(num_times, *([1] * (condition.dim() - 1))),
+            times=self._validation_times.repeat_interleave(batch_dim),
+        )
+        return losses.reshape(num_times, batch_dim).mean(dim=0)
 
 
 def _separate_input(
