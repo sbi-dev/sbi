@@ -227,6 +227,18 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
         Returns:
             NeuralInference object (returned so that this function is chainable).
         """
+        if proposal is not None and (
+            self._prior is None or isinstance(self._prior, ImproperEmpirical)
+        ):
+            raise ValueError(
+                "You did not pass a prior at initialization, but now you "
+                "passed a proposal. If you want to run multi-round NPE, you have "
+                "to re-initialize the object with a prior distribution. If the "
+                "samples you passed to `append_simulations()` were sampled from the "
+                "prior, you can run single-round inference with "
+                "`append_simulations(..., proposal=None)`."
+            )
+
         if (
             proposal is None
             or proposal is self._prior
@@ -254,22 +266,16 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
         if data_device is None:
             data_device = self._device
 
-        no_prior = self._prior is None or isinstance(self._prior, ImproperEmpirical)
-        if no_prior:
-            if proposal is not None:
-                raise ValueError(
-                    "You did not pass a prior at initialization, but now you "
-                    "passed a proposal. If you want to run multi-round NPE, you have "
-                    "to re-initialize the object with a prior distribution. If the "
-                    "samples you passed to `append_simulations()` were sampled from "
-                    "the prior, you can run single-round inference with "
-                    "`append_simulations(..., proposal=None)`."
-                )
+        if self._prior is None or isinstance(self._prior, ImproperEmpirical):
             # The improper prior is fitted to all batches.
             self._check_same_data_device(self._theta_roundwise, data_device)
 
         theta, x = validate_theta_and_x(
-            theta, x, data_device=data_device, training_device=self._device
+            theta,
+            x,
+            data_device=data_device,
+            training_device=self._device,
+            prior=self._prior,
         )
 
         is_valid_x, num_nans, num_infs = handle_invalid_x(
@@ -312,7 +318,7 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
 
         self._proposal_roundwise.append(proposal)
 
-        if no_prior:
+        if self._prior is None or isinstance(self._prior, ImproperEmpirical):
             self._set_improper_prior_from_simulations()
 
         return self

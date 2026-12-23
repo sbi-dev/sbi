@@ -424,7 +424,11 @@ class VectorFieldTrainer(
 
         self._check_same_data_device(self._theta_roundwise, data_device)
         theta, x = validate_theta_and_x(
-            theta, x, data_device=data_device, training_device=self._device
+            theta,
+            x,
+            data_device=data_device,
+            training_device=self._device,
+            prior=self._prior,
         )
 
         is_valid_x, num_nans, num_infs = handle_invalid_x(

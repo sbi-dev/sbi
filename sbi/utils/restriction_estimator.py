@@ -33,7 +33,7 @@ from sbi.utils.torchutils import (
     process_device,
 )
 from sbi.utils.typechecks import validate_positive_int
-from sbi.utils.user_input_checks import validate_theta_and_x
+from sbi.utils.user_input_checks import reject_scalar_prior, validate_theta_and_x
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
 
 
@@ -164,7 +164,11 @@ class RestrictionEstimator:
                 classifier.
             embedding_net: Neural network used to encode the parameters before they are
                 passed to the classifier.
+
+        Raises:
+            ValueError: If the prior is a scalar distribution, e.g. `Normal(0.0, 1.0)`.
         """
+        reject_scalar_prior(prior)
         self._prior = prior
         self._classifier = None
 
@@ -250,14 +254,20 @@ class RestrictionEstimator:
             `RestrictionEstimator` object (returned so that this function is chainable).
         """
 
-        theta, x = validate_theta_and_x(theta, x, training_device=self._device)
+        x_is_flat = isinstance(x, Tensor) and x.ndim < 2
+        theta, x = validate_theta_and_x(
+            theta, x, training_device=self._device, prior=self._prior
+        )
+        # The criterion gets flat x as passed; x is stored with a column, so batches
+        # of either shape concatenate.
+        criterion_x = x.squeeze(-1) if x_is_flat else x
 
         if self._valid_or_invalid_criterion == "nan":
             # A batch may be all invalid: its rows are negative examples.
             label = torch.isfinite(x.reshape(len(x), -1)).all(dim=1)
         else:
             assert isinstance(self._valid_or_invalid_criterion, Callable)
-            label = self._valid_or_invalid_criterion(x)
+            label = self._valid_or_invalid_criterion(criterion_x)
             if label.shape not in ((len(x),), (len(x), 1)):
                 raise ValueError(
                     "`decision_criterion` must return one label per simulation, of "

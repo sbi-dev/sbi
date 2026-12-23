@@ -32,6 +32,8 @@ from sbi.inference.potentials.vector_field_potential import (
 )
 from sbi.neural_nets import posterior_flow_nn, posterior_score_nn
 from sbi.samplers.score import Diffuser
+from sbi.samplers.score.correctors import get_corrector
+from sbi.samplers.score.predictors import get_predictor
 from sbi.simulators.linear_gaussian import true_posterior_linear_gaussian_mvn_prior
 from sbi.utils import BoxUniform, MultipleIndependent
 from sbi.utils.vector_field_utils import (
@@ -559,6 +561,48 @@ def test_sampling_on_time_grid_ending_near_zero(sde_type, predictor, corrector, 
 
 
 @pytest.mark.parametrize("sde_type", ["vp", "ve", "subvp"])
+def test_langevin_corrector_approaches_gaussian_marginal(sde_type):
+    """With an exact score, many small steps bring any start close to the marginal."""
+    score_fn = _build_gaussian_score_estimator(
+        sde_type, (2,), torch.ones(2), 0.5 * torch.ones(2)
+    )
+    estimator = score_fn.vector_field_estimator
+    t0, t1 = torch.tensor(0.6), torch.tensor(0.65)
+    mean = estimator.approx_marginal_mean(t0.reshape(1))
+    std = estimator.approx_marginal_std(t0.reshape(1))
+    predictor = get_predictor("euler_maruyama", score_fn)
+    corrector = get_corrector("langevin", predictor, num_steps=1_000)
+
+    samples = corrector((mean + 3 * std).expand(5_000, 1, 2), t0, t1)
+
+    z = (samples - mean) / std
+    assert torch.allclose(z.mean(0), torch.zeros(2), atol=0.1)
+    assert torch.allclose(z.std(0), torch.ones(2), atol=0.1)
+
+
+def test_langevin_corrector_does_not_follow_low_noise_score_error():
+    """A trained score's error is roughly constant in noise units, so it grows like
+    1 / std(t) at low noise. The Langevin step must shrink with the noise so that
+    the corrector does not follow this error."""
+    mean0, std0 = torch.ones(2), 0.5 * torch.ones(2)
+    score_fn = _build_gaussian_score_estimator("ve", (2,), mean0, std0)
+    estimator = score_fn.vector_field_estimator
+    exact_gradient = score_fn.gradient
+
+    def gradient_with_error(theta, time=None, track_gradients=False):
+        noise_std = estimator.std_fn(time.reshape(1)).reshape(-1)[0]
+        return exact_gradient(theta, time) + 0.02 / noise_std
+
+    score_fn.gradient = gradient_with_error
+    ts = torch.linspace(estimator.t_max, estimator.t_min, 500)
+    samples = Diffuser(score_fn, "euler_maruyama", "langevin").run(
+        1000, ts, show_progress_bars=False
+    )
+
+    assert torch.allclose(samples.mean(0), mean0, atol=0.2)
+
+
+@pytest.mark.parametrize("sde_type", ["vp", "ve", "subvp"])
 def test_heun_matches_exact_gaussian_flow(sde_type):
     """For a Gaussian target with exact score, the probability flow ODE keeps each
     sample's z-score. Heun must reproduce this map, and halving the step size must
@@ -760,3 +804,15 @@ def test_langevin_corrector_scores_at_current_time():
     corrector(torch.zeros(1, 2), t0=torch.tensor(0.3), t1=torch.tensor(0.5))
 
     assert [float(t) for t in queried_times] == [pytest.approx(0.3)]
+
+    # A batch of times that are all zero is skipped, as a scalar zero is.
+    theta = torch.ones(4, 2)
+    assert corrector(theta, t0=torch.zeros(4), t1=torch.ones(4)) is theta
+    # Other batches would broadcast to wrong steps when the sizes happen to match.
+    with pytest.raises(ValueError, match="one time"):
+        corrector(theta, t0=torch.full((4,), 0.3), t1=torch.full((4,), 0.5))
+
+    # A negative step, from swapped times or settings, would give NaN samples.
+    corrector.step_size = -0.1
+    with pytest.raises(ValueError, match="negative"):
+        corrector(theta, t0=torch.tensor(0.3), t1=torch.tensor(0.5))
