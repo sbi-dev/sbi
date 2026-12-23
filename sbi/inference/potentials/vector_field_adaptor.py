@@ -990,15 +990,9 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
         Returns:
             Marginal prior score.
         """
-        # NOTE: This is for the uniform distribution and distributions that do not
-        # implement a log_prob.
         m = self.vector_field_estimator.mean_t_fn(time)
         std = self.vector_field_estimator.std_fn(time)
-        try:
-            marginal_prior = marginalize(self.prior, m, std)
-        except Exception:
-            return torch.zeros_like(inputs)
-        return compute_score(marginal_prior, inputs)
+        return compute_score(marginalize(self.prior, m, std), inputs)
 
     def marginal_denoising_prior_precision_fn(
         self, time: Tensor, inputs: Tensor
@@ -1416,7 +1410,6 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
         """
         d = inputs.shape[-1]
         N = conditions.shape[0]
-        raise_under_inference_mode("jac_gauss")
         with torch.enable_grad():
             # Each trial gets its own copy of the inputs, so one backward pass per
             # dimension gives that row of every trial's Jacobian. A Jacobian against
@@ -1493,8 +1486,8 @@ def raise_under_inference_mode(purpose: str) -> None:
 def compute_score(p: Distribution, inputs: Tensor) -> Tensor:
     """Computes the score (gradient of log-probability) of a distribution.
 
-    Falls back to zero if the distribution does not support ``log_prob`` or
-    autodiff (e.g., uniform priors).
+    The score is zero if ``log_prob`` has no gradient (e.g., uniform priors), is not
+    implemented, or rejects inputs outside the support. Other errors propagate.
 
     Args:
         p: The distribution to compute the score for.
@@ -1507,20 +1500,21 @@ def compute_score(p: Distribution, inputs: Tensor) -> Tensor:
     # combined iid score (prior_guide) includes the prior term.
     raise_under_inference_mode("The prior score of iid and guided sampling")
     keep_graph = inputs.requires_grad
-    try:
-        with torch.enable_grad():
-            if not keep_graph:
-                inputs = inputs.detach().clone().requires_grad_(True)
+    with torch.enable_grad():
+        if not keep_graph:
+            inputs = inputs.detach().clone().requires_grad_(True)
+        try:
             log_prob = p.log_prob(inputs)
-            score = torch.autograd.grad(
-                log_prob,
-                inputs,
-                grad_outputs=torch.ones_like(log_prob),
-                create_graph=keep_graph,
-            )[0]
-    except Exception:
-        score = torch.zeros_like(inputs)
-    return score
+        except (NotImplementedError, ValueError):
+            return torch.zeros_like(inputs)
+        if not log_prob.requires_grad:
+            return torch.zeros_like(inputs)
+        return torch.autograd.grad(
+            log_prob,
+            inputs,
+            grad_outputs=torch.ones_like(log_prob),
+            create_graph=keep_graph,
+        )[0]
 
 
 def ensure_lam_positive_definite(

@@ -25,6 +25,7 @@ from sbi.inference.potentials.vector_field_adaptor import (
     PriorGuideConfig,
     UniversalGuidance,
     UniversalGuidanceConfig,
+    compute_score,
     ensure_lam_positive_definite,
 )
 from sbi.inference.potentials.vector_field_potential import (
@@ -386,26 +387,19 @@ def test_autograd_scores_refuse_inference_mode(num_trials, bind_kwargs, raises):
         torch.testing.assert_close(score, potential.gradient(theta, time))
 
 
-def test_jac_gauss_refuses_inference_mode_without_prior_score(monkeypatch):
-    """For a prior that cannot be marginalized, the prior score is zero and the
-    Jacobian is jac_gauss's only autograd step; `torch.func.vjp` gets it wrong
-    under `torch.inference_mode()` without an error on older torch versions."""
+def test_prior_score_errors_propagate():
+    """Only a missing gradient or `log_prob` gives a zero prior score. Other errors
+    must raise: a zero score would silently give wrong iid samples."""
 
-    def cannot_marginalize(*args):
-        raise NotImplementedError
+    class BrokenPrior(MultivariateNormal):
+        def log_prob(self, value):
+            raise RuntimeError("wrong device")
 
-    monkeypatch.setattr(
-        "sbi.inference.potentials.vector_field_adaptor.marginalize",
-        cannot_marginalize,
-    )
-    estimator = _build_estimator("vp", torch.randn(100, 1), torch.randn(100, 1))
-    _use_exact_gaussian_score(estimator, posterior_var=0.5)
-    potential, _ = vector_field_estimator_based_potential(
-        estimator, MultivariateNormal(torch.zeros(1), torch.eye(1))
-    )
-    potential = potential.bind(torch.randn(3, 1), x_is_iid=True, iid_method="jac_gauss")
-    with torch.inference_mode(), pytest.raises(RuntimeError, match="jac_gauss"):
-        potential.gradient(torch.randn(4, 1, 1), torch.tensor([0.4]))
+    theta = torch.randn(4, 1, 2)
+    uniform = BoxUniform(-torch.ones(2), torch.ones(2))
+    torch.testing.assert_close(compute_score(uniform, theta), torch.zeros(4, 1, 2))
+    with pytest.raises(RuntimeError, match="wrong device"):
+        compute_score(BrokenPrior(torch.zeros(2), torch.eye(2)), theta)
 
 
 @pytest.mark.parametrize(
