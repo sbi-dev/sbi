@@ -1226,7 +1226,7 @@ def test_rounds_on_different_devices_train_if_not_used_together():
     trainer.append_simulations(theta, theta, data_device="cpu", from_round=0)
     trainer.append_simulations(theta, theta, data_device=device, from_round=1)
 
-    with pytest.raises(ValueError, match="same `data_device`"):
+    with pytest.raises(ValueError, match="on different devices"):
         trainer.train(max_num_epochs=1)
 
     trainer.train(max_num_epochs=1, discard_prior_samples=True)

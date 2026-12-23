@@ -1573,9 +1573,7 @@ class NeuralInference(
     def _set_improper_prior_from_simulations(self) -> None:
         """Use an improper prior built from all simulated parameters."""
         theta = self.get_simulations()[0]
-        self._prior = ImproperEmpirical(
-            theta, torch.ones(theta.shape[0], device=theta.device)
-        ).to(self._device)
+        self._prior = ImproperEmpirical(theta).to(self._device)
 
     def build_posterior(
         self,
