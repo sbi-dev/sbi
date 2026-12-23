@@ -1025,12 +1025,23 @@ def get_simulations_since_round(
             indicates which round the data is from.
         starting_round_index: From which round onwards to return the data. We start
             counting from 0.
+
+    Raises:
+        ValueError: If the selected entries are stored on different devices.
     """
-    return torch.cat([
+    selected = [
         t
         for t, r in zip(data, data_round_indices, strict=False)
         if r >= starting_round_index
-    ])
+    ]
+    devices = sorted({str(t.device) for t in selected})
+    if len(devices) > 1:
+        raise ValueError(
+            "The selected simulations are stored on different devices: "
+            f"{', '.join(devices)}. Pass the same `data_device` to every "
+            "`append_simulations()` call."
+        )
+    return torch.cat(selected)
 
 
 def mask_sims_from_prior(round_: int, num_simulations: int) -> Tensor:

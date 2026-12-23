@@ -254,7 +254,11 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
         if data_device is None:
             data_device = self._device
 
-        self._check_same_data_device(self._theta_roundwise, data_device)
+        no_prior = self._prior is None or isinstance(self._prior, ImproperEmpirical)
+        if no_prior:
+            # The improper prior is fitted to all batches.
+            self._check_same_data_device(self._theta_roundwise, data_device)
+
         theta, x = validate_theta_and_x(
             theta, x, data_device=data_device, training_device=self._device
         )
@@ -288,7 +292,6 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
                 num_nans, num_infs, exclude_invalid_x, algorithm, nan_padding
             )
 
-        no_prior = self._prior is None or isinstance(self._prior, ImproperEmpirical)
         if no_prior and proposal is not None:
             raise ValueError(
                 "You did not pass a prior at initialization, but now you "

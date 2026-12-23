@@ -395,15 +395,17 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
     ) -> None:
         """Raise if `data_device` differs from the device of the batches stored.
 
-        Runs before the new batch moves to `data_device`, so a rejected batch is
-        never copied.
+        For trainers that always use every stored batch. The others may train on the
+        latest rounds only, so `get_simulations()` checks the batches they use. Runs
+        before the new batch moves to `data_device`, so a rejected batch is never
+        copied.
 
         Args:
             stored: Batches stored by earlier `append_simulations()` calls.
             data_device: Where the next batch would be stored.
 
         Raises:
-            ValueError: If the devices differ, since training concatenates all batches.
+            ValueError: If the devices differ.
         """
         if stored and canonical_device(data_device) != canonical_device(
             stored[0].device
@@ -1522,7 +1524,6 @@ class NeuralInference(
 
         if data_device is None:
             data_device = self._device
-        self._check_same_data_device(self._theta_roundwise, data_device)
         theta, x = validate_theta_and_x(
             theta, x, data_device=data_device, training_device=self._device
         )
