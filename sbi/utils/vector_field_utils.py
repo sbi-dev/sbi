@@ -976,8 +976,8 @@ class _EigenvalueMap(torch.autograd.Function):
     the `eigenvalues` of `matrix`, with eigenvectors `V`.
 
     The map is piecewise linear: two eigenvalues lie on the same linear piece when
-    their `slopes` agree and the boolean mask `pieces`, which separates parts with a
-    jump between them, agrees. The backward of `torch.linalg.eigh` divides by
+    their `slopes` agree and their integer labels `pieces`, which separate parts with
+    a jump between them, agree. The backward of `torch.linalg.eigh` divides by
     eigenvalue gaps and is NaN at repeated eigenvalues. This backward uses the divided
     differences of the map instead (Daleckii-Krein): the slope within a piece, which
     is finite.
