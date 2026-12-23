@@ -70,6 +70,7 @@ from sbi.utils.sbiutils import (
     has_prior_restriction,
     mcmc_transform,
     prior_support_is_bounded,
+    support_bijection,
     within_support,
 )
 from sbi.utils.torchutils import (
@@ -112,8 +113,11 @@ def _same_support(prior: Distribution, other: Distribution) -> bool:
     mapped = []
     for p in (prior, other):
         device = infer_tensor_device(p) or "cpu"
-        support = unwrap_mixture_support(p.support, p.event_shape, device)
-        mapped.append(biject_to(support)(z.to(device)).cpu().double())
+        bijection = support_bijection(p, device)
+        if bijection is None:
+            support = unwrap_mixture_support(p.support, p.event_shape, device)
+            bijection = biject_to(support)
+        mapped.append(bijection(z.to(device)).cpu().double())
     return torch.allclose(*mapped, rtol=1e-6, atol=0.0)
 
 
