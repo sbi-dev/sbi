@@ -32,6 +32,7 @@ from sbi.neural_nets.net_builders.estimator_configs import (
     _mixed_config_from_factory_kwargs,
     _mixed_continuous_width,
 )
+from sbi.utils.nn_utils import get_condition_numel
 from sbi.utils.sbiutils import build_z_scored_embedding_net
 from sbi.utils.user_input_checks import check_data_device
 
@@ -95,6 +96,7 @@ def _build_mixed_density_estimator(
         batch_y, config.z_score_condition, config.embedding_net
     )
 
+    get_condition_numel(batch_y, config.embedding_net)  # raises if not flat
     embedded_batch_y = embedding_net(batch_y)
     combined_condition = torch.cat([disc_x, embedded_batch_y], dim=-1)
 

@@ -815,8 +815,8 @@ def validate_theta_and_x(
     Raises:
         TypeError: If theta or x is not a float32 `torch.Tensor`.
         ValueError: If theta and x have different numbers of rows, if theta has
-            more than two dimensions, or if one row of theta does not hold one value
-            per parameter of the prior.
+            more than two dimensions, if the prior draws matrices, or if one row of
+            theta does not hold one value per parameter of the prior.
 
     Args:
         theta: Parameters.
@@ -859,7 +859,14 @@ def validate_theta_and_x(
         )
 
     if isinstance(prior, Distribution):
-        num_parameters = _prior_parameter_shape(prior).numel()
+        prior_shape = _prior_parameter_shape(prior)
+        num_parameters = prior_shape.numel()
+        if sum(size > 1 for size in prior_shape) > 1:
+            raise ValueError(
+                f"The prior draws parameter sets of shape {tuple(prior_shape)}, but "
+                "sbi works on parameter vectors. Use a prior over a flat vector of "
+                f"{num_parameters} parameters."
+            )
         num_values = theta.shape[1:].numel()
         if num_values != num_parameters:
             raise ValueError(

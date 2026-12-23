@@ -98,15 +98,18 @@ def get_condition_numel(
     Raises:
         ValueError: If the embedded condition is not one flat vector per simulation.
     """
-    embedded = probe_module(embedding_net or nn.Identity(), batch_condition[:1])
-    if embedded.ndim > 2:
+    if embedding_net is None:
+        embedding_net = nn.Identity()
+    embedded = probe_module(embedding_net, batch_condition[:1])
+    if embedded.ndim != 2:
         raise ValueError(
             "The estimator needs one flat vector per simulation as condition, but got "
             f"shape {tuple(embedded.shape[1:])} per simulation after the embedding "
             "net. sbi does not flatten it for you. Pass an embedding net that returns "
             "a flat vector: `nn.Flatten()` for a few values, or a network such as a "
             'CNN for images, e.g. `posterior_nn("maf", embedding_net=nn.Flatten())`. '
-            "For NRE, use `embedding_net_x` in `classifier_nn`."
+            "In `classifier_nn` for NRE, the arguments are `embedding_net_x` and "
+            "`embedding_net_theta`."
         )
     return embedded.numel()
 

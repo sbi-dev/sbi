@@ -54,6 +54,7 @@ from sbi.neural_nets.estimators.mixture_density_estimator import (
 )
 from sbi.neural_nets.estimators.mog import MoG
 from sbi.neural_nets.net_builders import build_categoricalmassestimator
+from sbi.neural_nets.net_builders.flow import build_zuko_unconditional_flow
 from sbi.simulators import linear_gaussian
 from sbi.simulators.linear_gaussian import diagonal_linear_gaussian
 from sbi.utils import mcmc_transform, within_support
@@ -506,6 +507,19 @@ def test_append_simulations_rejects_multidimensional_modeled_variable(
     """Test that a variable whose density is modeled must come as flat rows."""
     with pytest.raises(ValueError, match=r"reshape\(len\("):
         trainer().append_simulations(torch.randn(theta_shape), torch.randn(x_shape))
+
+
+def test_append_simulations_rejects_matrix_prior_with_flat_theta():
+    """Test that a matrix-shaped prior raises before training, not in sample()."""
+    prior = Independent(Normal(zeros(2, 3), ones(2, 3)), 2)
+    with pytest.raises(ValueError, match="flat vector of 6 parameters"):
+        NPE_C(prior).append_simulations(torch.zeros(10, 6), torch.zeros(10, 3))
+
+
+def test_unconditional_zuko_builder_rejects_multidimensional_samples():
+    """Test that samples of shape (2, 3) raise instead of being flattened."""
+    with pytest.raises(ValueError, match=r"reshape\(len\("):
+        build_zuko_unconditional_flow("MAF", torch.randn(10, 2, 3), "independent")
 
 
 def test_npe_append_refused_for_missing_prior_stores_nothing():
