@@ -27,7 +27,7 @@ from sbi.inference.potentials.likelihood_based_potential import (
     _log_likelihood_over_iid_trials_and_local_theta,
     likelihood_estimator_based_potential,
 )
-from sbi.neural_nets import likelihood_nn
+from sbi.neural_nets import FlowMatchingConfig, MixedConfig, likelihood_nn
 from sbi.neural_nets.embedding_nets import FCEmbedding
 from sbi.neural_nets.net_builders import build_mnle
 from sbi.utils import BoxUniform, mcmc_transform
@@ -75,6 +75,11 @@ def mnle_trained_accurate(request, mnle_prior):
     trainer = MNLE(mnle_prior, density_estimator=density_estimator)
     trainer.append_simulations(theta, x).train(training_batch_size=200)
     return trainer
+
+
+def test_mnle_rejects_vector_field_continuous_part():
+    with pytest.raises(ValueError, match="flow or score matching"):
+        MNLE(density_estimator=MixedConfig(continuous=FlowMatchingConfig()))
 
 
 @pytest.mark.mcmc
