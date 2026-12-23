@@ -146,7 +146,7 @@ def marginal_plot(
             **kwargs,
         )
 
-    sample_data, _, limits = prepare_for_plot(sample_data, limits)
+    sample_data, _, limits = prepare_for_plot(sample_data, limits, points)
 
     # prepare kwargs and functions of the subplots
     diag_kwargs_filled, diag_func = _prepare_kwargs(
@@ -883,10 +883,13 @@ def infer_limits(
         # get min and max across all sets of samples
         min_val = min(np.min(sample[:, d]) for sample in samples)
         max_val = max(np.max(sample[:, d]) for sample in samples)
-        # include points in the limits
-        if points is not None:
-            min_val = min(min_val, min(np.min(point[:, d]) for point in points))
-            max_val = max(max_val, max(np.max(point[:, d]) for point in points))
+        # include points in the limits, skipping missing dimensions and NaN/inf
+        for point in points or []:
+            values = point[:, d : d + 1]
+            values = values[np.isfinite(values)]
+            if values.size:
+                min_val = min(min_val, values.min())
+                max_val = max(max_val, values.max())
         # add margin
         max_min_range = max_val - min_val
         epsilon_range = eps * max_min_range
@@ -2758,7 +2761,7 @@ def _pairplot_dep(
     opts = update(opts, locals())
     opts = update(opts, kwargs)
 
-    samples, dim, limits = prepare_for_plot(samples, limits)
+    samples, dim, limits = prepare_for_plot(samples, limits, points)
 
     # checks.
     if opts["legend"]:
@@ -2948,7 +2951,7 @@ def _marginal_plot_dep(
     opts = update(opts, locals())
     opts = update(opts, kwargs)
 
-    samples, dim, limits = prepare_for_plot(samples, limits)
+    samples, dim, limits = prepare_for_plot(samples, limits, points)
 
     # Prepare diag/upper/lower
     if not isinstance(opts["diag"], list):
