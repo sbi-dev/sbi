@@ -13,7 +13,7 @@ from torch.distributions import MultivariateNormal
 from torch.optim.adam import Adam
 
 from sbi import utils as utils
-from sbi.diagnostics import run_sbc
+from sbi.diagnostics import run_sbc, run_tarp
 from sbi.inference import (
     MNPE,
     NLE_A,
@@ -22,8 +22,11 @@ from sbi.inference import (
     NPE_C,
     NRE_B,
     DirectPosterior,
+    EnsemblePosterior,
     simulate_for_sbi,
 )
+from sbi.neural_nets import MDNConfig
+from sbi.neural_nets.embedding_nets import FCEmbedding, PermutationInvariantEmbedding
 from sbi.simulators.linear_gaussian import (
     linear_gaussian,
     samples_true_posterior_linear_gaussian_uniform_prior,
@@ -696,3 +699,33 @@ def test_restriction_estimator_class_weights(loss_importance_weights, label, exp
     positive."""
     weights = _class_weights(torch.tensor(label), loss_importance_weights)
     assert weights.tolist() == expected
+
+
+@pytest.mark.parametrize("ensemble", (False, True))
+@pytest.mark.parametrize("diagnostic", (run_sbc, run_tarp))
+def test_diagnostics_keep_nan_padded_trials(diagnostic, ensemble):
+    """SBC and TARP use NaN-padded observations, and still drop rows with Inf."""
+    num_simulations, num_trials, dim = 110, 4, 2
+    prior = MultivariateNormal(zeros(dim), eye(dim))
+    theta = prior.sample((num_simulations,))
+    x = theta[:, None] + torch.randn(num_simulations, num_trials, dim)
+    x[:, -1] = float("nan")  # Every observation has a padded trial.
+
+    embedding_net = PermutationInvariantEmbedding(
+        FCEmbedding(input_dim=dim, output_dim=4), trial_net_output_dim=4, output_dim=4
+    )
+    trainer = NPE_C(prior, density_estimator=MDNConfig(embedding_net=embedding_net))
+    trainer.append_simulations(theta, x, exclude_invalid_x=False)
+    trainer.train(max_num_epochs=1)
+    posterior = trainer.build_posterior()
+    if ensemble:
+        posterior = EnsemblePosterior([posterior, trainer.build_posterior()])
+
+    x[0, 0, 0] = float("inf")
+    with pytest.warns(UserWarning, match="Found 0 NaNs and 1 Infs"):
+        result, _ = diagnostic(
+            theta, x, posterior, num_posterior_samples=100, show_progress_bar=False
+        )
+
+    # One rank per observation, or one TARP bin edge more than observations.
+    assert len(result) == num_simulations - 1 + (diagnostic is run_tarp)
