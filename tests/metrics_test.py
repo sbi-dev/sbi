@@ -503,3 +503,35 @@ def test_sample_metrics_read_1d_input_as_one_feature(metric):
 def test_sample_metrics_reject_different_numbers_of_features(metric):
     with pytest.raises(ValueError, match="same (number of features|shape per sample)"):
         metric(torch.randn(50), torch.randn(50, 3))
+
+
+def test_custom_distance_binds_and_validates_distance_kwargs():
+    def scaled_l1(x_o: torch.Tensor, x: torch.Tensor, scale: float = 1.0):
+        return torch.mean((x_o - x).abs(), dim=-1) * scale
+
+    dist = Distance(scaled_l1, requires_iid_data=False, distance_kwargs={"scale": 5.0})
+    result = dist(torch.zeros(2), torch.ones(3, 2))
+    assert torch.allclose(result, torch.full((3,), 5.0))
+
+    with pytest.raises(TypeError):
+        Distance(scaled_l1, requires_iid_data=False, distance_kwargs={"unknown": 1})
+
+
+def test_invalid_distance_name_error_includes_valid_options():
+    with pytest.raises(AssertionError, match=r"must be one of .*l2.*wasserstein"):
+        Distance("bogus")
+
+
+def test_posterior_zscore_and_shrinkage_shape_and_int_tensors():
+    with pytest.raises(ValueError, match="same shape"):
+        posterior_zscore(torch.tensor([0.0, 1.0, 2.0]), torch.randn(20, 1))
+
+    z_int = posterior_zscore(
+        torch.tensor([2, 3]), torch.tensor([[1, 2], [2, 3], [3, 4]])
+    )
+    assert torch.allclose(z_int, torch.tensor([0.0, 0.0]))
+
+    s_int = posterior_shrinkage(
+        torch.tensor([[0, 0], [4, 4]]), torch.tensor([[1, 1], [3, 3]])
+    )
+    assert torch.allclose(s_int, torch.tensor([0.75, 0.75]))

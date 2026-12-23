@@ -579,8 +579,12 @@ def posterior_shrinkage(
 
     if not isinstance(prior_samples, torch.Tensor):
         prior_samples = torch.tensor(prior_samples, dtype=torch.float32)
+    elif not prior_samples.is_floating_point():
+        prior_samples = prior_samples.float()
     if not isinstance(post_samples, torch.Tensor):
         post_samples = torch.tensor(post_samples, dtype=torch.float32)
+    elif not post_samples.is_floating_point():
+        post_samples = post_samples.float()
 
     if prior_samples.ndim == 1:
         prior_samples = prior_samples[:, None]
@@ -625,6 +629,8 @@ def posterior_zscore(
 
     if not isinstance(post_samples, torch.Tensor):
         post_samples = torch.tensor(post_samples, dtype=torch.float32)
+    elif not post_samples.is_floating_point():
+        post_samples = post_samples.float()
     # Keep `true_theta` in torch and on the device of the samples: converting it
     # to numpy fails for tensors on a GPU or tensors that require grad.
     true_theta = torch.atleast_1d(
@@ -632,6 +638,12 @@ def posterior_zscore(
     )
     if post_samples.ndim == 1:
         post_samples = post_samples[:, None]
+    if true_theta.shape != post_samples.shape[1:]:
+        raise ValueError(
+            "Expected true_theta and each sample in post_samples to have the "
+            f"same shape, got {tuple(true_theta.shape)} and "
+            f"{tuple(post_samples.shape[1:])}."
+        )
 
     post_mean = torch.mean(post_samples, dim=0)
     post_std = torch.std(post_samples, dim=0)
@@ -710,7 +722,11 @@ class Distance:
                     stacklevel=2,
                 )
                 requires_iid_data = False
-            self.distance_fn = distance
+            if self.distance_kwargs:
+                inspect.signature(distance).bind(None, None, **self.distance_kwargs)
+                self.distance_fn = partial(distance, **self.distance_kwargs)
+            else:
+                self.distance_fn = distance
             self._requires_iid_data = requires_iid_data
         else:
             implemented_pairwise_distances = ["l1", "l2", "mse"]
@@ -719,8 +735,10 @@ class Distance:
             assert (
                 distance
                 in implemented_pairwise_distances + implemented_statistical_distances
-            ), f"{distance} must be one of "
-            f"{implemented_pairwise_distances + implemented_statistical_distances}."
+            ), (
+                f"{distance} must be one of "
+                f"{implemented_pairwise_distances + implemented_statistical_distances}."
+            )
 
             self._requires_iid_data = distance in implemented_statistical_distances
 
