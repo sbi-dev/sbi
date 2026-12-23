@@ -397,8 +397,9 @@ def test_prior_score_errors_propagate():
             raise RuntimeError("wrong device")
 
     theta = torch.randn(4, 1, 2)
-    uniform = BoxUniform(-torch.ones(2), torch.ones(2))
-    torch.testing.assert_close(compute_score(uniform, theta), torch.zeros(4, 1, 2))
+    for low in (-torch.ones(2), (-torch.ones(2)).requires_grad_()):
+        score = compute_score(BoxUniform(low, torch.ones(2)), theta)
+        torch.testing.assert_close(score, torch.zeros(4, 1, 2))
     with pytest.raises(RuntimeError, match="wrong device"):
         compute_score(BrokenPrior(torch.zeros(2), torch.eye(2)), theta)
 

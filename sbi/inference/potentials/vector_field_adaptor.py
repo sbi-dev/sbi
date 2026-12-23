@@ -1515,12 +1515,15 @@ def compute_score(p: Distribution, inputs: Tensor) -> Tensor:
             return torch.zeros_like(inputs)
         if not log_prob.requires_grad:
             return torch.zeros_like(inputs)
-        return torch.autograd.grad(
+        # None if only the prior's parameters, e.g. uniform bounds, require grad.
+        (score,) = torch.autograd.grad(
             log_prob,
             inputs,
             grad_outputs=torch.ones_like(log_prob),
             create_graph=keep_graph,
-        )[0]
+            allow_unused=True,
+        )
+    return torch.zeros_like(inputs) if score is None else score
 
 
 def ensure_lam_positive_definite(
