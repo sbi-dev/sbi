@@ -50,7 +50,7 @@ from sbi.utils.prior_support import (  # noqa: F401
 from sbi.utils.prior_support import (  # noqa: F401
     within_base_support as _within_base_support,
 )
-from sbi.utils.torchutils import unwrap_mixture_support
+from sbi.utils.torchutils import canonical_device, unwrap_mixture_support
 
 _T = TypeVar("_T")
 logger = logging.getLogger(__name__)
@@ -768,8 +768,8 @@ def standardizing_net(
     nan_in_stats = torch.logical_or(torch.isnan(t_mean).any(), torch.isnan(t_std).any())
     assert not nan_in_stats, """Training data mean or std for standardizing net must not
                             contain NaNs. In case you are encoding missing trials with
-                            NaNs, consider setting z_score_x='none' to disable
-                            z-scoring."""
+                            NaNs, use a `PermutationInvariantEmbedding`, which z-scores
+                            over the real trials, or set z_score_x='none'."""
 
     return Standardize(t_mean, t_std)
 
@@ -790,6 +790,10 @@ def build_z_scored_embedding_net(
             - `structured`: treat dimensions as related, therefore compute mean and std
             over the entire batch, instead of per-dimension. Should be used when each
             sample is, for example, a time series or an image.
+            For a `PermutationInvariantEmbedding`, the statistics come from all real
+            trials pooled over the trial axis, and trials with NaN or Inf, e.g.,
+            padded trials, are left out. The z-scoring then does not depend on
+            the order or the number of the trials.
         embedding_net: Embedding net that receives the (z-scored) inputs.
 
     Returns:
@@ -810,10 +814,37 @@ def build_z_scored_embedding_net(
         )
     z_score_bool, structured = z_score_parser(z_score)
     if z_score_bool:
-        embedding_net = nn.Sequential(
-            standardizing_net(batch, structured), embedding_net
-        )
+        if _receives_trials(embedding_net):
+            standardize = _trial_standardizing_net(batch, structured)
+        else:
+            standardize = standardizing_net(batch, structured)
+        embedding_net = nn.Sequential(standardize, embedding_net)
     return embedding_net
+
+
+def _receives_trials(embedding_net: nn.Module) -> bool:
+    """Return whether a `PermutationInvariantEmbedding` receives the raw input,
+    also inside an `nn.Sequential`."""
+    # Imported here: the embedding nets import this module.
+    from sbi.neural_nets.embedding_nets import PermutationInvariantEmbedding
+
+    net = nan_tolerant_input_net(embedding_net)
+    return isinstance(net, PermutationInvariantEmbedding)
+
+
+def _trial_standardizing_net(batch: Tensor, structured_dims: bool) -> Standardize:
+    """Z-scoring layer for iid trials along axis 1 of `batch`.
+
+    The statistics come from all real trials pooled over the trial axis, so they
+    broadcast over any number and order of trials. Trials with NaN or Inf, e.g.,
+    padded trials, are left out, so the statistics also exist when no simulation
+    is complete.
+    """
+    t_mean, t_std = z_standardization(batch.flatten(0, 1), structured_dims)
+    if not structured_dims:
+        # Add the trial axis to broadcast over the trials.
+        t_mean, t_std = t_mean.unsqueeze(0), t_std.unsqueeze(0)
+    return Standardize(t_mean, t_std)
 
 
 def handle_invalid_x(
@@ -825,6 +856,9 @@ def handle_invalid_x(
 
     Note: If `exclude_invalid_x` is False, then mask will be True everywhere, ignoring
         potential NaNs and Infs.
+
+    Raises:
+        ValueError: If no valid simulation is left.
     """
 
     batch_size = x.shape[0]
@@ -842,13 +876,15 @@ def handle_invalid_x(
     if exclude_invalid_x:
         is_valid_x = ~x_is_nan & ~x_is_inf
     else:
-        is_valid_x = ones(batch_size, dtype=torch.bool)
+        is_valid_x = ones(batch_size, dtype=torch.bool, device=x.device)
 
-    assert (
-        is_valid_x.sum() > 0
-    ), """No valid data entries left after excluding NaNs and Infs. In case you are
-        encoding missing trials with NaNs consider setting exclude_invalid_x=False and
-        z_score_x = 'none' to disable z-scoring."""
+    if is_valid_x.sum() == 0:
+        raise ValueError(
+            "No valid data entries left after excluding NaNs and Infs. In case you "
+            "are encoding missing trials with NaNs, set exclude_invalid_x=False and "
+            "use a `PermutationInvariantEmbedding`, which z-scores over the real "
+            "trials."
+        )
 
     return is_valid_x, num_nans, num_infs
 
@@ -899,17 +935,38 @@ def handle_invalid_inputs_for_simformer(
 
 
 def npe_msg_on_invalid_x(
-    num_nans: int, num_infs: int, exclude_invalid_x: bool, algorithm: str
+    num_nans: int,
+    num_infs: int,
+    exclude_invalid_x: bool,
+    algorithm: str,
+    nan_padding: bool = False,
 ) -> None:
     """Warn if there are NaNs or Infs, appropriate to single-round NPE.
 
     NPE allows to discard invalid simulations. Thus, we simply warn if invalid
     simulations are found (and they are removed from the dataset in
     `append_simulations()`.
+
+    With `nan_padding=True`, the embedding net of `x` accepts NaN input, e.g.,
+    NaN-padded trials. Simulations with NaN are then valid input: keeping them
+    with `exclude_invalid_x=False` is not warned about, and excluding them is.
     """
 
     if num_nans + num_infs > 0:
-        if exclude_invalid_x:
+        if nan_padding and num_infs == 0:
+            if exclude_invalid_x:
+                logger.warning(
+                    f"Found {num_nans} simulations with NaN. They will be excluded "
+                    "from training, although the embedding net accepts NaN, e.g., "
+                    "as padded trials. Pass `exclude_invalid_x=False` to train on "
+                    "them."
+                )
+            else:
+                logger.info(
+                    f"Found {num_nans} simulations with NaN. They are kept, because "
+                    "the embedding net accepts NaN, e.g., as padded trials."
+                )
+        elif exclude_invalid_x:
             logger.warning(
                 f"Found {num_nans} NaN simulations and {num_infs} Inf simulations. "
                 "They will be excluded from training."
@@ -983,12 +1040,22 @@ def get_simulations_since_round(
             indicates which round the data is from.
         starting_round_index: From which round onwards to return the data. We start
             counting from 0.
+
+    Raises:
+        ValueError: If the selected entries are stored on different devices.
     """
-    return torch.cat([
+    selected = [
         t
         for t, r in zip(data, data_round_indices, strict=False)
         if r >= starting_round_index
-    ])
+    ]
+    devices = sorted({canonical_device(t.device) for t in selected})
+    if len(devices) > 1:
+        raise ValueError(
+            "The selected simulations are stored on different devices: "
+            f"{', '.join(devices)}. Store all simulations on one device."
+        )
+    return torch.cat(selected)
 
 
 def mask_sims_from_prior(round_: int, num_simulations: int) -> Tensor:
@@ -1486,7 +1553,8 @@ class ImproperEmpirical(Distribution):
             The variance of the empirical distribution, zero for constant features.
         """
         if weights is None:
-            variance = torch.var(values, dim=0)
+            # A single sample has no spread: skip the bias correction, which warns.
+            variance = torch.var(values, dim=0, correction=min(1, len(values) - 1))
         else:
             normalized_weights = torch.nn.functional.softmax(weights, dim=0)
             variance = torch.sum(
@@ -1666,9 +1734,11 @@ def gradient_ascent(
 
             with torch.no_grad():
                 if iter_ % save_best_every == 0 or iter_ == num_iter - 1:
-                    # Evaluate the optimized locations and pick the best one.
+                    # Evaluate the optimized locations and pick the best one. A new
+                    # tensor: a caching transform would return its value from before
+                    # the in-place optimizer step.
                     log_probs_of_optimized = potential_fn(
-                        theta_transform.inv(optimize_inits)
+                        theta_transform.inv(optimize_inits.detach().clone())
                     )
                     best_theta_iter = optimize_inits[  # type: ignore
                         torch.argmax(log_probs_of_optimized)
@@ -1757,12 +1827,11 @@ def log_prob_or_potential(
 
     Samplers and analysis tools take any object with a `log_prob()`, such as a prior
     or an sbi posterior. MCMC and rejection posteriors only know their density up to
-    a constant, so their `log_prob()` is deprecated; this uses their `potential()`,
-    also for an ensemble of them.
+    a constant, so their `log_prob()` is deprecated; this uses their `potential()`.
+    An ensemble of them has no mixture density and raises.
 
     Args:
-        density: Object with a `log_prob()`, or an MCMC or rejection posterior or an
-            ensemble of them.
+        density: Object with a `log_prob()`, or an MCMC or rejection posterior.
         theta: Parameters to evaluate.
         track_gradients: Whether the result of an sbi posterior supports gradients.
             Other densities, such as a prior, track gradients anyway.
@@ -1771,15 +1840,10 @@ def log_prob_or_potential(
         Log-density of `theta`, up to a constant for MCMC and rejection posteriors.
     """
     from sbi.inference.posteriors.base_posterior import NeuralPosterior
-    from sbi.inference.posteriors.ensemble_posterior import EnsemblePosterior
     from sbi.inference.posteriors.mcmc_posterior import MCMCPosterior
     from sbi.inference.posteriors.rejection_posterior import RejectionPosterior
 
-    unnormalized = (MCMCPosterior, RejectionPosterior)
-    if isinstance(density, unnormalized) or (
-        isinstance(density, EnsemblePosterior)
-        and all(isinstance(p, unnormalized) for p in density.posteriors)
-    ):
+    if isinstance(density, (MCMCPosterior, RejectionPosterior)):
         return density.potential(theta, track_gradients=track_gradients)
     if isinstance(density, NeuralPosterior):
         return density.log_prob(theta, track_gradients=track_gradients)

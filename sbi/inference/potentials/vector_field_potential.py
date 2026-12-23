@@ -20,6 +20,7 @@ from sbi.inference.potentials.vector_field_adaptor import (
     CombinedIIDScore,
     get_guidance_method,
     get_iid_method,
+    raise_under_inference_mode,
 )
 from sbi.neural_nets.estimators import ConditionalVectorFieldEstimator
 from sbi.neural_nets.estimators.shape_handling import (
@@ -64,7 +65,8 @@ class VectorFieldBasedPotential(BasePotential):
             x_o: Deprecated, will be removed in sbi 0.29. Use `bind(x_o)` instead.
             device: The device on which to evaluate the potential.
             iid_method: Which method to use for computing the score in the iid setting.
-                We currently support "fnpe", "gauss", "auto_gauss", "jac_gauss".
+                We currently support "gauss", "auto_gauss", "jac_gauss" and "fnpe"
+                (deprecated, will be removed in sbi v0.30.0).
             iid_params: Parameters for the iid method, for arguments see
                 `IIDScoreFunction`.
             neural_ode_backend: The backend to use for the neural ODE. Currently,
@@ -101,12 +103,6 @@ class VectorFieldBasedPotential(BasePotential):
     def x_embedding_net(self) -> nn.Module:
         """Return the net embedding `x`: the estimator's condition is `x`."""
         return self.vector_field_estimator.embedding_net
-
-    @property
-    def iid_breaks_normalization(self) -> bool:
-        """The density combined from the iid scores of several observations is
-        unnormalized."""
-        return True
 
     @property
     def x_event_shape(self) -> torch.Size:
@@ -173,7 +169,8 @@ class VectorFieldBasedPotential(BasePotential):
             x_o: The observed data.
             x_is_iid: Whether the observed data is IID (if batch_dim>1).
             iid_method: Which method to use for computing the score in the iid setting.
-                We currently support "fnpe", "gauss", "auto_gauss", "jac_gauss".
+                We currently support "gauss", "auto_gauss", "jac_gauss" and "fnpe"
+                (deprecated, will be removed in sbi v0.30.0).
             iid_params: Parameters for the iid method, for arguments see
                 `IIDScoreFunction`.
             ode_kwargs: Additional keyword arguments for the neural ODE.
@@ -227,6 +224,14 @@ class VectorFieldBasedPotential(BasePotential):
             iid_params = self.iid_params
         if x_o is not None and x_o.shape[0] == 1:
             x_is_iid = False
+        if x_o is not None and x_is_iid and (iid_method or self.iid_method) == "fnpe":
+            warnings.warn(
+                "`iid_method='fnpe'` is deprecated and will be removed in sbi v0.30.0. "
+                "Its samples are biased for several iid observations. Use "
+                "`iid_method='auto_gauss'` instead.",
+                FutureWarning,
+                stacklevel=3,
+            )
         improper_prior = isinstance(self.prior, ImproperEmpirical)
         if improper_prior and x_o is not None and x_is_iid:
             raise ValueError(
@@ -297,6 +302,7 @@ class VectorFieldBasedPotential(BasePotential):
                 "Potential evaluation for guidance is not supported yet."
             )
         x_o = self.x_o  # Raises if no `x_o` is bound.
+        raise_under_inference_mode("The log-probability of a vector field posterior")
 
         with torch.set_grad_enabled(resolve_track_gradients(track_gradients)):
             theta = ensure_theta_batched(torch.as_tensor(theta))

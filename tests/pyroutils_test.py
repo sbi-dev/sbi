@@ -6,7 +6,6 @@ import pyro.distributions as dist
 import pytest
 import torch
 from pyro.infer import MCMC, NUTS
-from pyro.infer.predictive import Predictive
 from torch.distributions import constraints
 
 from sbi.inference import NLE, NPE, NRE
@@ -98,24 +97,6 @@ def data_and_pyro_hierarchical_gaussian_mcmc_samples(
     pyro_samples = mcmc.get_samples()
 
     return x_o, pyro_samples
-
-
-@pytest.fixture
-def num_simulations(trainer_cls, num_trials, num_subjects):
-    num_simulations = num_subjects * num_trials * 400
-    if trainer_cls is NRE:
-        num_simulations *= 6
-    return num_simulations
-
-
-@pytest.fixture
-def hierarchical_gaussian_simulation_data(num_simulations):
-    samples = Predictive(
-        hierarchical_gaussian_model, num_samples=num_simulations, parallel=True
-    )(num_subjects=1, num_trials=1)
-    theta = samples['theta'].squeeze([1])
-    x = samples['x'].squeeze([1])
-    return theta, x
 
 
 def test_unbounded_transform():
@@ -307,27 +288,29 @@ def test_pyro_gaussian_model(distribution_cls, num_dim, num_trials):
 @pytest.mark.parametrize("num_trials", [1, 3])
 @pytest.mark.parametrize("num_subjects", [1, 2])
 @pytest.mark.parametrize(
-    "trainer_cls, distribution_cls",
-    [
-        (NLE, ConditionalDensityEstimatorDistribution),
-        (NRE, RatioEstimatorDistribution),
-    ],
+    "distribution_cls",
+    [ConditionalDensityEstimatorDistribution, RatioEstimatorDistribution],
 )
 def test_pyro_hierarchical_gaussian_model(
     data_and_pyro_hierarchical_gaussian_mcmc_samples,
-    trainer_cls,
     distribution_cls,
-    hierarchical_gaussian_simulation_data,
     num_samples,
     warmup_steps,
 ):
-    """Test consistency of MCMC samples between the true and estimated likelihood."""
+    """NUTS on a hierarchical model with an estimator wrapper matches NUTS on the
+    same model with the true likelihood.
+
+    The estimators compute the true likelihood x ~ N(theta, 0.5^2) of
+    `hierarchical_gaussian_model`, so a failure points at the wrapper or its use in
+    a Pyro model, not at training.
+    """
     x_o, pyro_samples = data_and_pyro_hierarchical_gaussian_mcmc_samples
 
-    theta, x = hierarchical_gaussian_simulation_data
-    prior = single_level_prior_theta(num_dim=1)
-    trainer = trainer_cls(prior=prior).append_simulations(theta=theta, x=x)
-    density_estimator = trainer.train()
+    exact = dict(scale=1.0, shift=0.0, sigma=0.5)
+    if distribution_cls is RatioEstimatorDistribution:
+        density_estimator = exact_linear_gaussian_ratio_estimator(1, **exact)
+    else:
+        density_estimator = ExactLinearGaussianLikelihood(1, **exact)
 
     # Define a model that uses the estimated likelihood
     def sbi_pyro_hierarchical_model(
@@ -368,5 +351,5 @@ def test_pyro_hierarchical_gaussian_model(
         flatten_mcmc_samples(sbi_samples),
         flatten_mcmc_samples(pyro_samples),
         tol=0.1,
-        alg=f"pyro MCMC vs SBI-pyro-hierarchical-{trainer_cls.__name__} MCMC",
+        alg=f"pyro MCMC vs SBI-pyro-hierarchical-{distribution_cls.__name__} MCMC",
     )

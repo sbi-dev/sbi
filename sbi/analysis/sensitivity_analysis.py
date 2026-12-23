@@ -21,6 +21,7 @@ from sbi.utils.sbiutils import (
     standardizing_net,
     z_standardization,
 )
+from sbi.utils.typechecks import validate_positive_int
 
 
 class Destandardize(_MeanStdBuffers):
@@ -220,7 +221,7 @@ class ActiveSubspace:
         learning_rate: float = 5e-4,
         validation_fraction: float = 0.1,
         stop_after_epochs: int = 20,
-        max_num_epochs: int = 2**31 - 1,
+        max_num_epochs: Optional[int] = None,
         clip_max_norm: Optional[float] = 5.0,
     ) -> nn.Module:
         r"""Train a regression network to predict the specified property from $\theta$.
@@ -232,8 +233,8 @@ class ActiveSubspace:
             stop_after_epochs: The number of epochs to wait for improvement on the
                 validation set before terminating training.
             max_num_epochs: Maximum number of epochs to run. If reached, we stop
-                training even when the validation loss is still decreasing. Otherwise,
-                we train until validation loss increases (see also `stop_after_epochs`).
+                training even when the validation loss is still decreasing. If None, we
+                train until validation loss increases (see also `stop_after_epochs`).
             clip_max_norm: Value at which to clip the total gradient norm in order to
                 prevent exploding gradients. Use `None` for no clipping.
         """
@@ -258,12 +259,11 @@ class ActiveSubspace:
             drop_last=True,
             sampler=SubsetRandomSampler(train_indices.tolist()),
         )
+        # Every validation row in the same order, so that epochs are comparable.
         val_loader = data.DataLoader(
             dataset,
             batch_size=min(training_batch_size, num_validation_examples),
-            shuffle=False,
-            drop_last=True,
-            sampler=SubsetRandomSampler(val_indices.tolist()),
+            sampler=val_indices.tolist(),
         )
 
         if self._regression_net is None:
@@ -276,12 +276,17 @@ class ActiveSubspace:
             lr=learning_rate,
         )
         max_num_epochs = 2**31 - 1 if max_num_epochs is None else max_num_epochs
+        validate_positive_int(max_num_epochs, "max_num_epochs")
 
         # criterion / loss
         criterion = MSELoss()
 
         epoch, self._val_log_prob = 0, float("-Inf")
-        while epoch <= max_num_epochs and not self._converged(epoch, stop_after_epochs):
+        self._best_val_log_prob = float("-Inf")
+        self._epochs_since_last_improvement = 0
+        self._best_model_state_dict = None
+        converged = False
+        while not converged and epoch < max_num_epochs:
             self._regression_net.train()
             for parameters, observations in train_loader:
                 optimizer.zero_grad()
@@ -305,22 +310,25 @@ class ActiveSubspace:
                 for parameters, observations in val_loader:
                     outputs = self._regression_net(parameters.to(self._device))
                     loss = criterion(outputs, observations.to(self._device))
-                    val_loss += loss.item()
+                    val_loss += loss.item() * len(parameters)
             self._val_log_prob = -val_loss / num_validation_examples
             self._validation_log_probs.append(self._val_log_prob)
 
             print_progress(f"Training neural network. Epochs trained: {epoch}")
 
+            converged = self._converged(stop_after_epochs)
+
         end_progress_line()
+        if not converged and self._best_model_state_dict is not None:
+            self._regression_net.load_state_dict(self._best_model_state_dict)
         return deepcopy(self._regression_net)
 
-    def _converged(self, epoch: int, stop_after_epochs: int) -> bool:
+    def _converged(self, stop_after_epochs: int) -> bool:
         r"""Return whether the training converged yet and save best model state so far.
 
         Checks for improvement in validation performance over previous epochs.
 
         Args:
-            epoch: Current epoch in training.
             stop_after_epochs: How many fruitless epochs to let pass before stopping.
         Returns:
             Whether the training has stopped improving, i.e. has converged.
@@ -330,8 +338,8 @@ class ActiveSubspace:
         assert self._regression_net is not None
         posterior_nn = self._regression_net
 
-        # (Re)-start the epoch count with the first epoch or any improvement.
-        if epoch == 0 or self._val_log_prob > self._best_val_log_prob:
+        # (Re)-start the epoch count with any improvement.
+        if self._val_log_prob > self._best_val_log_prob:
             self._best_val_log_prob = self._val_log_prob
             self._epochs_since_last_improvement = 0
             self._best_model_state_dict = deepcopy(posterior_nn.state_dict())
@@ -340,7 +348,8 @@ class ActiveSubspace:
 
         # If no validation improvement over many epochs, stop training.
         if self._epochs_since_last_improvement > stop_after_epochs - 1:
-            posterior_nn.load_state_dict(self._best_model_state_dict)
+            if self._best_model_state_dict is not None:
+                posterior_nn.load_state_dict(self._best_model_state_dict)
             converged = True
 
         return converged

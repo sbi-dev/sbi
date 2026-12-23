@@ -58,6 +58,7 @@ from sbi.samplers.vi.vi_quality_control import (
     _METRIC_MESSAGE,
     _QUALITY_METRIC,
     QualityControlError,
+    proportional_to_joint_diagnostics,
     psis_diagnostics,
 )
 from sbi.samplers.vi.vi_utils import AdaptedVariationalDistribution, LearnableGaussian
@@ -842,6 +843,21 @@ def test_psis_scores_q_close_to_the_target_as_good(potential_fn):
     q = MultivariateNormal(zeros(2), eye(2))
 
     assert psis_diagnostics(potential_fn, q, N=50_000) < 0.5
+
+
+@pytest.mark.parametrize("dim, log_scale", [(2, -150.0), (2, 150.0), (100, 0.0)])
+def test_proportionality_with_tiny_or_huge_densities(dim, log_scale):
+    """exp() of the log densities under- or overflowed in float32: an offset of the
+    potential gave nan, and a 100-D q made the regression singular."""
+    torch.manual_seed(0)
+    q = MultivariateNormal(zeros(dim), eye(dim))
+
+    def potential_fn(theta):
+        return q.log_prob(theta) + log_scale
+
+    r2 = proportional_to_joint_diagnostics(potential_fn, q, N=1000)
+
+    assert r2 == pytest.approx(1.0)
 
 
 def test_quality_control_checks_the_trained_observation():
@@ -2141,7 +2157,9 @@ def test_ensemble_of_vi_fits_to_different_x_raises():
 
     with pytest.raises(ValueError, match="do not all use the same observation"):
         EnsemblePosterior(fits).sample((5,))
-    assert EnsemblePosterior([fits[0], fits[0]]).sample((5,)).shape == (5, 2)
+    shared = EnsemblePosterior([fits[0], fits[0]])
+    assert shared.sample((5,)).shape == (5, 2)
+    assert torch.equal(shared.default_x, 2 * ones(1, 2))
 
     weighted = EnsemblePosterior(fits, weights=[1.0, 0.0])
     with pytest.raises(ValueError, match="not fit on the specified observation"):

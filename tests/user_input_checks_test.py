@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Callable, Tuple
 
 import numpy as np
@@ -26,7 +27,7 @@ from torch.distributions import (
 from torch.testing import assert_close
 
 from sbi.analysis import conditional_potential
-from sbi.inference import NPE_A, NPE_C, simulate_for_sbi
+from sbi.inference import FMPE, NLE_A, NPE_A, NPE_C, NRE_B, simulate_for_sbi
 from sbi.inference.posteriors import EnsemblePosterior
 from sbi.inference.posteriors.direct_posterior import DirectPosterior
 from sbi.inference.posteriors.mcmc_posterior import MCMCPosterior
@@ -38,7 +39,12 @@ from sbi.inference.potentials.posterior_based_potential import (
 from sbi.inference.potentials.ratio_based_potential import (
     ratio_estimator_based_potential,
 )
-from sbi.neural_nets import classifier_nn, posterior_nn, posterior_score_nn
+from sbi.neural_nets import (
+    classifier_nn,
+    posterior_flow_nn,
+    posterior_nn,
+    posterior_score_nn,
+)
 from sbi.neural_nets.embedding_nets import (
     FCEmbedding,
     PermutationInvariantEmbedding,
@@ -59,6 +65,7 @@ from sbi.utils.user_input_checks import (
     process_prior,
     process_simulator,
     process_x,
+    validate_theta_and_x,
 )
 from sbi.utils.user_input_checks_utils import (
     CustomPriorWrapper,
@@ -414,6 +421,43 @@ def test_process_x(x, x_shape):
 def test_process_x_rejects_empty_batch(x_event_shape):
     with pytest.raises(ValueError, match="batch dimension is empty"):
         process_x(torch.empty(0, 3), x_event_shape)
+
+
+@pytest.mark.parametrize(
+    "theta_shape, x_shape, theta_out, x_out",
+    (
+        ((5,), (5, 3), (5, 1), (5, 3)),
+        ((5, 2), (5,), (5, 2), (5, 1)),
+        ((), (), (1, 1), (1, 1)),
+    ),
+)
+def test_validate_theta_and_x_gives_each_input_a_column(
+    theta_shape, x_shape, theta_out, x_out
+):
+    """Test that flat or 0-d theta and x each get a column, independently."""
+    theta, x = validate_theta_and_x(torch.zeros(theta_shape), torch.zeros(x_shape))
+    assert theta.shape == theta_out
+    assert x.shape == x_out
+
+
+@pytest.mark.parametrize("trainer", (NPE_C, NLE_A, NRE_B, FMPE))
+def test_append_simulations_rejects_theta_narrower_than_prior(trainer):
+    """Test that flat theta for a two-parameter prior raises instead of training a
+    one-parameter posterior."""
+    inference = trainer(prior=BoxUniform(-ones(2), ones(2)))
+    with pytest.raises(ValueError, match="prior has 2 parameter"):
+        inference.append_simulations(torch.zeros(10), torch.zeros(10, 3))
+
+
+def test_npe_append_refused_for_missing_prior_stores_nothing():
+    """Test that NPE without a prior refuses a proposal before storing the batch, so a
+    retry does not train on the refused simulations twice."""
+    inference = NPE_C()
+    theta, x = torch.zeros(10, 2), torch.zeros(10, 3)
+    with pytest.raises(ValueError, match="did not pass a prior"):
+        inference.append_simulations(theta, x, proposal=BoxUniform(-ones(2), ones(2)))
+    inference.append_simulations(theta, x)
+    assert inference.get_simulations()[0].shape[0] == 10
 
 
 @pytest.fixture(scope="module")
@@ -1168,3 +1212,61 @@ def test_proposal_wrapping_the_trainers_network_raises():
 
     with pytest.raises(ValueError, match="same object"):
         inference.append_simulations(theta, theta, proposal=unsafe_proposal)
+
+
+def _padded_trial_data(num_sims=200, max_trials=5, num_dim=2):
+    """Parameters and NaN-padded iid trials, with some complete simulations."""
+    prior = BoxUniform(zeros(num_dim), ones(num_dim))
+    theta = prior.sample((num_sims,))
+    num_trials = torch.randint(1, max_trials + 1, size=(num_sims,))
+    x = theta[:, None, :] + 0.1 * torch.randn(num_sims, max_trials, num_dim)
+    x[torch.arange(max_trials)[None, :] >= num_trials[:, None]] = float("nan")
+    return prior, theta, x
+
+
+@pytest.mark.parametrize("method", ("npe", "fmpe"))
+@pytest.mark.parametrize("exclude_invalid_x", (False, True))
+def test_message_on_nan_padding(method, exclude_invalid_x, caplog):
+    """Keeping NaN-padded simulations for an embedding that accepts NaN is not
+    warned about; excluding them is."""
+    prior, theta, x = _padded_trial_data()
+    embedding_net = PermutationInvariantEmbedding(
+        trial_net=FCEmbedding(input_dim=2, output_dim=4),
+        trial_net_output_dim=4,
+        output_dim=4,
+    )
+    if method == "npe":
+        estimator = posterior_nn(model="mdn", embedding_net=embedding_net)
+        inference = NPE_C(prior=prior, density_estimator=estimator)
+    else:
+        estimator = posterior_flow_nn(model="mlp", embedding_net=embedding_net)
+        inference = FMPE(prior=prior, vf_estimator=estimator)
+
+    with caplog.at_level(logging.INFO, logger="sbi"):
+        inference.append_simulations(theta, x, exclude_invalid_x=exclude_invalid_x)
+
+    warnings = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
+    assert not any("likely fail" in m for m in warnings)
+    if exclude_invalid_x:
+        assert any("exclude_invalid_x=False" in m for m in warnings)
+    else:
+        assert not any("NaN" in m for m in warnings)
+
+
+def test_multiround_npe_keeps_nan_padding():
+    """Later rounds of atomic NPE-C accept NaN-padded trials for an embedding that
+    accepts NaN, since keeping them drops no simulation."""
+    prior, theta, x = _padded_trial_data()
+    embedding_net = PermutationInvariantEmbedding(
+        trial_net=FCEmbedding(input_dim=2, output_dim=4),
+        trial_net_output_dim=4,
+        output_dim=4,
+    )
+    estimator = posterior_nn(model="maf", embedding_net=embedding_net)
+    inference = NPE_C(prior=prior, density_estimator=estimator)
+    inference.append_simulations(theta, x, exclude_invalid_x=False).train(
+        max_num_epochs=1
+    )
+    proposal = inference.build_posterior().set_default_x(x[:1])
+
+    inference.append_simulations(theta, x, proposal=proposal, exclude_invalid_x=False)

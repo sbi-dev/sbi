@@ -136,37 +136,35 @@ def test_ncsf_rejects_a_z_score_in_both_builders(z_score_x: str):
 
 
 def test_marginal_trainer_exhausted_epoch_budget_returns_the_best_weights():
-    """A run that hits `max_num_epochs` must warn and end on its best weights.
+    """A run that hits `max_num_epochs` must warn, train exactly that many epochs,
+    and end on its best weights.
 
-    The trainer has its own training loop, whose condition short-circuits like the
-    shared one in `NeuralInference`: `_converged` never scores the final epoch.
+    The trainer has its own copy of the training loop in `NeuralInference`.
     """
     torch.manual_seed(0)
     x = torch.randn(200, 2)
 
     trainer = MarginalTrainer(show_progress_bars=False)
     trainer.append_samples(x)
+    with pytest.raises(ValueError, match="max_num_epochs"):
+        trainer.train(max_num_epochs=0)
     with pytest.warns(UserWarning, match="max_num_epochs"):
         trainer.train(max_num_epochs=2, stop_after_epochs=50)
 
-    assert trainer.epoch > 2, "the budget must run out for this to test anything"
+    assert trainer.epoch == 2
+    assert len(trainer._summary["training_loss"]) == 2
     final = trainer._neural_net.state_dict()
     assert all(
         torch.equal(final[k], v) for k, v in trainer._best_model_state_dict.items()
     )
 
 
-@pytest.mark.parametrize("x_shape", [(100,), (100, 2, 3)])
-def test_marginal_trainer_flattens_each_row(x_shape):
-    """Test that marginal flows train on flat rows and score one value per row."""
-    x = torch.randn(x_shape)
-    num_features = x[0].numel()
+def test_marginal_trainer_scores_one_value_per_row():
+    """Test that marginal flows score and sample one row per sample."""
+    x = torch.randn(100, 3)
     trainer = MarginalTrainer(show_progress_bars=False)
     with pytest.warns(UserWarning, match="max_num_epochs"):
         est = trainer.append_samples(x).train(max_num_epochs=1)
-    assert est.input_shape == torch.Size([num_features])
-    assert est.log_prob(x[:10].reshape(10, -1)).shape == (10,)
-    assert est.sample((10,)).shape == (10, num_features)
-    if num_features == 1:
-        with pytest.raises(ValueError, match="does not match"):
-            est.log_prob(x[:10])
+    assert est.input_shape == torch.Size([3])
+    assert est.log_prob(x[:10]).shape == (10,)
+    assert est.sample((10,)).shape == (10, 3)
