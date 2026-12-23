@@ -25,6 +25,7 @@ from sbi.utils.sbiutils import (
     get_simulations_since_round,
     handle_invalid_x,
     log_prob_or_potential,
+    log_prob_within_support,
     within_support,
 )
 from sbi.utils.torchutils import (
@@ -950,7 +951,7 @@ class RestrictedPrior(Distribution):
         with torch.set_grad_enabled(track_gradients):
             # A univariate prior or an `accept_reject_fn` can return shape (N, 1).
             batch_shape = theta.shape[:-1]
-            prior_log_prob = self._prior.log_prob(theta).reshape(batch_shape)
+            prior_log_prob = log_prob_within_support(self._prior, theta)
             # The restriction is a mask without a gradient. A classifier needs shape
             # (N, dim), but the FNPE iid score passes (N, 1, dim).
             with torch.no_grad():

@@ -19,7 +19,7 @@ from sbi.neural_nets.estimators.base import (
 from sbi.neural_nets.estimators.shape_handling import reshape_to_sample_batch_event
 from sbi.neural_nets.net_builders.estimator_configs import DensityConfigBase
 from sbi.sbi_types import Tracker
-from sbi.utils.sbiutils import del_entries
+from sbi.utils.sbiutils import del_entries, log_prob_within_support
 
 
 class NPE_B(PosteriorEstimatorTrainer):
@@ -146,7 +146,7 @@ class NPE_B(PosteriorEstimatorTrainer):
         # meaning that theta is out of the prior range (the weight is thus 0)
         # A 1-D prior or proposal without `Independent` returns shape (N, 1).
         num_theta = theta.shape[0]
-        log_prior = self._prior.log_prob(theta).reshape(num_theta)
+        log_prior = log_prob_within_support(self._prior, theta).reshape(num_theta)
         utils.assert_not_nan_or_plus_inf(
             log_prior, "prior log probs of proposal samples"
         )
@@ -173,7 +173,13 @@ class NPE_B(PosteriorEstimatorTrainer):
         for k, (_, density) in enumerate(appends):
             # we accept the k th proposal log prob to be -Inf at theta
             # meaning that theta is out of the k th proposal range
-            log_previous_proposals[:, k] = density.log_prob(theta).reshape(num_theta)
+            # The prior of a round without a proposal sees the theta of all rounds.
+            log_proposal = (
+                log_prob_within_support(density, theta)
+                if isinstance(density, Distribution)
+                else density.log_prob(theta)
+            )
+            log_previous_proposals[:, k] = log_proposal.reshape(num_theta)
             utils.assert_not_nan_or_plus_inf(
                 log_previous_proposals[:, k], "proposal log probs of proposal samples"
             )

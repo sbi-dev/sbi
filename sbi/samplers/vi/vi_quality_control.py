@@ -15,7 +15,11 @@ from sbi.samplers.importance.importance_sampling import (
     importance_sample,
     largest_weight_indices,
 )
-from sbi.utils.sbiutils import has_prior_restriction, within_support
+from sbi.utils.sbiutils import (
+    _within_base_support,
+    has_prior_restriction,
+    within_support,
+)
 
 _QUALITY_METRIC = {}
 _METRIC_MESSAGE = {}
@@ -84,7 +88,7 @@ def basic_checks(posterior, N: int = int(5e4)):
         has_support = True
     except (NotImplementedError, AttributeError):
         has_support = False
-    if has_support and not prior.support.check(samples).all():  # type: ignore
+    if has_support and not _within_base_support(prior, samples).all():
         raise QualityControlError(
             "Some of the samples are not within the prior support."
         )

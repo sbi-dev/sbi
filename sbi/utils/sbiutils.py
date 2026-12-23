@@ -40,6 +40,16 @@ from torch.optim.adam import Adam
 from sbi import __version__
 from sbi.sbi_types import TorchTransform
 from sbi.utils.pbar import end_progress_line, print_progress
+from sbi.utils.prior_support import (  # noqa: F401
+    log_prob_within_support,
+    support_bijection,
+    support_is_bounded,
+    support_is_discrete,
+    within_support,
+)
+from sbi.utils.prior_support import (  # noqa: F401
+    within_base_support as _within_base_support,
+)
 from sbi.utils.torchutils import unwrap_mixture_support
 
 _T = TypeVar("_T")
@@ -1118,25 +1128,7 @@ def prior_support_is_bounded(prior: Any) -> Optional[bool]:
         False if the support is the real space, True otherwise, and None if the prior
         does not define a `support`.
     """
-    if prior is None:
-        return False
-    try:
-        support = prior.support
-    except (NotImplementedError, AttributeError):
-        return None
-    return not _constraint_is_real(support)
-
-
-def _constraint_is_real(constraint: constraints.Constraint) -> bool:
-    """Return whether a constraint is the real space.
-
-    The `cat` support of a `MultipleIndependent` prior is real only if every part is.
-    """
-    while hasattr(constraint, "base_constraint"):
-        constraint = constraint.base_constraint
-    if isinstance(constraint, constraints._Cat):
-        return all(_constraint_is_real(c) for c in constraint.cseq)
-    return isinstance(constraint, constraints._Real)
+    return support_is_bounded(prior)
 
 
 def has_prior_restriction(prior: Any) -> bool:
@@ -1152,91 +1144,6 @@ def has_prior_restriction(prior: Any) -> bool:
     if isinstance(prior, MultipleIndependent):
         return any(has_prior_restriction(dist) for dist in prior.dists)
     return isinstance(prior, RestrictedPrior)
-
-
-def within_support(distribution: Any, samples: Tensor) -> Tensor:
-    """
-    Return whether the samples are within the support or not.
-
-    If first checks whether the `distribution` has a `support` attribute (as is the
-    case for `torch.distribution`). If it does not, it evaluates the log-probabilty and
-    returns whether it is finite or not (this handles e.g. `NeuralPosterior`). Only
-    checking whether the log-probabilty is not `-inf` will not work because, as of
-    torch v1.8.0, a `torch.distribution` will throw an error at `log_prob()` when the
-    sample is out of the support (see #451). In `process_prior()`, we set
-    `validate_args=False`. This would take care of this, but requires running
-    `process_prior()` and otherwise throws a cryptic error.
-
-    Args:
-        distribution: Distribution under which to evaluate the `samples`, e.g., a
-            PyTorch distribution or NeuralPosterior.
-        samples: Samples at which to evaluate.
-
-    Returns:
-        Tensor of bools indicating whether each sample was within the support.
-    """
-    if distribution is None:
-        return torch.ones(samples.shape[:-1], dtype=torch.bool, device=samples.device)
-
-    # Their `support` describes the base prior, for the parameter transforms.
-    if has_prior_restriction(distribution):
-        from sbi.utils.restriction_estimator import RestrictedPrior
-        from sbi.utils.user_input_checks_utils import PytorchReturnTypeWrapper
-
-        if isinstance(distribution, RestrictedPrior):
-            return distribution._within_restriction(samples)
-        if isinstance(distribution, PytorchReturnTypeWrapper):
-            return within_support(distribution.prior, samples)
-        parts = samples.split(distribution.dims_per_dist, dim=-1)
-        masks = [
-            within_support(dist, part).reshape(samples.shape[:-1])
-            for dist, part in zip(distribution.dists, parts, strict=True)
-        ]
-        return torch.stack(masks).all(dim=0)
-    return _within_base_support(distribution, samples)
-
-
-def _within_base_support(distribution: Any, samples: Tensor) -> Tensor:
-    """Like `within_support()`, but ignores the restriction of a `RestrictedPrior`."""
-    # Try to check using the support property, use log prob method otherwise.
-    # Before torch v1.7.0, `support.check()` returned bools for every element.
-    # From v1.8.0 on, it directly considers all dimensions of a sample. E.g.,
-    # for a single sample in 3D, v1.7.0 would return [[True, True, True]] and
-    # v1.8.0 would return [True]. However, Pyro distributions would still
-    # return [[True, True, True]]. This is relevant for `ImproperEmpirical`
-    # distributions in SBI, which are used in SNPE.
-    try:
-        sample_check = distribution.support.check(samples)
-        if sample_check.shape == samples.shape:
-            sample_check = torch.all(sample_check, dim=-1)
-        return sample_check
-
-    # Falling back to log prob method of either the NeuralPosterior's net, or of a
-    # custom wrapper distribution's.
-    except (NotImplementedError, AttributeError):
-        return torch.isfinite(distribution.log_prob(samples))
-
-
-def log_prob_within_support(distribution: Any, samples: Tensor) -> Tensor:
-    r"""Return one log probability per sample, $-\infty$ outside of the support.
-
-    sbi turns off the argument validation of priors. Without it, the `log_prob()` of
-    some PyTorch distributions (e.g., `Exponential` or `Weibull`) is finite outside of
-    the support, and that of others (e.g., `LogNormal`) is NaN.
-
-    Args:
-        distribution: Distribution under which to evaluate the `samples`.
-        samples: Samples of shape `(batch_dim, event_dim)`.
-
-    Returns:
-        Log probabilities of shape `(batch_dim,)`.
-    """
-    log_probs = distribution.log_prob(samples)
-    # Distributions with batch_shape [1] return one log prob per dimension.
-    if log_probs.dim() > 1:
-        log_probs = log_probs.sum(-1)
-    in_support = within_support(distribution, samples).to(log_probs.device)
-    return log_probs.masked_fill(~in_support.reshape(log_probs.shape), float("-inf"))
 
 
 def warn_if_outside_prior_support(
@@ -1431,8 +1338,8 @@ def mcmc_transform(
                 return torch_tf.identity_transform
             return torch_tf.AffineTransform(loc=prior_mean, scale=prior_std)
 
-        support_is_bounded = prior_support_is_bounded(prior)
-        if support_is_bounded is None:
+        is_bounded = prior_support_is_bounded(prior)
+        if is_bounded is None:
             warnings.warn(
                 "The passed prior has no support property, transform will be "
                 "constructed from mean and std. If the passed prior is supposed to be "
@@ -1440,9 +1347,13 @@ def mcmc_transform(
                 stacklevel=2,
             )
         # Unbounded and discrete supports are z-scored, which `biject_to()` does not do.
-        if support_is_bounded and not getattr(prior.support, "is_discrete", False):
-            support = unwrap_mixture_support(prior.support, prior.event_shape, device)
-            transform = biject_to(support)
+        if is_bounded and not support_is_discrete(prior):
+            transform = support_bijection(prior, device)
+            if transform is None:
+                support = unwrap_mixture_support(
+                    prior.support, prior.event_shape, device
+                )
+                transform = biject_to(support)
         else:
             transform = prior_mean_std_transform()
     else:

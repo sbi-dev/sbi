@@ -37,8 +37,7 @@ from sbi.samplers.vi.vi_utils import (
     filter_kwargs_for_func,
 )
 from sbi.sbi_types import Array
-from sbi.utils.sbiutils import has_prior_restriction
-from sbi.utils.torchutils import set_validate_args
+from sbi.utils.sbiutils import has_prior_restriction, log_prob_within_support
 from sbi.utils.user_input_checks import check_prior
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
 
@@ -141,9 +140,6 @@ class DivergenceOptimizer(ABC):
         self.retain_graph = kwargs.get("retain_graph", False)
         self._kwargs = kwargs
 
-        if prior is not None:
-            set_validate_args(self.prior, False)  # type: ignore
-
         # Manage modules - only add q if it's an nn.Module (not for external dists)
         from torch.nn import Module as TorchModule
 
@@ -234,8 +230,12 @@ class DivergenceOptimizer(ABC):
                 samples = self.q.rsample(torch.Size((32,)))
                 logq = self.q.log_prob(samples)
 
-            logp = initial_target.log_prob(samples)
-            loss = -torch.mean(logp - logq)
+            # Samples on the boundary of the support, after rounding, do not count.
+            logp = log_prob_within_support(initial_target, samples)
+            inside = torch.isfinite(logp)
+            if not inside.any():
+                continue
+            loss = -torch.mean(logp[inside] - logq[inside])
 
             loss.backward(retain_graph=self.retain_graph)
             self._optimizer.step()

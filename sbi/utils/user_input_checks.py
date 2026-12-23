@@ -20,12 +20,12 @@ from torch import Tensor, float32, nn
 from torch.distributions import Distribution, Independent, Uniform
 
 from sbi.sbi_types import Array, CustomPrior
+from sbi.utils.prior_support import validate_prior_support
 from sbi.utils.sbiutils import within_support
 from sbi.utils.torchutils import (
     BoxUniform,
     atleast_2d,
     canonical_device,
-    set_validate_args,
 )
 from sbi.utils.user_input_checks_utils import (
     CustomPriorWrapper,
@@ -41,7 +41,13 @@ if TYPE_CHECKING:
 
 
 def check_prior(prior: Any) -> None:
-    """Assert that prior is a PyTorch distribution (or pass if None)."""
+    """Check that prior is a PyTorch distribution with a usable support.
+
+    Raises:
+        AssertionError: If the prior is not a PyTorch distribution (or None).
+        ValueError: If sbi cannot decide which parameters the prior allows, see
+            `validate_prior_support()`.
+    """
 
     if prior is None:
         pass
@@ -51,6 +57,7 @@ def check_prior(prior: Any) -> None:
         ), """Prior must be a PyTorch Distribution. Use
         `sbi.utils.user_input_checks.process_prior` for wrapping custom priors and
         lists of independent priors."""
+        validate_prior_support(prior)
 
 
 def reject_scalar_prior(prior: Optional[Distribution]) -> None:
@@ -202,6 +209,7 @@ def process_custom_prior(
         prior, custom_prior_wrapper_kwargs
     )
     check_prior_return_type(prior)
+    validate_prior_support(prior)
     theta_numel = prior.sample().numel()
 
     return prior, theta_numel, is_prior_numpy
@@ -273,9 +281,9 @@ def process_pytorch_prior(prior: Distribution) -> Tuple[Distribution, int, bool]
         prior_returns_numpy: False.
     """
 
-    # Turn off validation of input arguments to allow `log_prob()` on samples outside
-    # of the support.
-    set_validate_args(prior, False)
+    # Before the checks below sample and evaluate the prior: they would fail with
+    # PyTorch's error for a prior that sbi rejects for a reason it can name.
+    validate_prior_support(prior)
 
     # Reject unwrapped scalar priors.
     # This will reject Uniform priors with dimension larger than 1.
@@ -309,11 +317,11 @@ def process_pytorch_prior(prior: Distribution) -> Tuple[Distribution, int, bool]
     # Potentially required wrapper if the prior returns an additional sample dimension
     # for `.log_prob()`. Prefer `Independent`: the vector field methods recognise it
     # and use exact formulas for it.
-    if prior.log_prob(prior.sample(torch.Size((10,)))).shape == torch.Size([10, 1]):
+    if prior.log_prob(_sample_within_support(prior, 10)).shape == torch.Size([10, 1]):
         if prior.batch_shape == torch.Size([1]):
             prior = Independent(prior, 1, validate_args=False)
         else:
-            prior = OneDimPriorWrapper(prior, validate_args=False)
+            prior = OneDimPriorWrapper(prior)
 
     theta_numel = prior.sample().numel()
 
@@ -485,7 +493,7 @@ def check_prior_batch_behavior(prior) -> None:
 
     # Check for correct batch size in .sample and .log_prob
     num_samples = 1
-    theta = prior.sample((num_samples,))
+    theta = _sample_within_support(prior, num_samples)
     log_probs = prior.log_prob(theta)
 
     assert (
@@ -504,6 +512,22 @@ def check_prior_batch_behavior(prior) -> None:
     assert num_log_probs == num_samples, (
         "prior.log_prob must return as many log probs as samples."
     )
+
+
+def _sample_within_support(prior, num_samples: int, max_num_tries: int = 10):
+    """Return prior samples to evaluate the prior at.
+
+    Samples of a valid prior can round onto the boundary of its support, where a
+    PyTorch distribution with argument validation raises.
+    """
+    theta = prior.sample((num_samples,))
+    if not isinstance(prior, Distribution):
+        return theta
+    for _ in range(max_num_tries):
+        if within_support(prior, theta).all():
+            break
+        theta = prior.sample((num_samples,))
+    return theta
 
 
 def check_prior_support(prior):
