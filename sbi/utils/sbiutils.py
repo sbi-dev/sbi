@@ -40,7 +40,7 @@ from torch.optim.adam import Adam
 from sbi import __version__
 from sbi.sbi_types import TorchTransform
 from sbi.utils.pbar import end_progress_line, print_progress
-from sbi.utils.torchutils import unwrap_mixture_support
+from sbi.utils.torchutils import canonical_device, unwrap_mixture_support
 
 _T = TypeVar("_T")
 logger = logging.getLogger(__name__)
@@ -191,10 +191,7 @@ def warn_if_invalid_for_zscoring(
         )
         return
 
-    std = x.std(0)
-
-    # Check for constant features (zero std)
-    constant_dims = torch.where(std < 1e-14)[0]
+    constant_dims = torch.where(_is_constant(x))[0]
     if len(constant_dims) > 0:
         warnings.warn(
             f"Data has constant values in dimension(s) {constant_dims.tolist()}. "
@@ -212,7 +209,7 @@ def warn_if_invalid_for_zscoring(
     iqr = q3 - q1
 
     # For dimensions with zero IQR (e.g., discrete data), skip outlier check
-    valid_iqr = iqr > 1e-14
+    valid_iqr = iqr > 0
     if not valid_iqr.any():
         return
 
@@ -342,7 +339,7 @@ def assert_transform_to_unconstrained_supported(
 def standardizing_transform(
     batch_t: Tensor,
     structured_dims: bool = False,
-    min_std: float = 1e-14,
+    min_std: Optional[float] = None,
 ) -> "StandardizingTransform":
     """Builds standardizing transform for nflows
 
@@ -352,8 +349,9 @@ def standardizing_transform(
         structured_dims: Whether data dimensions are structured (e.g., time-series,
             images), which uses one mean and one std over all values of the batch, or
             independent (default), which z-scores dimensions independently.
-        min_std:  Minimum value of the standard deviation to use when z-scoring to
-            avoid division by zero.
+        min_std: Minimum of the standard deviation, to avoid division by zero. If
+            None, 1e-14 times the data's largest absolute value, so that data at a
+            tiny scale (e.g. ~1e-22) is standardized too.
 
     Returns:
         Affine transform for z-scoring
@@ -364,7 +362,7 @@ def standardizing_transform(
 def standardizing_transform_zuko(
     batch_t: Tensor,
     structured_dims: bool = False,
-    min_std: float = 1e-14,
+    min_std: Optional[float] = None,
 ) -> "ZukoStandardizingTransform":
     """Builds standardizing transform for Zuko flows
 
@@ -374,8 +372,9 @@ def standardizing_transform_zuko(
         structured_dims: Whether data dimensions are structured (e.g., time-series,
             images), which uses one mean and one std over all values of the batch, or
             independent (default), which z-scores dimensions independently.
-        min_std:  Minimum value of the standard deviation to use when z-scoring to
-            avoid division by zero.
+        min_std: Minimum of the standard deviation, to avoid division by zero. If
+            None, 1e-14 times the data's largest absolute value, so that data at a
+            tiny scale (e.g. ~1e-22) is standardized too.
 
     Returns:
         Affine transform for z-scoring
@@ -455,6 +454,60 @@ def biject_transform_zuko(
     )
 
 
+def _z_score_std(
+    centered: Tensor,
+    mean: Tensor,
+    dims: Union[int, Tuple[int, ...]],
+    count: Union[int, Tensor],
+    largest: Tensor,
+    skip: Tensor,
+    min_std: Optional[float],
+    unit_std_for_constant: bool = True,
+) -> Tensor:
+    """Standard deviation for z-scoring, shared by all z-scoring statistics.
+
+    Args:
+        centered: Deviations from the mean, zero where a value is missing.
+            Overwritten, to save memory.
+        mean: Mean of each feature, to detect spreads that are only rounding.
+        dims: Dimensions to reduce over.
+        count: Number of values per feature.
+        largest: Largest absolute value per feature, for the units and the floor.
+        skip: Features without a usable spread, e.g. constant ones.
+        min_std: Absolute floor of the std. If None, 1e-14 times `largest`.
+        unit_std_for_constant: Whether skipped features, and those whose spread is
+            below the float resolution of their mean, get std one. If False, they
+            get std zero, raised to the floor.
+    """
+    # Square in power-of-two units, so ~1e-22 values don't underflow.
+    # Compute at least in float32, so float16 neither overflows nor underflows.
+    dtype = centered.dtype
+    wide = torch.promote_types(dtype, torch.float32)
+    largest = largest.detach().to(wide)
+    unit = torch.exp2(torch.floor(torch.log2(largest)) - 1)
+    # All-zero data, or a unit that underflows for subnormal data.
+    unit = unit.clamp(min=torch.finfo(wide).tiny)
+    num_minus_one = torch.as_tensor(count, device=unit.device) - 1
+    # In place: both callers own `centered`, which is as large as the data.
+    var = centered.to(wide).div_(unit).pow_(2).sum(dim=dims)
+    var = var / num_minus_one.clamp(min=1)
+    if min_std is None:
+        floor = 1e-14 * torch.where(largest > 0, largest, torch.ones_like(largest))
+    else:
+        floor = torch.full_like(unit, min_std)
+    floor = floor.clamp(min=torch.finfo(dtype).tiny).to(dtype)
+
+    if unit_std_for_constant:
+        # A spread below the float resolution of the mean is rounding, not data.
+        resolution = torch.finfo(dtype).eps * mean.to(wide) / unit
+        skip = skip | (var <= resolution**2)
+    # Replace the variance before the sqrt, whose gradient at zero is infinite.
+    std = (torch.where(skip, torch.ones_like(var), var).sqrt() * unit).to(dtype)
+    _warn_if_below_resolution(mean, std, skip)
+    fallback = torch.ones_like(std) if unit_std_for_constant else floor
+    return torch.where(skip, fallback, torch.maximum(std, floor))
+
+
 def _is_constant(values: Tensor) -> Tensor:
     """Return whether each feature of `values` (batch, features) has one value."""
     return values.amax(dim=0) == values.amin(dim=0)
@@ -463,7 +516,7 @@ def _is_constant(values: Tensor) -> Tensor:
 def z_standardization(
     batch_t: Tensor,
     structured_dims: bool = False,
-    min_std: float = 1e-14,
+    min_std: Optional[float] = None,
     unit_std_for_constant: bool = True,
 ) -> Tuple[Tensor, Tensor]:
     """Computes mean and standard deviation for z-scoring
@@ -474,8 +527,11 @@ def z_standardization(
         structured_dims: Whether data dimensions are structured (e.g., time-series,
             images), which uses one mean and one std over all values of the batch, or
             independent (default), which z-scores dimensions independently.
-        min_std:  Minimum value of the standard deviation to use when z-scoring to
-            avoid division by zero.
+        min_std: Minimum of the standard deviation, to avoid division by zero. If
+            None, 1e-14 times the data's largest absolute value, so that data at a
+            tiny scale (e.g. ~1e-22) is standardized too. With
+            `unit_std_for_constant`, constant features get std one even if
+            `min_std` is larger.
         unit_std_for_constant: Whether constant features, also those that vary only
             by rounding, get std one, as in scikit-learn's `StandardScaler`, so they
             are centred but not rescaled. If False, they keep their own spread,
@@ -504,21 +560,27 @@ def z_standardization(
         )
         return t_mean, torch.ones_like(t_mean)
 
-    equal = _is_constant(values)
+    # From the extremes, without a copy of the data as `values.abs()` would make.
+    highest, lowest = values.amax(dim=0), values.amin(dim=0)
+    equal = highest == lowest
+    largest = torch.maximum(highest.abs(), lowest.abs())
     # The float32 mean of equal values is off by rounding, so take the value itself.
     t_mean = torch.where(equal, values[0], t_mean)
     values.sub_(t_mean)  # `valid_t` is a copy of the batch
-    t_mean = t_mean + values.mean(dim=0)
-    t_std = values.std(dim=0)
-    if unit_std_for_constant:
-        # A spread below the float resolution of the mean is rounding, not data.
-        rounding = t_std <= torch.finfo(values.dtype).eps * t_mean.abs()
-        _warn_if_below_resolution(t_mean, t_std, equal | rounding)
-        t_std = torch.where(equal | rounding, torch.ones_like(t_std), t_std)
-    else:
-        _warn_if_below_resolution(t_mean, t_std, equal)
-        t_std = torch.where(equal, torch.zeros_like(t_std), t_std)
-    return t_mean, t_std.clamp(min=min_std)
+    residual = values.mean(dim=0)
+    values.sub_(residual)
+    t_mean = t_mean + residual
+    t_std = _z_score_std(
+        values,
+        t_mean,
+        0,
+        len(values),
+        largest,
+        equal,
+        min_std,
+        unit_std_for_constant,
+    )
+    return t_mean, t_std
 
 
 def _warn_if_below_resolution(mean: Tensor, std: Tensor, skip: Tensor) -> None:
@@ -673,7 +735,7 @@ def nan_tolerant_input_net(net: Optional[nn.Module]) -> Optional[nn.Module]:
 def standardizing_net(
     batch_t: Tensor,
     structured_dims: bool = False,
-    min_std: float = 1e-14,
+    min_std: Optional[float] = None,
 ) -> nn.Module:
     """Builds standardizing network
 
@@ -683,8 +745,9 @@ def standardizing_net(
         structured_dims: Whether data dimensions are structured (e.g., time-series,
             images), which uses one mean and one std over all values of the batch, or
             independent (default), which z-scores dimensions independently.
-        min_std:  Minimum value of the standard deviation to use when z-scoring to
-            avoid division by zero.
+        min_std: Minimum of the standard deviation, to avoid division by zero. If
+            None, 1e-14 times the data's largest absolute value, so that data at a
+            tiny scale (e.g. ~1e-22) is standardized too.
 
     Returns:
         Neural network module for z-scoring
@@ -695,8 +758,8 @@ def standardizing_net(
     nan_in_stats = torch.logical_or(torch.isnan(t_mean).any(), torch.isnan(t_std).any())
     assert not nan_in_stats, """Training data mean or std for standardizing net must not
                             contain NaNs. In case you are encoding missing trials with
-                            NaNs, consider setting z_score_x='none' to disable
-                            z-scoring."""
+                            NaNs, use a `PermutationInvariantEmbedding`, which z-scores
+                            over the real trials, or set z_score_x='none'."""
 
     return Standardize(t_mean, t_std)
 
@@ -717,6 +780,10 @@ def build_z_scored_embedding_net(
             - `structured`: treat dimensions as related, therefore compute mean and std
             over the entire batch, instead of per-dimension. Should be used when each
             sample is, for example, a time series or an image.
+            For a `PermutationInvariantEmbedding`, the statistics come from all real
+            trials pooled over the trial axis, and trials with NaN or Inf, e.g.,
+            padded trials, are left out. The z-scoring then does not depend on
+            the order or the number of the trials.
         embedding_net: Embedding net that receives the (z-scored) inputs.
 
     Returns:
@@ -737,10 +804,37 @@ def build_z_scored_embedding_net(
         )
     z_score_bool, structured = z_score_parser(z_score)
     if z_score_bool:
-        embedding_net = nn.Sequential(
-            standardizing_net(batch, structured), embedding_net
-        )
+        if _receives_trials(embedding_net):
+            standardize = _trial_standardizing_net(batch, structured)
+        else:
+            standardize = standardizing_net(batch, structured)
+        embedding_net = nn.Sequential(standardize, embedding_net)
     return embedding_net
+
+
+def _receives_trials(embedding_net: nn.Module) -> bool:
+    """Return whether a `PermutationInvariantEmbedding` receives the raw input,
+    also inside an `nn.Sequential`."""
+    # Imported here: the embedding nets import this module.
+    from sbi.neural_nets.embedding_nets import PermutationInvariantEmbedding
+
+    net = nan_tolerant_input_net(embedding_net)
+    return isinstance(net, PermutationInvariantEmbedding)
+
+
+def _trial_standardizing_net(batch: Tensor, structured_dims: bool) -> Standardize:
+    """Z-scoring layer for iid trials along axis 1 of `batch`.
+
+    The statistics come from all real trials pooled over the trial axis, so they
+    broadcast over any number and order of trials. Trials with NaN or Inf, e.g.,
+    padded trials, are left out, so the statistics also exist when no simulation
+    is complete.
+    """
+    t_mean, t_std = z_standardization(batch.flatten(0, 1), structured_dims)
+    if not structured_dims:
+        # Add the trial axis to broadcast over the trials.
+        t_mean, t_std = t_mean.unsqueeze(0), t_std.unsqueeze(0)
+    return Standardize(t_mean, t_std)
 
 
 def handle_invalid_x(
@@ -752,6 +846,9 @@ def handle_invalid_x(
 
     Note: If `exclude_invalid_x` is False, then mask will be True everywhere, ignoring
         potential NaNs and Infs.
+
+    Raises:
+        ValueError: If no valid simulation is left.
     """
 
     batch_size = x.shape[0]
@@ -769,13 +866,15 @@ def handle_invalid_x(
     if exclude_invalid_x:
         is_valid_x = ~x_is_nan & ~x_is_inf
     else:
-        is_valid_x = ones(batch_size, dtype=torch.bool)
+        is_valid_x = ones(batch_size, dtype=torch.bool, device=x.device)
 
-    assert (
-        is_valid_x.sum() > 0
-    ), """No valid data entries left after excluding NaNs and Infs. In case you are
-        encoding missing trials with NaNs consider setting exclude_invalid_x=False and
-        z_score_x = 'none' to disable z-scoring."""
+    if is_valid_x.sum() == 0:
+        raise ValueError(
+            "No valid data entries left after excluding NaNs and Infs. In case you "
+            "are encoding missing trials with NaNs, set exclude_invalid_x=False and "
+            "use a `PermutationInvariantEmbedding`, which z-scores over the real "
+            "trials."
+        )
 
     return is_valid_x, num_nans, num_infs
 
@@ -826,17 +925,38 @@ def handle_invalid_inputs_for_simformer(
 
 
 def npe_msg_on_invalid_x(
-    num_nans: int, num_infs: int, exclude_invalid_x: bool, algorithm: str
+    num_nans: int,
+    num_infs: int,
+    exclude_invalid_x: bool,
+    algorithm: str,
+    nan_padding: bool = False,
 ) -> None:
     """Warn if there are NaNs or Infs, appropriate to single-round NPE.
 
     NPE allows to discard invalid simulations. Thus, we simply warn if invalid
     simulations are found (and they are removed from the dataset in
     `append_simulations()`.
+
+    With `nan_padding=True`, the embedding net of `x` accepts NaN input, e.g.,
+    NaN-padded trials. Simulations with NaN are then valid input: keeping them
+    with `exclude_invalid_x=False` is not warned about, and excluding them is.
     """
 
     if num_nans + num_infs > 0:
-        if exclude_invalid_x:
+        if nan_padding and num_infs == 0:
+            if exclude_invalid_x:
+                logger.warning(
+                    f"Found {num_nans} simulations with NaN. They will be excluded "
+                    "from training, although the embedding net accepts NaN, e.g., "
+                    "as padded trials. Pass `exclude_invalid_x=False` to train on "
+                    "them."
+                )
+            else:
+                logger.info(
+                    f"Found {num_nans} simulations with NaN. They are kept, because "
+                    "the embedding net accepts NaN, e.g., as padded trials."
+                )
+        elif exclude_invalid_x:
             logger.warning(
                 f"Found {num_nans} NaN simulations and {num_infs} Inf simulations. "
                 "They will be excluded from training."
@@ -910,12 +1030,22 @@ def get_simulations_since_round(
             indicates which round the data is from.
         starting_round_index: From which round onwards to return the data. We start
             counting from 0.
+
+    Raises:
+        ValueError: If the selected entries are stored on different devices.
     """
-    return torch.cat([
+    selected = [
         t
         for t, r in zip(data, data_round_indices, strict=False)
         if r >= starting_round_index
-    ])
+    ]
+    devices = sorted({canonical_device(t.device) for t in selected})
+    if len(devices) > 1:
+        raise ValueError(
+            "The selected simulations are stored on different devices: "
+            f"{', '.join(devices)}. Store all simulations on one device."
+        )
+    return torch.cat(selected)
 
 
 def mask_sims_from_prior(round_: int, num_simulations: int) -> Tensor:
@@ -1152,6 +1282,28 @@ def _within_base_support(distribution: Any, samples: Tensor) -> Tensor:
     # custom wrapper distribution's.
     except (NotImplementedError, AttributeError):
         return torch.isfinite(distribution.log_prob(samples))
+
+
+def log_prob_within_support(distribution: Any, samples: Tensor) -> Tensor:
+    r"""Return one log probability per sample, $-\infty$ outside of the support.
+
+    sbi turns off the argument validation of priors. Without it, the `log_prob()` of
+    some PyTorch distributions (e.g., `Exponential` or `Weibull`) is finite outside of
+    the support, and that of others (e.g., `LogNormal`) is NaN.
+
+    Args:
+        distribution: Distribution under which to evaluate the `samples`.
+        samples: Samples of shape `(batch_dim, event_dim)`.
+
+    Returns:
+        Log probabilities of shape `(batch_dim,)`.
+    """
+    log_probs = distribution.log_prob(samples)
+    # Distributions with batch_shape [1] return one log prob per dimension.
+    if log_probs.dim() > 1:
+        log_probs = log_probs.sum(-1)
+    in_support = within_support(distribution, samples).to(log_probs.device)
+    return log_probs.masked_fill(~in_support.reshape(log_probs.shape), float("-inf"))
 
 
 def warn_if_outside_prior_support(
@@ -1490,7 +1642,8 @@ class ImproperEmpirical(Distribution):
             The variance of the empirical distribution, zero for constant features.
         """
         if weights is None:
-            variance = torch.var(values, dim=0)
+            # A single sample has no spread: skip the bias correction, which warns.
+            variance = torch.var(values, dim=0, correction=min(1, len(values) - 1))
         else:
             normalized_weights = torch.nn.functional.softmax(weights, dim=0)
             variance = torch.sum(

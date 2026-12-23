@@ -26,7 +26,11 @@ from sbi.utils.sbiutils import (
     mcmc_transform,
     within_support,
 )
-from sbi.utils.torchutils import ensure_theta_batched, infer_module_device
+from sbi.utils.torchutils import (
+    ensure_theta_batched,
+    infer_module_device,
+    process_device,
+)
 
 
 def posterior_estimator_based_potential(
@@ -34,6 +38,7 @@ def posterior_estimator_based_potential(
     prior: Distribution,
     x_o: _DeprecatedXo = _UNSET,
     enable_transform: bool = True,
+    device: Optional[Union[str, torch.device]] = None,
 ) -> Tuple[PosteriorBasedPotential, TorchTransform]:
     r"""Returns the potential for posterior-based methods.
 
@@ -49,13 +54,19 @@ def posterior_estimator_based_potential(
         x_o: Deprecated, will be removed in sbi 0.29. Use `potential_fn.bind(x_o)`.
         enable_transform: Whether to transform parameters to unconstrained space.
             When False, an identity transform will be returned for `theta_transform`.
+        device: Device of the potential and the transform. If None, the device of
+            `posterior_estimator` is used.
 
     Returns:
         The potential function and a transformation that maps
         to unconstrained space.
     """
 
-    device = infer_module_device(posterior_estimator, fallback="cpu")
+    device = (
+        infer_module_device(posterior_estimator, fallback="cpu")
+        if device is None
+        else process_device(device)
+    )
 
     potential_fn = PosteriorBasedPotential(
         posterior_estimator, prior, x_o, device=device

@@ -589,7 +589,7 @@ def build_zuko_nsf(
     ] = "independent",
     z_score_y: Literal["none", "independent", "structured"] = "independent",
     hidden_features: Union[Sequence[int], int] = 50,
-    num_transforms: int = 5,
+    num_transforms: int = 3,
     embedding_net: nn.Module = nn.Identity(),
     num_bins: int = 10,
     randperm: bool = False,
@@ -623,7 +623,7 @@ def build_zuko_nsf(
         z_score_y: Whether to z-score ys passing into the network, same options as
             z_score_x.
         hidden_features: Hidden-layer widths (an int gives two layers). Defaults to 50.
-        num_transforms: The number of transformations in the flow. Defaults to 5.
+        num_transforms: The number of transformations in the flow. Defaults to 3.
         embedding_net: The embedding network to use. Defaults to nn.Identity().
         num_bins: The number of bins in the spline transformations. Defaults to 10.
         randperm: Whether to use random permutations in the flow. Defaults to False.
@@ -1122,6 +1122,8 @@ def build_tabpfn_flow(
     embedding_net: nn.Module = nn.Identity(),
     regressor_init_kwargs: Optional[dict] = None,
     max_context_size: int = 10_000,
+    discrete_dims: Optional[Sequence[int]] = None,
+    classifier_init_kwargs: Optional[dict] = None,
     **kwargs,
 ) -> TabPFNFlow:
     r"""Build a TabPFN-based conditional density estimator.
@@ -1138,8 +1140,14 @@ def build_tabpfn_flow(
         embedding_net: Optional embedding network for y.
         regressor_init_kwargs: Keyword arguments passed to `TabPFNRegressor`.
         max_context_size: Maximum number of context samples stored in the estimator.
-            If `batch_x`/`batch_y` are larger, only the first `max_context_size`
-            samples are used.
+            If `batch_x`/`batch_y` are larger, a random subset of
+            `max_context_size` samples is used (seed it with `torch.manual_seed`).
+        discrete_dims: Indices of the flattened dimensions of x modeled with
+            `TabPFNClassifier` instead of `TabPFNRegressor`. If `None`, every
+            integer-valued dimension with at most 10 distinct values in all of
+            `batch_x` (the classifier's class limit) is treated as discrete. Pass
+            `[]` to model all dimensions as continuous.
+        classifier_init_kwargs: Keyword arguments passed to `TabPFNClassifier`.
         **kwargs: Additional keyword arguments passed by higher-level builders and
             ignored for TabPFN.
 
@@ -1155,6 +1163,10 @@ def build_tabpfn_flow(
             f"got '{z_score_x}'. TabPFN performs extensive preprocessing internally."
         )
 
+    # Use all simulations here, not just the stored context: `filtered_direct`
+    # later picks contexts from all of them.
+    if discrete_dims is None:
+        discrete_dims = _infer_tabpfn_discrete_dims(batch_x)
     embedding_net = build_z_scored_embedding_net(batch_y, z_score_y, embedding_net)
     flow = TabPFNFlow(
         input_shape=batch_x[0].shape,
@@ -1162,14 +1174,26 @@ def build_tabpfn_flow(
         embedding_net=embedding_net,
         regressor_init_kwargs=regressor_init_kwargs,
         max_context_size=max_context_size,
+        discrete_dims=discrete_dims,
+        classifier_init_kwargs=classifier_init_kwargs,
     )
-
-    batch_x = batch_x[:max_context_size]
-    batch_y = batch_y[:max_context_size]
-
-    flow.set_context(batch_x, batch_y)
+    flow.set_context(*_random_context_subset(batch_x, batch_y, max_context_size))
 
     return flow
+
+
+def _random_context_subset(
+    theta: Tensor, x: Tensor, max_context_size: int
+) -> Tuple[Tensor, Tensor]:
+    """Return a random subset of at most `max_context_size` pairs as TabPFN context.
+
+    The subset follows the global torch RNG, so `torch.manual_seed` makes it
+    reproducible.
+    """
+    if theta.shape[0] <= max_context_size:
+        return theta, x
+    keep = torch.randperm(theta.shape[0])[:max_context_size]
+    return theta[keep], x[keep]
 
 
 def _zuko_hidden_layers(hidden_features: Union[Sequence[int], int]) -> List[int]:
@@ -1181,6 +1205,19 @@ def _zuko_hidden_layers(hidden_features: Union[Sequence[int], int]) -> List[int]
     if isinstance(hidden_features, int):
         return [hidden_features] * 2
     return list(hidden_features)
+
+
+def _infer_tabpfn_discrete_dims(batch_x: Tensor) -> list[int]:
+    """Return the integer-valued dimensions that TabPFNClassifier can model."""
+    max_num_classes = 10  # TabPFNClassifier's limit.
+    batch_x = batch_x.reshape(batch_x.shape[0], -1)
+    # Exact check: `_is_discrete`'s relative tolerance passes large fractional values.
+    is_integer = (batch_x == batch_x.round()).all(dim=0)
+    return [
+        dim
+        for dim in range(batch_x.shape[1])
+        if is_integer[dim] and batch_x[:, dim].unique().numel() <= max_num_classes
+    ]
 
 
 def _get_base_and_transforms(

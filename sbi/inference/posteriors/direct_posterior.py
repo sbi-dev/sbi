@@ -89,6 +89,7 @@ class DirectPosterior(NeuralPosterior):
             posterior_estimator,
             prior,
             enable_transform=enable_transform,
+            device=device,
         )
 
         super().__init__(

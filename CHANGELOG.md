@@ -1,21 +1,127 @@
 # Changelog
 
-## Unreleased
+## v0.28.1
+
+sbi 0.28.1 fixes more than 30 bugs found since 0.28.0, many of them in variational inference, NPE-PFN, the `RestrictionEstimator` and simulation seeding. It also lets NPE-PFN model discrete parameters and run on a GPU, makes `transform_to_unconstrained` work for the nflows flows, adds normalization layers to `CNNEmbedding` and lets MNPE use flow matching or score matching for its continuous parameters. Several fixes change defaults or results: zuko NSF builds three transforms, VI trains an NSF, every trainer trains exactly `max_num_epochs` epochs, the vector field methods train longer, and seeded simulations give new draws. Please read the breaking changes before you upgrade.
+
+Thanks to everyone who contributed to this release: @aniketpandey05, @auraCodesKM, @beartester34, @BHARATH0153, @bhawna346, @clarkf19, @Heet79908, @janfb, @manuelgloeckler, @nMaax, @patelshivani2283-lab, @Rohan-Dedhia, @ShreyanshuGhosh, @Somanshu-Jha and @tanishsalunke2005-ctrl, and to @shlokkvaishnav for reporting the MAF bug.
+
+### ✨ Highlights
+
+* **NPE-PFN models discrete parameters and runs on a GPU** ([#2353](https://github.com/sbi-dev/sbi/pull/2353) by @manuelgloeckler, [#2419](https://github.com/sbi-dev/sbi/pull/2419) by @janfb, how-to guide in [#2421](https://github.com/sbi-dev/sbi/pull/2421))
+* **`z_score_theta="transform_to_unconstrained"` works for `made`, `maf`, `maf_rqs` and `nsf`** ([#2348](https://github.com/sbi-dev/sbi/pull/2348) by @manuelgloeckler)
+* **`CNNEmbedding` takes `normalization`: layer, group or batch norm** ([#2354](https://github.com/sbi-dev/sbi/pull/2354) by @manuelgloeckler)
+* **Rejection sampling raises a typed `LowAcceptanceError` when it stops for low acceptance** ([#2399](https://github.com/sbi-dev/sbi/pull/2399) by @manuelgloeckler)
+* **MNPE can use flow matching or score matching for its continuous parameters** ([#2438](https://github.com/sbi-dev/sbi/pull/2438) by @janfb)
 
 ### ⚠️ Breaking Changes
 
-* **VI trains an NSF by default, and `train_amortized()` trains longer and builds the flow named in `q`** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): for the old behavior of `train()`, pass `q="maf"`; for that of `train_amortized()`, keep `q="nsf"` and pass `max_num_iters=500, stop_after_iters=20`. With `q="gf"`, a Gaussian or a custom `q`, `train_amortized()` raises: pass `flow_type="nsf"`.
-* **`train_amortized()` raises when no validation loss is finite, and `evaluate()` raises for an amortized posterior** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): the first used to return an untrained flow, the second failed inside a metric.
-* **A VI copy (`q=<VIPosterior>`) keeps the prior it is given and raises when that prior has another support than its source's** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): start with a new `q`, e.g. `q="nsf"`.
+#### Changed defaults and networks
+
+These changes alter networks built with this version. Networks saved with `save()` or pickled whole keep their old layers.
+
+* **zuko NSF builds three transforms by default** ([#2418](https://github.com/sbi-dev/sbi/pull/2418) by @janfb): pass `num_transforms=5` for the old network.
+* **VI trains an NSF by default, and `train_amortized()` trains longer and builds the flow named in `q`** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): for the old `train()`, pass `q="maf"`; for the old `train_amortized()`, pass `max_num_iters=500, stop_after_iters=20`.
+* **Every parameter of `maf` and `maf_rqs` sees the observation** ([#2369](https://github.com/sbi-dev/sbi/pull/2369) by @janfb): state dicts of older `maf` and `maf_rqs` nets do not load; retrain, or keep the pickled estimator.
+* **`PermutationInvariantEmbedding` z-scores with statistics pooled over all trials** ([#2366](https://github.com/sbi-dev/sbi/pull/2366) by @clarkf19): state dicts with the old per-trial statistics do not load, and an `aggregation_dim` other than 1 raises; pass input as (batch, trials, features).
+* **A prior given as a list of unbounded distributions counts as unbounded** ([#2226](https://github.com/sbi-dev/sbi/pull/2226) by @beartester34)
+
+#### Changed results and behaviour
+
+* **Trainers train exactly `max_num_epochs` epochs, one fewer than before** ([#2427](https://github.com/sbi-dev/sbi/pull/2427) by @janfb)
+* **FMPE, NPSE, the Simformer and vector field MNPE stop training on the smoothed validation loss again, so they train longer** ([#2440](https://github.com/sbi-dev/sbi/pull/2440) by @janfb)
+* **Seeded and unseeded simulations give different draws than before** ([#2375](https://github.com/sbi-dev/sbi/pull/2375) by @janfb)
+* **Reverse-KL VI with a `RestrictedPrior` raises** ([#2343](https://github.com/sbi-dev/sbi/pull/2343) by @janfb): use `vi_method="IW"`, `"fKL"` or `"alpha"` with `alpha < 1`.
+* **`train_amortized()` raises when no validation loss is finite, and `evaluate()` raises for an amortized posterior** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb)
+* **A VI copy (`q=<VIPosterior>`) keeps the prior it is given and raises for a prior with another support** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb): start with a new `q`, e.g. `q="nsf"`.
+* **`NPE_PFN.build_posterior` no longer takes rejection sampling** ([#2419](https://github.com/sbi-dev/sbi/pull/2419) by @janfb): use `filtered_direct` or `direct`, or `importance` for iid observations.
+* **`restrict_prior()` tunes its threshold on simulations that no training saw** ([#2340](https://github.com/sbi-dev/sbi/pull/2340) by @janfb): a `RestrictionEstimator` pickled with an older sbi cannot `train()`; build a new one.
+* **`ActiveSubspace` eigenvalues are no longer divided by the squared number of samples** ([#2230](https://github.com/sbi-dev/sbi/pull/2230) by @aniketpandey05)
+* **z-scoring floors the std relative to the data scale** ([#2396](https://github.com/sbi-dev/sbi/pull/2396) by @manuelgloeckler)
+* **`ZukoUnconditionalFlow.inverse_transform` is removed** ([#2282](https://github.com/sbi-dev/sbi/pull/2282) by @patelshivani2283-lab)
+
+### ⭐ New Features
+
+* **Vector field posteriors get `log_prob_batched()`** ([#2275](https://github.com/sbi-dev/sbi/pull/2275) by @BHARATH0153)
+* **`MNPE.train()` takes the multi-round arguments of `NPE.train()`** ([#2398](https://github.com/sbi-dev/sbi/pull/2398) by @manuelgloeckler)
+* **FMPE and NPSE support `sample_batched()` and `log_prob_batched()` with `compose_standardization=True`** ([#2438](https://github.com/sbi-dev/sbi/pull/2438) by @janfb)
 
 ### 🐛 Bug Fixes
 
+#### Inference and posteriors
+
+* **Likelihood and ratio potentials return -inf outside the prior support** ([#2420](https://github.com/sbi-dev/sbi/pull/2420) by @clarkf19)
+* **Posteriors respect the restriction of a `RestrictedPrior`** ([#2343](https://github.com/sbi-dev/sbi/pull/2343) by @janfb)
+* **A round appended in several `append_simulations()` calls with the same proposal stays one round** ([#2355](https://github.com/sbi-dev/sbi/pull/2355) by @Somanshu-Jha)
+* **NPE-A `build_posterior()` and failed `train()` calls** ([#2339](https://github.com/sbi-dev/sbi/pull/2339) by @janfb)
+* **`EnsemblePosterior` checks its weights and returns empty samples for `sample((0,))`** ([#2228](https://github.com/sbi-dev/sbi/pull/2228) by @patelshivani2283-lab)
+* **Scalar event shapes in the shape helpers, potentials and marginal flows** ([#2236](https://github.com/sbi-dev/sbi/pull/2236) by @patelshivani2283-lab)
+
+#### Variational inference
+
 * **`VIPosterior` copies, `map()` on bounded priors and amortized VI training** ([#2266](https://github.com/sbi-dev/sbi/pull/2266) by @janfb)
-* **Priors and posteriors that hold a Python module work with VI and device moves** ([#2326](https://github.com/sbi-dev/sbi/pull/2326) by @janfb): the tensor walks behind device detection and device moves no longer enter Python modules, so a prior with, e.g., an array namespace `xp = numpy` no longer fails.
-* **Alpha VI with `dreg=True` uses the right gradient weights** ([#2273](https://github.com/sbi-dev/sbi/pull/2273) by @Rohan-Dedhia): the gradients were `n_particles` times too large at alpha=0, and biased for alpha other than 0 and 1. `unbiased=True` with `dreg=True` now raises a ValueError. The VI warm-up now ends with a fresh optimizer state, so its Adam moments no longer slow down losses with small gradients, such as IW or alpha=0 VI with `dreg=True`.
-* **`plot_summary` draws into a passed `fig` or `axes` alone, keeps a `label` in `plot_kwargs` and warns about subsampling for every tag** ([#2290](https://github.com/sbi-dev/sbi/pull/2290) by @janfb)
-* **NPE-PFN no longer returns or conditions on infinite samples** ([#2391](https://github.com/sbi-dev/sbi/pull/2391) by @manuelgloeckler): TabPFN's bar distribution can draw ±inf in its tails. Such a value is now treated as missing for the remaining dimensions, and the whole sample is redrawn (up to 10 attempts, then a `RuntimeError`), so `TabPFNFlow` only returns finite samples, with the log-probs of exactly those samples.
-* **Simulating no longer turns on deterministic cuDNN for the rest of the session** ([#2177](https://github.com/sbi-dev/sbi/pull/2177) by @BHARATH0153): for deterministic convolutions, call `seed_all_backends(seed)` from `sbi.utils.sbiutils`.
+* **Alpha VI with `dreg=True` uses the right gradient weights** ([#2273](https://github.com/sbi-dev/sbi/pull/2273) by @Rohan-Dedhia)
+* **`VIPosterior` with one-parameter priors and empty `theta`** ([#2260](https://github.com/sbi-dev/sbi/pull/2260) by @patelshivani2283-lab)
+
+#### Vector field methods
+
+* **Vector field posteriors keep the `iid_params` they were built with** ([#2232](https://github.com/sbi-dev/sbi/pull/2232) by @BHARATH0153)
+* **The diffused uniform prior keeps its score far outside the box** ([#2333](https://github.com/sbi-dev/sbi/pull/2333) by @janfb)
+* **FMPE, NPSE and the Simformer report a validation loss comparable with the training loss** ([#2401](https://github.com/sbi-dev/sbi/pull/2401) by @manuelgloeckler)
+* **The stopping rule of FMPE and NPSE no longer divides by zero when recent validation losses are identical** ([#2438](https://github.com/sbi-dev/sbi/pull/2438) by @janfb)
+
+#### NPE-PFN
+
+* **NPE-PFN no longer returns or conditions on infinite samples** ([#2391](https://github.com/sbi-dev/sbi/pull/2391) by @manuelgloeckler)
+* **NPE-PFN with more than `max_context_size` simulations uses a random subset and warns** ([#2419](https://github.com/sbi-dev/sbi/pull/2419) by @janfb)
+* **A failed tabpfn import shows its error instead of "not installed"** ([#2393](https://github.com/sbi-dev/sbi/pull/2393) by @janfb)
+
+#### RestrictionEstimator and ActiveSubspace
+
+* **`RestrictionEstimator` and `ActiveSubspace` train on fewer simulations than one batch** ([#2303](https://github.com/sbi-dev/sbi/pull/2303) by @auraCodesKM)
+* **`RestrictionEstimator` training and its calibration holdout** ([#2340](https://github.com/sbi-dev/sbi/pull/2340) by @janfb)
+* **`RestrictionEstimator` with `subsample_invalid_sims="auto"`** ([#2327](https://github.com/sbi-dev/sbi/pull/2327) by @Heet79908)
+
+#### Networks, priors and simulators
+
+* **Priors and posteriors that hold a Python module work with VI and device moves** ([#2326](https://github.com/sbi-dev/sbi/pull/2326) by @janfb)
+* **Simulating no longer turns on deterministic cuDNN for the rest of the session** ([#2177](https://github.com/sbi-dev/sbi/pull/2177) by @BHARATH0153)
+* **`CategoricalMADE` sampling, and with it MNLE and MNPE, with multi-dimensional conditions and batch norm** ([#2238](https://github.com/sbi-dev/sbi/pull/2238) by @patelshivani2283-lab)
+* **zuko flows' `inverse_transform` with embedding nets** ([#2282](https://github.com/sbi-dev/sbi/pull/2282) by @patelshivani2283-lab)
+* **`TransformerEmbedding` with a repeated `attention_mask`** ([#2183](https://github.com/sbi-dev/sbi/pull/2183) by @aniketpandey05)
+* **`searchsorted` leaves the caller's bin edges unchanged** ([#2334](https://github.com/sbi-dev/sbi/pull/2334) by @janfb)
+* **`samples_true_posterior_linear_gaussian_mvn_prior_different_dims` samples from the joint posterior** ([#2261](https://github.com/sbi-dev/sbi/pull/2261) by @clarkf19)
+
+#### Diagnostics and plotting
+
+* **SBC breaks rank ties at random, so discrete parameters get uniform ranks** ([#2265](https://github.com/sbi-dev/sbi/pull/2265) by @janfb)
+* **`posterior_zscore` and L-C2ST with GPU tensors and tensors that require gradients** ([#2186](https://github.com/sbi-dev/sbi/pull/2186) by @clarkf19)
+* **`sbc_rank_plot` gives each rank set its own color** ([#2307](https://github.com/sbi-dev/sbi/pull/2307) by @ShreyanshuGhosh)
+* **`plot_summary` draws into a passed `fig` or `axes` alone** ([#2290](https://github.com/sbi-dev/sbi/pull/2290) by @janfb)
+
+### 📖 Documentation
+
+* New how-to guides on data observed only as an interval ([#2406](https://github.com/sbi-dev/sbi/pull/2406) by @janfb) and on NPE-PFN ([#2421](https://github.com/sbi-dev/sbi/pull/2421) by @janfb).
+* Tutorial fixes: [#2182](https://github.com/sbi-dev/sbi/pull/2182) by @bhawna346, [#2229](https://github.com/sbi-dev/sbi/pull/2229) by @tanishsalunke2005-ctrl.
+
+### 🛠️ Maintenance
+
+* The `tabpfn` extra caps scikit-learn below 1.10 ([#2353](https://github.com/sbi-dev/sbi/pull/2353) by @manuelgloeckler).
+* Tests use exact likelihoods for the pyro wrappers and amortized VI ([#2318](https://github.com/sbi-dev/sbi/pull/2318) by @janfb), and the dev dependencies drop `torchtestcase` ([#2334](https://github.com/sbi-dev/sbi/pull/2334) by @janfb).
+* The iid potential test compares against the true posterior up to a constant ([#2426](https://github.com/sbi-dev/sbi/pull/2426) by @manuelgloeckler), and the TARP test with a trained posterior uses a Gaussian prior ([#2436](https://github.com/sbi-dev/sbi/pull/2436) by @janfb).
+* The mini-benchmark loads the right true parameters and mixed-data simulator ([#2167](https://github.com/sbi-dev/sbi/pull/2167) by @manuelgloeckler) and runs on a GPU with `--bm-device` ([#2168](https://github.com/sbi-dev/sbi/pull/2168) by @manuelgloeckler and @nMaax).
+* `AGENTS.md` leaves the changelog to the release ([#2403](https://github.com/sbi-dev/sbi/pull/2403) by @janfb).
+
+### 🎉 New Contributors
+
+* @beartester34 made their first contribution in [#2226](https://github.com/sbi-dev/sbi/pull/2226)
+* @auraCodesKM made their first contribution in [#2303](https://github.com/sbi-dev/sbi/pull/2303)
+* @tanishsalunke2005-ctrl made their first contribution in [#2229](https://github.com/sbi-dev/sbi/pull/2229)
+* @ShreyanshuGhosh made their first contribution in [#2307](https://github.com/sbi-dev/sbi/pull/2307)
+* @bhawna346 made their first contribution in [#2182](https://github.com/sbi-dev/sbi/pull/2182)
+* @Somanshu-Jha made their first contribution in [#2355](https://github.com/sbi-dev/sbi/pull/2355)
+
+**Full Changelog**: https://github.com/sbi-dev/sbi/compare/v0.28.0...v0.28.1
 
 ## v0.28.0
 
