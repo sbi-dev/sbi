@@ -202,25 +202,21 @@ class VectorFieldPosterior(NeuralPosterior):
                 estimator's `solve_schedule` with `steps` points is used. If
                 `sample_with` is "ode", this is ignored.
             iid_method: Which method to use for computing the score in the iid setting.
-                We currently support "fnpe", "gauss", "auto_gauss", "jac_gauss". The
-                "gauss" methods approximate the correct marginal score in the iid case.
-                This requires estimating some hyperparameters, which is done
+                We currently support "gauss", "auto_gauss", "jac_gauss" and "fnpe".
+                The "gauss" methods approximate the correct marginal score in the iid
+                case. This requires estimating some hyperparameters, which is done
                 systematically in "auto_gauss" (initial overhead) and "jac_gauss"
                 (iterative Jacobian computations are expensive). With trained
                 estimators and more than about 10 iid observations, "jac_gauss" can
                 place a few samples far outside the posterior. We default to
-                "auto_gauss" for these reasons. "fnpe" is simpler but combines the
-                scores exactly only at the end of the diffusion, so its samples are
-                biased; on linear Gaussian benchmarks they came out too narrow,
-                increasingly so with more observations and dimensions. A `corrector`
-                does not reliably fix this with trained estimators: "langevin" made it
-                worse (and collapsed the samples of NPSE with sde_type "ve"), "gibbs"
-                reduced the bias for NPSE with sde_type "ve" or "subvp" but increased
-                it for FMPE. Note that in order to use the iid
-                method, the vector field estimator must support it and have
-                SCORE_DEFINED and MARGINALS_DEFINED class attributes set to True.
-                iid methods need a posterior built with `sample_with="sde"`. An override
-                applies to this call only; without it, the constructor method is used.
+                "auto_gauss" for these reasons. With every method, the errors of a
+                trained estimator add up over the observations. "fnpe" is deprecated and
+                will be removed in sbi v0.30.0: its samples are biased. Note that in
+                order to use the iid method, the vector field estimator must support it
+                and have SCORE_DEFINED and MARGINALS_DEFINED class attributes set to
+                True. iid methods need a posterior built with `sample_with="sde"`. An
+                override applies to this call only; without it, the constructor method
+                is used.
             iid_params: Additional parameters passed to the iid method. An override
                 applies to this call only; without it, the constructor configuration is
                 used, unless `iid_method` switches to another method, which then runs

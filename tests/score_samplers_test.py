@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Tuple
 
 import pytest
@@ -400,6 +401,17 @@ def test_prior_score_errors_propagate():
     torch.testing.assert_close(compute_score(uniform, theta), torch.zeros(4, 1, 2))
     with pytest.raises(RuntimeError, match="wrong device"):
         compute_score(BrokenPrior(torch.zeros(2), torch.eye(2)), theta)
+
+
+def test_fnpe_is_deprecated():
+    """Combining iid observations with fnpe warns; other uses do not."""
+    score_fn = _build_gaussian_score_estimator("vp", (2,), torch.ones(2), torch.ones(2))
+    with pytest.warns(FutureWarning, match="auto_gauss"):
+        score_fn.bind(torch.ones((5, 1)), x_is_iid=True, iid_method="fnpe")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        score_fn.bind(torch.ones((5, 1)), x_is_iid=True)
+        score_fn.bind(torch.ones((1, 1)), x_is_iid=True, iid_method="fnpe")
 
 
 @pytest.mark.parametrize(

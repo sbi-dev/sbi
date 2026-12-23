@@ -794,14 +794,16 @@ class IIDScoreFunction(ABC):
 class FactorizedNPEScoreFunction(IIDScoreFunction):
     r"""Factorized Neural Posterior Estimation for score-based models.
 
+    Deprecated, will be removed in sbi v0.30.0. Use `AutoGaussCorrectedScoreFn`
+    (`iid_method="auto_gauss"`) instead.
+
     Sums the per-observation scores and adds the prior score with weight
     :math:`(1 - N)(1 - t / t_{max})` (Geffner et al., 2023, Eq. 7). This is the
     score of the iid posterior only at :math:`t = 0`; for :math:`t > 0` it is not
     the score of the diffused iid posterior, so reverse diffusion with it gives
-    biased samples; on linear Gaussian benchmarks they came out too narrow, more so
-    for many observations and in higher dimensions. Geffner et al. sample it with
-    annealed Langevin dynamics; sbi's `langevin` corrector uses a fixed step size
-    and made the bias worse with trained estimators. `auto_gauss` is more accurate.
+    biased samples. Geffner et al. sample it with annealed Langevin dynamics, for a
+    standard normal prior; with trained estimators, that was not more accurate than
+    `auto_gauss` either.
 
     Example
     --------
