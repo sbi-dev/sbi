@@ -388,6 +388,24 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         "Abstract definition to append simulations"
         ...
 
+    @staticmethod
+    def _check_same_data_device(stored: list[Tensor], new: Tensor) -> None:
+        """Raise if `new` sits on another device than the batches already stored.
+
+        Args:
+            stored: Batches stored by earlier `append_simulations()` calls.
+            new: The batch to store next.
+
+        Raises:
+            ValueError: If the devices differ, since training concatenates all batches.
+        """
+        if stored and new.device != stored[0].device:
+            raise ValueError(
+                f"Earlier simulations are stored on {stored[0].device}, but these "
+                f"would be stored on {new.device}. Pass the same `data_device` to "
+                "every `append_simulations()` call."
+            )
+
     @abstractmethod
     def get_simulations(
         self,
@@ -1499,6 +1517,7 @@ class NeuralInference(
         theta, x = validate_theta_and_x(
             theta, x, data_device=data_device, training_device=self._device
         )
+        self._check_same_data_device(self._theta_roundwise, theta)
 
         prior_masks = mask_sims_from_prior(int(from_round), theta.size(0))
 

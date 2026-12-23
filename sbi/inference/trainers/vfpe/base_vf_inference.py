@@ -425,6 +425,7 @@ class VectorFieldTrainer(
         theta, x = validate_theta_and_x(
             theta, x, data_device=data_device, training_device=self._device
         )
+        self._check_same_data_device(self._theta_roundwise, theta)
 
         is_valid_x, num_nans, num_infs = handle_invalid_x(
             x, exclude_invalid_x=exclude_invalid_x
@@ -949,6 +950,7 @@ class MaskedVectorFieldTrainer(
             data_device=data_device,
             training_device=self._device,
         )
+        self._check_same_data_device(self._inputs_roundwise, inputs)
 
         _, num_nans, num_infs = handle_invalid_x(inputs, exclude_invalid_x=False)
 

@@ -1200,3 +1200,17 @@ def test_improper_prior_leaves_cpu_data_on_the_cpu():
 
     assert torch.cuda.max_memory_allocated() - allocated_before < theta.nbytes
     assert trainer._prior.mean.device.type == "cuda"
+
+
+@pytest.mark.gpu
+def test_append_simulations_rejects_a_second_data_device():
+    """A batch on another device raises before it is stored, so training still works."""
+    theta = torch.randn(50, 2)
+    trainer = NPE(device=process_device("gpu"))
+    trainer.append_simulations(theta, theta, data_device="cpu")
+
+    with pytest.raises(ValueError, match="same `data_device`"):
+        trainer.append_simulations(theta, theta)
+
+    assert len(trainer._theta_roundwise) == 1
+    trainer.train(max_num_epochs=1)
