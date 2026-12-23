@@ -91,6 +91,7 @@ from sbi.utils.sbiutils import (
 )
 from sbi.utils.simulation_utils import simulate_for_sbi
 from sbi.utils.torchutils import (
+    canonical_device,
     check_if_prior_on_device,
     infer_module_device,
     process_device,
@@ -388,6 +389,33 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
     ) -> Self:
         "Abstract definition to append simulations"
         ...
+
+    @staticmethod
+    def _check_same_data_device(
+        stored: list[Tensor], data_device: Union[str, torch.device]
+    ) -> None:
+        """Raise if `data_device` differs from the device of the batches stored.
+
+        For trainers that always use every stored batch. The others may train on the
+        latest rounds only, so `get_simulations()` checks the batches they use. Runs
+        before the new batch moves to `data_device`, so a rejected batch is never
+        copied.
+
+        Args:
+            stored: Batches stored by earlier `append_simulations()` calls.
+            data_device: Where the next batch would be stored.
+
+        Raises:
+            ValueError: If the devices differ.
+        """
+        if stored and canonical_device(data_device) != canonical_device(
+            stored[0].device
+        ):
+            raise ValueError(
+                f"Earlier simulations are stored on {stored[0].device}, but these "
+                f"would be stored on {data_device}. Pass the same `data_device` to "
+                "every `append_simulations()` call."
+            )
 
     @abstractmethod
     def get_simulations(
@@ -1544,10 +1572,8 @@ class NeuralInference(
 
     def _set_improper_prior_from_simulations(self) -> None:
         """Use an improper prior built from all simulated parameters."""
-        theta = self.get_simulations()[0].to(self._device)
-        self._prior = ImproperEmpirical(
-            theta, torch.ones(theta.shape[0], device=self._device)
-        )
+        theta = self.get_simulations()[0]
+        self._prior = ImproperEmpirical(theta).to(self._device)
 
     def build_posterior(
         self,
