@@ -12,7 +12,13 @@ from torch.distributions import Categorical, MixtureSameFamily, MultivariateNorm
 from torch.testing import assert_close
 
 from sbi.inference import NLE_A, NPE_C, NRE_A
-from sbi.inference.posteriors import DirectPosterior, EnsemblePosterior
+from sbi.inference.posteriors import (
+    DirectPosterior,
+    EnsemblePosterior,
+    ImportanceSamplingPosterior,
+    MCMCPosterior,
+)
+from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.inference.posteriors.posterior_parameters import MCMCPosteriorParameters
 from sbi.neural_nets import posterior_nn
 from sbi.simulators.linear_gaussian import (
@@ -92,7 +98,6 @@ def test_c2st_posterior_ensemble_on_linearGaussian(
         )
     else:
         samples = posterior.sample((num_samples,))
-    _ = posterior.potential(samples)
 
     # Compute the c2st and assert it is near chance level of 0.5.
     check_c2st(
@@ -101,13 +106,14 @@ def test_c2st_posterior_ensemble_on_linearGaussian(
         alg="{} posterior ensemble".format(inference_method.__name__),
     )
 
-    map_ = posterior.map(init_method=samples, show_progress_bars=False)
-    assert ((map_ - gt_posterior.mean) ** 2).sum() < 0.5
+    # The mixture density needs normalized posteriors, which MCMC posteriors of NLE
+    # and NRE are not.
+    if isinstance(inferer, NPE_C):
+        map_ = posterior.map(init_method=samples, show_progress_bars=False)
+        assert ((map_ - gt_posterior.mean) ** 2).sum() < 0.5
 
-    # Checks for log_prob()
-    # For the Gaussian prior, we compute the KLd between ground truth and posterior.
-    # This step is skipped for NLE since the probabilities are not normalised.
-    if isinstance(inferer, (NPE_C, NRE_A)):
+        # For the Gaussian prior, we compute the KLd between ground truth and
+        # posterior.
         dkl = get_dkl_gaussian_prior(
             posterior,
             x_o[0],
@@ -185,6 +191,13 @@ class _GaussianShiftPotential(PosteriorPotential):
         return -((theta - self.x_o) ** 2).sum(dim=-1)
 
 
+class _GaussianShiftPosterior(TractablePosterior):
+    """Posterior whose density is its potential at `x`."""
+
+    def log_prob(self, theta, x=None, track_gradients=False):
+        return self.potential(theta, x=x, track_gradients=track_gradients)
+
+
 def test_ensemble_map_uses_default_x():
     """`map()` must use the default `x` for both the joint and the individual MAP."""
     num_dim = 2
@@ -193,7 +206,7 @@ def test_ensemble_map_uses_default_x():
     posterior = MultivariateNormal(loc=zeros(num_dim), covariance_matrix=eye(num_dim))
 
     posteriors = [
-        TractablePosterior(_GaussianShiftPotential(posterior, prior))
+        _GaussianShiftPosterior(_GaussianShiftPotential(posterior, prior))
         for _ in range(ensemble_size)
     ]
     ensemble = EnsemblePosterior(posteriors)
@@ -257,30 +270,46 @@ def test_ensemble_takes_the_observation_shape_its_components_declare():
 
 def test_ensemble_set_default_x_keeps_defaults_after_rejection():
     """A rejected `x` leaves every default and cached MAP in place. An accepted one
-    replaces the defaults and clears every MAP, the ensemble's included."""
+    replaces the defaults and clears every MAP."""
     components = [_posterior_with_x_shape(), _posterior_with_x_shape((1, 2))]
     ensemble = EnsemblePosterior(components)
-    posteriors = [ensemble, *components]
     old = zeros(1, 1, 2)
     ensemble.set_default_x(old)
-    for posterior in posteriors:
+    for posterior in components:
         posterior._map = zeros(1, 2)
 
     with pytest.raises(ValueError, match="one observation has shape"):
         ensemble.set_default_x(zeros(2, 2))
-    for posterior in posteriors:
+    for posterior in [ensemble, *components]:
         assert torch.equal(posterior.default_x, old)
-        assert posterior._map is not None
+    assert all(posterior._map is not None for posterior in components)
 
     new = ones(1, 1, 2)
     ensemble.set_default_x(new)
-    for posterior in posteriors:
+    for posterior in [ensemble, *components]:
         assert torch.equal(posterior.default_x, new)
-        assert posterior._map is None
+    assert all(posterior._map is None for posterior in components)
+
+
+def test_ensemble_uses_the_default_x_its_posteriors_share():
+    """The ensemble has no default `x` of its own, so posteriors with different
+    defaults raise instead of being mixed."""
+    components = [_posterior_with_x_shape((2,)) for _ in range(2)]
+    ensemble = EnsemblePosterior(components)
+    assert ensemble.default_x is None
+
+    ensemble.default_x = zeros(1, 2)
+    assert ensemble.sample((3,)).shape == (3, 2)
+
+    components[0].set_default_x(ones(1, 2))
+    with pytest.raises(ValueError, match="do not all use the same observation"):
+        _ = ensemble.default_x
+    with pytest.raises(ValueError, match="do not all use the same observation"):
+        ensemble.sample((3,))
 
 
 def test_ensemble_to_keeps_default_x():
-    """`to()` rebuilds the ensemble and must keep its default `x`."""
+    """`to()` moves the posteriors, which keep the default `x`."""
     prior = BoxUniform(-ones(2), ones(2))
     theta = prior.sample((100,))
     x = theta + 0.1 * randn_like(theta)
@@ -299,8 +328,9 @@ def test_ensemble_to_keeps_default_x():
     assert ensemble.sample((2,)).shape == (2, 2)
 
 
-def test_ensemble_potential_follows_weight_change():
-    """`potential()` must use the weights set after construction."""
+def test_ensemble_log_prob_is_the_weighted_mixture():
+    """`log_prob()` and `potential()` are the mixture density, with the weights set
+    after construction, and support gradients."""
     prior = MultivariateNormal(zeros(1), 10 * eye(1))
     components = MultivariateNormal(tensor([[-2.0], [2.0]]), eye(1))
     posteriors = [
@@ -309,14 +339,108 @@ def test_ensemble_potential_follows_weight_change():
     ]
     ensemble = EnsemblePosterior(posteriors, weights=[3.0, 1.0])
     ensemble.set_default_x(zeros(1, 1))
-    theta = tensor([[-2.0], [2.0]])
-    # Replaces `potential_fn` with a bound copy, which must follow the change too.
-    ensemble.potential(theta)
+    theta = tensor([[-2.0], [2.0]], requires_grad=True)
+    expected = MixtureSameFamily(Categorical(tensor([3.0, 1.0])), components)
+    assert_close(ensemble.log_prob(theta), expected.log_prob(theta))
 
     ensemble.weights = [1.0, 3.0]
 
     expected = MixtureSameFamily(Categorical(tensor([1.0, 3.0])), components)
-    assert_close(ensemble.potential(theta), expected.log_prob(theta))
+    assert_close(ensemble.log_prob(theta), expected.log_prob(theta))
+    potential = ensemble.potential(theta, track_gradients=True)
+    assert_close(potential, expected.log_prob(theta))
+    (gradient,) = torch.autograd.grad(potential.sum(), theta)
+    assert gradient[0] > 0 > gradient[1]
+
+    with pytest.raises(ValueError, match="norm_posterior=False"):
+        ensemble.log_prob(theta, norm_posterior=False)
+    with pytest.raises(AttributeError, match=r"Use `ensemble.potential\(theta, x\)`"):
+        _ = ensemble.potential_fn
+
+    # A posterior with weight zero adds nothing, also where its density is infinite.
+    posteriors[0].log_prob = lambda theta, **kwargs: torch.full((2,), torch.inf)
+    ensemble.weights = [0.0, 1.0]
+    assert_close(ensemble.log_prob(theta), posteriors[1].log_prob(theta))
+
+
+def test_ensemble_mixture_density_raises_for_unnormalized_posteriors():
+    """MCMC posteriors know their density up to a constant, which would skew the
+    weights of the mixture. Sampling and the individual values do not need it."""
+    prior = MultivariateNormal(zeros(1), eye(1))
+    potential = PosteriorPotential(prior, prior)
+    tractable, mcmc = TractablePosterior(potential), MCMCPosterior(potential, prior)
+    ensemble = EnsemblePosterior([tractable, mcmc]).set_default_x(zeros(1, 1))
+    theta = zeros(2, 1)
+
+    assert not ensemble._log_prob_is_normalized(1)
+    for evaluate in (
+        lambda: ensemble.log_prob(theta),
+        lambda: ensemble.potential(theta),
+        lambda: ensemble.map(num_iter=1, init_method=theta),
+    ):
+        with pytest.raises(ValueError, match="posteriors of type MCMCPosterior know"):
+            evaluate()
+    assert EnsemblePosterior([tractable, ensemble])._log_prob_is_normalized(1) is False
+
+    # Without weight, the MCMC posterior is not part of the mixture.
+    ensemble.weights = [1.0, 0.0]
+    assert_close(ensemble.log_prob(theta), tractable.log_prob(theta, x=zeros(1, 1)))
+
+
+def test_ensemble_sample_checks_x_before_any_posterior_samples():
+    """A posterior that takes one observation rejects two before MCMC has run."""
+    gaussian = MultivariateNormal(zeros(2), eye(2))
+    estimator = posterior_nn("maf", hidden_features=8, num_transforms=1)(
+        gaussian.sample((10,)), torch.randn(10, 2)
+    )
+    mcmc = MCMCPosterior(PosteriorPotential(gaussian, gaussian), gaussian)
+    ensemble = EnsemblePosterior([mcmc, DirectPosterior(estimator, gaussian)])
+
+    with pytest.raises(ValueError, match="takes one observation"):
+        ensemble.sample((2,), x=zeros(2, 2))
+    assert mcmc._posterior_sampler is None
+
+
+def test_ensemble_as_proposal():
+    """A trainer takes an ensemble as the proposal of a second round."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    theta = prior.sample((50,))
+    components = [_posterior_with_x_shape((2,)) for _ in range(2)]
+    proposal = EnsemblePosterior(components).set_default_x(zeros(1, 2))
+
+    trainer = NPE_C(prior, show_progress_bars=False)
+    trainer.append_simulations(theta, theta + 0.1 * randn_like(theta))
+    trainer.train(max_num_epochs=1)
+    theta = proposal.sample((50,))
+    trainer.append_simulations(theta, theta + 0.1 * randn_like(theta), proposal)
+    trainer.train(max_num_epochs=1)
+
+    assert trainer.build_posterior().sample((2,), x=zeros(1, 2)).shape == (2, 2)
+
+
+def test_nested_ensemble():
+    """An ensemble is a posterior that an ensemble can hold."""
+    prior = MultivariateNormal(zeros(1), 10 * eye(1))
+    inner = EnsemblePosterior([
+        _BatchedTractablePosterior(
+            PosteriorPotential(MultivariateNormal(tensor([mean]), eye(1)), prior)
+        )
+        for mean in [-2.0, 2.0]
+    ])
+    third = _BatchedTractablePosterior(
+        PosteriorPotential(MultivariateNormal(zeros(1), eye(1)), prior)
+    )
+    ensemble = EnsemblePosterior([inner, third], weights=[2.0, 1.0])
+    ensemble.set_default_x(zeros(1, 1))
+    theta = tensor([[-2.0], [0.0], [2.0]])
+
+    expected = MixtureSameFamily(
+        Categorical(torch.ones(3)),
+        MultivariateNormal(tensor([[-2.0], [2.0], [0.0]]), eye(1)),
+    )
+    assert_close(ensemble.log_prob(theta), expected.log_prob(theta))
+    assert ensemble.sample((2, 3)).shape == (2, 3, 1)
+    assert ensemble.sample_batched((2, 3), x=zeros(4, 1)).shape == (2, 3, 4, 1)
 
 
 class _BatchedTractablePosterior(TractablePosterior):
@@ -341,6 +465,60 @@ def test_ensemble_samples_are_not_sorted_by_component(method: str):
     assert ((samples < 0).any(dim=1) & (samples > 0).any(dim=1)).all()
 
 
+def test_ensemble_sample_batched_draws_the_posterior_per_observation():
+    """One sample for each of many observations comes from both posteriors."""
+    prior = MultivariateNormal(zeros(1), 10 * eye(1))
+    posteriors = [
+        _BatchedTractablePosterior(
+            PosteriorPotential(MultivariateNormal(tensor([mean]), 0.01 * eye(1)), prior)
+        )
+        for mean in [-2.0, 2.0]
+    ]
+    ensemble = EnsemblePosterior(posteriors)
+
+    samples = ensemble.sample_batched((1,), x=zeros(50, 1))
+
+    assert (samples < 0).any() and (samples > 0).any()
+
+
+@pytest.mark.mcmc
+def test_ensemble_sample_batched_rejects_latest_sample():
+    """A posterior gets other observations in every call, so its chains cannot
+    continue those of the last call. Other init strategies sample."""
+    gaussian = MultivariateNormal(zeros(2), eye(2))
+    mcmc = MCMCPosterior(PosteriorPotential(gaussian, gaussian), gaussian)
+    ensemble = EnsemblePosterior([mcmc, mcmc])
+    x = zeros(3, 2)
+
+    with pytest.raises(ValueError, match="asks each posterior for other observations"):
+        ensemble.sample_batched((1,), x=x, init_strategy="latest_sample")
+    samples = ensemble.sample_batched(
+        (1,), x=x, method="slice_np_vectorized", warmup_steps=1
+    )
+    assert samples.shape == (1, 3, 2)
+
+
+def test_ensemble_log_prob_batched_is_the_mixture_under_each_observation():
+    """Each column of `log_prob_batched()` equals `log_prob()` for its observation."""
+    gaussian = MultivariateNormal(zeros(2), eye(2))
+    build = posterior_nn("maf", hidden_features=8, num_transforms=1)
+    posteriors = [
+        DirectPosterior(build(gaussian.sample((10,)), torch.randn(10, 2)), gaussian)
+        for _ in range(2)
+    ]
+    ensemble = EnsemblePosterior(posteriors, weights=[3.0, 1.0])
+    theta, x = torch.randn(5, 3, 2), torch.randn(3, 2)
+
+    log_probs = ensemble.log_prob_batched(theta, x=x)
+
+    assert log_probs.shape == (5, 3)
+    for b in range(3):
+        expected = ensemble.log_prob(theta[:, b], x=x[b : b + 1])
+        assert_close(log_probs[:, b], expected, rtol=1e-4, atol=1e-4)
+    with pytest.raises(ValueError, match="norm_posterior=False"):
+        ensemble.log_prob_batched(theta, x=x, norm_posterior=False)
+
+
 class _TimedOutTractablePosterior(TractablePosterior):
     """Returns 3 samples, like a sampler that timed out with partial results."""
 
@@ -358,7 +536,7 @@ def test_ensemble_raises_for_partial_samples(method: str):
     potential = PosteriorPotential(MultivariateNormal(zeros(1), eye(1)), prior)
     ensemble = EnsemblePosterior([_TimedOutTractablePosterior(potential)] * 2)
 
-    with pytest.raises(ValueError, match="of 100 samples"):
+    with pytest.raises(ValueError, match="Partial samples would not follow"):
         getattr(ensemble, method)((10, 10), x=zeros(1, 1))
 
 
@@ -375,3 +553,90 @@ def test_ensemble_zero_samples(method: str):
     samples = getattr(ensemble, method)((0, 5), x=x)
 
     assert samples.shape == (0, 5, *getattr(ensemble, method)((1,), x=x).shape[1:])
+
+
+class _BatchedTractablePosterior(TractablePosterior):
+    def sample_batched(self, sample_shape, x, **kwargs):
+        return self.potential_fn.posterior.sample((*sample_shape, x.shape[0]))
+
+
+class _UnusablePosterior(TractablePosterior):
+    """Raises on every call that a posterior of weight zero must not get."""
+
+    def sample(self, *args, **kwargs):
+        raise RuntimeError("sample() called")
+
+    def sample_batched(self, *args, **kwargs):
+        raise RuntimeError("sample_batched() called")
+
+    def log_prob(self, *args, **kwargs):
+        raise RuntimeError("log_prob() called")
+
+    def log_prob_batched(self, *args, **kwargs):
+        raise RuntimeError("log_prob_batched() called")
+
+
+def test_ensemble_never_calls_a_posterior_of_weight_zero():
+    gaussian = MultivariateNormal(zeros(2), eye(2))
+    potential = PosteriorPotential(gaussian, gaussian)
+    ensemble = EnsemblePosterior(
+        [_BatchedTractablePosterior(potential), _UnusablePosterior(potential)],
+        weights=[1.0, 0.0],
+    )
+    x, theta = zeros(1, 2), torch.randn(4, 2)
+
+    assert ensemble.sample((5,), x=x).shape == (5, 2)
+    assert ensemble.sample_batched((5,), x=zeros(3, 2)).shape == (5, 3, 2)
+    assert_close(ensemble.log_prob(theta, x=x), gaussian.log_prob(theta))
+
+
+def test_ensemble_rejects_importance_weighted_samples():
+    """Raw importance samples come with weights, which the ensemble cannot mix. It
+    says so before sampling, also when a posterior would draw zero samples."""
+    gaussian = MultivariateNormal(zeros(2), eye(2))
+    potential = PosteriorPotential(gaussian, gaussian)
+    sir = ImportanceSamplingPosterior(potential, gaussian)
+    raw = ImportanceSamplingPosterior(potential, gaussian, method="importance")
+
+    with pytest.raises(ValueError, match="method='sir'"):
+        EnsemblePosterior([sir, raw]).sample((1,), x=zeros(1, 2))
+    with pytest.raises(ValueError, match="method='sir'"):
+        EnsemblePosterior([sir, sir]).sample((1,), x=zeros(1, 2), method="importance")
+    # Without weight, the raw posterior is never asked.
+    ensemble = EnsemblePosterior([sir, raw], weights=[1.0, 0.0])
+    assert ensemble.sample((3,), x=zeros(1, 2)).shape == (3, 2)
+
+
+def test_ensemble_inherits_only_known_members_of_neural_posterior():
+    """The ensemble does not call `NeuralPosterior.__init__()`, so it can inherit
+    only members that work without the state of the base class. A new member of
+    `NeuralPosterior` fails here: override it in the ensemble, or add it to this set
+    if it needs none of `potential_fn`, `_x`, `_device` and `_map`."""
+    inherited = {
+        name
+        for name in vars(NeuralPosterior)
+        if name not in vars(EnsemblePosterior)
+        and name not in ("__module__", "__dict__", "__weakref__", "__doc__")
+    }
+    stateless = {
+        "_cached_value",
+        "_check_num_observations",
+        "_map_inits",
+        "_one_observation_hint",
+        "_resolve_x",
+        "_theta_batched",
+        "_x_else_default_x",
+        "_x_from_potential",
+        "__getstate__",
+        "__str__",
+        "load",
+        "save",
+    }
+    # They need the state of the base class; the ensemble never calls them.
+    never_called = {
+        "_assert_finite_x",
+        "_bind_iid",
+        "_cached_leakage_factor",
+        "_calculate_map",
+    }
+    assert inherited == stateless | never_called

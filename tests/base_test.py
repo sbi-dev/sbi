@@ -14,18 +14,20 @@ from sbi.inference import (
     FMPE,
     NPE,
     NPSE,
+    DirectPosterior,
+    ImportanceSamplingPosterior,
     MCMCPosterior,
     MarginalTrainer,
     RejectionPosterior,
     Simformer,
+    VIPosterior,
     VectorFieldPosterior,
     infer,
 )
 from sbi.inference.posteriors import EnsemblePosterior
 from sbi.inference.trainers import nle, npe, nre
-from sbi.neural_nets import FlowMatchingConfig
+from sbi.neural_nets import FlowMatchingConfig, posterior_nn
 from sbi.utils.removed_names import REMOVED_MODULES, REMOVED_NAMES, RENAMED_METHODS
-from sbi.utils.sbiutils import log_prob_or_potential
 
 
 def test_infer():
@@ -237,13 +239,13 @@ def test_canonical_shorthands_do_not_warn():
 
 def test_vector_field_posterior_ode_rejects_iid_and_guidance():
     """iid methods and guidance adjust the score, which ODE sampling does not use. An
-    ensemble raises as well, also when it would not draw its ODE posterior."""
+    ensemble raises as well, also when it draws no sample from its ODE posterior."""
     theta, x = torch.randn(20, 2), torch.randn(20, 2)
     estimator = FlowMatchingConfig().build(theta, x)
     prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
     posterior = VectorFieldPosterior(estimator, prior, sample_with="ode")
     sde_posterior = VectorFieldPosterior(estimator, prior, sample_with="sde")
-    ensemble = EnsemblePosterior([sde_posterior, posterior], weights=[1.0, 0.0])
+    ensemble = EnsemblePosterior([posterior, sde_posterior], weights=[0.0, 1.0])
     potential_fn = posterior.potential_fn
 
     for sampled in (posterior, ensemble):
@@ -538,22 +540,6 @@ def test_log_prob_of_unnormalized_posteriors_warns_and_returns_the_potential(
     assert torch.equal(log_prob, posterior.potential(theta))
 
 
-def test_sbi_scores_an_ensemble_of_unnormalized_posteriors_without_warning():
-    """Samplers and the density thresholder use the ensemble's potential."""
-    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
-    members = [
-        MCMCPosterior(lambda theta, x_o: prior.log_prob(theta), prior) for _ in range(2)
-    ]
-    ensemble = EnsemblePosterior(members).set_default_x(torch.zeros(1, 2))
-    theta = prior.sample((3,))
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", FutureWarning)
-        log_prob = log_prob_or_potential(ensemble, theta)
-
-    assert torch.equal(log_prob, ensemble.potential(theta))
-
-
 def test_logging_level_warns():
     prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
     with pytest.warns(FutureWarning, match=r"`logging_level` has no effect"):
@@ -564,3 +550,28 @@ def test_lc2st_requires_a_null_trial():
     samples = torch.zeros(10, 2)
     with pytest.raises(ValueError, match="num_trials_null must be at least 1"):
         LC2ST(samples, samples, samples, num_trials_null=0)
+
+
+def test_log_prob_is_normalized():
+    """Posteriors say whether their `log_prob()` is a normalized density, for one
+    and for several iid observations."""
+    theta, x = torch.randn(20, 2), torch.randn(20, 2)
+    prior = utils.BoxUniform(-torch.ones(2), torch.ones(2))
+
+    def potential(theta, x_o):
+        return prior.log_prob(theta)
+
+    posteriors_and_expected = [
+        (DirectPosterior(posterior_nn("maf")(theta, x), prior), (True, True)),
+        (VIPosterior(potential, prior), (True, True)),
+        (ImportanceSamplingPosterior(potential, prior), (True, True)),
+        (
+            VectorFieldPosterior(FlowMatchingConfig().build(theta, x), prior),
+            (True, False),
+        ),
+        (MCMCPosterior(potential, prior), (False, False)),
+        (RejectionPosterior(potential, prior), (False, False)),
+    ]
+    for posterior, expected in posteriors_and_expected:
+        normalized = tuple(posterior._log_prob_is_normalized(n) for n in (1, 3))
+        assert normalized == expected, type(posterior).__name__

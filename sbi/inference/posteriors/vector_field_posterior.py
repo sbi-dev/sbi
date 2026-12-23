@@ -112,6 +112,11 @@ class VectorFieldPosterior(NeuralPosterior):
         self._purpose = """It samples from the vector field model given the \
             vector_field_estimator."""
 
+    def _log_prob_is_normalized(self, num_observations: int) -> bool:
+        """`log_prob()` is normalized for one observation; for several iid ones it
+        drops the evidence ratio."""
+        return num_observations == 1
+
     def __setstate__(self, state_dict: Dict):
         """Sets the state when being loaded from pickle.
 
