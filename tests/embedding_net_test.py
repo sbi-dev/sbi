@@ -37,7 +37,7 @@ from sbi.simulators.linear_gaussian import (
     true_posterior_linear_gaussian_mvn_prior,
 )
 from sbi.utils.metrics import check_c2st
-from sbi.utils.nn_utils import check_embedding_output_is_flat, get_numel
+from sbi.utils.nn_utils import get_numel
 from sbi.utils.torchutils import process_device
 from sbi.utils.user_input_checks import (
     check_sbi_inputs,
@@ -354,18 +354,6 @@ def test_npe_builds_with_batch_norm_cnn_of_spatial_size_one(model):
     posterior_nn(model, embedding_net=embedding_net)(
         torch.randn(10, 2), torch.randn(10, 1)
     )
-
-    _assert_probe_left_batch_norm_untouched(embedding_net, running_mean)
-
-
-def test_posterior_net_shape_check_leaves_batch_norm_untouched():
-    """The trainer's shape check runs before the split; it must not train stats."""
-    theta, x = torch.randn(10, 2), torch.randn(10, 1)
-    embedding_net = _batch_norm_cnn_of_spatial_size_one()
-    estimator = posterior_nn("maf", embedding_net=embedding_net)(theta, x)
-    running_mean = embedding_net.cnn_subnet[1].running_mean.clone()
-
-    check_embedding_output_is_flat(estimator.embedding_net, x, name="x", fix="")
 
     _assert_probe_left_batch_norm_untouched(embedding_net, running_mean)
 

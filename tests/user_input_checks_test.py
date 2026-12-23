@@ -27,7 +27,7 @@ from torch.distributions import (
 from torch.testing import assert_close
 
 from sbi.analysis import conditional_potential
-from sbi.inference import FMPE, NLE_A, NPE_A, NPE_C, NRE_B, simulate_for_sbi
+from sbi.inference import FMPE, NLE_A, NPE_A, NPE_C, NPSE, NRE_B, simulate_for_sbi
 from sbi.inference.posteriors import EnsemblePosterior
 from sbi.inference.posteriors.direct_posterior import DirectPosterior
 from sbi.inference.posteriors.mcmc_posterior import MCMCPosterior
@@ -467,6 +467,17 @@ def test_multidimensional_x_without_embedding_net_raises(make_trainer):
     )
     with pytest.raises(ValueError, match="one flat vector per simulation"):
         inference.train(max_num_epochs=1)
+
+
+@pytest.mark.parametrize(
+    "trainer, factory", ((FMPE, posterior_flow_nn), (NPSE, posterior_score_nn))
+)
+def test_cross_attention_takes_sequence_x_without_embedding_net(trainer, factory):
+    """Test that the flat-condition check leaves out nets that take a sequence."""
+    prior = BoxUniform(-ones(2), ones(2))
+    inference = trainer(prior, vf_estimator=factory("transformer_cross_attn"))
+    x = torch.randn(20, 2, 3)
+    inference.append_simulations(prior.sample((20,)), x).train(max_num_epochs=1)
 
 
 def test_npe_zuko_samples_multidimensional_x_through_flatten_embedding():

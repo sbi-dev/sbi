@@ -68,7 +68,6 @@ from sbi.utils import (
     validate_theta_and_x,
     warn_if_invalid_for_zscoring,
 )
-from sbi.utils.nn_utils import check_embedding_output_is_flat
 from sbi.utils.sbiutils import (
     ImproperEmpirical,
     check_dist_class,
@@ -727,12 +726,6 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
             self._neural_net = self._build_neural_net(
                 theta[self.train_indices].to("cpu"),
                 x[self.train_indices].to("cpu"),
-            )
-            check_embedding_output_is_flat(
-                self._neural_net.embedding_net,
-                x[self.train_indices].to("cpu"),
-                name="x",
-                fix='posterior_nn("<model>", embedding_net=nn.Flatten())',
             )
 
             del theta, x

@@ -24,6 +24,7 @@ from sbi.utils.nn_utils import (
     MADEMoGWrapper,
     TransformMADEWrapper,
     check_flat_rows,
+    get_condition_numel,
     get_numel,
 )
 from sbi.utils.sbiutils import (
@@ -85,7 +86,7 @@ def build_made(
     """
     check_data_device(batch_x, batch_y)
     x_numel = get_numel(batch_x, embedding_net=None)
-    y_numel = get_numel(batch_y, embedding_net=embedding_net)
+    y_numel = get_condition_numel(batch_y, embedding_net=embedding_net)
 
     transform = transforms.CompositeTransform(
         _prepare_nflows_x_transforms(z_score_x, batch_x, x_dist)
@@ -183,7 +184,7 @@ def build_maf(
         embedding_net=None,
         warn_on_1d=True,  # warn if output space is 1D.
     )
-    y_numel = get_numel(batch_y, embedding_net=embedding_net)
+    y_numel = get_condition_numel(batch_y, embedding_net=embedding_net)
 
     made_kwargs = dict(
         features=x_numel,
@@ -301,7 +302,7 @@ def build_maf_rqs(
         embedding_net=None,
         warn_on_1d=True,  # warn if output space is 1D.
     )
-    y_numel = get_numel(batch_y, embedding_net=embedding_net)
+    y_numel = get_condition_numel(batch_y, embedding_net=embedding_net)
 
     made_kwargs = dict(
         features=x_numel,
@@ -408,7 +409,7 @@ def build_nsf(
     """
     check_data_device(batch_x, batch_y)
     x_numel = get_numel(batch_x, embedding_net=None)
-    y_numel = get_numel(batch_y, embedding_net=embedding_net)
+    y_numel = get_condition_numel(batch_y, embedding_net=embedding_net)
 
     # Define mask function to alternate between predicted x-dimensions.
     def mask_in_layer(i):
@@ -1082,13 +1083,14 @@ def build_zuko_flow(
 
     Returns:
         ZukoFlow: The constructed Zuko normalizing flow model.
+
     Raises:
         ValueError: If `batch_x` has more than two dimensions.
     """
     check_data_device(batch_x, batch_y)
     check_flat_rows(batch_x, name="batch_x")
     x_numel = get_numel(batch_x, embedding_net=None)
-    y_numel = get_numel(batch_y, embedding_net=embedding_net)
+    y_numel = get_condition_numel(batch_y, embedding_net=embedding_net)
 
     # Keep only zuko kwargs
     kwargs = {k: v for k, v in kwargs.items() if k not in nflow_specific_kwargs}
@@ -1405,6 +1407,7 @@ def build_zuko_unconditional_flow(
 
     Returns:
         ZukoUnconditionalFlow: The constructed Zuko normalizing flow model.
+
     Raises:
         ValueError: If `batch_x` has more than two dimensions.
     """

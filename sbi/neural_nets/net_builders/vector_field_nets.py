@@ -33,7 +33,7 @@ from sbi.neural_nets.net_builders.estimator_configs import (
     _VALID_VF_MODELS,
     _PerModelConfigBase,
 )
-from sbi.utils.nn_utils import get_numel, probe_module
+from sbi.utils.nn_utils import get_condition_numel, get_numel, probe_module
 from sbi.utils.sbiutils import (
     _z_score_std,
     build_z_scored_embedding_net,
@@ -1258,7 +1258,7 @@ def build_adamlp_network(
 
     # Get dimensions
     x_numel = get_numel(batch_x)
-    y_numel = get_numel(batch_y)
+    y_numel = get_condition_numel(batch_y)
 
     # Create time embedding dimension
     time_emb_dim = time_embedding_dim
@@ -1328,7 +1328,7 @@ def build_standard_mlp_network(
 
     # Get dimensions
     x_numel = get_numel(batch_x)
-    y_numel = get_numel(batch_y)
+    y_numel = get_condition_numel(batch_y)
 
     # Create time embedding dimension
     time_emb_dim = time_embedding_dim
@@ -1398,7 +1398,7 @@ def build_transformer_network(
     # Get dimensions
     x_numel = get_numel(batch_x)
     if not is_x_emb_seq:
-        y_numel = get_numel(batch_y)
+        y_numel = get_condition_numel(batch_y)
     else:
         if batch_y.ndim != 3:
             raise ValueError(

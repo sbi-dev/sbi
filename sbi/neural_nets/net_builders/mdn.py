@@ -12,7 +12,7 @@ from sbi.neural_nets.estimators.mixture_density_estimator import (
     MultivariateGaussianMDN,
 )
 from sbi.neural_nets.net_builders.flow import _unconstraining_transform
-from sbi.utils.nn_utils import get_numel
+from sbi.utils.nn_utils import get_condition_numel, get_numel
 from sbi.utils.sbiutils import (
     build_z_scored_embedding_net,
     z_score_parser,
@@ -61,7 +61,7 @@ def build_mdn(
     check_data_device(batch_x, batch_y)
 
     x_numel = get_numel(batch_x, embedding_net=None)
-    y_numel = get_numel(batch_y, embedding_net=embedding_net)
+    y_numel = get_condition_numel(batch_y, embedding_net=embedding_net)
 
     # Handle z-scoring for x (input)
     transform_input = None

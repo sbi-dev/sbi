@@ -79,33 +79,36 @@ def get_numel(
     return numel
 
 
-def check_embedding_output_is_flat(
-    embedding_net: Optional[nn.Module], batch: Tensor, name: str, fix: str
-) -> None:
-    """Raise if the embedding net does not return one flat vector per sample.
+def get_condition_numel(
+    batch_condition: Tensor, embedding_net: Optional[nn.Module] = None
+) -> int:
+    """Return the number of features of the embedded condition.
 
-    Estimators take a flat vector per sample as condition. sbi does not flatten a
-    multi-dimensional `x` on its own: the user chooses how to reduce it.
+    For networks that take a flat vector per simulation as condition. sbi does not
+    flatten a multi-dimensional condition on its own: the user chooses how to reduce
+    it.
 
     Args:
-        embedding_net: Embedding net of the estimator; `None` means the identity.
-        batch: At least one sample of the variable the net embeds.
-        name: Name of the variable, for the message.
-        fix: Code that passes `nn.Flatten()` as embedding net, for the message.
+        batch_condition: Batch of conditions.
+        embedding_net: Optional embedding network.
+
+    Returns:
+        Number of features after optional embedding.
 
     Raises:
-        ValueError: If the embedded batch does not have shape `(batch, features)`.
+        ValueError: If the embedded condition is not one flat vector per simulation.
     """
-    sample = batch[:2]
-    embedded = sample if embedding_net is None else probe_module(embedding_net, sample)
-    if embedded.ndim != 2:
+    embedded = probe_module(embedding_net or nn.Identity(), batch_condition[:1])
+    if embedded.ndim > 2:
         raise ValueError(
-            f"{name} has shape {tuple(sample.shape[1:])} per simulation, and the "
-            f"embedding net returns shape {tuple(embedded.shape[1:])}. The estimator "
-            "needs one flat vector per simulation, and sbi does not flatten it for "
-            "you. Pass an embedding net that returns a flat vector: `nn.Flatten()` "
-            f"for a few values, e.g. `{fix}`, or a network such as a CNN for images."
+            "The estimator needs one flat vector per simulation as condition, but got "
+            f"shape {tuple(embedded.shape[1:])} per simulation after the embedding "
+            "net. sbi does not flatten it for you. Pass an embedding net that returns "
+            "a flat vector: `nn.Flatten()` for a few values, or a network such as a "
+            'CNN for images, e.g. `posterior_nn("maf", embedding_net=nn.Flatten())`. '
+            "For NRE, use `embedding_net_x` in `classifier_nn`."
         )
+    return embedded.numel()
 
 
 def check_flat_rows(x: Tensor, name: str = "x") -> None:

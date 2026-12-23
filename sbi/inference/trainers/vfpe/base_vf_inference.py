@@ -63,7 +63,6 @@ from sbi.utils import (
     validate_theta_and_x,
     warn_if_invalid_for_zscoring,
 )
-from sbi.utils.nn_utils import check_embedding_output_is_flat
 from sbi.utils.sbiutils import (
     ImproperEmpirical,
     handle_invalid_inputs_for_simformer,
@@ -365,11 +364,6 @@ class VectorFieldTrainer(
 
     _ALLOWED_CONFIG_TYPE: ClassVar[type[VectorFieldConfigBase]] = VectorFieldConfigBase
     """Config family this trainer accepts, narrowed by each subclass."""
-
-    _flat_embedding_fix: ClassVar[str] = (
-        'posterior_flow_nn("mlp", embedding_net=nn.Flatten())'
-    )
-    """Example code for the error on multi-dimensional x without embedding net."""
 
     @abstractmethod
     def _build_default_nn_fn(
@@ -804,13 +798,6 @@ class VectorFieldTrainer(
             self._neural_net = self._build_neural_net(
                 theta[self.train_indices].to("cpu"),
                 x[self.train_indices].to("cpu"),
-            )
-
-            check_embedding_output_is_flat(
-                self._neural_net.embedding_net,
-                x[self.train_indices].to("cpu"),
-                name="x",
-                fix=self._flat_embedding_fix,
             )
 
             del theta, x

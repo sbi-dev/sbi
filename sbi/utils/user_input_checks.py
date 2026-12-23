@@ -854,7 +854,8 @@ def validate_theta_and_x(
             "theta must have shape (num_simulations, num_parameters), but got shape "
             f"{tuple(theta.shape)}. Priors and samplers in sbi work on parameter "
             "vectors: flatten theta with `theta.reshape(len(theta), -1)` and use a "
-            "prior over that many parameters."
+            "prior over that many parameters. To keep the structure in NRE, start "
+            "`embedding_net_theta` with `nn.Unflatten`."
         )
 
     if isinstance(prior, Distribution):
