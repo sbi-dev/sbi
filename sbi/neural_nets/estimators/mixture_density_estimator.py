@@ -21,6 +21,7 @@ from torch.nn import functional as F
 from sbi.neural_nets.estimators.base import ConditionalDensityEstimator
 from sbi.neural_nets.estimators.mog import MoG, correct_for_proposal
 from sbi.sbi_types import TorchTransform
+from sbi.utils.nn_utils import check_embedding_output_is_flat
 from sbi.utils.sbiutils import CallableTransform
 from sbi.utils.torchutils import infer_module_device, infer_tensor_device
 
@@ -429,6 +430,12 @@ class MixtureDensityEstimator(ConditionalDensityEstimator):
                 )
                 test_output = self._embedding_net(test_input)
                 embedded_dim = test_output.shape[-1]
+            check_embedding_output_is_flat(
+                self._embedding_net,
+                test_input,
+                name="The condition",
+                fix='posterior_nn("mdn", embedding_net=nn.Flatten())',
+            )
             if embedded_dim != net.context_features:
                 raise ValueError(
                     f"embedding_net output dimension ({embedded_dim}) does not match "

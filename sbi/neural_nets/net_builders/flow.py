@@ -20,7 +20,12 @@ from zuko.lazy import Flow, LazyDistribution
 from sbi.neural_nets.estimators import NFlowsFlow, ZukoFlow, ZukoUnconditionalFlow
 from sbi.neural_nets.estimators.tabpfn_flow import TabPFNFlow
 from sbi.sbi_types import TorchTransform
-from sbi.utils.nn_utils import MADEMoGWrapper, TransformMADEWrapper, get_numel
+from sbi.utils.nn_utils import (
+    MADEMoGWrapper,
+    TransformMADEWrapper,
+    check_flat_rows,
+    get_numel,
+)
 from sbi.utils.sbiutils import (
     NFlowsTorchTransform,
     _apply_to_transform,
@@ -1077,8 +1082,11 @@ def build_zuko_flow(
 
     Returns:
         ZukoFlow: The constructed Zuko normalizing flow model.
+    Raises:
+        ValueError: If `batch_x` has more than two dimensions.
     """
     check_data_device(batch_x, batch_y)
+    check_flat_rows(batch_x, name="batch_x")
     x_numel = get_numel(batch_x, embedding_net=None)
     y_numel = get_numel(batch_y, embedding_net=embedding_net)
 
@@ -1397,6 +1405,8 @@ def build_zuko_unconditional_flow(
 
     Returns:
         ZukoUnconditionalFlow: The constructed Zuko normalizing flow model.
+    Raises:
+        ValueError: If `batch_x` has more than two dimensions.
     """
 
     # check_data_device(batch_x)
@@ -1406,7 +1416,8 @@ def build_zuko_unconditional_flow(
         "Unconditional / marginal flows do not implement it; "
         "use one of 'none', 'independent', or 'structured' instead.",
     )
-    # The flow works on flat inputs, so z-scoring statistics are per flat feature.
+    check_flat_rows(batch_x, name="batch_x")
+    # Scalar samples get a feature axis.
     batch_x = batch_x.reshape(batch_x.shape[0], -1)
     x_numel = batch_x.shape[1]
 

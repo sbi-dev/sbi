@@ -42,6 +42,7 @@ from sbi.utils import (
     check_estimator_arg,
     clamp_and_warn,
 )
+from sbi.utils.nn_utils import check_embedding_output_is_flat
 from sbi.utils.torchutils import repeat_rows
 
 
@@ -488,6 +489,12 @@ class RatioEstimatorTrainer(NeuralInference[RatioEstimator], ABC):
             self._neural_net = self._build_neural_net(
                 theta[self.train_indices].to("cpu"),
                 x[self.train_indices].to("cpu"),
+            )
+            check_embedding_output_is_flat(
+                self._neural_net.embedding_net_x,
+                x[self.train_indices].to("cpu"),
+                name="x",
+                fix='classifier_nn("resnet", embedding_net_x=nn.Flatten())',
             )
 
             del x, theta

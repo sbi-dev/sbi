@@ -443,6 +443,54 @@ def test_append_simulations_rejects_theta_narrower_than_prior(trainer):
         inference.append_simulations(torch.zeros(10), torch.zeros(10, 3))
 
 
+@pytest.mark.parametrize(
+    "make_trainer",
+    (
+        lambda prior: NPE_C(prior, density_estimator="zuko_maf"),
+        lambda prior: NRE_B(prior),
+        lambda prior: FMPE(prior),
+    ),
+    ids=("npe_zuko", "nre", "fmpe"),
+)
+def test_multidimensional_x_without_embedding_net_raises(make_trainer):
+    """Test that x of shape (2, 3) per simulation needs an embedding net that
+    returns a flat vector. NPE with zuko used to train and fail in sample()."""
+    prior = BoxUniform(-ones(2), ones(2))
+    inference = make_trainer(prior).append_simulations(
+        prior.sample((20,)), torch.randn(20, 2, 3)
+    )
+    with pytest.raises(ValueError, match="one flat vector per simulation"):
+        inference.train(max_num_epochs=1)
+
+
+def test_npe_zuko_samples_multidimensional_x_through_flatten_embedding():
+    """Test that zuko NPE trains and samples on x of shape (2, 3) per simulation
+    with `nn.Flatten()` as embedding net."""
+    prior = BoxUniform(-ones(2), ones(2))
+    inference = NPE_C(
+        prior,
+        density_estimator=posterior_nn("zuko_maf", embedding_net=nn.Flatten()),
+        show_progress_bars=False,
+    )
+    x = torch.randn(20, 2, 3)
+    inference.append_simulations(prior.sample((20,)), x).train(max_num_epochs=1)
+    posterior = inference.build_posterior()
+    assert posterior.sample((3,), x=x[0], show_progress_bars=False).shape == (3, 2)
+
+
+@pytest.mark.parametrize(
+    "trainer, theta_shape, x_shape",
+    ((NLE_A, (20, 2), (20, 2, 3)), (NPE_C, (20, 2, 1), (20, 3))),
+    ids=("nle_x", "npe_theta"),
+)
+def test_append_simulations_rejects_multidimensional_modeled_variable(
+    trainer, theta_shape, x_shape
+):
+    """Test that a variable whose density is modeled must come as flat rows."""
+    with pytest.raises(ValueError, match=r"reshape\(len\("):
+        trainer().append_simulations(torch.randn(theta_shape), torch.randn(x_shape))
+
+
 def test_npe_append_refused_for_missing_prior_stores_nothing():
     """Test that NPE without a prior refuses a proposal before storing the batch, so a
     retry does not train on the refused simulations twice."""

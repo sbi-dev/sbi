@@ -945,7 +945,7 @@ def build_estimator_missing_return(theta: Tensor, x: Tensor):
             dict(classifier=build_estimator_missing_return),
             NRE,
             marks=pytest.mark.xfail(
-                raises=AssertionError,
+                raises=AttributeError,
                 reason="Missing return of RatioEstimator in classifier builder.",
             ),
         ),

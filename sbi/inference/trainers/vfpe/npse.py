@@ -69,6 +69,9 @@ class NPSE(VectorFieldTrainer):
     """
 
     _ALLOWED_CONFIG_TYPE: ClassVar[type[VectorFieldConfigBase]] = ScoreConfigBase
+    _flat_embedding_fix: ClassVar[str] = (
+        'posterior_score_nn("mlp", embedding_net=nn.Flatten())'
+    )
 
     def __init__(
         self,

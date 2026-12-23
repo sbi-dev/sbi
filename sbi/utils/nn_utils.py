@@ -49,6 +49,66 @@ def get_numel(
     return numel
 
 
+def check_embedding_output_is_flat(
+    embedding_net: Optional[nn.Module], batch: Tensor, name: str, fix: str
+) -> None:
+    """Raise if the embedding net does not return one flat vector per sample.
+
+    Estimators take a flat vector per sample as condition. sbi does not flatten a
+    multi-dimensional `x` on its own: the user chooses how to reduce it.
+
+    Args:
+        embedding_net: Embedding net of the estimator; `None` means the identity.
+        batch: At least one sample of the variable the net embeds.
+        name: Name of the variable, for the message.
+        fix: Code that passes `nn.Flatten()` as embedding net, for the message.
+
+    Raises:
+        ValueError: If the embedded batch does not have shape `(batch, features)`.
+    """
+    sample = batch[:2]
+    if embedding_net is None:
+        embedded = sample
+    else:
+        was_training = embedding_net.training
+        embedding_net.eval()
+        try:
+            with torch.no_grad():
+                embedded = embedding_net(sample)
+        finally:
+            embedding_net.train(was_training)
+    if embedded.ndim != 2:
+        raise ValueError(
+            f"{name} has shape {tuple(sample.shape[1:])} per simulation, and the "
+            f"embedding net returns shape {tuple(embedded.shape[1:])}. The estimator "
+            "needs one flat vector per simulation, and sbi does not flatten it for "
+            "you. Pass an embedding net that returns a flat vector: `nn.Flatten()` "
+            f"for a few values, e.g. `{fix}`, or a network such as a CNN for images."
+        )
+
+
+def check_flat_rows(x: Tensor, name: str = "x") -> None:
+    """Raise if samples whose density is modeled are not flat rows.
+
+    A trainable embedding cannot reduce a variable whose density is learned, so
+    these samples must have shape `(num_samples, num_features)`.
+
+    Args:
+        x: Samples.
+        name: Name of the variable, for the message.
+
+    Raises:
+        ValueError: If `x` has more than two dimensions.
+    """
+    if x.ndim > 2:
+        raise ValueError(
+            f"{name} must have shape (num_samples, num_features), but got shape "
+            f"{tuple(x.shape)}. Its density is modeled, so no embedding net can "
+            f"reduce it. Flatten it with `{name}.reshape(len({name}), -1)`, or pass "
+            "it through a trained, frozen embedding net first."
+        )
+
+
 def check_net_device(
     net: nn.Module, device: str, message: Optional[str] = None
 ) -> nn.Module:

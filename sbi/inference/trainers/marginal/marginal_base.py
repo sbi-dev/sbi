@@ -27,6 +27,7 @@ from sbi.neural_nets.net_builders.estimator_configs import (
 )
 from sbi.sbi_types import Tracker
 from sbi.utils import check_estimator_arg, get_log_root
+from sbi.utils.nn_utils import check_flat_rows
 from sbi.utils.pbar import end_progress_line, print_progress
 from sbi.utils.sbiutils import _split_train_validation, _stacklevel_to_caller
 from sbi.utils.torchutils import assert_all_finite, process_device
@@ -233,14 +234,12 @@ class MarginalTrainer:
                 "x must be a torch.Tensor of dtype float32, got "
                 f"{type(x).__name__} of dtype {getattr(x, 'dtype', None)}."
             )
-        # As in NLE: the density is over x itself, so no embedding net can reduce it.
-        if x.ndim != 2:
+        if x.ndim < 2:
             raise ValueError(
                 "x must have shape (num_samples, num_features), but got shape "
-                f"{tuple(x.shape)}. For scalar samples, use `x.reshape(-1, 1)`. "
-                "Flatten multi-dimensional samples with `x.reshape(len(x), -1)`, or "
-                "pass them through a trained, frozen embedding net first."
+                f"{tuple(x.shape)}. For scalar samples, use `x.reshape(-1, 1)`."
             )
+        check_flat_rows(x)
         if not torch.isfinite(x).all():
             raise ValueError(
                 "x contains NaN or Inf, for example from failed simulations. Remove "
