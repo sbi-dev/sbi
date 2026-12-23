@@ -481,6 +481,23 @@ def test_ensemble_sample_batched_draws_the_posterior_per_observation():
     assert (samples < 0).any() and (samples > 0).any()
 
 
+@pytest.mark.mcmc
+def test_ensemble_sample_batched_rejects_latest_sample():
+    """A posterior gets other observations in every call, so its chains cannot
+    continue those of the last call. Other init strategies sample."""
+    gaussian = MultivariateNormal(zeros(2), eye(2))
+    mcmc = MCMCPosterior(PosteriorPotential(gaussian, gaussian), gaussian)
+    ensemble = EnsemblePosterior([mcmc, mcmc])
+    x = zeros(3, 2)
+
+    with pytest.raises(ValueError, match="asks each posterior for other observations"):
+        ensemble.sample_batched((1,), x=x, init_strategy="latest_sample")
+    samples = ensemble.sample_batched(
+        (1,), x=x, method="slice_np_vectorized", warmup_steps=1
+    )
+    assert samples.shape == (1, 3, 2)
+
+
 def test_ensemble_log_prob_batched_is_the_mixture_under_each_observation():
     """Each column of `log_prob_batched()` equals `log_prob()` for its observation."""
     gaussian = MultivariateNormal(zeros(2), eye(2))

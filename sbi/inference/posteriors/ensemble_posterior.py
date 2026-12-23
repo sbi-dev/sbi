@@ -367,10 +367,21 @@ class EnsemblePosterior(NeuralPosterior):
             Samples with shape `(*sample_shape, batch_dim, *theta_shape)`.
 
         Raises:
-            ValueError: If a posterior returns fewer samples than requested.
+            ValueError: If a posterior returns fewer samples than requested, or if an
+                MCMC posterior uses `init_strategy="latest_sample"`.
         """
         sample_shape = torch.Size(sample_shape)
         x = self._process_x(x)
+        for k in self._active():
+            strategy = kwargs.get("init_strategy") or getattr(
+                self.posteriors[k], "init_strategy", None
+            )
+            if strategy == "latest_sample":
+                raise ValueError(
+                    "`init_strategy='latest_sample'` continues the chains of the last "
+                    "call, but `sample_batched()` of an ensemble asks each posterior "
+                    "for other observations in every call. Use another strategy."
+                )
         num_obs, num_samples = x.shape[0], sample_shape.numel()
         # By observation first, so that the masks below walk both tensors in the
         # same order.
