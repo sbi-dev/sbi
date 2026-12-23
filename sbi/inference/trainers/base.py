@@ -91,6 +91,7 @@ from sbi.utils.sbiutils import (
 )
 from sbi.utils.simulation_utils import simulate_for_sbi
 from sbi.utils.torchutils import (
+    canonical_device,
     check_if_prior_on_device,
     infer_module_device,
     process_device,
@@ -389,20 +390,27 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         ...
 
     @staticmethod
-    def _check_same_data_device(stored: list[Tensor], new: Tensor) -> None:
-        """Raise if `new` sits on another device than the batches already stored.
+    def _check_same_data_device(
+        stored: list[Tensor], data_device: Union[str, torch.device]
+    ) -> None:
+        """Raise if `data_device` differs from the device of the batches stored.
+
+        Runs before the new batch moves to `data_device`, so a rejected batch is
+        never copied.
 
         Args:
             stored: Batches stored by earlier `append_simulations()` calls.
-            new: The batch to store next.
+            data_device: Where the next batch would be stored.
 
         Raises:
             ValueError: If the devices differ, since training concatenates all batches.
         """
-        if stored and new.device != stored[0].device:
+        if stored and canonical_device(data_device) != canonical_device(
+            stored[0].device
+        ):
             raise ValueError(
                 f"Earlier simulations are stored on {stored[0].device}, but these "
-                f"would be stored on {new.device}. Pass the same `data_device` to "
+                f"would be stored on {data_device}. Pass the same `data_device` to "
                 "every `append_simulations()` call."
             )
 
@@ -1514,10 +1522,10 @@ class NeuralInference(
 
         if data_device is None:
             data_device = self._device
+        self._check_same_data_device(self._theta_roundwise, data_device)
         theta, x = validate_theta_and_x(
             theta, x, data_device=data_device, training_device=self._device
         )
-        self._check_same_data_device(self._theta_roundwise, theta)
 
         prior_masks = mask_sims_from_prior(int(from_round), theta.size(0))
 
