@@ -846,6 +846,9 @@ def handle_invalid_x(
 
     Note: If `exclude_invalid_x` is False, then mask will be True everywhere, ignoring
         potential NaNs and Infs.
+
+    Raises:
+        ValueError: If no valid simulation is left.
     """
 
     batch_size = x.shape[0]
@@ -863,13 +866,15 @@ def handle_invalid_x(
     if exclude_invalid_x:
         is_valid_x = ~x_is_nan & ~x_is_inf
     else:
-        is_valid_x = ones(batch_size, dtype=torch.bool)
+        is_valid_x = ones(batch_size, dtype=torch.bool, device=x.device)
 
-    assert (
-        is_valid_x.sum() > 0
-    ), """No valid data entries left after excluding NaNs and Infs. In case you are
-        encoding missing trials with NaNs, set exclude_invalid_x=False and use a
-        `PermutationInvariantEmbedding`, which z-scores over the real trials."""
+    if is_valid_x.sum() == 0:
+        raise ValueError(
+            "No valid data entries left after excluding NaNs and Infs. In case you "
+            "are encoding missing trials with NaNs, set exclude_invalid_x=False and "
+            "use a `PermutationInvariantEmbedding`, which z-scores over the real "
+            "trials."
+        )
 
     return is_valid_x, num_nans, num_infs
 
