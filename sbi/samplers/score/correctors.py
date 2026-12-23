@@ -144,6 +144,8 @@ class LangevinCorrector(Corrector):
         """
         if torch.all(t0 == 0):
             return theta
+        if t0.numel() != 1:
+            raise ValueError("The Langevin corrector needs one time for all samples.")
         if self.step_size is None:
             g = self.predictor.diffusion(theta, t0)
             step = self.step_scale * g**2 * (t1 - t0)

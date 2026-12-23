@@ -808,3 +808,6 @@ def test_langevin_corrector_scores_at_current_time():
     # A batch of times that are all zero is skipped, as a scalar zero is.
     theta = torch.ones(4, 2)
     assert corrector(theta, t0=torch.zeros(4), t1=torch.ones(4)) is theta
+    # Other batches would broadcast to wrong steps when the sizes happen to match.
+    with pytest.raises(ValueError, match="one time"):
+        corrector(theta, t0=torch.full((4,), 0.3), t1=torch.full((4,), 0.5))
