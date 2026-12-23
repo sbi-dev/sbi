@@ -536,7 +536,7 @@ def test_conditioned_potential_without_marginal_prior_raises(mnle_with_condition
         potential_fn.condition_on_theta(theta_o[:, 2:], [0, 1])
 
 
-@pytest.mark.parametrize("dims_global_theta", [[1], [0, 2], [1, 2], [1, 0]])
+@pytest.mark.parametrize("dims_global_theta", [[1], [2, 0], [1, 2], [1, 0]])
 def test_conditioned_potential_non_prefix_dims_global_theta(
     mnle_with_conditions, dims_global_theta
 ):

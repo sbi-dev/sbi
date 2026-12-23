@@ -206,8 +206,8 @@ class LikelihoodBasedPotential(BasePotential):
             likelihood summed over the trials plus the log prior of `global_theta`.
 
         Raises:
-            ValueError: If `dims_global_theta` has duplicates or indices outside the
-                parameters of `local_theta` and `dims_global_theta` together.
+            ValueError: If `dims_global_theta` has duplicate or out-of-range indices, or
+                `local_theta` does not have one column for each other parameter.
             ValueError: If `prior` is None and the prior of this potential has no
                 marginal over `dims_global_theta`.
         """
@@ -215,15 +215,17 @@ class LikelihoodBasedPotential(BasePotential):
         assert self.x_is_iid, "Conditioning is only supported for iid data."
         # Plain ints, also for a tensor or tuple of indices.
         dims_global_theta = [int(dim) for dim in dims_global_theta]
-        num_parameters = len(dims_global_theta) + local_theta.shape[-1]
-        dims = set(dims_global_theta)
-        if len(dims) != len(dims_global_theta) or not dims <= set(
-            range(num_parameters)
+        num_parameters = self.likelihood_estimator.condition_shape[0]
+        dims_local_theta = set(range(num_parameters)) - set(dims_global_theta)
+        num_local = local_theta.shape[-1]
+        if (
+            len(dims_local_theta) != num_local
+            or len(dims_global_theta) + num_local != num_parameters
         ):
             raise ValueError(
-                f"dims_global_theta={list(dims_global_theta)} must be distinct indices "
-                f"in [0, {num_parameters}), the {num_parameters} parameters of "
-                "`dims_global_theta` and `local_theta` together."
+                f"dims_global_theta={dims_global_theta} must hold distinct indices in "
+                f"[0, {num_parameters}), and `local_theta` one column for each of the "
+                f"other parameters, but it has {num_local}."
             )
         global_prior = (
             _marginal_prior(self.prior, dims_global_theta) if prior is None else prior
