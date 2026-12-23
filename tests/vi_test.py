@@ -760,13 +760,15 @@ def test_psis_scores_q_close_to_the_target_as_good(potential_fn):
     assert psis_diagnostics(potential_fn, q, N=50_000) < 0.5
 
 
-@pytest.mark.parametrize("log_scale", [-150.0, 0.0, 150.0])
-def test_proportionality_ignores_a_constant_in_the_potential(log_scale):
-    """R2 does not depend on the normalizing constant, but exp() of the potential
-    underflowed or overflowed in float32 for an offset of -150 or 150 and gave nan."""
+@pytest.mark.parametrize("dim, log_scale", [(2, -150.0), (2, 150.0), (100, 0.0)])
+def test_proportionality_with_tiny_or_huge_densities(dim, log_scale):
+    """exp() of the log densities under- or overflowed in float32: an offset of the
+    potential gave nan, and a 100-D q made the regression singular."""
     torch.manual_seed(0)
-    q = MultivariateNormal(zeros(2), eye(2))
-    potential_fn = partial(_gaussian_log_prob, log_scale=log_scale)
+    q = MultivariateNormal(zeros(dim), eye(dim))
+
+    def potential_fn(theta):
+        return q.log_prob(theta) + log_scale
 
     r2 = proportional_to_joint_diagnostics(potential_fn, q, N=1000)
 
