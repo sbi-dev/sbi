@@ -7,7 +7,7 @@ from dataclasses import asdict
 
 import pytest
 import torch
-from torch import eye, ones, randn_like, tensor, zeros
+from torch import eye, nn, ones, randn_like, tensor, zeros
 from torch.distributions import Categorical, MixtureSameFamily, MultivariateNormal
 from torch.testing import assert_close
 
@@ -239,9 +239,10 @@ def _posterior_with_x_shape(x_event_shape=None):
     gaussian = MultivariateNormal(zeros(2), eye(2))
     if x_event_shape is None:
         return TractablePosterior(_GaussianShiftPotential(gaussian, gaussian))
-    estimator = posterior_nn("maf", hidden_features=8, num_transforms=1)(
-        gaussian.sample((10,)), torch.randn(10, *x_event_shape)
+    build = posterior_nn(
+        "maf", hidden_features=8, num_transforms=1, embedding_net=nn.Flatten()
     )
+    estimator = build(gaussian.sample((10,)), torch.randn(10, *x_event_shape))
     return DirectPosterior(estimator, gaussian)
 
 
