@@ -940,7 +940,6 @@ class MaskedVectorFieldTrainer(
 
         if exclude_invalid_x is None:
             exclude_invalid_x = current_round == 0
-        self._exclude_invalid_x = exclude_invalid_x
 
         if data_device is None:
             data_device = self._device
@@ -965,6 +964,7 @@ class MaskedVectorFieldTrainer(
             algorithm=f"Single-round {inference_name}",
         )
 
+        self._exclude_invalid_x = exclude_invalid_x
         self._data_round_index.append(current_round)
         prior_masks = mask_sims_from_prior(int(current_round > 0), inputs.size(0))
 
