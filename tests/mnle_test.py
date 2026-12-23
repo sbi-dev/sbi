@@ -421,7 +421,7 @@ def test_log_likelihood_over_local_iid_theta(
     # x_o has shape (iid, batch, *event)
     # condition_o has shape (iid, num_conditions)
     ll_batched = _log_likelihood_over_iid_trials_and_local_theta(
-        x_o, theta, condition_o, estimator
+        x_o, theta, condition_o, list(range(idx_of_cond)), estimator
     )
 
     # looped conditioning
@@ -502,7 +502,7 @@ def test_conditioned_potential_adds_prior_of_global_theta(mnle_with_conditions, 
 
     global_theta = proposal.sample((10,))[:, dims]
     log_likelihood = _log_likelihood_over_iid_trials_and_local_theta(
-        x_o.unsqueeze(1), global_theta, theta_o[:, local_dims], estimator
+        x_o.unsqueeze(1), global_theta, theta_o[:, local_dims], dims, estimator
     )
     assert torch.allclose(
         conditioned_potential_fn(global_theta),
@@ -536,20 +536,21 @@ def test_conditioned_potential_without_marginal_prior_raises(mnle_with_condition
         potential_fn.condition_on_theta(theta_o[:, 2:], [0, 1])
 
 
-@pytest.mark.parametrize("dims_global_theta", [[1], [2], [0, 2], [1, 2]])
+@pytest.mark.parametrize("dims_global_theta", [[1], [0, 2], [1, 2], [1, 0]])
 def test_conditioned_potential_non_prefix_dims_global_theta(
     mnle_with_conditions, dims_global_theta
 ):
     """condition_on_theta works and places columns right for non-prefix global dims."""
     proposal, estimator, theta_o, x_o = mnle_with_conditions
-    box = BoxUniform(torch.zeros(3), 50 * torch.ones(3))
-    expected_prior = BoxUniform(box.low[dims_global_theta], box.high[dims_global_theta])
+    # A prior that depends on the column order.
+    num_global = len(dims_global_theta)
+    prior = MultivariateNormal(torch.arange(num_global).float(), torch.eye(num_global))
 
-    potential_fn, _ = likelihood_estimator_based_potential(estimator, box)
+    potential_fn, _ = likelihood_estimator_based_potential(estimator, proposal)
     local_dims = [d for d in range(3) if d not in dims_global_theta]
     local_theta = theta_o[:, local_dims]
     conditioned_potential_fn = potential_fn.bind(x_o).condition_on_theta(
-        local_theta, dims_global_theta
+        local_theta, dims_global_theta, prior=prior
     )
 
     global_theta = proposal.sample((6,))[:, dims_global_theta]
@@ -567,7 +568,7 @@ def test_conditioned_potential_non_prefix_dims_global_theta(
         x_i = x_o[i].reshape(1, 1, -1).expand(1, num_thetas, -1)
         ll_ref += estimator.log_prob(input=x_i, condition=full_theta).squeeze(0)
 
-    expected = ll_ref + expected_prior.log_prob(global_theta)
+    expected = ll_ref + prior.log_prob(global_theta)
     assert torch.allclose(actual, expected, atol=1e-5)
 
 
