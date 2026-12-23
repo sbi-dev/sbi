@@ -382,6 +382,10 @@ def test_ensemble_mixture_density_raises_for_unnormalized_posteriors():
             evaluate()
     assert EnsemblePosterior([tractable, ensemble])._log_prob_is_normalized(1) is False
 
+    # Without weight, the MCMC posterior is not part of the mixture.
+    ensemble.weights = [1.0, 0.0]
+    assert_close(ensemble.log_prob(theta), tractable.log_prob(theta, x=zeros(1, 1)))
+
 
 def test_ensemble_sample_checks_x_before_any_posterior_samples():
     """A posterior that takes one observation rejects two before MCMC has run."""

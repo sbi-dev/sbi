@@ -395,16 +395,17 @@ class EnsemblePosterior(NeuralPosterior):
         return samples.reshape(sample_shape + samples.shape[1:])
 
     def _log_prob_is_normalized(self, num_observations: int) -> bool:
-        """The mixture is normalized if every posterior of the ensemble is."""
+        """The mixture is normalized if every posterior with a positive weight is."""
         return all(
-            posterior._log_prob_is_normalized(num_observations)
-            for posterior in self.posteriors
+            self.posteriors[k]._log_prob_is_normalized(num_observations)
+            for k in self._active()
         )
 
     def _require_normalized(
         self, num_observations: int, norm_posterior: bool = True, **kwargs: Any
     ) -> None:
-        """Raise unless the `log_prob()` of every posterior is normalized."""
+        """Raise unless the `log_prob()` of every posterior with a positive weight is
+        normalized."""
         if not norm_posterior:
             raise ValueError(
                 "The mixture density of an ensemble needs normalized posteriors, "
@@ -412,9 +413,9 @@ class EnsemblePosterior(NeuralPosterior):
                 "`log_prob(individually=True)` for the unnormalized values."
             )
         names = sorted({
-            type(posterior).__name__
-            for posterior in self.posteriors
-            if not posterior._log_prob_is_normalized(num_observations)
+            type(self.posteriors[k]).__name__
+            for k in self._active()
+            if not self.posteriors[k]._log_prob_is_normalized(num_observations)
         })
         if names:
             raise ValueError(
