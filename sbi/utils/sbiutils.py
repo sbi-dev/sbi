@@ -1823,9 +1823,11 @@ def gradient_ascent(
 
             with torch.no_grad():
                 if iter_ % save_best_every == 0 or iter_ == num_iter - 1:
-                    # Evaluate the optimized locations and pick the best one.
+                    # Evaluate the optimized locations and pick the best one. A new
+                    # tensor: a caching transform would return its value from before
+                    # the in-place optimizer step.
                     log_probs_of_optimized = potential_fn(
-                        theta_transform.inv(optimize_inits)
+                        theta_transform.inv(optimize_inits.detach().clone())
                     )
                     best_theta_iter = optimize_inits[  # type: ignore
                         torch.argmax(log_probs_of_optimized)
