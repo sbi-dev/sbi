@@ -31,6 +31,7 @@ from sbi.utils.pbar import end_progress_line, print_progress
 from sbi.utils.sbiutils import _split_train_validation, _stacklevel_to_caller
 from sbi.utils.torchutils import assert_all_finite, process_device
 from sbi.utils.tracking import TensorBoardTracker
+from sbi.utils.typechecks import validate_positive_int
 
 DensityEstimatorType = Union[
     MarginalConfigBase,
@@ -215,10 +216,36 @@ class MarginalTrainer:
         return train_loader, val_loader
 
     def append_samples(self, x) -> "MarginalTrainer":
+        """Store the samples to train on.
+
+        Args:
+            x: Samples of shape `(num_samples, num_features)`.
+
+        Returns:
+            The trainer itself, to chain `.train()`.
+
+        Raises:
+            ValueError: If `x` is not a float32 `torch.Tensor` of shape
+                `(num_samples, num_features)`, or contains NaN or Inf.
+        """
         if not isinstance(x, Tensor) or x.dtype != torch.float32:
             raise ValueError(
                 "x must be a torch.Tensor of dtype float32, got "
                 f"{type(x).__name__} of dtype {getattr(x, 'dtype', None)}."
+            )
+        # As in NLE: the density is over x itself, so no embedding net can reduce it.
+        if x.ndim != 2:
+            raise ValueError(
+                "x must have shape (num_samples, num_features), but got shape "
+                f"{tuple(x.shape)}. For scalar samples, use `x.reshape(-1, 1)`. "
+                "Flatten multi-dimensional samples with `x.reshape(len(x), -1)`, or "
+                "pass them through a trained, frozen embedding net first."
+            )
+        if not torch.isfinite(x).all():
+            raise ValueError(
+                "x contains NaN or Inf, for example from failed simulations. Remove "
+                "these samples first, e.g. "
+                "`x = x[torch.isfinite(x).reshape(len(x), -1).all(dim=1)]`."
             )
         self._x = x
         return self
@@ -275,6 +302,8 @@ class MarginalTrainer:
             Density estimator that approximates the distribution $p(x)$.
         """
 
+        validate_positive_int(max_num_epochs, "max_num_epochs")
+
         # fake round setting just for compatibility with NeuralInference
         self._round = 0
 
@@ -295,11 +324,13 @@ class MarginalTrainer:
 
         self.optimizer = Adam(list(self._neural_net.parameters()), lr=learning_rate)
         self.epoch, self._val_loss = 0, float("Inf")
+        self._best_val_loss = float("Inf")
+        self._epochs_since_last_improvement = 0
+        self._best_model_state_dict = None
 
         self._neural_net.to(self._device)
-        while self.epoch <= max_num_epochs and not self._converged(
-            self.epoch, stop_after_epochs
-        ):
+        converged = False
+        while not converged and self.epoch < max_num_epochs:
             # Train for a single epoch.
             self._neural_net.train()
             train_loss_sum = 0
@@ -348,14 +379,11 @@ class MarginalTrainer:
 
             self._maybe_show_progress(self._show_progress_bars, self.epoch)
 
+            converged = self._converged(stop_after_epochs)
+
         end_progress_line()
-        if self.epoch > max_num_epochs:
-            # The `and` above short-circuits on the last check, so `_converged` never
-            # saw the final epoch. Score it here before choosing the weights to keep.
-            if self._val_loss < self._best_val_loss:
-                self._best_val_loss = self._val_loss
-                self._best_model_state_dict = deepcopy(self._neural_net.state_dict())
-            elif self._best_model_state_dict is not None:
+        if not converged:
+            if self._best_model_state_dict is not None:
                 self._neural_net.load_state_dict(self._best_model_state_dict)
             warn(
                 f"Maximum number of epochs `max_num_epochs={max_num_epochs}` reached, "
@@ -385,13 +413,12 @@ class MarginalTrainer:
         )
         return TensorBoardTracker(SummaryWriter(logdir))
 
-    def _converged(self, epoch: int, stop_after_epochs: int) -> bool:
+    def _converged(self, stop_after_epochs: int) -> bool:
         """Return whether the training converged yet and save best model state so far.
 
         Checks for improvement in validation performance over previous epochs.
 
         Args:
-            epoch: Current epoch in training.
             stop_after_epochs: How many fruitless epochs to let pass before stopping.
 
         Returns:
@@ -402,8 +429,8 @@ class MarginalTrainer:
         assert self._neural_net is not None
         neural_net = self._neural_net
 
-        # (Re)-start the epoch count with the first epoch or any improvement.
-        if epoch == 0 or self._val_loss < self._best_val_loss:
+        # (Re)-start the epoch count with any improvement.
+        if self._val_loss < self._best_val_loss:
             self._best_val_loss = self._val_loss
             self._epochs_since_last_improvement = 0
             self._best_model_state_dict = deepcopy(neural_net.state_dict())
@@ -412,7 +439,8 @@ class MarginalTrainer:
 
         # If no validation improvement over many epochs, stop training.
         if self._epochs_since_last_improvement > stop_after_epochs - 1:
-            neural_net.load_state_dict(self._best_model_state_dict)
+            if self._best_model_state_dict is not None:
+                neural_net.load_state_dict(self._best_model_state_dict)
             converged = True
 
         return converged

@@ -19,7 +19,7 @@ from sbi.neural_nets.estimators.shape_handling import (
     reshape_to_sample_batch_event,
 )
 from sbi.sbi_types import TorchTransform
-from sbi.utils.sbiutils import mcmc_transform
+from sbi.utils.sbiutils import log_prob_within_support, mcmc_transform
 from sbi.utils.torchutils import BoxUniform
 from sbi.utils.user_input_checks import reject_scalar_prior
 from sbi.utils.user_input_checks_utils import (
@@ -145,7 +145,7 @@ class LikelihoodBasedPotential(BasePotential):
                 f"got shape {tuple(theta.shape)}."
             )
         with torch.set_grad_enabled(resolve_track_gradients(track_gradients)):
-            log_prior = self.prior.log_prob(theta)  # type: ignore
+            log_prior = log_prob_within_support(self.prior, theta)
             if self.x_is_iid:
                 # For each theta, calculate the likelihood sum over all x in batch.
                 log_likelihood_trial_sum = _log_likelihoods_over_trials(
@@ -246,9 +246,9 @@ class LikelihoodBasedPotential(BasePotential):
                         global_prior, self.device
                     )
                     global_prior_device = self.device
-                # Priors with batch_shape [1] return one log prob per dimension.
-                log_prior = global_prior.log_prob(global_theta)
-                return log_likelihood + log_prior.reshape(len(global_theta), -1).sum(-1)
+                return log_likelihood + log_prob_within_support(
+                    global_prior, global_theta
+                )
 
         return conditioned_potential
 

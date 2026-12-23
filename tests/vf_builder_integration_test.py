@@ -142,6 +142,26 @@ def test_compose_standardization_rejects_the_gaussian_baseline():
         FlowMatchingConfig(compose_standardization=True, gaussian_baseline=True)
 
 
+@pytest.mark.parametrize("factory", [posterior_flow_nn, posterior_score_nn])
+@pytest.mark.parametrize("z_score_theta", ["structured", "independent"])
+def test_theta_z_scoring_mode_sets_the_data_statistics(factory, z_score_theta):
+    """`"structured"` uses one mean and std over all theta entries, `"independent"`
+    one per dimension, and the estimator's loss runs with either."""
+    theta = torch.randn(200, 2) * torch.tensor([1.0, 10.0]) + torch.tensor([0.0, 5.0])
+    x = torch.randn(200, 3)
+
+    estimator = factory(z_score_theta=z_score_theta)(theta, x)
+
+    if z_score_theta == "structured":
+        mean, std = theta.mean().expand(2), theta.std().expand(2)
+    else:
+        mean, std = theta.mean(0), theta.std(0)
+    torch.testing.assert_close(estimator.mean_0.expand(2), mean)
+    torch.testing.assert_close(estimator.std_0.expand(2), std)
+    loss = estimator.loss(theta, x)
+    assert loss.shape == (200,) and torch.isfinite(loss).all()
+
+
 @pytest.mark.parametrize("config_cls", ALL_CONFIGS)
 def test_z_scoring_of_the_condition_wraps_the_embedding(config_cls, batches):
     theta, x = batches

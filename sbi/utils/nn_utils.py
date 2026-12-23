@@ -6,6 +6,7 @@ from typing import Optional
 from warnings import warn
 
 import nflows.nn.nde.made as made
+import nflows.transforms.made as transform_made
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -13,6 +14,36 @@ from nflows import distributions as distributions_
 from torch import Tensor, nn
 
 from sbi.utils.torchutils import canonical_device
+
+
+@torch.no_grad()
+def probe_module(
+    module: nn.Module, *inputs: Tensor, method: Optional[str] = None
+) -> Tensor:
+    """Run one probe call of a module in eval mode.
+
+    Probes check shapes before training. In eval mode, batch norm layers neither
+    fail on a batch of one nor update their running statistics, and dropout is off.
+    The training modes of all submodules are restored afterwards. The RNG is not
+    rewound, so lazy layers initialized by the probe draw fresh random weights.
+
+    Args:
+        module: Module to probe. It is moved to the device of the first input.
+        *inputs: Inputs to the call.
+        method: Name of the method to call, e.g. `"log_prob"`. Defaults to calling
+            the module itself.
+
+    Returns:
+        The output of the call.
+    """
+    training_modes = {child: child.training for child in module.modules()}
+    try:
+        module.to(inputs[0].device).eval()
+        call = module if method is None else getattr(module, method)
+        return call(*inputs)
+    finally:
+        for child, training in training_modes.items():
+            child.training = training
 
 
 def get_numel(
@@ -23,7 +54,8 @@ def get_numel(
     """
     Return number of elements from an embedded batch of inputs.
 
-    Offers option to warn if the embedded input is one-dimensional.
+    Offers option to warn if the embedded input is one-dimensional. The embedding
+    runs on a single sample through `probe_module`, i.e., in eval mode.
 
     Args:
         batch_input: Batch of inputs.
@@ -37,8 +69,7 @@ def get_numel(
     if embedding_net is None:
         embedding_net = nn.Identity()
 
-    # Make sure the embedding_net is on the same device as the data.
-    numel = embedding_net.to(batch_input.device)(batch_input[:1]).numel()
+    numel = probe_module(embedding_net, batch_input[:1]).numel()
     if numel == 1 and warn_on_1d:
         warn(
             "In one-dimensional output space, this flow is limited to Gaussians",
@@ -127,6 +158,27 @@ class MADEWrapper(made.MADE):
         # the final layer of MADE produces self.output_multiplier outputs for each
         # input dimension, in order. We only want the outputs corresponding to the
         # real inputs, so we discard the first self.output_multiplier outputs.
+        return outputs[..., self.output_multiplier :]
+
+
+class TransformMADEWrapper(transform_made.MADE):
+    """The MADE of nflows' autoregressive transforms, patched like `MADEWrapper`.
+
+    A zero dummy input in front gives every real input's outputs a path to the
+    context.
+    """
+
+    def __init__(self, features: int, *args, output_multiplier: int = 1, **kwargs):
+        super().__init__(
+            features + 1, *args, output_multiplier=output_multiplier, **kwargs
+        )
+        self.output_multiplier = output_multiplier
+
+    def forward(self, inputs: Tensor, context: Optional[Tensor] = None) -> Tensor:
+        dummy_input = inputs.new_zeros(inputs.shape[:-1] + (1,))
+        outputs = super().forward(torch.cat((dummy_input, inputs), dim=-1), context)
+        # The outputs of each feature sit next to each other, so the first
+        # self.output_multiplier outputs belong to the dummy input.
         return outputs[..., self.output_multiplier :]
 
 

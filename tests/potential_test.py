@@ -10,7 +10,13 @@ from dataclasses import asdict
 import pytest
 import torch
 from torch import Tensor, eye, ones, zeros
-from torch.distributions import Independent, MultivariateNormal, Normal
+from torch.distributions import (
+    Exponential,
+    Independent,
+    LogNormal,
+    MultivariateNormal,
+    Normal,
+)
 
 from sbi.inference import (
     FMPE,
@@ -47,11 +53,12 @@ from sbi.inference.potentials.vector_field_potential import VectorFieldBasedPote
 from sbi.neural_nets import (
     classifier_nn,
     likelihood_nn,
+    posterior_flow_nn,
     posterior_nn,
     posterior_score_nn,
 )
 from sbi.neural_nets.embedding_nets import FCEmbedding, PermutationInvariantEmbedding
-from sbi.utils import BoxUniform, RestrictedPrior
+from sbi.utils import BoxUniform, MultipleIndependent, RestrictedPrior
 from sbi.utils.conditional_density_utils import ConditionedPotential
 from sbi.utils.sbiutils import ImproperEmpirical
 from sbi.utils.user_input_checks import process_prior
@@ -392,6 +399,37 @@ def test_conditioned_potential(condition: Tensor):
     )
 
     ConditionedPotential(potential_fn, condition=condition, dims_to_sample=[0])
+
+
+@pytest.mark.parametrize("potential_type", ["posterior", "vector_field"])
+def test_bound_conditioned_potential_is_the_potential_at_the_filled_in_theta(
+    potential_type: str,
+):
+    """After `bind`, the conditioned potential at the free entries equals the
+    wrapped potential at the condition with those entries filled in, also for
+    `dims_to_sample` out of order. Training does not matter for this identity."""
+    prior = BoxUniform(zeros(3), ones(3))
+    theta = prior.sample((20,))
+    x = torch.randn(20, 2)
+    if potential_type == "vector_field":
+        potential = VectorFieldBasedPotential(posterior_flow_nn()(theta, x), prior)
+    else:
+        potential = PosteriorBasedPotential(posterior_nn("mdn")(theta, x), prior)
+    condition = torch.tensor([[0.2, 0.5, 0.8]])
+    dims_to_sample = [2, 0]
+    free = torch.rand(5, 2)
+    filled_in = condition.repeat(5, 1)
+    filled_in[:, dims_to_sample] = free
+    x_o = torch.randn(1, 2)
+
+    conditioned = ConditionedPotential(potential, condition, dims_to_sample)
+    bound = conditioned.bind(x_o, x_is_iid=False)
+
+    with torch.no_grad():
+        expected = potential.bind(x_o, x_is_iid=False)(filled_in)
+        actual = bound(free)
+    assert torch.allclose(actual, expected)
+    assert torch.equal(bound.x_o, x_o)
 
 
 def _build_potential(potential_type: str, **kwargs) -> BasePotential:
@@ -755,6 +793,36 @@ def test_potential_pairs_one_observation_with_every_theta(estimator: str):
     iid = potential_fn.bind(x[:1], x_is_iid=True)(theta_o, track_gradients=False)
     assert paired.shape == (4,)
     assert torch.allclose(paired, iid)
+
+
+@pytest.mark.parametrize("x_is_iid", (True, False))
+@pytest.mark.parametrize("estimator", ("likelihood", "ratio"))
+@pytest.mark.parametrize(
+    "prior",
+    (
+        # Without argument validation, `log_prob` is finite outside of the support.
+        Independent(Exponential(ones(2)), 1),
+        MultipleIndependent([Exponential(ones(1)), Exponential(ones(1))]),
+        # `log_prob` is NaN outside of the support.
+        Independent(LogNormal(zeros(2), ones(2)), 1),
+    ),
+    ids=("exponential", "multiple_independent", "lognormal"),
+)
+def test_potential_is_minus_inf_outside_prior_support(prior, estimator, x_is_iid):
+    """The likelihood and ratio potentials respect the support of the prior (#2395)."""
+    prior, *_ = process_prior(prior)
+    theta, x = prior.sample((20,)), torch.randn(20, 3)
+    if estimator == "likelihood":
+        net = likelihood_nn("mdn")(theta, x)
+        potential_fn, _ = likelihood_estimator_based_potential(net, prior)
+    else:
+        net = classifier_nn("mlp")(theta, x)
+        potential_fn, _ = ratio_estimator_based_potential(net, prior)
+
+    theta_o = torch.tensor([[0.5, 0.5], [-3.0, 0.5], [-3.0, -3.0]])
+    potential = potential_fn.bind(x[:1], x_is_iid=x_is_iid)(theta_o)
+    assert torch.isfinite(potential[0])
+    assert (potential[1:] == -torch.inf).all()
 
 
 def test_posterior_rejects_theta_of_another_width():

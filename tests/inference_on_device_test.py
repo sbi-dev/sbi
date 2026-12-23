@@ -248,7 +248,7 @@ def test_validate_theta_and_x_tensor() -> None:
     x = torch.empty((1, 1))
     theta = torch.ones((1, 1)).tolist()
 
-    with pytest.raises(AssertionError):
+    with pytest.raises(TypeError):
         validate_theta_and_x(theta, x, training_device="cpu")
 
 
@@ -257,7 +257,7 @@ def test_validate_theta_and_x_type() -> None:
     x = torch.empty((1, 1))
     theta = torch.empty((1, 1), dtype=int)
 
-    with pytest.raises(AssertionError):
+    with pytest.raises(TypeError):
         validate_theta_and_x(theta, x, training_device="cpu")
 
 
@@ -935,7 +935,17 @@ def test_vector_field_methods_degvice_handling(
 @pytest.mark.slow
 @pytest.mark.gpu
 @pytest.mark.parametrize("prior_device", ["cpu", "gpu"])
-def test_npe_pfn_on_device(prior_device):
+@pytest.mark.parametrize(
+    "posterior_parameters",
+    [
+        # A filter smaller than the simulation budget runs the k-NN context filter.
+        FilteredDirectPosteriorParameters(filter_size=10),
+        DirectPosteriorParameters(),
+        ImportanceSamplingPosteriorParameters(),
+    ],
+    ids=["filtered_direct", "direct", "importance"],
+)
+def test_npe_pfn_on_device(prior_device, posterior_parameters):
     """NPE_PFN should work correctly when prior/data come from different devices.
 
     TabPFN always runs on CPU, so the estimator context must remain on CPU
@@ -962,10 +972,7 @@ def test_npe_pfn_on_device(prior_device):
         device=prior_device,
     )
     inferer.append_simulations(theta, x)
-    # A filter smaller than the simulation budget runs the k-NN context filter.
-    posterior = inferer.build_posterior(
-        posterior_parameters=FilteredDirectPosteriorParameters(filter_size=10)
-    )
+    posterior = inferer.build_posterior(posterior_parameters=posterior_parameters)
     posterior.set_default_x(x_o)
 
     expected_device = prior_device.split(":")[0]
@@ -981,16 +988,19 @@ def test_npe_pfn_on_device(prior_device):
     assert log_probs.device.type == expected_device, (
         f"log_prob is on {log_probs.device}, expected {prior_device}."
     )
+    assert posterior.potential(samples).device.type == expected_device
 
-    assert posterior.posterior_estimator._context_input.device.type == "cpu", (
-        "TabPFN context must always remain on CPU."
-    )
+    assert (
+        posterior.potential_fn.posterior_estimator._context_input.device.type == "cpu"
+    ), "TabPFN context must always remain on CPU."
 
     other_device = process_device("gpu") if expected_device == "cpu" else "cpu"
     posterior.to(other_device)
     samples = posterior.sample((5,))
     assert samples.device.type == torch.device(other_device).type
-    assert posterior.posterior_estimator._context_input.device.type == "cpu"
+    assert (
+        posterior.potential_fn.posterior_estimator._context_input.device.type == "cpu"
+    )
 
 
 @pytest.mark.gpu
@@ -1175,3 +1185,48 @@ def test_torch_load_map_location_moves_restricted_prior_proposal():
     assert loaded.proposal.sample((10,)).device.type == "cpu"
     samples = loaded.sample((2,), x=zeros(1, 2), show_progress_bars=False)
     assert samples.device.type == "cpu"
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="measures CUDA memory")
+def test_improper_prior_leaves_cpu_data_on_the_cpu():
+    """Without a prior, `data_device="cpu"` keeps theta off the training GPU."""
+    theta = torch.randn(100_000, 10)
+    trainer = NPE(device="cuda")
+    allocated_before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+
+    trainer.append_simulations(theta, theta, data_device="cpu")
+
+    assert torch.cuda.max_memory_allocated() - allocated_before < theta.nbytes
+    assert trainer._prior.mean.device.type == "cuda"
+
+
+@pytest.mark.gpu
+def test_append_simulations_rejects_a_second_data_device():
+    """A batch on another device raises before it is stored, so training still works."""
+    theta = torch.randn(50, 2)
+    trainer = NPE(device=process_device("gpu"))
+    trainer.append_simulations(theta, theta, data_device="cpu")
+
+    with pytest.raises(ValueError, match="same `data_device`"):
+        trainer.append_simulations(theta, theta)
+
+    assert len(trainer._theta_roundwise) == 1
+    trainer.train(max_num_epochs=1)
+
+
+@pytest.mark.gpu
+def test_rounds_on_different_devices_train_if_not_used_together():
+    """Rounds on two devices only raise when training uses both of them."""
+    device = process_device("gpu")
+    prior = BoxUniform(-ones(2), ones(2), device=device)
+    theta = prior.sample((50,))
+    trainer = NLE(prior, device=device)
+    trainer.append_simulations(theta, theta, data_device="cpu", from_round=0)
+    trainer.append_simulations(theta, theta, data_device=device, from_round=1)
+
+    with pytest.raises(ValueError, match="on different devices"):
+        trainer.train(max_num_epochs=1)
+
+    trainer.train(max_num_epochs=1, discard_prior_samples=True)

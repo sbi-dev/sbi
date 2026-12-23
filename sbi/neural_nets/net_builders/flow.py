@@ -9,6 +9,7 @@ import zuko
 from nflows import distributions as distributions_
 from nflows import flows, transforms
 from nflows.nn import nets
+from nflows.transforms.autoregressive import AutoregressiveTransform
 from nflows.transforms.splines import (
     rational_quadratic,  # pyright: ignore[reportAttributeAccessIssue]
 )
@@ -19,7 +20,7 @@ from zuko.lazy import Flow, LazyDistribution
 from sbi.neural_nets.estimators import NFlowsFlow, ZukoFlow, ZukoUnconditionalFlow
 from sbi.neural_nets.estimators.tabpfn_flow import TabPFNFlow
 from sbi.sbi_types import TorchTransform
-from sbi.utils.nn_utils import MADEMoGWrapper, get_numel
+from sbi.utils.nn_utils import MADEMoGWrapper, TransformMADEWrapper, get_numel
 from sbi.utils.sbiutils import (
     NFlowsTorchTransform,
     _apply_to_transform,
@@ -109,6 +110,20 @@ def build_made(
     return flow
 
 
+def _condition_every_feature(
+    transform: AutoregressiveTransform, made_kwargs: dict
+) -> AutoregressiveTransform:
+    """Replace the transform's MADE so that the first feature also sees the context.
+
+    nflows' MADE gives the first feature's outputs only a bias.
+    """
+    transform.autoregressive_net = TransformMADEWrapper(
+        **made_kwargs,
+        output_multiplier=transform._output_dim_multiplier(),  # pyright: ignore[reportPrivateUsage]
+    )
+    return transform
+
+
 def build_maf(
     batch_x: Tensor,
     batch_y: Tensor,
@@ -165,19 +180,23 @@ def build_maf(
     )
     y_numel = get_numel(batch_y, embedding_net=embedding_net)
 
+    made_kwargs = dict(
+        features=x_numel,
+        hidden_features=hidden_features,
+        context_features=y_numel,
+        num_blocks=num_blocks,
+        use_residual_blocks=False,
+        random_mask=False,
+        activation=tanh,
+        dropout_probability=dropout_probability,
+        use_batch_norm=use_batch_norm,
+    )
     transform_list = []
     for _ in range(num_transforms):
         block = [
-            transforms.MaskedAffineAutoregressiveTransform(
-                features=x_numel,
-                hidden_features=hidden_features,
-                context_features=y_numel,
-                num_blocks=num_blocks,
-                use_residual_blocks=False,
-                random_mask=False,
-                activation=tanh,
-                dropout_probability=dropout_probability,
-                use_batch_norm=use_batch_norm,
+            _condition_every_feature(
+                transforms.MaskedAffineAutoregressiveTransform(**made_kwargs),
+                made_kwargs,
             ),
             transforms.RandomPermutation(features=x_numel),
         ]
@@ -245,11 +264,9 @@ def build_maf_rqs(
         embedding_net: Optional embedding network for y.
         num_blocks: number of blocks used for residual net for context embedding.
         num_bins: Number of bins of the RQS.
-        tails: Whether to use constrained or unconstrained RQS, can be one of:
-            - None: constrained RQS.
-            - 'linear': unconstrained RQS (RQS transformation is only
-            applied on domain [-B, B], with `linear` tails, outside [-B, B],
-            identity transformation is returned).
+        tails: Must be 'linear': the RQS transformation is only applied on domain
+            [-B, B], outside of it the identity is returned. None (a spline on
+            [0, 1] only) raises, as it does not fit the Gaussian base distribution.
         tail_bound: RQS transformation is applied on domain [-B, B],
             `tail_bound` is equal to B.
         dropout_probability: dropout probability for regularization in residual net.
@@ -267,6 +284,12 @@ def build_maf_rqs(
     Returns:
         Neural network.
     """
+    if tails is None:
+        raise ValueError(
+            "build_maf_rqs does not support tails=None: the spline then only covers "
+            "[0, 1], while z-scored data and the Gaussian base distribution extend "
+            "beyond it. Use tails='linear'."
+        )
     check_data_device(batch_x, batch_y)
     x_numel = get_numel(
         batch_x,
@@ -275,25 +298,31 @@ def build_maf_rqs(
     )
     y_numel = get_numel(batch_y, embedding_net=embedding_net)
 
+    made_kwargs = dict(
+        features=x_numel,
+        hidden_features=hidden_features,
+        context_features=y_numel,
+        num_blocks=num_blocks,
+        use_residual_blocks=False,
+        random_mask=False,
+        activation=tanh,
+        dropout_probability=dropout_probability,
+        use_batch_norm=use_batch_norm,
+    )
     transform_list = []
     for _ in range(num_transforms):
         block = [
-            transforms.MaskedPiecewiseRationalQuadraticAutoregressiveTransform(
-                features=x_numel,
-                hidden_features=hidden_features,
-                context_features=y_numel,
-                num_bins=num_bins,
-                tails=tails,
-                tail_bound=tail_bound,
-                num_blocks=num_blocks,
-                use_residual_blocks=False,
-                random_mask=False,
-                activation=tanh,
-                dropout_probability=dropout_probability,
-                use_batch_norm=use_batch_norm,
-                min_bin_width=min_bin_width,
-                min_bin_height=min_bin_height,
-                min_derivative=min_derivative,
+            _condition_every_feature(
+                transforms.MaskedPiecewiseRationalQuadraticAutoregressiveTransform(
+                    **made_kwargs,
+                    num_bins=num_bins,
+                    tails=tails,
+                    tail_bound=tail_bound,
+                    min_bin_width=min_bin_width,
+                    min_bin_height=min_bin_height,
+                    min_derivative=min_derivative,
+                ),
+                made_kwargs,
             ),
             transforms.RandomPermutation(features=x_numel),
         ]
@@ -560,7 +589,7 @@ def build_zuko_nsf(
     ] = "independent",
     z_score_y: Literal["none", "independent", "structured"] = "independent",
     hidden_features: Union[Sequence[int], int] = 50,
-    num_transforms: int = 5,
+    num_transforms: int = 3,
     embedding_net: nn.Module = nn.Identity(),
     num_bins: int = 10,
     randperm: bool = False,
@@ -594,7 +623,7 @@ def build_zuko_nsf(
         z_score_y: Whether to z-score ys passing into the network, same options as
             z_score_x.
         hidden_features: Hidden-layer widths (an int gives two layers). Defaults to 50.
-        num_transforms: The number of transformations in the flow. Defaults to 5.
+        num_transforms: The number of transformations in the flow. Defaults to 3.
         embedding_net: The embedding network to use. Defaults to nn.Identity().
         num_bins: The number of bins in the spline transformations. Defaults to 10.
         randperm: Whether to use random permutations in the flow. Defaults to False.
@@ -1093,6 +1122,8 @@ def build_tabpfn_flow(
     embedding_net: nn.Module = nn.Identity(),
     regressor_init_kwargs: Optional[dict] = None,
     max_context_size: int = 10_000,
+    discrete_dims: Optional[Sequence[int]] = None,
+    classifier_init_kwargs: Optional[dict] = None,
     **kwargs,
 ) -> TabPFNFlow:
     r"""Build a TabPFN-based conditional density estimator.
@@ -1109,8 +1140,14 @@ def build_tabpfn_flow(
         embedding_net: Optional embedding network for y.
         regressor_init_kwargs: Keyword arguments passed to `TabPFNRegressor`.
         max_context_size: Maximum number of context samples stored in the estimator.
-            If `batch_x`/`batch_y` are larger, only the first `max_context_size`
-            samples are used.
+            If `batch_x`/`batch_y` are larger, a random subset of
+            `max_context_size` samples is used (seed it with `torch.manual_seed`).
+        discrete_dims: Indices of the flattened dimensions of x modeled with
+            `TabPFNClassifier` instead of `TabPFNRegressor`. If `None`, every
+            integer-valued dimension with at most 10 distinct values in all of
+            `batch_x` (the classifier's class limit) is treated as discrete. Pass
+            `[]` to model all dimensions as continuous.
+        classifier_init_kwargs: Keyword arguments passed to `TabPFNClassifier`.
         **kwargs: Additional keyword arguments passed by higher-level builders and
             ignored for TabPFN.
 
@@ -1126,6 +1163,10 @@ def build_tabpfn_flow(
             f"got '{z_score_x}'. TabPFN performs extensive preprocessing internally."
         )
 
+    # Use all simulations here, not just the stored context: `filtered_direct`
+    # later picks contexts from all of them.
+    if discrete_dims is None:
+        discrete_dims = _infer_tabpfn_discrete_dims(batch_x)
     embedding_net = build_z_scored_embedding_net(batch_y, z_score_y, embedding_net)
     flow = TabPFNFlow(
         input_shape=batch_x[0].shape,
@@ -1133,14 +1174,26 @@ def build_tabpfn_flow(
         embedding_net=embedding_net,
         regressor_init_kwargs=regressor_init_kwargs,
         max_context_size=max_context_size,
+        discrete_dims=discrete_dims,
+        classifier_init_kwargs=classifier_init_kwargs,
     )
-
-    batch_x = batch_x[:max_context_size]
-    batch_y = batch_y[:max_context_size]
-
-    flow.set_context(batch_x, batch_y)
+    flow.set_context(*_random_context_subset(batch_x, batch_y, max_context_size))
 
     return flow
+
+
+def _random_context_subset(
+    theta: Tensor, x: Tensor, max_context_size: int
+) -> Tuple[Tensor, Tensor]:
+    """Return a random subset of at most `max_context_size` pairs as TabPFN context.
+
+    The subset follows the global torch RNG, so `torch.manual_seed` makes it
+    reproducible.
+    """
+    if theta.shape[0] <= max_context_size:
+        return theta, x
+    keep = torch.randperm(theta.shape[0])[:max_context_size]
+    return theta[keep], x[keep]
 
 
 def _zuko_hidden_layers(hidden_features: Union[Sequence[int], int]) -> List[int]:
@@ -1152,6 +1205,19 @@ def _zuko_hidden_layers(hidden_features: Union[Sequence[int], int]) -> List[int]
     if isinstance(hidden_features, int):
         return [hidden_features] * 2
     return list(hidden_features)
+
+
+def _infer_tabpfn_discrete_dims(batch_x: Tensor) -> list[int]:
+    """Return the integer-valued dimensions that TabPFNClassifier can model."""
+    max_num_classes = 10  # TabPFNClassifier's limit.
+    batch_x = batch_x.reshape(batch_x.shape[0], -1)
+    # Exact check: `_is_discrete`'s relative tolerance passes large fractional values.
+    is_integer = (batch_x == batch_x.round()).all(dim=0)
+    return [
+        dim
+        for dim in range(batch_x.shape[1])
+        if is_integer[dim] and batch_x[:, dim].unique().numel() <= max_num_classes
+    ]
 
 
 def _get_base_and_transforms(

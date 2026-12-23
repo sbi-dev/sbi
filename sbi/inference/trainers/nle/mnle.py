@@ -19,6 +19,7 @@ from sbi.neural_nets.estimators import MixedDensityEstimator
 from sbi.neural_nets.estimators.base import ConditionalEstimatorBuildFn
 from sbi.neural_nets.net_builders.estimator_configs import (
     MixedConfig,
+    _is_vector_field_config,
 )
 from sbi.sbi_types import Tracker
 from sbi.utils.sbiutils import del_entries
@@ -126,6 +127,14 @@ class MNLE(LikelihoodEstimatorTrainer):
                 stacklevel=2,
             )
             density_estimator = likelihood_nn(model="mnle")
+        elif isinstance(density_estimator, MixedConfig) and _is_vector_field_config(
+            density_estimator.continuous
+        ):
+            raise ValueError(
+                "MNLE does not support a flow or score matching continuous part: "
+                "MCMC would solve an ODE at every likelihood evaluation. Use a "
+                "density estimator config such as NSFConfig, or MNPE."
+            )
         kwargs = del_entries(locals(), entries=("self", "__class__"))
         super().__init__(**kwargs)
 
