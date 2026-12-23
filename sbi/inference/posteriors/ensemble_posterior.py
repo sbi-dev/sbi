@@ -220,8 +220,8 @@ class EnsemblePosterior(NeuralPosterior):
         r"""Set a new default `x` for all posteriors of the ensemble.
 
         The ensemble has no default `x` of its own: `.sample()`, `.log_prob()` and
-        `.map()` use the one that its posteriors share. If any posterior rejects `x`,
-        no default changes.
+        `.map()` use the one that its posteriors share. If any posterior rejects the
+        shape of `x`, no default changes.
 
         NOTE: this method is chainable, i.e. will return the EnsemblePosterior
         object so that calls like
