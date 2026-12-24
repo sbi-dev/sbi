@@ -145,10 +145,16 @@ class MCABC(ABCBASE):
         if quantile is not None:
             if not 0 < quantile <= 1:
                 raise ValueError(f"quantile must be in (0, 1], got {quantile}.")
-            if int(num_simulations * quantile) < 1:
+            effective_num_simulations = (
+                num_simulations - int(sass_fraction * num_simulations)
+                if sass
+                else num_simulations
+            )
+            if int(effective_num_simulations * quantile) < 1:
                 raise ValueError(
-                    f"num_simulations ({num_simulations}) * quantile ({quantile}) "
-                    "must be at least 1 so at least one sample is accepted."
+                    f"num_simulations ({effective_num_simulations}) * quantile "
+                    f"({quantile}) must be at least 1 so at least one sample is "
+                    "accepted."
                 )
         if kde_kwargs is None:
             kde_kwargs = {}
