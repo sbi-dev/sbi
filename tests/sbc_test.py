@@ -393,3 +393,45 @@ def test_sbc_keeps_an_amortized_vi_posterior():
     )
 
     assert posterior._amortized_q is amortized_q
+
+
+@pytest.mark.parametrize("num_reduce_fns", (1, 2))
+def test_sbc_ranks_single_x_vi_posterior_with_the_fit_that_drew_the_samples(
+    num_reduce_fns: int,
+):
+    """A callable `reduce_fns` sees the samples and the true theta under one fit."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+
+    def potential(theta, x_o):
+        return prior.log_prob(theta) - ((theta - x_o) ** 2).sum(-1)
+
+    posterior = VIPosterior(potential, prior, q="gaussian")
+    train, num_fits = posterior.train, 0
+
+    def short_train(**kwargs):
+        nonlocal num_fits
+        num_fits += 1
+        return train(max_num_iters=2, quality_control=False, **kwargs)
+
+    posterior.train = short_train
+    fits_seen = []
+
+    def reduce_fn(theta, x):
+        fits_seen.append(num_fits)
+        return posterior.log_prob(theta, x=x)
+
+    theta = prior.sample((3,))
+    ranks, dap_samples = run_sbc(
+        theta,
+        theta,
+        posterior,
+        num_posterior_samples=10,
+        reduce_fns=[reduce_fn] * num_reduce_fns,
+        show_progress_bar=False,
+    )
+
+    assert num_fits == 3
+    # Per x and reduce function: one call for the samples, one for the true theta.
+    assert fits_seen == [fit for fit in (1, 2, 3) for _ in range(2 * num_reduce_fns)]
+    assert ranks.shape == (3, num_reduce_fns)
+    assert dap_samples.shape == theta.shape
