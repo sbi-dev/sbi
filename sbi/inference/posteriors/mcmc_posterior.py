@@ -1165,7 +1165,9 @@ def build_from_potential(
     if is_conditional:
         # you could remove this and require use to set x before calling sample
         assert x is not None, "x must be provided if potential_fn is conditional"
-        posterior = MCMCPosterior(potential_fn, prior, theta_transform=transform)
+        posterior = MCMCPosterior(
+            potential_fn, prior, theta_transform=transform, **kwargs
+        )
         posterior.set_default_x(x)
 
     else:
