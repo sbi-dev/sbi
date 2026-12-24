@@ -263,7 +263,7 @@ def test_gaussian_transforms(snpe_method: str, plot_results: bool = False):
     # Build a grid on which to evaluate the densities.
     bound = 5.0
     theta_range = torch.linspace(-bound, bound, 100)
-    theta1_grid, theta2_grid = torch.meshgrid(theta_range, theta_range)
+    theta1_grid, theta2_grid = torch.meshgrid(theta_range, theta_range, indexing="ij")
     theta_grid = torch.stack([theta1_grid, theta2_grid])
     theta_grid_flat = torch.reshape(theta_grid, (2, 100**2))
 
