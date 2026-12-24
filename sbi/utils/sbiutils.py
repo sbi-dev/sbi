@@ -40,7 +40,7 @@ from torch.optim.adam import Adam
 from sbi import __version__
 from sbi.sbi_types import TorchTransform
 from sbi.utils.pbar import end_progress_line, print_progress
-from sbi.utils.torchutils import unwrap_mixture_support
+from sbi.utils.torchutils import canonical_device, unwrap_mixture_support
 
 _T = TypeVar("_T")
 logger = logging.getLogger(__name__)
@@ -846,6 +846,9 @@ def handle_invalid_x(
 
     Note: If `exclude_invalid_x` is False, then mask will be True everywhere, ignoring
         potential NaNs and Infs.
+
+    Raises:
+        ValueError: If no valid simulation is left.
     """
 
     batch_size = x.shape[0]
@@ -863,13 +866,15 @@ def handle_invalid_x(
     if exclude_invalid_x:
         is_valid_x = ~x_is_nan & ~x_is_inf
     else:
-        is_valid_x = ones(batch_size, dtype=torch.bool)
+        is_valid_x = ones(batch_size, dtype=torch.bool, device=x.device)
 
-    assert (
-        is_valid_x.sum() > 0
-    ), """No valid data entries left after excluding NaNs and Infs. In case you are
-        encoding missing trials with NaNs, set exclude_invalid_x=False and use a
-        `PermutationInvariantEmbedding`, which z-scores over the real trials."""
+    if is_valid_x.sum() == 0:
+        raise ValueError(
+            "No valid data entries left after excluding NaNs and Infs. In case you "
+            "are encoding missing trials with NaNs, set exclude_invalid_x=False and "
+            "use a `PermutationInvariantEmbedding`, which z-scores over the real "
+            "trials."
+        )
 
     return is_valid_x, num_nans, num_infs
 
@@ -1025,12 +1030,22 @@ def get_simulations_since_round(
             indicates which round the data is from.
         starting_round_index: From which round onwards to return the data. We start
             counting from 0.
+
+    Raises:
+        ValueError: If the selected entries are stored on different devices.
     """
-    return torch.cat([
+    selected = [
         t
         for t, r in zip(data, data_round_indices, strict=False)
         if r >= starting_round_index
-    ])
+    ]
+    devices = sorted({canonical_device(t.device) for t in selected})
+    if len(devices) > 1:
+        raise ValueError(
+            "The selected simulations are stored on different devices: "
+            f"{', '.join(devices)}. Store all simulations on one device."
+        )
+    return torch.cat(selected)
 
 
 def mask_sims_from_prior(round_: int, num_simulations: int) -> Tensor:
@@ -1627,7 +1642,8 @@ class ImproperEmpirical(Distribution):
             The variance of the empirical distribution, zero for constant features.
         """
         if weights is None:
-            variance = torch.var(values, dim=0)
+            # A single sample has no spread: skip the bias correction, which warns.
+            variance = torch.var(values, dim=0, correction=min(1, len(values) - 1))
         else:
             normalized_weights = torch.nn.functional.softmax(weights, dim=0)
             variance = torch.sum(
@@ -1825,11 +1841,15 @@ def gradient_ascent(
 
             with torch.no_grad():
                 if iter_ % save_best_every == 0 or iter_ == num_iter - 1:
-                    # Evaluate the optimized locations and pick the best one.
-                    # NaN as -inf, so that a particle that reached a NaN region
-                    # does not block the others from improving the MAP.
+                    # Evaluate the optimized locations and pick the best one. A new
+                    # tensor: a caching transform would return its value from before
+                    # the in-place optimizer step. NaN as -inf, so that a particle
+                    # that reached a NaN region does not block the others from
+                    # improving the MAP.
                     log_probs_of_optimized = _nan_to_neg_inf(
-                        potential_fn(theta_transform.inv(optimize_inits))
+                        potential_fn(
+                            theta_transform.inv(optimize_inits.detach().clone())
+                        )
                     )
                     best_theta_iter = optimize_inits[  # type: ignore
                         torch.argmax(log_probs_of_optimized)
@@ -1918,12 +1938,11 @@ def log_prob_or_potential(
 
     Samplers and analysis tools take any object with a `log_prob()`, such as a prior
     or an sbi posterior. MCMC and rejection posteriors only know their density up to
-    a constant, so their `log_prob()` is deprecated; this uses their `potential()`,
-    also for an ensemble of them.
+    a constant, so their `log_prob()` is deprecated; this uses their `potential()`.
+    An ensemble of them has no mixture density and raises.
 
     Args:
-        density: Object with a `log_prob()`, or an MCMC or rejection posterior or an
-            ensemble of them.
+        density: Object with a `log_prob()`, or an MCMC or rejection posterior.
         theta: Parameters to evaluate.
         track_gradients: Whether the result of an sbi posterior supports gradients.
             Other densities, such as a prior, track gradients anyway.
@@ -1932,15 +1951,10 @@ def log_prob_or_potential(
         Log-density of `theta`, up to a constant for MCMC and rejection posteriors.
     """
     from sbi.inference.posteriors.base_posterior import NeuralPosterior
-    from sbi.inference.posteriors.ensemble_posterior import EnsemblePosterior
     from sbi.inference.posteriors.mcmc_posterior import MCMCPosterior
     from sbi.inference.posteriors.rejection_posterior import RejectionPosterior
 
-    unnormalized = (MCMCPosterior, RejectionPosterior)
-    if isinstance(density, unnormalized) or (
-        isinstance(density, EnsemblePosterior)
-        and all(isinstance(p, unnormalized) for p in density.posteriors)
-    ):
+    if isinstance(density, (MCMCPosterior, RejectionPosterior)):
         return density.potential(theta, track_gradients=track_gradients)
     if isinstance(density, NeuralPosterior):
         return density.log_prob(theta, track_gradients=track_gradients)

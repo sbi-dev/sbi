@@ -208,8 +208,9 @@ def proportional_to_joint_diagnostics(
         log_q = q.log_prob(samples)
         log_potential = potential_function(samples)
 
-        X = log_q.exp().unsqueeze(-1)
-        Y = log_potential.exp().unsqueeze(-1)
+        # R2 is scale invariant, so shift before exp() to avoid under- and overflow.
+        X = (log_q - log_q.max()).exp().unsqueeze(-1)
+        Y = (log_potential - log_potential.max()).exp().unsqueeze(-1)
         w = torch.linalg.solve(X.T @ X, X.T @ Y)  # Linear regression
 
         residuals = Y - w * X

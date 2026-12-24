@@ -467,26 +467,16 @@ def train_vector_field_model(vector_field_type, prior_type):
         ("subvp", "uniform"),
     ],
 )
-@pytest.mark.parametrize(
-    "iid_method, num_trials",
-    [
-        pytest.param("fnpe", 5, id="fnpe-5trials"),
-        pytest.param("gauss", 5, id="gauss-5trials"),
-        pytest.param("auto_gauss", 5, id="auto_gauss-5trials"),
-        pytest.param("jac_gauss", 5, id="jac_gauss-5trials"),
-    ],
-)
-def test_vector_field_iid_inference(
-    vector_field_type, prior_type, iid_method, num_trials
-):
-    """
-    Test whether NPSE and FMPE infers well a simple example with available ground truth.
+@pytest.mark.parametrize("iid_method", ["gauss", "auto_gauss", "jac_gauss"])
+def test_vector_field_iid_inference(vector_field_type, prior_type, iid_method):
+    """Trained NPSE and FMPE iid posteriors must match the true posterior.
 
-    Args:
-        vector_field_type: The type of vector field ("ve", "fmpe", etc.).
-        prior_type: The type of prior distribution ("gaussian" or "uniform").
-        iid_method: The IID method to use for sampling.
-        num_trials: The number of trials to run.
+    Two observations on opposite sides of the expected one, so the trials disagree:
+    a sampler that drops one of them scores c2st 0.74 to 0.82 against the reference.
+    More trials add up the training error of each trial in the composed score. With
+    the Gaussian prior the per-dimension std must also match the analytic one: a few
+    far outliers (as `jac_gauss` threw with FMPE) leave c2st near 0.5.
+    `fnpe` is left out: it is deprecated, and its samples are biased.
     """
 
     vector_field_trained_model = train_vector_field_model(vector_field_type, prior_type)
@@ -503,7 +493,7 @@ def test_vector_field_iid_inference(
 
     num_samples = 1000
 
-    x_o = zeros(num_trials, num_dim)
+    x_o = likelihood_shift + 1.25 * torch.tensor([[1.0, 1.0], [-1.0, -1.0]])
 
     posterior = inference.build_posterior(
         estimator,
@@ -528,18 +518,14 @@ def test_vector_field_iid_inference(
     else:
         raise ValueError(f"Invalid prior type: {prior_type}")
 
-    # Compute the c2st and assert it is near chance level of 0.5.
-    # Some degradation is expected, also because posterior get tighter which
-    # usually makes the c2st worse.
     check_c2st(
         samples,
         target_samples,
-        alg=(
-            f"{vector_field_type}-{prior_type}-"
-            f"{num_dim}-{iid_method}-{num_trials}iid-trials"
-        ),
-        tol=0.07 * max(num_trials, 2),
+        alg=f"{vector_field_type}-{prior_type}-{num_dim}-{iid_method}-2iid-trials",
     )
+    if prior_type == "gaussian":
+        std_ratio = samples.std(0) / gt_posterior.covariance_matrix.diagonal().sqrt()
+        assert ((std_ratio > 0.7) & (std_ratio < 1.4)).all(), std_ratio
 
 
 @pytest.mark.slow
@@ -643,13 +629,23 @@ def test_iid_log_prob(vector_field_type, prior_type, iid_batch_size):
 
     approx_posterior = inference.build_posterior(vf_estimator, prior=prior)
     posterior_samples = true_posterior.sample((num_posterior_samples,))
-    true_prob = true_posterior.log_prob(posterior_samples)
     approx_prob = approx_posterior.log_prob(posterior_samples, x=x_o)
 
-    diff = torch.abs(true_prob - approx_prob)
-    assert diff.mean() < 0.3 * iid_batch_size, (
-        f"Probs diff: {diff.mean()} too big "
-        f"for number of samples {num_posterior_samples}"
+    # The iid log_prob sum_i log q(theta|x_i) - (n-1) log p(theta) is unnormalized.
+    # The same expression from the exact per-trial posteriors carries the same
+    # constant (Bayes' rule), so no offset needs removing.
+    reference = sum(
+        true_posterior_linear_gaussian_mvn_prior(
+            x_i, likelihood_shift, likelihood_cov, prior_mean, prior_cov
+        ).log_prob(posterior_samples)
+        for x_i in x_o
+    ) - (iid_batch_size - 1) * prior.log_prob(posterior_samples)
+
+    assert approx_prob.shape == reference.shape
+    diff = torch.abs(reference - approx_prob)
+    assert diff.mean() < 0.2 * iid_batch_size, (
+        f"Mean log-prob diff {diff.mean():.4f} too large for "
+        f"iid_batch_size={iid_batch_size}"
     )
 
 

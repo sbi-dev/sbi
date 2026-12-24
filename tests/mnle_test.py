@@ -29,6 +29,7 @@ from sbi.inference.potentials.likelihood_based_potential import (
 )
 from sbi.neural_nets import FlowMatchingConfig, MixedConfig, likelihood_nn
 from sbi.neural_nets.embedding_nets import FCEmbedding
+from sbi.neural_nets.net_builders import build_mnle
 from sbi.utils import BoxUniform, mcmc_transform
 from sbi.utils.metrics import check_c2st
 from sbi.utils.sbiutils import seed_all_backends
@@ -420,7 +421,7 @@ def test_log_likelihood_over_local_iid_theta(
     # x_o has shape (iid, batch, *event)
     # condition_o has shape (iid, num_conditions)
     ll_batched = _log_likelihood_over_iid_trials_and_local_theta(
-        x_o, theta, condition_o, estimator
+        x_o, theta, condition_o, list(range(idx_of_cond)), estimator
     )
 
     # looped conditioning
@@ -501,7 +502,7 @@ def test_conditioned_potential_adds_prior_of_global_theta(mnle_with_conditions, 
 
     global_theta = proposal.sample((10,))[:, dims]
     log_likelihood = _log_likelihood_over_iid_trials_and_local_theta(
-        x_o.unsqueeze(1), global_theta, theta_o[:, local_dims], estimator
+        x_o.unsqueeze(1), global_theta, theta_o[:, local_dims], dims, estimator
     )
     assert torch.allclose(
         conditioned_potential_fn(global_theta),
@@ -533,3 +534,55 @@ def test_conditioned_potential_without_marginal_prior_raises(mnle_with_condition
     )
     with pytest.raises(ValueError, match="Pass `prior`"):
         potential_fn.condition_on_theta(theta_o[:, 2:], [0, 1])
+
+
+@pytest.mark.parametrize("dims_global_theta", [[1], [2, 0], [1, 2], [1, 0]])
+def test_conditioned_potential_non_prefix_dims_global_theta(
+    mnle_with_conditions, dims_global_theta
+):
+    """condition_on_theta works and places columns right for non-prefix global dims."""
+    proposal, estimator, theta_o, x_o = mnle_with_conditions
+    # A prior that depends on the column order.
+    num_global = len(dims_global_theta)
+    prior = MultivariateNormal(torch.arange(num_global).float(), torch.eye(num_global))
+
+    potential_fn, _ = likelihood_estimator_based_potential(estimator, proposal)
+    local_dims = [d for d in range(3) if d not in dims_global_theta]
+    local_theta = theta_o[:, local_dims]
+    conditioned_potential_fn = potential_fn.bind(x_o).condition_on_theta(
+        local_theta, dims_global_theta, prior=prior
+    )
+
+    global_theta = proposal.sample((6,))[:, dims_global_theta]
+    actual = conditioned_potential_fn(global_theta)
+
+    # Reference: assemble full theta with global/local in their true column positions
+    # and sum estimator.log_prob over iid trials.
+    num_trials = x_o.shape[0]
+    num_thetas = global_theta.shape[0]
+    ll_ref = torch.zeros(num_thetas)
+    for i in range(num_trials):
+        full_theta = torch.empty((num_thetas, 3), dtype=global_theta.dtype)
+        full_theta[:, dims_global_theta] = global_theta
+        full_theta[:, local_dims] = local_theta[i].expand(num_thetas, -1)
+        x_i = x_o[i].reshape(1, 1, -1).expand(1, num_thetas, -1)
+        ll_ref += estimator.log_prob(input=x_i, condition=full_theta).squeeze(0)
+
+    expected = ll_ref + prior.log_prob(global_theta)
+    assert torch.allclose(actual, expected, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "x",
+    (
+        torch.randint(0, 3, (20, 1)).float(),
+        torch.randn(20, 1),
+        torch.cat([torch.randint(0, 3, (20, 1)).float(), torch.randn(20, 1)], 1),
+    ),
+    ids=("discrete", "continuous", "discrete_first"),
+)
+def test_mnle_rejects_x_without_continuous_then_discrete_columns(x):
+    """Test that x without continuous columns followed by discrete ones raises a
+    clear error, not one during training."""
+    with pytest.raises(ValueError, match="at least one continuous column"):
+        build_mnle(x, torch.randn(20, 2))

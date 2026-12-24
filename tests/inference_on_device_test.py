@@ -16,10 +16,7 @@ from torch.distributions import MultivariateNormal
 
 from sbi import utils as utils
 from sbi.inference.abc import MCABC as ABC
-from sbi.inference.posteriors.ensemble_posterior import (
-    EnsemblePosterior,
-    EnsemblePotential,
-)
+from sbi.inference.posteriors.ensemble_posterior import EnsemblePosterior
 from sbi.inference.posteriors.importance_posterior import ImportanceSamplingPosterior
 from sbi.inference.posteriors.mcmc_posterior import MCMCPosterior
 from sbi.inference.posteriors.npe_a_posterior import NPE_A_Posterior
@@ -248,7 +245,7 @@ def test_validate_theta_and_x_tensor() -> None:
     x = torch.empty((1, 1))
     theta = torch.ones((1, 1)).tolist()
 
-    with pytest.raises(AssertionError):
+    with pytest.raises(TypeError):
         validate_theta_and_x(theta, x, training_device="cpu")
 
 
@@ -257,7 +254,7 @@ def test_validate_theta_and_x_type() -> None:
     x = torch.empty((1, 1))
     theta = torch.empty((1, 1), dtype=int)
 
-    with pytest.raises(AssertionError):
+    with pytest.raises(TypeError):
         validate_theta_and_x(theta, x, training_device="cpu")
 
 
@@ -733,7 +730,6 @@ def test_direct_posterior_on_gpu(device: str, device_inference: str):
         LikelihoodBasedPotential,
         PosteriorBasedPotential,
         RatioBasedPotential,
-        EnsemblePotential,
     ],
 )
 def test_to_method_on_potentials(device: str, potential: Union[ABC, BasePotential]):
@@ -751,18 +747,7 @@ def test_to_method_on_potentials(device: str, potential: Union[ABC, BasePotentia
         torch.randn((100, 3)), torch.randn((100, 2))
     ).train(max_num_epochs=1)
 
-    x_o = torch.tensor([0.1, 0.2]).to(device)
-    if potential == EnsemblePotential:
-        potential_fn = potential(
-            [
-                RatioBasedPotential(estimator, prior),
-                PosteriorBasedPotential(estimator, prior),
-            ],
-            prior=prior,
-            weights=torch.tensor([0.1, 0.9]),
-        ).bind(x_o)
-    else:
-        potential_fn = potential(estimator, prior)
+    potential_fn = potential(estimator, prior)
     potential_fn.to(device)
 
     assert str(potential_fn.device).split(":")[0] == device.split(":")[0], (
@@ -811,7 +796,7 @@ def test_importance_posterior_log_prob_across_devices():
 @pytest.mark.gpu
 @pytest.mark.parametrize("move_with_to", [True, False])
 def test_ensemble_posterior_on_gpu(move_with_to: bool):
-    """Ensemble potential, log_prob and MAP run on the device after reweighting."""
+    """Ensemble log_prob, potential and MAP run on the device after reweighting."""
     device = process_device("gpu")
     prior = BoxUniform(-torch.ones(2), torch.ones(2))
     theta = prior.sample((100,))
@@ -839,6 +824,8 @@ def test_ensemble_posterior_on_gpu(move_with_to: bool):
     assert ensemble.log_prob(theta_o).device.type == device_type
     map_ = ensemble.map(num_iter=5, num_init_samples=20, num_to_optimize=5)
     assert map_.device.type == device_type
+    samples = ensemble.sample_batched((2,), torch.zeros(3, 2, device=device))
+    assert samples.device.type == device_type
 
 
 @pytest.fixture(
@@ -1185,3 +1172,48 @@ def test_torch_load_map_location_moves_restricted_prior_proposal():
     assert loaded.proposal.sample((10,)).device.type == "cpu"
     samples = loaded.sample((2,), x=zeros(1, 2), show_progress_bars=False)
     assert samples.device.type == "cpu"
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="measures CUDA memory")
+def test_improper_prior_leaves_cpu_data_on_the_cpu():
+    """Without a prior, `data_device="cpu"` keeps theta off the training GPU."""
+    theta = torch.randn(100_000, 10)
+    trainer = NPE(device="cuda")
+    allocated_before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+
+    trainer.append_simulations(theta, theta, data_device="cpu")
+
+    assert torch.cuda.max_memory_allocated() - allocated_before < theta.nbytes
+    assert trainer._prior.mean.device.type == "cuda"
+
+
+@pytest.mark.gpu
+def test_append_simulations_rejects_a_second_data_device():
+    """A batch on another device raises before it is stored, so training still works."""
+    theta = torch.randn(50, 2)
+    trainer = NPE(device=process_device("gpu"))
+    trainer.append_simulations(theta, theta, data_device="cpu")
+
+    with pytest.raises(ValueError, match="same `data_device`"):
+        trainer.append_simulations(theta, theta)
+
+    assert len(trainer._theta_roundwise) == 1
+    trainer.train(max_num_epochs=1)
+
+
+@pytest.mark.gpu
+def test_rounds_on_different_devices_train_if_not_used_together():
+    """Rounds on two devices only raise when training uses both of them."""
+    device = process_device("gpu")
+    prior = BoxUniform(-ones(2), ones(2), device=device)
+    theta = prior.sample((50,))
+    trainer = NLE(prior, device=device)
+    trainer.append_simulations(theta, theta, data_device="cpu", from_round=0)
+    trainer.append_simulations(theta, theta, data_device=device, from_round=1)
+
+    with pytest.raises(ValueError, match="on different devices"):
+        trainer.train(max_num_epochs=1)
+
+    trainer.train(max_num_epochs=1, discard_prior_samples=True)

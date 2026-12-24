@@ -271,7 +271,11 @@ class MCMCPosterior(NeuralPosterior):
             Samples from posterior.
         """
 
+        sampler = self._posterior_sampler
         x = self._x_else_default_x(x)
+        if torch.Size(sample_shape).numel() == 0:
+            self._posterior_sampler = sampler  # No chain runs: keep the last one.
+            return self._no_samples(sample_shape)
         self.potential_fn = self._bind_iid(x)
 
         # Replace arguments that were not passed with their default.
@@ -414,6 +418,8 @@ class MCMCPosterior(NeuralPosterior):
         assert method == "slice_np_vectorized", (
             "Batched sampling only supported for vectorized samplers!"
         )
+        if torch.Size(sample_shape).numel() == 0:
+            return self._no_samples((*sample_shape, x.shape[0]))
 
         # warn if num_chains is larger than num requested samples
         if num_chains > torch.Size(sample_shape).numel():
@@ -495,6 +501,14 @@ class MCMCPosterior(NeuralPosterior):
         # and reshape into (*sample_shape, batch_size, dim_theta)
         samples = samples.reshape((*sample_shape, batch_size, dim_theta))
         return samples
+
+    def _no_samples(self, shape: Shape) -> Tensor:
+        """Return the empty result of a request for zero samples, without a chain."""
+        # One draw from the proposal gives the number of parameters.
+        num_parameters = self.proposal.sample((1,)).numel()
+        return torch.empty(
+            (*shape, num_parameters), dtype=torch.float32, device=self._device
+        )
 
     def _build_mcmc_init_fn(
         self,

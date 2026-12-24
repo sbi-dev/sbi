@@ -91,6 +91,7 @@ from sbi.utils.sbiutils import (
 )
 from sbi.utils.simulation_utils import simulate_for_sbi
 from sbi.utils.torchutils import (
+    canonical_device,
     check_if_prior_on_device,
     infer_module_device,
     process_device,
@@ -100,6 +101,7 @@ from sbi.utils.user_input_checks import (
     check_sbi_inputs,
     process_prior,
     process_simulator,
+    reject_scalar_prior,
 )
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
 
@@ -269,9 +271,6 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
     _tracker: Tracker
     _summary: Dict[str, list]
 
-    # Overridden by subclasses when needed (e.g., LikelihoodEstimatorTrainer).
-    _INPUT_IS_THETA: ClassVar[bool] = True
-
     def __init__(
         self,
         prior: Optional[Distribution] = None,
@@ -350,22 +349,6 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
             epoch_durations_sec=[],
         )
 
-    @classmethod
-    def _wrap_builder(
-        cls, builder: "_PerModelConfigBase"
-    ) -> Callable[[Tensor, Tensor], ConditionalEstimatorType]:
-        """Wrap an estimator config as a ``(batch_theta, batch_x)`` callable."""
-        input_is_theta = cls._INPUT_IS_THETA
-
-        def build_fn(batch_theta, batch_x):
-            if input_is_theta:
-                return builder.build(batch_input=batch_theta, batch_condition=batch_x)
-            return builder.build(batch_input=batch_x, batch_condition=batch_theta)
-
-        # Lets trainers check the condition's embedding before the net is built.
-        build_fn.condition_embedding_net = getattr(builder, "embedding_net", None)
-        return build_fn
-
     def _nan_tolerant_x_embedding(self) -> Optional[nn.Module]:
         """Return the embedding net of `x` if it accepts NaN input, else None.
 
@@ -387,6 +370,33 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
     ) -> Self:
         "Abstract definition to append simulations"
         ...
+
+    @staticmethod
+    def _check_same_data_device(
+        stored: list[Tensor], data_device: Union[str, torch.device]
+    ) -> None:
+        """Raise if `data_device` differs from the device of the batches stored.
+
+        For trainers that always use every stored batch. The others may train on the
+        latest rounds only, so `get_simulations()` checks the batches they use. Runs
+        before the new batch moves to `data_device`, so a rejected batch is never
+        copied.
+
+        Args:
+            stored: Batches stored by earlier `append_simulations()` calls.
+            data_device: Where the next batch would be stored.
+
+        Raises:
+            ValueError: If the devices differ.
+        """
+        if stored and canonical_device(data_device) != canonical_device(
+            stored[0].device
+        ):
+            raise ValueError(
+                f"Earlier simulations are stored on {stored[0].device}, but these "
+                f"would be stored on {data_device}. Pass the same `data_device` to "
+                "every `append_simulations()` call."
+            )
 
     @abstractmethod
     def get_simulations(
@@ -1444,6 +1454,25 @@ class NeuralInference(
         self._x_roundwise = []
         self._x_shape = None
 
+    # Overridden by subclasses when needed (e.g., LikelihoodEstimatorTrainer).
+    _INPUT_IS_THETA: ClassVar[bool] = True
+
+    @classmethod
+    def _wrap_builder(
+        cls, builder: "_PerModelConfigBase"
+    ) -> Callable[[Tensor, Tensor], ConditionalEstimatorType]:
+        """Wrap an estimator config as a ``(batch_theta, batch_x)`` callable."""
+        input_is_theta = cls._INPUT_IS_THETA
+
+        def build_fn(batch_theta, batch_x):
+            if input_is_theta:
+                return builder.build(batch_input=batch_theta, batch_condition=batch_x)
+            return builder.build(batch_input=batch_x, batch_condition=batch_theta)
+
+        # Lets trainers check the condition's embedding before the net is built.
+        build_fn.condition_embedding_net = getattr(builder, "embedding_net", None)
+        return build_fn
+
     def append_simulations(
         self,
         theta: Tensor,
@@ -1483,6 +1512,18 @@ class NeuralInference(
             NeuralInference object (returned so that this function is chainable).
         """
 
+        # NLE and NRE posteriors reject a scalar prior: say so before training.
+        reject_scalar_prior(self._prior)
+        if data_device is None:
+            data_device = self._device
+        theta, x = validate_theta_and_x(
+            theta,
+            x,
+            data_device=data_device,
+            training_device=self._device,
+            prior=self._prior,
+        )
+
         is_valid_x, num_nans, num_infs = handle_invalid_x(x, exclude_invalid_x)
 
         x = x[is_valid_x]
@@ -1492,12 +1533,6 @@ class NeuralInference(
         warn_if_invalid_for_zscoring(x)
         nle_nre_apt_msg_on_invalid_x(
             num_nans, num_infs, exclude_invalid_x, algorithm or type(self).__name__
-        )
-
-        if data_device is None:
-            data_device = self._device
-        theta, x = validate_theta_and_x(
-            theta, x, data_device=data_device, training_device=self._device
         )
 
         prior_masks = mask_sims_from_prior(int(from_round), theta.size(0))
@@ -1537,10 +1572,8 @@ class NeuralInference(
 
     def _set_improper_prior_from_simulations(self) -> None:
         """Use an improper prior built from all simulated parameters."""
-        theta = self.get_simulations()[0].to(self._device)
-        self._prior = ImproperEmpirical(
-            theta, torch.ones(theta.shape[0], device=self._device)
-        )
+        theta = self.get_simulations()[0]
+        self._prior = ImproperEmpirical(theta).to(self._device)
 
     def build_posterior(
         self,

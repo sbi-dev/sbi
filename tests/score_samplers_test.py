@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Tuple
 
 import pytest
@@ -25,6 +26,7 @@ from sbi.inference.potentials.vector_field_adaptor import (
     PriorGuideConfig,
     UniversalGuidance,
     UniversalGuidanceConfig,
+    compute_score,
     ensure_lam_positive_definite,
 )
 from sbi.inference.potentials.vector_field_potential import (
@@ -32,6 +34,8 @@ from sbi.inference.potentials.vector_field_potential import (
 )
 from sbi.neural_nets import posterior_flow_nn, posterior_score_nn
 from sbi.samplers.score import Diffuser
+from sbi.samplers.score.correctors import get_corrector
+from sbi.samplers.score.predictors import get_predictor
 from sbi.simulators.linear_gaussian import true_posterior_linear_gaussian_mvn_prior
 from sbi.utils import BoxUniform, MultipleIndependent
 from sbi.utils.vector_field_utils import (
@@ -336,6 +340,82 @@ def test_guidance_adjusts_the_combined_iid_posterior_once(iid_method):
 
 
 @pytest.mark.parametrize(
+    "num_trials, bind_kwargs, raises",
+    (
+        (1, {}, False),
+        (
+            1,
+            {
+                "guidance_method": "universal",
+                "guidance_params": {
+                    "guidance_fn": lambda x, c, m, s: -(x**2),
+                    "guidance_fn_score": lambda x, c, m, s: -2 * x,
+                },
+            },
+            False,
+        ),
+        (3, {"x_is_iid": True, "iid_method": "fnpe"}, True),
+        (
+            1,
+            {
+                "guidance_method": "prior_guide",
+                "guidance_params": {
+                    "train_prior": MultivariateNormal(torch.zeros(1), torch.eye(1)),
+                    "test_prior": MultivariateNormal(torch.ones(1), torch.eye(1)),
+                    "num_steps": 10,
+                },
+            },
+            True,
+        ),
+    ),
+)
+def test_autograd_scores_refuse_inference_mode(num_trials, bind_kwargs, raises):
+    """`torch.inference_mode()` silently drops autograd steps, so scores that need
+    them (iid prior scores, autograd guidance) must raise; the others must work."""
+    estimator = _build_estimator("vp", torch.randn(100, 1), torch.randn(100, 1))
+    _use_exact_gaussian_score(estimator, posterior_var=0.5)
+    potential, _ = vector_field_estimator_based_potential(
+        estimator, MultivariateNormal(torch.zeros(1), torch.eye(1))
+    )
+    potential = potential.bind(torch.randn(num_trials, 1), **bind_kwargs)
+    theta, time = torch.randn(4, 1, 1), torch.tensor([0.4])
+    if raises:
+        with torch.inference_mode(), pytest.raises(RuntimeError, match="no_grad"):
+            potential.gradient(theta, time)
+    else:
+        with torch.inference_mode():
+            score = potential.gradient(theta, time)
+        torch.testing.assert_close(score, potential.gradient(theta, time))
+
+
+def test_prior_score_errors_propagate():
+    """Only a missing gradient or `log_prob` gives a zero prior score. Other errors
+    must raise: a zero score would silently give wrong iid samples."""
+
+    class BrokenPrior(MultivariateNormal):
+        def log_prob(self, value):
+            raise RuntimeError("wrong device")
+
+    theta = torch.randn(4, 1, 2)
+    for low in (-torch.ones(2), (-torch.ones(2)).requires_grad_()):
+        score = compute_score(BoxUniform(low, torch.ones(2)), theta)
+        torch.testing.assert_close(score, torch.zeros(4, 1, 2))
+    with pytest.raises(RuntimeError, match="wrong device"):
+        compute_score(BrokenPrior(torch.zeros(2), torch.eye(2)), theta)
+
+
+def test_fnpe_is_deprecated():
+    """Combining iid observations with fnpe warns; other uses do not."""
+    score_fn = _build_gaussian_score_estimator("vp", (2,), torch.ones(2), torch.ones(2))
+    with pytest.warns(FutureWarning, match="auto_gauss"):
+        score_fn.bind(torch.ones((5, 1)), x_is_iid=True, iid_method="fnpe")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        score_fn.bind(torch.ones((5, 1)), x_is_iid=True)
+        score_fn.bind(torch.ones((1, 1)), x_is_iid=True, iid_method="fnpe")
+
+
+@pytest.mark.parametrize(
     "num_trials, magnitude, prior_scale",
     (
         pytest.param(5, 1e7, 1.0, id="large-lam"),
@@ -407,7 +487,32 @@ def test_ensure_lam_positive_definite_keeps_well_conditioned_tall_data():
     assert torch.allclose(corrected, posterior_precision, rtol=1e-6)
 
 
-def test_ensure_lam_positive_definite_gradient():
+def test_ensure_lam_positive_definite_floor():
+    """With `eigenvalue_floor`, a positive `Lam` eigenvalue below it is raised to it,
+    the other eigenvalue stays, and every trial gets the same correction."""
+    num_trials = 2
+    basis = torch.linalg.qr(torch.randn(2, 2, dtype=torch.float64)).Q
+    lam = basis @ torch.diag(torch.tensor([0.2, 3.0], dtype=torch.float64)) @ basis.mT
+    prior_precision = torch.eye(2, dtype=torch.float64).expand(1, 1, 2, 2)
+    posterior_precision = ((lam + prior_precision) / num_trials).expand(1, 2, 2, 2)
+
+    _, corrected = ensure_lam_positive_definite(
+        prior_precision,
+        posterior_precision,
+        num_trials,
+        eigenvalue_floor=torch.tensor([1.0]),
+    )
+
+    corrected_lam = corrected.sum(1) - (num_trials - 1) * prior_precision[:, 0]
+    eigenvalues = torch.linalg.eigvalsh(corrected_lam)
+    assert torch.allclose(eigenvalues, torch.tensor([[1.0, 3.0]], dtype=torch.float64))
+    # The correction is split equally over the trials.
+    correction = corrected - posterior_precision
+    assert torch.allclose(correction[:, 0], correction[:, 1])
+
+
+@pytest.mark.parametrize("eigenvalue_floor", (None, 1.0))
+def test_ensure_lam_positive_definite_gradient(eigenvalue_floor):
     """At a repeated eigenvalue of a mixed-sign `Lam`, the gradient of the correction
     matches central differences along a random symmetric perturbation (issue #2197).
     """
@@ -423,7 +528,10 @@ def test_ensure_lam_positive_definite_gradient():
         posterior_sum = lam + step * perturbation + (num_trials - 1) * prior_precision
         posterior_precision = (posterior_sum / num_trials).expand(1, num_trials, 3, 3)
         _, corrected = ensure_lam_positive_definite(
-            prior_precision, posterior_precision, num_trials
+            prior_precision,
+            posterior_precision,
+            num_trials,
+            eigenvalue_floor=eigenvalue_floor,
         )
         return ((corrected - posterior_precision) * perturbation).sum()
 
@@ -497,6 +605,54 @@ def test_iid_score_is_exact_for_linear_gaussian(sde_type, iid_method):
         assert torch.allclose(score_fn(theta, x_o, time), expected, rtol=1e-8), t
 
 
+def test_jac_gauss_bounds_score_for_wrong_jacobian():
+    """A trained Jacobian near the noise end can make one trial's I + s^2 J slightly
+    negative, so that `Lam` nearly cancels to a small positive eigenvalue (1e-4 here).
+    The floor raises it to m^2 / s^2, split equally over the trials' precisions; the
+    score then follows in closed form."""
+    num_dim, posterior_var = 2, 0.5
+    prior = MultivariateNormal(torch.zeros(num_dim), torch.eye(num_dim))
+    estimator = posterior_flow_nn()(prior.sample((100,)), torch.randn(100, num_dim))
+    x_o = torch.tensor([[1.0, 1.0], [-1.0, -1.0]])
+    time = torch.tensor([0.9])
+    m, s = estimator.mean_t_fn(time), estimator.std_fn(time)
+    inputs = s * torch.randn(64, 1, num_dim)
+    _use_exact_gaussian_score(estimator, posterior_var)
+    exact_score = estimator.score
+    expected = JacCorrectedScoreFn(estimator, prior)(inputs, x_o, time)
+
+    # Along e1, Lam = 1 / posterior_var - 1 - (m / s)^2 / delta with the exact prior
+    # and second trial; delta puts it at 1e-4.
+    delta = (m / s).item() ** 2 / (1 / posterior_var - 1 - 1e-4)
+    exact_cov0 = (m**2 * posterior_var / (m**2 * posterior_var + s**2)).item()
+
+    def wrong_score(input: Tensor, condition: Tensor, t: Tensor) -> Tensor:
+        residual = (input - m * condition)[..., :1]
+        error = torch.zeros(condition.shape[0], 1)
+        error[0] = -(exact_cov0 + delta) / s.item() ** 2
+        return exact_score(input, condition, t) + torch.cat(
+            (error * residual, torch.zeros_like(residual)), dim=-1
+        )
+
+    estimator.score = wrong_score
+    scores = JacCorrectedScoreFn(estimator, prior)(inputs, x_o, time)
+
+    # Along e1: trial precisions m^2 / s^2 / cov0 (cov0 = -delta for trial 0), each
+    # raised by half the floor's lift, and the prior's 1 + m^2 / s^2.
+    m2, s2, theta = (m**2).item(), (s**2).item(), inputs[:, 0, 0]
+    floor = m2 / s2
+    lift = (floor - 1e-4) / 2
+    slope = -1 / (m2 * posterior_var + s2)
+    trial0 = (floor / -delta + lift) * (slope - (exact_cov0 + delta) / s2)
+    trial1 = (floor / exact_cov0 + lift) * slope
+    residuals = theta[:, None] - m.item() * x_o[:, 0]
+    prior_term = (1 + floor) * -theta / (m2 + s2)
+    rhs = trial0 * residuals[:, 0] + trial1 * residuals[:, 1] - prior_term
+    along_e1 = rhs / floor
+    torch.testing.assert_close(scores[:, 0, 0], along_e1, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(scores[:, 0, 1], expected[:, 0, 1])
+
+
 def test_jac_gauss_survives_float32_cancellation():
     """For a posterior much narrower than the noise, I + s^2 J rounds to zero."""
     num_dim, posterior_var = 2, 1e-4
@@ -556,6 +712,48 @@ def test_sampling_on_time_grid_ending_near_zero(sde_type, predictor, corrector, 
     samples = sampler.run(100, ts, show_progress_bars=False)
 
     assert torch.isfinite(samples).all()
+
+
+@pytest.mark.parametrize("sde_type", ["vp", "ve", "subvp"])
+def test_langevin_corrector_approaches_gaussian_marginal(sde_type):
+    """With an exact score, many small steps bring any start close to the marginal."""
+    score_fn = _build_gaussian_score_estimator(
+        sde_type, (2,), torch.ones(2), 0.5 * torch.ones(2)
+    )
+    estimator = score_fn.vector_field_estimator
+    t0, t1 = torch.tensor(0.6), torch.tensor(0.65)
+    mean = estimator.approx_marginal_mean(t0.reshape(1))
+    std = estimator.approx_marginal_std(t0.reshape(1))
+    predictor = get_predictor("euler_maruyama", score_fn)
+    corrector = get_corrector("langevin", predictor, num_steps=1_000)
+
+    samples = corrector((mean + 3 * std).expand(5_000, 1, 2), t0, t1)
+
+    z = (samples - mean) / std
+    assert torch.allclose(z.mean(0), torch.zeros(2), atol=0.1)
+    assert torch.allclose(z.std(0), torch.ones(2), atol=0.1)
+
+
+def test_langevin_corrector_does_not_follow_low_noise_score_error():
+    """A trained score's error is roughly constant in noise units, so it grows like
+    1 / std(t) at low noise. The Langevin step must shrink with the noise so that
+    the corrector does not follow this error."""
+    mean0, std0 = torch.ones(2), 0.5 * torch.ones(2)
+    score_fn = _build_gaussian_score_estimator("ve", (2,), mean0, std0)
+    estimator = score_fn.vector_field_estimator
+    exact_gradient = score_fn.gradient
+
+    def gradient_with_error(theta, time=None, track_gradients=False):
+        noise_std = estimator.std_fn(time.reshape(1)).reshape(-1)[0]
+        return exact_gradient(theta, time) + 0.02 / noise_std
+
+    score_fn.gradient = gradient_with_error
+    ts = torch.linspace(estimator.t_max, estimator.t_min, 500)
+    samples = Diffuser(score_fn, "euler_maruyama", "langevin").run(
+        1000, ts, show_progress_bars=False
+    )
+
+    assert torch.allclose(samples.mean(0), mean0, atol=0.2)
 
 
 @pytest.mark.parametrize("sde_type", ["vp", "ve", "subvp"])
@@ -760,3 +958,15 @@ def test_langevin_corrector_scores_at_current_time():
     corrector(torch.zeros(1, 2), t0=torch.tensor(0.3), t1=torch.tensor(0.5))
 
     assert [float(t) for t in queried_times] == [pytest.approx(0.3)]
+
+    # A batch of times that are all zero is skipped, as a scalar zero is.
+    theta = torch.ones(4, 2)
+    assert corrector(theta, t0=torch.zeros(4), t1=torch.ones(4)) is theta
+    # Other batches would broadcast to wrong steps when the sizes happen to match.
+    with pytest.raises(ValueError, match="one time"):
+        corrector(theta, t0=torch.full((4,), 0.3), t1=torch.full((4,), 0.5))
+
+    # A negative step, from swapped times or settings, would give NaN samples.
+    corrector.step_size = -0.1
+    with pytest.raises(ValueError, match="negative"):
+        corrector(theta, t0=torch.tensor(0.3), t1=torch.tensor(0.5))
