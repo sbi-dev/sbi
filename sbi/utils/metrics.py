@@ -504,17 +504,19 @@ def regularized_ot_dual(
     epsilon = relative_epsilon * cost.mean(dim=(1, 2), keepdim=True)
     epsilon = epsilon.clamp(min=finfo.tiny)
 
-    # Define potentials
-    f, g = torch.zeros_like(a), torch.zeros_like(b)
+    log_kernel = -cost / epsilon
+    log_a, log_b = torch.log(a), torch.log(b)
 
-    def s(f, g):
-        return (cost - f.unsqueeze(2) - g.unsqueeze(1)) / epsilon
+    # Keep the potentials in log units. A zero-mass bin can stay at -inf
+    # without an update subtracting its own -inf log marginal.
+    f, g = torch.zeros_like(a), torch.zeros_like(b)
 
     terminated = torch.zeros(a.shape[0], dtype=torch.bool, device=a.device)
     for i in range(max_iter + 1):
         # The column marginals are exact after a g-update, so only the row
         # marginals are checked, from the first update on.
-        log_row_marginal = torch.logsumexp(-s(f, g), dim=2)
+        log_row_normalizer = torch.logsumexp(log_kernel + g.unsqueeze(1), dim=2)
+        log_row_marginal = f + log_row_normalizer
         err = (log_row_marginal.exp() - a).abs().sum(dim=1)
         if i > 0:
             # A row with a non-finite cost never converges: stop it, warn below.
@@ -529,10 +531,8 @@ def regularized_ot_dual(
                 stacklevel=2,
             )
             break
-        f_tmp = f + epsilon[..., 0] * (torch.log(a) - log_row_marginal)
-        g_tmp = g + epsilon[..., 0] * (
-            torch.log(b) - torch.logsumexp(-s(f_tmp, g), dim=1)
-        )
+        f_tmp = log_a - log_row_normalizer
+        g_tmp = log_b - torch.logsumexp(log_kernel + f_tmp.unsqueeze(2), dim=1)
         f = torch.where(terminated.unsqueeze(-1), f, f_tmp)
         g = torch.where(terminated.unsqueeze(-1), g, g_tmp)
 
@@ -543,7 +543,7 @@ def regularized_ot_dual(
             stacklevel=2,
         )
 
-    coupling = torch.exp(-s(f, g))
+    coupling = torch.exp(log_kernel + f.unsqueeze(2) + g.unsqueeze(1))
 
     if not batched:
         coupling = coupling.squeeze(0)
