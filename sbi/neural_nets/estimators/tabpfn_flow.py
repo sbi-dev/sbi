@@ -145,6 +145,7 @@ class TabPFNFlow(ConditionalDensityEstimator):
 
         Args:
             input_context: Context inputs of shape `(context_batch, *input_shape)`.
+                At least two simulations are required.
             condition_context: Context conditions of shape
                 `(context_batch, *condition_shape)`.
         """
@@ -205,6 +206,7 @@ class TabPFNFlow(ConditionalDensityEstimator):
 
         Args:
             input_context_flat: 2D tensor of shape `(context_batch, input_numel)`.
+                At least two simulations are required.
             condition_context_flat: 2D tensor of shape
                 `(context_batch, condition_embed_numel)`.
         """
@@ -229,6 +231,12 @@ class TabPFNFlow(ConditionalDensityEstimator):
                 "Context input and condition must have the same batch dimension, but "
                 f"got {input_context_flat.shape[0]} and "
                 f"{condition_context_flat.shape[0]}."
+            )
+
+        if input_context_flat.shape[0] < 2:
+            raise ValueError(
+                "TabPFN needs at least two simulations as context, but got "
+                f"{input_context_flat.shape[0]}."
             )
 
         if input_context_flat.shape[1] != self._input_numel:
