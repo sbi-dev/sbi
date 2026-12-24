@@ -3,10 +3,14 @@
 
 import pytest
 import torch
-from torch.distributions import Normal, Uniform
+from torch.distributions import MultivariateNormal, Normal, Uniform
 from torch.special import log_ndtr
 
-from sbi.utils.vector_field_utils import UniformNormalConvolution, denoise
+from sbi.utils.vector_field_utils import (
+    UniformNormalConvolution,
+    denoise,
+    marginalize_multivariate_gaussian,
+)
 
 
 @pytest.mark.parametrize("scale", [0.5, 1.0, 2.0])
@@ -72,6 +76,47 @@ def test_uniform_normal_convolution_broadcast_batch_shape():
     samples = dist.sample(torch.Size([5]))
     assert samples.shape == (5, 2, 3)
     assert dist.log_prob(samples).shape == samples.shape
+
+
+@pytest.mark.parametrize("trailing_singleton", [False, True])
+def test_marginalize_multivariate_gaussian_broadcast_batched_m_s(
+    trailing_singleton: bool,
+):
+    """Batched `m` and `s` broadcast over the event, matching one call per row."""
+    prior = MultivariateNormal(torch.zeros(2), torch.eye(2))
+    m = torch.tensor([0.5, 0.8, 0.3])
+    s = torch.tensor([0.5, 0.2, 0.7])
+    if trailing_singleton:
+        m, s = m[:, None], s[:, None]
+
+    marginal = marginalize_multivariate_gaussian(prior, m, s)
+
+    assert marginal.batch_shape == (3,)
+    assert marginal.event_shape == (2,)
+    for i in range(3):
+        expected = marginalize_multivariate_gaussian(prior, m[i], s[i])
+        assert torch.allclose(marginal.mean[i], expected.mean)
+        assert torch.allclose(marginal.covariance_matrix[i], expected.covariance_matrix)
+
+
+def test_marginalize_multivariate_gaussian_preserves_singleton_batch():
+    """(1,) and (1, 1) scales both keep a batch dimension when B == 1."""
+    prior = MultivariateNormal(torch.zeros(2), torch.eye(2))
+    m = torch.tensor([0.5])
+    s = torch.tensor([0.3])
+
+    marginal = marginalize_multivariate_gaussian(prior, m, s)
+    marginal_trailing = marginalize_multivariate_gaussian(prior, m[:, None], s[:, None])
+
+    assert marginal.batch_shape == (1,)
+    assert marginal_trailing.batch_shape == (1,)
+    assert torch.allclose(marginal.mean, marginal_trailing.mean)
+    assert torch.allclose(
+        marginal.covariance_matrix, marginal_trailing.covariance_matrix
+    )
+
+    scalar = marginalize_multivariate_gaussian(prior, m[0], s[0])
+    assert scalar.batch_shape == ()
 
 
 # Reference moments from 50-digit quadrature.
