@@ -356,6 +356,16 @@ def test_rejection_sample_finds_envelope_when_the_potential_is_nan_in_places():
     assert torch.allclose(samples.mean(), torch.tensor(1.0), atol=0.1)
 
 
+def test_rejection_sample_raises_when_the_potential_is_nan_everywhere():
+    with pytest.raises(RuntimeError, match="NaN at every initial location"):
+        rejection_sample(
+            lambda theta: theta.sum(-1) * float("nan"),
+            BoxUniform(torch.zeros(1), torch.ones(1)),
+            num_samples=1,
+            num_samples_to_find_max=10,
+        )
+
+
 def test_rejection_sample_raises_without_finite_envelope():
     """A search that never meets the target's support gives no envelope."""
     target = BoxUniform(5 * torch.ones(2), 6 * torch.ones(2))

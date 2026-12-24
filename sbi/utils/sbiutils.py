@@ -1785,10 +1785,11 @@ def gradient_ascent(
     with torch.no_grad():
         init_probs = potential_fn(inits).detach()
     if torch.isnan(init_probs).all():
-        raise ValueError(
+        # The same type as in `rejection_sample` if it finds no finite maximum.
+        raise RuntimeError(
             f"The potential is NaN at every initial location ({inits.shape[0]} "
-            "checked), so its maximum cannot be searched from them. Check the "
-            "potential, or use initial locations where it is defined."
+            "checked), so its maximum cannot be searched from them. Check that the "
+            "potential is defined there."
         )
     inits = inits.to(init_probs.device)
 

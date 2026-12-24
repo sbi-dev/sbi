@@ -1201,7 +1201,7 @@ def test_gradient_ascent_keeps_improving_after_a_particle_hits_nan():
 
 
 def test_gradient_ascent_raises_when_the_potential_is_nan_at_all_inits():
-    with pytest.raises(ValueError, match="NaN at every initial location"):
+    with pytest.raises(RuntimeError, match="NaN at every initial location"):
         gradient_ascent(_potential_nan_below_zero, torch.tensor([[-1.0], [-0.5]]))
 
 
