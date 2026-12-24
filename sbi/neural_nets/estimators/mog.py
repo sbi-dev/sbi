@@ -347,22 +347,45 @@ class MoG:
             condition: Values for ALL dimensions, shape (batch_size, dim).
                 Values at dims_to_sample are ignored.
             dims_to_sample: Indices of dimensions to keep free (not conditioned on).
+                The returned MoG preserves this dimension order.
 
         Returns:
-            New MoG over the free dimensions only.
+            New MoG over the free dimensions, ordered as in `dims_to_sample`.
+
+        Raises:
+            ValueError: If `dims_to_sample` is empty, contains duplicate dimensions,
+                or contains an out-of-range index.
         """
         batch_size, num_components, full_dim = self.means.shape
 
-        # Create mask for free vs fixed dimensions
+        if len(dims_to_sample) == 0:
+            raise ValueError("`dims_to_sample` must contain at least one dimension.")
+
+        dims = range(full_dim)
+        try:
+            free_dims = [dims[int(i)] for i in dims_to_sample]
+        except IndexError as e:
+            raise ValueError(
+                f"`dims_to_sample` contains an out-of-range index for dim={full_dim}: "
+                f"{dims_to_sample}."
+            ) from e
+        if len(set(free_dims)) != len(free_dims):
+            raise ValueError(
+                "`dims_to_sample` must not contain duplicate dimensions, got "
+                f"{dims_to_sample}."
+            )
+
+        free_idx = torch.tensor(free_dims, dtype=torch.long, device=self.device)
         mask = torch.zeros(full_dim, dtype=torch.bool, device=self.device)
-        mask[dims_to_sample] = True
+        mask[free_idx] = True
+        fixed_idx = (~mask).nonzero(as_tuple=False).squeeze(-1)
 
         # Extract values for fixed dimensions
-        y = condition[:, ~mask]  # (batch_size, num_fixed)
+        y = condition.to(device=self.device)[:, fixed_idx]  # (batch_size, num_fixed)
 
         # Extract means for free and fixed dimensions
-        mu_x = self.means[:, :, mask]  # (batch_size, num_components, num_free)
-        mu_y = self.means[:, :, ~mask]  # (batch_size, num_components, num_fixed)
+        mu_x = self.means[:, :, free_idx]  # (batch_size, num_components, num_free)
+        mu_y = self.means[:, :, fixed_idx]  # (batch_size, num_components, num_fixed)
 
         # Extract precision submatrices
         # precfs_xx: precision factors for free dimensions
@@ -371,10 +394,11 @@ class MoG:
         precfs = self.precision_factors
 
         # Sub-blocks of precfs are only valid if all free dims precede the fixed dims.
-        # QR re-triangularizes the factor in (free, fixed) order. Forming the
-        # precision instead loses the marginal precision of y in float32.
-        num_free = int(mask.sum())
-        perm = torch.cat([mask.nonzero(), (~mask).nonzero()]).squeeze(-1)
+        # QR re-triangularizes the factor in (free, fixed) order, preserving the
+        # caller's `dims_to_sample` order. Forming the precision instead loses the
+        # marginal precision of y in float32.
+        num_free = len(free_dims)
+        perm = torch.cat([free_idx, fixed_idx])
         _, precfs_perm = torch.linalg.qr(precfs[:, :, :, perm])
         # log_prob() and sample() expect a positive diagonal.
         signs = torch.sign(torch.diagonal(precfs_perm, dim1=-2, dim2=-1))
