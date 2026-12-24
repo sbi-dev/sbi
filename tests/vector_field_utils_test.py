@@ -6,7 +6,12 @@ import torch
 from torch.distributions import Normal, Uniform
 from torch.special import log_ndtr
 
-from sbi.utils.vector_field_utils import UniformNormalConvolution, denoise
+from sbi.utils.vector_field_utils import (
+    UniformNormalConvolution,
+    denoise,
+    denoise_gaussian,
+    marginalize_gaussian,
+)
 
 
 @pytest.mark.parametrize("scale", [0.5, 1.0, 2.0])
@@ -95,3 +100,40 @@ def test_uniform_denoise_matches_truncated_normal(x_t, s, mean, var):
 
     assert dist.mean.item() == pytest.approx(mean, rel=1e-4, abs=0)
     assert dist.variance.item() == pytest.approx(var, rel=1e-4, abs=0)
+
+
+@pytest.mark.parametrize("trailing_singleton", [False, True])
+def test_denoise_gaussian_broadcast_batched_m_s(trailing_singleton: bool):
+    """Batched `m` and `s` broadcast over the parameter axis."""
+    prior = Normal(torch.zeros(2), torch.ones(2))
+    m = torch.tensor([0.5, 0.8, 0.3])
+    s = torch.tensor([0.5, 0.2, 0.7])
+    x_t = torch.tensor([[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]])
+    if trailing_singleton:
+        m, s = m[:, None], s[:, None]
+
+    denoised = denoise_gaussian(prior, m, s, x_t)
+
+    assert denoised.loc.shape == (3, 2)
+    for i in range(3):
+        expected = denoise_gaussian(prior, m[i], s[i], x_t[i])
+        assert torch.allclose(denoised.loc[i], expected.loc)
+        assert torch.allclose(denoised.scale[i], expected.scale)
+
+
+@pytest.mark.parametrize("trailing_singleton", [False, True])
+def test_marginalize_gaussian_broadcast_batched_m_s(trailing_singleton: bool):
+    """Batched `m` and `s` broadcast over the parameter axis."""
+    prior = Normal(torch.zeros(2), torch.ones(2))
+    m = torch.tensor([0.5, 0.8, 0.3])
+    s = torch.tensor([0.5, 0.2, 0.7])
+    if trailing_singleton:
+        m, s = m[:, None], s[:, None]
+
+    marginal = marginalize_gaussian(prior, m, s)
+
+    assert marginal.loc.shape == (3, 2)
+    for i in range(3):
+        expected = marginalize_gaussian(prior, m[i], s[i])
+        assert torch.allclose(marginal.loc[i], expected.loc)
+        assert torch.allclose(marginal.scale[i], expected.scale)
