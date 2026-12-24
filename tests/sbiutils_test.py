@@ -193,6 +193,30 @@ def test_conditional_potential_samples_the_analytic_conditional():
     assert (sample_corr - cov[0, 1] / std.prod()).abs() < 0.05
 
 
+def test_conditional_potential_integer_condition():
+    """An integer `condition` gives the same transform as its float version."""
+    prior = BoxUniform(-3 * ones(3), 3 * ones(3))
+    potential_fn = CustomPotentialWrapper(
+        lambda theta, x_o: prior.log_prob(theta), prior
+    )
+    condition = torch.tensor([0, 0, 1])
+    theta = torch.tensor([[0.5, -1.5]])
+
+    def transform_theta(condition):
+        _, restricted_tf, _ = conditional_potential(
+            potential_fn=potential_fn,
+            theta_transform=mcmc_transform(prior),
+            prior=prior,
+            condition=condition,
+            dims_to_sample=[0, 1],
+        )
+        return restricted_tf(theta)
+
+    transform_int = transform_theta(condition)
+    transform_float = transform_theta(condition.float())
+    torch.testing.assert_close(transform_int, transform_float)
+
+
 def test_conditioned_mdn_is_proportional_to_the_joint_along_the_slice():
     """The `ConditionedMDN` log-density differs from the posterior's joint
     log-density at the filled-in theta only by a constant. An untrained MDN has
@@ -290,6 +314,35 @@ def test_conditional_corrcoeff(corr):
     )[0, 1]
 
     assert torch.abs(corr - estimated_corr) < 1e-3
+
+
+@pytest.mark.parametrize("dim1, dim2", ((0, 0), (0, 1)))
+def test_eval_conditional_density_integer_condition(dim1, dim2):
+    """An integer `condition` gives the same density as its float version."""
+    density = MultivariateNormal(
+        zeros(3),
+        torch.tensor([[1.0, 0.8, 0.0], [0.8, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+    )
+    limits = torch.tensor([[-3.0, 3.0]] * 3)
+    condition = torch.tensor([0, 0, 1])
+
+    density_int = eval_conditional_density(
+        density=density,
+        condition=condition,
+        limits=limits,
+        dim1=dim1,
+        dim2=dim2,
+        resolution=9,
+    )
+    density_float = eval_conditional_density(
+        density=density,
+        condition=condition.float(),
+        limits=limits,
+        dim1=dim1,
+        dim2=dim2,
+        resolution=9,
+    )
+    torch.testing.assert_close(density_int, density_float)
 
 
 def test_average_cond_coeff_matrix():
