@@ -1328,3 +1328,20 @@ def test_within_support_finds_a_wrapped_restriction(wrap: str):
     theta = torch.tensor([[-1.0, 0.5], [1.0, 0.5]])
 
     assert within_support(prior, theta).tolist() == [False, True]
+
+
+def test_kde_log_prob_1d_and_requires_grad():
+    """KDEWrapper.log_prob handles 1D inputs and tensors with requires_grad=True."""
+    samples = torch.randn(20, 2)
+    kde = get_kde(samples, bandwidth="scott")
+
+    theta_1d = torch.zeros(2)
+    lp_1d = kde.log_prob(theta_1d)
+    lp_2d = kde.log_prob(theta_1d.unsqueeze(0))
+    assert lp_1d.shape == (1,)
+    assert torch.allclose(lp_1d, lp_2d)
+
+    theta_grad = torch.zeros(1, 2, requires_grad=True)
+    lp_grad = kde.log_prob(theta_grad)
+    assert lp_grad.shape == (1,)
+    assert torch.allclose(lp_grad, lp_2d)
