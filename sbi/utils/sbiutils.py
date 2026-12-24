@@ -1730,8 +1730,7 @@ def gradient_ascent(
     The maximum is obtained by running gradient ascent from given starting parameters.
     After the optimization is done, we select the parameter set that has the highest
     `potential_fn` value after the optimization. Locations where `potential_fn` is
-    NaN rank lowest, like -inf, so they are never selected as the maximum. A
-    warning gives their number among the initial locations.
+    NaN rank lowest, like -inf, so they are never selected as the maximum.
 
     Warning: The default values used by this function are not well-tested. They might
     require hand-tuning for the problem at hand.
@@ -1769,20 +1768,11 @@ def gradient_ascent(
 
     with torch.no_grad():
         init_probs = potential_fn(inits).detach()
-    init_is_nan = torch.isnan(init_probs)
-    if init_is_nan.all():
+    if torch.isnan(init_probs).all():
         raise ValueError(
             f"The potential is NaN at every initial location ({inits.shape[0]} "
             "checked), so its maximum cannot be searched from them. Check the "
             "potential, or use initial locations where it is defined."
-        )
-    if init_is_nan.any():
-        warnings.warn(
-            f"The potential is NaN at {int(init_is_nan.sum())} of {inits.shape[0]} "
-            "initial locations. They rank lowest in the search for its maximum. If "
-            "you do not expect NaN there, check the potential.",
-            UserWarning,
-            stacklevel=_stacklevel_to_caller(),
         )
     inits = inits.to(init_probs.device)
 
@@ -1791,7 +1781,7 @@ def gradient_ascent(
     # and, since nothing compares greater than NaN, return it as the MAP. The NaN
     # locations go first and the sort is stable, so on a tie at -inf they rank
     # below locations where the potential is truly -inf.
-    nan_first = torch.argsort((~init_is_nan).int(), dim=0, stable=True)
+    nan_first = torch.argsort((~torch.isnan(init_probs)).int(), dim=0, stable=True)
     init_probs = _nan_to_neg_inf(init_probs)
     sort_indices = nan_first[torch.argsort(init_probs[nan_first], dim=0, stable=True)]
     sorted_inits = inits[sort_indices]
