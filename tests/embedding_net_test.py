@@ -1257,3 +1257,35 @@ def test_lru_forward_rejects_invalid_mode():
 
     with pytest.raises(ValueError, match="mode"):
         layer.forward(torch.randn(2, 6, LRU_DEFAULTS["input_dim"]), mode="invalid")
+
+
+def _small_transformer(is_causal):
+    torch.manual_seed(1)
+    return TransformerEmbedding(
+        feature_space_dim=8,
+        is_causal=is_causal,
+        final_emb_dimension=4,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_hidden_layers=1,
+        intermediate_size=16,
+    ).eval()
+
+
+@pytest.mark.parametrize("is_causal", (True, False))
+@pytest.mark.parametrize("side", ("left", "right"))
+def test_transformer_embedding_ignores_padded_values(is_causal, side):
+    """Changing only the padded values must not change the embedding."""
+    net = _small_transformer(is_causal)
+    x = torch.randn(4, 10, 8)
+    mask = torch.ones(4, 10)
+    pad = slice(0, 3) if side == "left" else slice(7, 10)
+    mask[:, pad] = 0
+    x_other = x.clone()
+    x_other[:, pad] = 10 * torch.randn(4, 3, 8)
+
+    with torch.no_grad():
+        out = net(x, attention_mask=mask, cache_attention_mask=False)
+        out_other = net(x_other, attention_mask=mask, cache_attention_mask=False)
+
+    assert torch.allclose(out, out_other, atol=1e-6)
