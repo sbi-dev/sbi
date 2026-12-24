@@ -444,6 +444,101 @@ def test_sass_correctness():
     assert torch.allclose(x_transformed, x_transformed_2)
 
 
+def test_smcabc_initial_population_excludes_non_finite_simulations():
+    """Initial population should contain only simulations with finite distances."""
+    torch.manual_seed(0)
+
+    prior = MultivariateNormal(zeros(1), eye(1))
+
+    def simulator(theta):
+        x = theta.clone()
+        x[theta[:, 0] > 0] = float("nan")
+        return x
+
+    inference = SMCABC(
+        simulator,
+        prior,
+        show_progress_bars=False,
+    )
+
+    particles, epsilon, distances, x = inference._set_xo_and_sample_initial_population(
+        zeros((1, 1)),
+        num_particles=5,
+        num_initial_pop=20,
+        num_iid_samples=1,
+    )
+
+    assert torch.isfinite(particles).all()
+    assert torch.isfinite(distances).all()
+    assert torch.isfinite(x).all()
+    assert epsilon == distances[-1].item()
+
+
+def test_smcabc_initial_population_raises_when_all_simulations_are_invalid():
+    """Initial population should fail clearly when no finite simulations exist."""
+    prior = MultivariateNormal(zeros(1), eye(1))
+
+    def simulator(theta):
+        return torch.full_like(theta, float("nan"))
+
+    inference = SMCABC(
+        simulator,
+        prior,
+        show_progress_bars=False,
+    )
+
+    with pytest.raises(ValueError, match="finite distances"):
+        inference._set_xo_and_sample_initial_population(
+            zeros((1, 1)),
+            num_particles=5,
+            num_initial_pop=20,
+            num_iid_samples=1,
+        )
+
+
+def test_smcabc_initial_population_excludes_non_finite_iid_simulations():
+    """Initial population should preserve alignment for iid simulations."""
+    torch.manual_seed(0)
+
+    prior = MultivariateNormal(zeros(1), eye(1))
+
+    def simulator(theta):
+        x = theta.unsqueeze(1).repeat(1, 2, 1)
+        x[:, 1, :] += 0.1
+        x[theta[:, 0] > 0] = float("nan")
+        return x
+
+    def iid_distance(x_o, x):
+        return torch.linalg.vector_norm(x.mean(dim=1) - x_o.mean(dim=0), dim=-1)
+
+    inference = SMCABC(
+        simulator,
+        prior,
+        distance=iid_distance,
+        requires_iid_data=True,
+        show_progress_bars=False,
+    )
+
+    particles, epsilon, distances, x = inference._set_xo_and_sample_initial_population(
+        zeros(2),
+        num_particles=5,
+        num_initial_pop=20,
+        num_iid_samples=2,
+    )
+
+    assert x.ndim == 3
+    assert x.shape == (5, 2, 2)
+    assert particles.shape == (5, 1)
+    assert distances.shape == (5,)
+    assert torch.isfinite(particles).all()
+    assert torch.isfinite(distances).all()
+    assert torch.isfinite(x).all()
+    assert epsilon == distances[-1].item()
+    assert torch.allclose(x[:, 0, 0], particles.squeeze(-1))
+    assert torch.allclose(x[:, 0, 1], particles.squeeze(-1) + 0.1)
+    assert torch.allclose(x[:, 1, :], x[:, 0, :])
+
+
 def test_smcabc_resampling_keeps_particles_paired_with_simulations():
     """Resampling at low ESS must reorder distances and simulations with particles."""
     prior = BoxUniform(-ones(2), ones(2))
