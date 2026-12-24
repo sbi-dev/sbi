@@ -303,6 +303,51 @@ def test_process_prior(prior):
     )
 
 
+class ColumnLogProbPrior:
+    """Custom prior returning log probabilities with a trailing singleton dim."""
+
+    def sample(self, sample_shape=torch.Size()):
+        return torch.rand(*sample_shape, 2)
+
+    def log_prob(self, theta):
+        return -theta.square().sum(dim=-1, keepdim=True)
+
+
+def test_process_custom_prior_removes_extra_log_prob_dimension():
+    prior, parameter_dim, _ = process_prior(ColumnLogProbPrior())
+
+    assert parameter_dim == 2
+
+    for sample_shape in [(1,), (5,), (2, 3)]:
+        theta = prior.sample(sample_shape)
+        log_prob = prior.log_prob(theta)
+
+        assert log_prob.shape == torch.Size(sample_shape)
+
+
+def test_process_numpy_custom_prior_removes_extra_log_prob_dimension():
+    """Test that NumPy custom priors with an extra log-prob dimension are normalized."""
+
+    class NumpyColumnLogProbPrior:
+        def sample(self, sample_shape=torch.Size()):
+            return torch.rand(*sample_shape, 2).numpy()
+
+        def log_prob(self, theta):
+            theta = torch.as_tensor(theta)
+            return (-theta.square().sum(dim=-1, keepdim=True)).numpy()
+
+    prior, parameter_dim, is_numpy = process_prior(NumpyColumnLogProbPrior())
+
+    assert parameter_dim == 2
+    assert is_numpy
+
+    for sample_shape in [(1,), (5,), (2, 3)]:
+        theta = prior.sample(sample_shape)
+        log_prob = prior.log_prob(theta)
+
+        assert log_prob.shape == torch.Size(sample_shape)
+
+
 def _support_lower_bound(prior):
     """Return the lower bound of a prior support, unwrapping nested constraints."""
     support = prior.support
