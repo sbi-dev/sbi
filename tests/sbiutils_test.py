@@ -1175,6 +1175,7 @@ def test_gradient_ascent_skips_inits_where_the_potential_is_nan():
 
     assert torch.allclose(argmax, torch.ones(1, 1), atol=1e-2)
     assert torch.isfinite(max_val).all()
+    assert torch.allclose(max_val, _potential_nan_below_zero(argmax), atol=1e-5)
 
 
 def test_gradient_ascent_keeps_improving_after_a_particle_hits_nan():
