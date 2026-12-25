@@ -91,6 +91,7 @@ from sbi.utils.sbiutils import (
 )
 from sbi.utils.simulation_utils import simulate_for_sbi
 from sbi.utils.torchutils import (
+    assert_all_finite,
     canonical_device,
     check_if_prior_on_device,
     infer_module_device,
@@ -2163,12 +2164,13 @@ def calibration_weights(calibration_kernel: Callable, x: Tensor) -> Tensor:
     Weights of another shape, e.g. `(batch_dim, 1)`, would broadcast against the loss
     of shape `(batch_dim,)` and weight every simulation with every weight.
     """
-    weights = calibration_kernel(x)
+    weights = torch.as_tensor(calibration_kernel(x))
     if weights.shape != (len(x),):
         raise ValueError(
             "`calibration_kernel` must return one weight per simulation, i.e. shape "
             f"({len(x)},) for this batch, but returned shape {tuple(weights.shape)}."
         )
+    assert_all_finite(weights, "the weights of `calibration_kernel`")
     return weights
 
 
