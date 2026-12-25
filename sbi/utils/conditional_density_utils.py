@@ -109,7 +109,7 @@ def _expected_value_f_of_x(
         torch.linspace(lim[0].item(), lim[1].item(), prob.shape[0], device=probs.device)
         for lim, prob in zip(torch.flip(limits, [0]), probs, strict=False)
     ]  # See #403 and #404 for flip().
-    grids = list(torch.meshgrid(x_values_over_which_we_integrate))
+    grids = list(torch.meshgrid(x_values_over_which_we_integrate, indexing="ij"))
     expected_val = torch.sum(f(*grids) * probs)
 
     limits_diff = torch.prod(limits[:, 1] - limits[:, 0])
