@@ -681,7 +681,7 @@ def _format_subplot(
     fig_kwargs: FigOptions,
     row: int,
     col: int,
-    dim: int,
+    bottom_row: bool,
     flat: bool,
     excl_lower: bool,
 ) -> None:
@@ -694,9 +694,9 @@ def _format_subplot(
         ticks: list of lists, ticks for each dimension
         labels_dim: list of strings, labels for each dimension
         fig_kwargs: FigOptions dataclass
-        row: int, row index
-        col: int, column index
-        dim: int, number of dimensions
+        row: int, dimension on the y-axis
+        col: int, dimension on the x-axis
+        bottom_row: bool, whether the subplot is in the last row of the grid
         flat: bool, whether the plot is flat (1 row)
         excl_lower: bool, whether lower triangle is empty
 
@@ -737,7 +737,7 @@ def _format_subplot(
 
     # Formatting axes
     if current == "diag":  # diagonals
-        if excl_lower or col == dim - 1 or flat:
+        if excl_lower or bottom_row or flat:
             _format_axis(
                 ax,
                 xhide=False,
@@ -748,7 +748,7 @@ def _format_subplot(
         else:
             _format_axis(ax, xhide=True, yhide=True)
     else:  # off-diagonals
-        if row == dim - 1:
+        if bottom_row:
             _format_axis(
                 ax,
                 xhide=False,
@@ -1585,7 +1585,7 @@ def _arrange_grid(
         for col_idx, col in enumerate(subset_cols):
             if flat or row == col:
                 current = "diag"
-            elif row < col:
+            elif row_idx < col_idx:
                 current = "upper"
             else:
                 current = "lower"
@@ -1601,7 +1601,7 @@ def _arrange_grid(
                 fig_kwargs,
                 row,
                 col,
-                dim,
+                row_idx == rows - 1,
                 flat,
                 excl_lower,
             )
