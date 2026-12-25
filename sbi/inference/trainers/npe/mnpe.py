@@ -189,6 +189,8 @@ class MNPE(NPE_C):
             num_atoms: Number of atoms to use for classification.
             calibration_kernel: A function to calibrate the loss with respect to the
                 simulations ``x``. See Lueckmann, Gonçalves et al., NeurIPS 2017.
+                Takes a batch of simulations and returns one weight per simulation,
+                shape ``(batch_dim,)``.
             force_first_round_loss: If ``True``, train with maximum likelihood,
                 i.e., potentially ignoring the correction for using a proposal
                 distribution different from the prior.

@@ -39,6 +39,7 @@ from sbi.inference.trainers._contracts import (
 from sbi.inference.trainers.base import (
     LossArgs,
     NeuralInference,
+    calibration_weights,
     check_if_proposal_has_default_x,
 )
 from sbi.neural_nets import posterior_nn
@@ -354,7 +355,8 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
                 prevent exploding gradients. Use None for no clipping.
             calibration_kernel: A function to calibrate the loss with respect
                 to the simulations `x` (optional). See Lueckmann, Gonçalves et al.,
-                NeurIPS 2017. If `None`, no calibration is used.
+                NeurIPS 2017. Takes a batch of simulations and returns one weight per
+                simulation, shape `(batch_dim,)`. If `None`, no calibration is used.
             resume_training: Can be used in case training time is limited, e.g. on a
                 cluster. If `True`, the split between train and validation set, the
                 optimizer, the number of epochs, and the best validation log-prob will
@@ -602,7 +604,7 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
             loss = -self._log_prob_proposal_posterior(theta, x, masks, proposal)
 
         assert_all_finite(loss, "NPE loss")
-        return calibration_kernel(x) * loss
+        return calibration_weights(calibration_kernel, x) * loss
 
     def _check_proposal(self, proposal):
         """

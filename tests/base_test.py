@@ -508,6 +508,22 @@ def test_vector_field_validation_loss_is_averaged_over_times(
     )
 
 
+@pytest.mark.parametrize("method", (NPE, FMPE, Simformer))
+def test_calibration_kernel_must_return_one_weight_per_simulation(method):
+    """A column of weights would broadcast the loss to `(batch_dim, batch_dim)`."""
+    if method is Simformer:
+        inference = Simformer(posterior_latent_idx=[0], posterior_observed_idx=[1])
+        inference.append_simulations(torch.randn(20, 2))
+    else:
+        inference = method(show_progress_bars=False)
+        inference.append_simulations(torch.randn(20, 1), torch.randn(20, 1))
+
+    with pytest.raises(ValueError, match="one weight per simulation"):
+        inference.train(
+            max_num_epochs=1, calibration_kernel=lambda x: torch.ones(len(x), 1)
+        )
+
+
 @pytest.mark.parametrize(
     ("build", "replacement"),
     [

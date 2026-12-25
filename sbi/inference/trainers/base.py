@@ -2157,6 +2157,21 @@ def check_if_proposal_has_default_x(
         )
 
 
+def calibration_weights(calibration_kernel: Callable, x: Tensor) -> Tensor:
+    """Return the kernel's weights for a batch of simulations, one per simulation.
+
+    Weights of another shape, e.g. `(batch_dim, 1)`, would broadcast against the loss
+    of shape `(batch_dim,)` and weight every simulation with every weight.
+    """
+    weights = calibration_kernel(x)
+    if weights.shape != (len(x),):
+        raise ValueError(
+            "`calibration_kernel` must return one weight per simulation, i.e. shape "
+            f"({len(x)},) for this batch, but returned shape {tuple(weights.shape)}."
+        )
+    return weights
+
+
 class FixedMaskGenerator:
     """Mask generator that returns one fixed mask shared by the whole batch.
 
