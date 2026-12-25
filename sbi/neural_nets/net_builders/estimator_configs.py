@@ -127,8 +127,12 @@ _POSITIVE_SIZE_FIELDS = (
     "hidden_features",
     "num_transforms",
     "num_bins",
+    "bins",
     "num_components",
+    "components",
     "num_mixture_components",
+    "discrete_hidden_features",
+    "combined_embedding_features",
 )
 
 
@@ -140,16 +144,11 @@ def _check_positive_sizes(config) -> None:
     """
     names = {f.name for f in fields(config)}
     for name in _POSITIVE_SIZE_FIELDS:
-        if name not in names:
+        value = getattr(config, name) if name in names else None
+        if value is None:
             continue
-        value = getattr(config, name)
-        if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-            if not value:
-                raise ValueError(f"{name} must not be an empty sequence")
-            widths = value
-        else:
-            widths = [value]
-        if any(width < 1 for width in widths):
+        sizes = value if isinstance(value, Sequence) else [value]
+        if any(size < 1 for size in sizes):
             raise ValueError(f"{name} must be >= 1, got {value}")
 
 
