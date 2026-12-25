@@ -935,13 +935,27 @@ class TestWarnIfInvalidForZscoring:
         with pytest.warns(UserWarning, match="constant values"):
             warn_if_invalid_for_zscoring(x)
 
-    def test_extreme_outlier_warns(self):
-        """Test that extreme outliers produce a warning."""
-        x = torch.randn(1000, 2)
-        x[0, 0] = 10000.0  # Add extreme outlier to first dimension
+    @pytest.mark.parametrize("num_samples", (1000, 200_000))
+    def test_extreme_outlier_warns(self, num_samples):
+        """Test that extreme outliers produce a warning, also a single one in a large
+        batch, where the quartiles come from a subsample."""
+        x = torch.randn(num_samples, 2)
+        x[1, 0] = 10000.0  # Row 1 is not in the subsample of the large batch
 
         with pytest.warns(UserWarning, match="extreme outliers"):
             warn_if_invalid_for_zscoring(x)
+
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="Needs CUDA memory stats")
+    @pytest.mark.parametrize("shape", ((200_000, 50), (8_000, 10_000)))
+    def test_memory_stays_near_the_size_of_x(self, shape):
+        """The check must not be the memory peak of `append_simulations()`."""
+        x = torch.randn(shape, device="cuda")
+        before = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        warn_if_invalid_for_zscoring(x)
+        extra = torch.cuda.max_memory_allocated() - before
+        assert extra < 2 * x.numel() * x.element_size()
 
     def test_single_sample_warns(self):
         """Test that single sample produces a warning."""

@@ -161,7 +161,9 @@ def warn_if_invalid_for_zscoring(
 
     Extreme outliers are detected using a robust IQR-based method: values more than
     `outlier_iqr_factor * IQR` away from the quartiles are considered extreme.
-    This is robust because IQR is not affected by the outliers themselves.
+    This is robust because IQR is not affected by the outliers themselves. The
+    quartiles come from at most 10,000 evenly spaced samples; all samples are checked
+    against them.
 
     Args:
         x: Data tensor of shape (num_samples, *features). For >2D tensors, features
@@ -177,9 +179,8 @@ def warn_if_invalid_for_zscoring(
         >>> x_outlier[0, 0] = 1000.0  # Add extreme outlier
         >>> warn_if_invalid_for_zscoring(x_outlier)  # Warns about dimension 0
     """
-    # Flatten to 2D (N, D) for tensors with >2 dimensions (e.g., images)
-    if x.ndim > 2:
-        x = x.flatten(start_dim=1)
+    # Bring to 2D (N, D), also images and scalar data of shape (N,)
+    x = x.unsqueeze(-1).flatten(start_dim=1)
 
     # Handle edge case of single sample
     if x.shape[0] <= 1:
@@ -202,10 +203,14 @@ def warn_if_invalid_for_zscoring(
         )
         return  # Skip outlier check if there are constant features
 
-    # Check for extreme outliers using IQR-based detection (robust to outliers)
-    q1, q3 = torch.quantile(
-        x, torch.tensor([0.25, 0.75], device=x.device, dtype=x.dtype), dim=0
-    )
+    # Check for extreme outliers using IQR-based detection (robust to outliers).
+    # `torch.quantile` needs many times the memory of its input, and torch < 2.14
+    # refuses more than 2**24 rows: take at most 10,000 rows, in blocks of features.
+    # The + 1 gives uneven strides (101, not 100), which do not line up with a grid.
+    rows = x[:: len(x) // 10_000 + 1]
+    probs = torch.tensor([0.25, 0.75], device=x.device, dtype=x.dtype)
+    blocks = [torch.quantile(b, probs, dim=0) for b in rows.split(1_000, dim=1)]
+    q1, q3 = torch.cat(blocks, dim=1)
     iqr = q3 - q1
 
     # For dimensions with zero IQR (e.g., discrete data), skip outlier check
@@ -216,9 +221,8 @@ def warn_if_invalid_for_zscoring(
     lower_bound = q1 - outlier_iqr_factor * iqr
     upper_bound = q3 + outlier_iqr_factor * iqr
 
-    # Vectorized outlier detection across all dimensions
-    is_outlier = (x < lower_bound) | (x > upper_bound)  # (N, D)
-    has_outlier_per_dim = is_outlier.any(dim=0)  # (D,)
+    # The extremes over all rows show whether a dimension has an outlier.
+    has_outlier_per_dim = (x.amin(dim=0) < lower_bound) | (x.amax(dim=0) > upper_bound)
     outlier_dims = torch.where(has_outlier_per_dim & valid_iqr)[0].tolist()
 
     if outlier_dims:
