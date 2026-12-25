@@ -350,6 +350,25 @@ def test_rejection_sample_raises_without_finite_envelope():
         )
 
 
+def test_rejection_sample_recovers_from_a_missed_maximum():
+    """A narrow target that the search misses must not come out too wide."""
+    torch.manual_seed(0)
+    target = Normal(0.3, 0.02)
+
+    def potential(theta):
+        # NaN in every batch, which must not hide the draws above the envelope.
+        return torch.where(theta < -1.9, torch.nan, target.log_prob(theta)).sum(-1)
+
+    samples, _ = rejection_sample(
+        potential,
+        BoxUniform(-2 * torch.ones(1), 2 * torch.ones(1)),
+        num_samples=2000,
+        num_samples_to_find_max=3,
+        num_iter_to_find_max=0,
+    )
+    assert torch.allclose(samples.std(), torch.tensor(0.02), rtol=0.1)
+
+
 def test_rejection_sample_under_no_grad():
     target = Independent(Normal(torch.zeros(2), torch.ones(2)), 1)
     with torch.no_grad():
