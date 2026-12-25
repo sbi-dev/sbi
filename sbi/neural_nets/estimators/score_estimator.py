@@ -215,10 +215,6 @@ class ConditionalScoreEstimator(ConditionalVectorFieldEstimator):
         score_pred = self.net(input_enc, condition_emb, time_enc)
         score_pred = score_pred.reshape(*batch_shape, *score_pred.shape[1:])
 
-        # Combine the network output with the analytic Gaussian score through the
-        # preconditioning hook. Subclasses (e.g. EDMScoreEstimator) can override
-        # `_precondition_score` to use different coefficients; the default reproduces
-        # the behaviour of the VP, SubVP and VE estimators.
         return self._precondition_score(score_pred, input, mean, std, time)
 
     def _precondition_score(
@@ -229,29 +225,20 @@ class ConditionalScoreEstimator(ConditionalVectorFieldEstimator):
         std: Tensor,
         time: Tensor,
     ) -> Tensor:
-        r"""Combine the raw network output with the analytic Gaussian score.
+        r"""Combine the network output with the analytic Gaussian score.
 
-        The network predicts a residual that is combined with the closed-form
-        Gaussian score ``(input - mean) / std**2`` (which becomes exact as
-        ``t -> t_max``) through a skip connection. The residual is scaled by
-        ``mean_t_fn(t) / std_fn(t)`` so that the learned part dominates at the start
-        of the diffusion and the Gaussian part dominates at the end.
-
-        This method is the seam for alternative preconditioning schemes. Subclasses
-        such as ``EDMScoreEstimator`` can override it to supply their own
-        coefficients; the default implementation reproduces the behaviour of the VP,
-        SubVP and VE estimators exactly.
+        Computes ``-(mean_t_fn(t) / std_fn(t)) * net_output - (input - mean) / std**2``.
+        Subclasses can override this to use a different preconditioning.
 
         Args:
             net_output: Raw output of the score network.
-            input: The (noised) input the score is evaluated at.
-            mean: Approximate marginal mean at ``time`` (``approx_marginal_mean``).
-            std: Approximate marginal standard deviation at ``time``
-                (``approx_marginal_std``).
+            input: Noised input at which the score is evaluated.
+            mean: Approximate marginal mean at ``time``.
+            std: Approximate marginal standard deviation at ``time``.
             time: Diffusion time.
 
         Returns:
-            Preconditioned score estimate, matching the shape of ``input``.
+            Score estimate with the same shape as ``input``.
         """
         # Approximate score becoming exact for t -> t_max, "skip connection".
         score_gaussian = (input - mean) / std**2
