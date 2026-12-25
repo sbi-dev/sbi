@@ -31,8 +31,8 @@ class LowAcceptanceError(RuntimeError):
         num_accepted: Number of accepted draws so far, one per observation.
         num_drawn: Number of draws from the proposal so far, per observation.
         num_samples: Number of requested samples per observation.
-        timed_out: Whether `max_sampling_time` ran out, rather than no draw being
-            accepted for an observation.
+        timed_out: Whether `max_sampling_time` ran out, rather than too many draws in
+            a row being rejected for an observation.
     """
 
     def __init__(
@@ -122,8 +122,9 @@ def rejection_sample(
             If this time is exceeded, rejection sampling is aborted and a RuntimeError
             is raised (unless `return_partial_on_timeout=True`). This prevents jobs
             from stalling indefinitely when the acceptance rate is extremely low. If
-            None, sampling raises a RuntimeError once no draw is accepted after
-            `max(100 * max_sampling_batch_size, 1_000_000)` draws.
+            None, sampling raises a RuntimeError once
+            `max(100 * max_sampling_batch_size, 1_000_000)` draws in a row are
+            rejected.
         return_partial_on_timeout: If True and `max_sampling_time` is exceeded, return
             the samples collected so far instead of raising a RuntimeError. A warning
             will be issued indicating the partial return. Default is False.
@@ -133,9 +134,9 @@ def rejection_sample(
         Accepted samples and acceptance rate as scalar Tensor. A request with
         `num_samples == 0` returns empty samples and a `nan` acceptance rate.
     Raises:
-        LowAcceptanceError: Without `max_sampling_time`, if an observation has no
-            accepted draw after `max(100 * max_sampling_batch_size, 1_000_000)`
-            draws. With `max_sampling_time`, if the time runs out while the
+        LowAcceptanceError: Without `max_sampling_time`, if an unfinished observation
+            has `max(100 * max_sampling_batch_size, 1_000_000)` draws in a row
+            rejected. With `max_sampling_time`, if the time runs out while the
             acceptance rate is below `warn_acceptance`; a timeout at a higher
             acceptance rate raises a plain `RuntimeError`.
     """
@@ -265,8 +266,8 @@ def accept_reject_sample(
             unless `return_partial_on_timeout=True`. This prevents infinite or
             excessively slow rejection sampling runs, e.g. in cases of heavy leakage
             or extremely low acceptance rates. If None, sampling raises a
-            RuntimeError once an observation has no accepted draw after
-            `max(100 * max_sampling_batch_size, 1_000_000)` draws.
+            RuntimeError once an unfinished observation has
+            `max(100 * max_sampling_batch_size, 1_000_000)` draws in a row rejected.
         return_partial_on_timeout: If True and `max_sampling_time` is exceeded, return
             the samples collected so far instead of raising a RuntimeError. A warning
             will be issued indicating the partial return. Default is False.
@@ -285,9 +286,9 @@ def accept_reject_sample(
         each observation. A request with `num_samples == 0` returns empty samples and
         `nan` acceptance rates.
     Raises:
-        LowAcceptanceError: Without `max_sampling_time`, if an observation has no
-            accepted draw after `max(100 * max_sampling_batch_size, 1_000_000)`
-            draws. With `max_sampling_time`, if the time runs out while the
+        LowAcceptanceError: Without `max_sampling_time`, if an unfinished observation
+            has `max(100 * max_sampling_batch_size, 1_000_000)` draws in a row
+            rejected. With `max_sampling_time`, if the time runs out while the
             acceptance rate is below `warn_acceptance`; a timeout at a higher
             acceptance rate raises a plain `RuntimeError`.
     """
@@ -329,9 +330,11 @@ def accept_reject_sample(
     sampling_batch_size = min(num_samples, max_sampling_batch_size)
     num_sampled_total = torch.zeros(num_xos, dtype=torch.long)
     num_samples_possible = 0
-    # Without a time limit, stop when an observation has no accepted draw after this
-    # many draws. The floor keeps the limit when callers cap the batch size.
+    # Without a time limit, stop when an unfinished observation has this many draws in
+    # a row rejected, counted in whole batches. The floor keeps the limit when callers
+    # cap the batch size.
     max_draws_without_acceptance = max(100 * max_sampling_batch_size, 1_000_000)
+    draws_since_acceptance = torch.zeros(num_xos, dtype=torch.long)
     # Shape of one draw without the sample dim: `(*event_shape)` for flat proposals,
     # `(num_xos, *event_shape)` for batched ones. Set at each draw.
     draw_shape = torch.Size()
@@ -383,15 +386,14 @@ def accept_reject_sample(
                 )
             raise RuntimeError(msg)
 
-        if (
-            max_sampling_time is None
-            and num_samples_possible >= max_draws_without_acceptance
-            and (num_sampled_total == 0).any()
+        if max_sampling_time is None and torch.any(
+            (num_sampled_total < num_samples)
+            & (draws_since_acceptance >= max_draws_without_acceptance)
         ):
             pbar.close()
             msg = (
-                f"Rejection sampling accepted no sample after {num_samples_possible} "
-                "draws from the proposal"
+                "Rejection sampling accepted no sample in the last "
+                f"{max_draws_without_acceptance} draws from the proposal"
                 + (" for at least one observation." if num_xos > 1 else ".")
             )
             if suggest_sampling_options:
@@ -436,8 +438,10 @@ def accept_reject_sample(
         # Note: For any condition of shape (*batch_shape, *condition_shape), the
         # samples will be of shape(sampling_batch_size,*batch_shape, *event_shape)
         # and hence work in dim = 0.
-        num_accepted = are_accepted.sum(dim=0)
-        num_sampled_total += num_accepted.to(num_sampled_total.device)
+        num_accepted = are_accepted.sum(dim=0).to(num_sampled_total.device)
+        num_sampled_total += num_accepted
+        draws_since_acceptance += sampling_batch_size
+        draws_since_acceptance[num_accepted > 0] = 0
         num_samples_possible += sampling_batch_size
         num_collected = min(int(num_sampled_total.min()), num_samples)
         pbar.update(num_collected - (num_samples - num_remaining))

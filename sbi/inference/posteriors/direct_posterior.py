@@ -158,7 +158,7 @@ class DirectPosterior(NeuralPosterior):
 
         Raises:
             LowAcceptanceError: Without `max_sampling_time`, if an observation
-                has no sample within the prior bounds after a million draws. With
+                has a million draws in a row outside the prior bounds. With
                 `max_sampling_time`, if the time runs out while less than 1% of the
                 draws are accepted; a timeout at a higher acceptance rate raises a
                 plain `RuntimeError`. See `sbi.samplers.rejection.LowAcceptanceError`,
@@ -242,7 +242,7 @@ class DirectPosterior(NeuralPosterior):
 
         Raises:
             LowAcceptanceError: Without `max_sampling_time`, if an observation
-                has no sample within the prior bounds after a million draws. With
+                has a million draws in a row outside the prior bounds. With
                 `max_sampling_time`, if the time runs out while less than 1% of the
                 draws are accepted; a timeout at a higher acceptance rate raises a
                 plain `RuntimeError`. See `sbi.samplers.rejection.LowAcceptanceError`,
