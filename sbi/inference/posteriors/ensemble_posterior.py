@@ -198,7 +198,12 @@ class EnsemblePosterior(NeuralPosterior):
                 f"Expected {self.num_components} finite, non-negative weights with a "
                 f"positive sum, one per posterior, got {weights}."
             )
-        self._weights = weights / weights.sum()
+        total = weights.sum()
+        if torch.isinf(total):
+            # Finite relative weights can sum to infinity in float32.
+            weights = weights / weights.max()
+            total = weights.sum()
+        self._weights = weights / total
 
     @property
     def default_x(self) -> Optional[Tensor]:
