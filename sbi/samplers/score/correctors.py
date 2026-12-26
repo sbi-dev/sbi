@@ -4,7 +4,8 @@
 # pyright: reportIncompatibleMethodOverride=true
 
 from abc import ABC, abstractmethod
-from typing import Callable, Optional, Type
+from copy import copy
+from typing import Callable, Optional, Self, Type
 
 import torch
 from torch import Tensor
@@ -68,6 +69,15 @@ class Corrector(ABC):
         self.predictor = predictor
         self.potential_fn = predictor.potential_fn
         self.device = predictor.device
+
+    def bind(self, predictor: Predictor) -> Self:
+        """Return a copy with the same settings that uses `predictor`.
+
+        Override it if `__init__` derives further attributes from the predictor.
+        """
+        bound = copy(self)
+        Corrector.__init__(bound, predictor)
+        return bound
 
     def __call__(self, theta: Tensor, t0: Tensor, t1: Tensor) -> Tensor:
         """Correct the samples.

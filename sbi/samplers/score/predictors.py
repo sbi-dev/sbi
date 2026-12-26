@@ -2,7 +2,8 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 from abc import ABC, abstractmethod
-from typing import Callable, Type
+from copy import copy
+from typing import Callable, Self, Type
 
 import torch
 from torch import Tensor
@@ -65,6 +66,18 @@ class Predictor(ABC):
         # Extract relevant functions from the score function
         self.drift = self.potential_fn.vector_field_estimator.drift_fn
         self.diffusion = self.potential_fn.vector_field_estimator.diffusion_fn
+
+    def bind(
+        self,
+        potential_fn: 'VectorFieldBasedPotential',  # noqa: F821 # type: ignore
+    ) -> Self:
+        """Return a copy with the same settings that samples from `potential_fn`.
+
+        Override it if `__init__` derives further attributes from the potential.
+        """
+        bound = copy(self)
+        Predictor.__init__(bound, potential_fn)
+        return bound
 
     def __call__(self, theta: Tensor, t1: Tensor, t0: Tensor) -> Tensor:
         """Run prediction.

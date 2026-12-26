@@ -74,17 +74,24 @@ class Diffuser:
         **kwargs,
     ):
         """Set the predictor for the diffusion-based sampler."""
+        self._given_predictor = predictor
         if isinstance(predictor, str):
             self.predictor = get_predictor(predictor, vector_field_potential, **kwargs)
         else:
-            self.predictor = predictor
+            self.predictor = predictor.bind(vector_field_potential)
 
     def set_corrector(self, corrector: Optional[Union[str, Corrector]], **kwargs):
         """Set the corrector for the diffusion-based sampler."""
         if corrector is None:
             self.corrector = None
         elif isinstance(corrector, Corrector):
-            self.corrector = corrector
+            # A corrector built on the given predictor keeps sharing it.
+            if corrector.predictor is self._given_predictor:
+                self.corrector = corrector.bind(self.predictor)
+            else:
+                self.corrector = corrector.bind(
+                    corrector.predictor.bind(self.predictor.potential_fn)
+                )
         else:
             self.corrector = get_corrector(corrector, self.predictor, **kwargs)
 

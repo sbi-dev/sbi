@@ -862,6 +862,37 @@ def test_sample_batched_raises_when_samples_diverge(monkeypatch, diverged, value
         )
 
 
+def test_predictor_and_corrector_instances_sample_the_given_x():
+    """Instances built for one observation keep their settings but sample the `x`
+    passed to `sample()`, like their names do."""
+    estimator = _build_estimator("vp", torch.randn(100, 1), torch.randn(100, 1))
+    _use_exact_gaussian_score(estimator, posterior_var=0.5)
+    prior = MultivariateNormal(torch.zeros(1), torch.eye(1))
+    posterior = VectorFieldPosterior(estimator, prior)
+    other_x = posterior.potential_fn.bind(torch.full((1, 1), -2.0))
+    predictor = get_predictor("euler_maruyama", other_x, eta=0.5)
+    corrector = get_corrector("langevin", predictor, num_steps=2)
+
+    def sample(**kwargs):
+        torch.manual_seed(0)
+        return posterior.sample((10,), x=torch.full((1, 1), 2.0), steps=10, **kwargs)
+
+    by_instance = sample(predictor=predictor, corrector=corrector)
+    by_name = sample(
+        predictor="euler_maruyama",
+        predictor_params={"eta": 0.5},
+        corrector="langevin",
+        corrector_params={"num_steps": 2},
+    )
+    torch.testing.assert_close(by_instance, by_name)
+
+    # Both also share one bound predictor, and a corrector can bring its own.
+    diffuser = Diffuser(posterior.potential_fn, predictor, corrector)
+    assert diffuser.corrector.predictor is diffuser.predictor
+    diffuser = Diffuser(posterior.potential_fn, "heun", corrector)
+    assert diffuser.corrector.predictor.eta == 0.5
+
+
 def test_fnpe_uses_custom_prior_score_weight():
     """A custom prior score weight replaces the default one."""
     estimator = _build_gaussian_score_estimator(
