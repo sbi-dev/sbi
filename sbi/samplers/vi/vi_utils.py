@@ -185,10 +185,14 @@ class TransformedConditionalZukoFlow(nn.Module):
         super().__init__()
         self._flow = flow
         self._link = CallableTransform(link_transform)
+        # How `flow` was built, by argument name. Empty when unknown.
+        self.build_settings: Dict[str, Any] = {}
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
         super().__setstate__(state)
         _restore_plain_link(self)
+        # Pickles of older sbi versions do not say how the flow was built.
+        self.__dict__.setdefault("build_settings", {})
 
     @property
     def condition_shape(self) -> torch.Size:

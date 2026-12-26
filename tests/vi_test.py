@@ -1836,6 +1836,68 @@ def test_amortized_vi_builds_the_flow_given_as_q(monkeypatch, q, params, expecte
     assert built == [expected]
 
 
+@pytest.mark.parametrize(
+    "changed",
+    [
+        dict(flow_type="maf"),
+        dict(num_transforms=2),
+        dict(hidden_features=[8, 8, 8]),
+        dict(z_score_theta="none"),
+        dict(z_score_x="none"),
+        dict(
+            params=VIPosteriorParameters(q="maf", num_transforms=1, hidden_features=8)
+        ),
+    ],
+    ids=lambda changed: next(iter(changed)),
+)
+def test_resumed_amortized_vi_rejects_another_flow(changed):
+    """Training an amortized q further cannot change its flow, also in a copy."""
+    posterior, prior = _fast_amortized_posterior()
+    copy = VIPosterior(posterior.potential_fn, prior, q=posterior)
+    theta = prior.sample((100,))
+    kwargs = dict(max_num_iters=1, show_progress_bar=False)
+
+    for candidate in (posterior, copy):
+        with pytest.raises(ValueError, match="retrain_from_scratch=True"):
+            candidate.train_amortized(theta, theta, **changed, **kwargs)
+    posterior.train_amortized(
+        theta, theta, retrain_from_scratch=True, **changed, **kwargs
+    )
+    # The new flow's own settings can be repeated.
+    posterior.train_amortized(theta, theta, **changed, **kwargs)
+
+
+def test_resumed_amortized_vi_accepts_the_settings_of_its_flow():
+    """Repeating the settings trains further; an int width equals two such layers."""
+    posterior, prior = _fast_amortized_posterior()
+    theta = prior.sample((100,))
+    kwargs = dict(max_num_iters=1, show_progress_bar=False)
+
+    posterior.train_amortized(theta, theta, **kwargs)
+    posterior.train_amortized(
+        theta,
+        theta,
+        flow_type=ZukoFlowType.NSF,
+        hidden_features=(8, 8),
+        params=VIPosteriorParameters(q="nsf", num_transforms=1),
+        **kwargs,
+    )
+
+
+def test_resumed_amortized_vi_from_an_older_pickle():
+    """Older sbi versions did not save the flow's settings: the flow trains further,
+    but a requested setting cannot be checked and raises."""
+    posterior, prior = _fast_amortized_posterior()
+    del posterior._amortized_q.build_settings
+    theta = prior.sample((100,))
+
+    loaded = pickle.loads(pickle.dumps(posterior))
+    kwargs = dict(max_num_iters=1, show_progress_bar=False)
+    loaded.train_amortized(theta, theta, **kwargs)
+    with pytest.raises(ValueError, match="built with an unknown value"):
+        loaded.train_amortized(theta, theta, num_transforms=1, **kwargs)
+
+
 @pytest.mark.parametrize("amortized", [False, True])
 def test_vi_leaves_the_gradients_of_the_potential_untouched(amortized):
     """VI trains q only; a potential with its own parameters, such as a likelihood
