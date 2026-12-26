@@ -174,6 +174,18 @@ def test_importance_posterior_normalization_constant_is_estimated_at_given_x():
     assert torch.allclose(log_z, true_log_z, atol=0.2)
 
 
+def test_importance_posterior_without_overlap_raises():
+    """`log_prob()` was +inf inside the target and NaN outside, if no sample of the
+    proposal hit the target."""
+
+    def potential(theta, x_o):
+        return torch.where((theta > 100.0).all(-1), 0.0, -torch.inf)
+
+    posterior = ImportanceSamplingPosterior(potential, proposal=_GAUSS2)
+    with pytest.raises(RuntimeError, match="proposal overlaps"):
+        posterior.log_prob(101 * ones(1, 2), x=zeros(1, 2))
+
+
 def _quadratic_potential(theta, x_o):
     return -((theta - x_o) ** 2).sum(-1)
 
