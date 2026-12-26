@@ -799,6 +799,20 @@ class MCMCPosterior(NeuralPosterior):
             all_potentials = potential_function(params)  # Shape: (num_chains, num_obs)
             return all_potentials.flatten()
 
+        # From a start at -inf, the slice is unbounded and the bracket grows forever.
+        # The serial sampler passes one chain at a time to the potential.
+        starts = [initial_params] if vectorized else initial_params.split(1)
+        num_invalid = sum(
+            int(multi_obs_potential(start).isneginf().sum()) for start in starts
+        )
+        if num_invalid > 0:
+            raise RuntimeError(
+                f"The potential is -inf or NaN at the initial location of {num_invalid}"
+                f" of {num_chains} MCMC chains, so slice sampling cannot start there. "
+                "Use `init_strategy='resample'` or `'sir'`, which start only where the "
+                "potential is finite."
+            )
+
         posterior_sampler = SliceSamplerMultiChain(
             init_params=tensor2numpy(initial_params),
             log_prob_fn=multi_obs_potential,

@@ -72,7 +72,10 @@ def sampling_importance_resampling(
                     proposal=proposal,
                     num_samples=batch_size * num_candidate_samples,
                 )
-            log_weights = log_weights.reshape(batch_size, num_candidate_samples)
+            # NaN and +inf count as zero weight. One would make its whole group NaN.
+            log_weights = log_weights.masked_fill(
+                ~log_weights.isfinite(), float("-inf")
+            ).reshape(batch_size, num_candidate_samples)
             weights = log_weights.softmax(-1).cumsum(-1)
             uniform_decision = torch.rand(batch_size, 1, device=log_weights.device)
             # Strict, so that a draw of 0 cannot select a zero-weight candidate.
