@@ -393,3 +393,16 @@ def test_sbc_keeps_an_amortized_vi_posterior():
     )
 
     assert posterior._amortized_q is amortized_q
+
+
+def test_get_nltp_validates_batch_sizes():
+    """get_nltp must reject empty inputs and mismatched thetas/xs batch sizes."""
+    from unittest.mock import MagicMock
+
+    dummy_posterior = MagicMock()
+    with pytest.raises(ValueError, match="at least one sample"):
+        get_nltp(torch.empty(0, 2), torch.empty(0, 2), dummy_posterior)
+    with pytest.raises(ValueError, match="same number of samples"):
+        get_nltp(torch.zeros(4, 2), torch.zeros(3, 2), dummy_posterior)
+    with pytest.raises(ValueError, match="same number of samples"):
+        get_nltp(torch.zeros(3, 2), torch.zeros(4, 2), dummy_posterior)

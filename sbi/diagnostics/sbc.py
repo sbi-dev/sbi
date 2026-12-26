@@ -259,12 +259,20 @@ def get_nltp(thetas: Tensor, xs: Tensor, posterior: NeuralPosterior) -> Tensor:
     Returns:
         nltp: Negative log probs of true parameters under approximate posteriors.
     """
+    if thetas.shape[0] == 0 or xs.shape[0] == 0:
+        raise ValueError("thetas and xs must contain at least one sample.")
+    if thetas.shape[0] != xs.shape[0]:
+        raise ValueError(
+            f"thetas and xs must have the same number of samples, got "
+            f"{thetas.shape[0]} and {xs.shape[0]}."
+        )
+
     nltp = torch.zeros(thetas.shape[0])
     unnormalized_log_prob = not isinstance(
         posterior, (DirectPosterior, VectorFieldPosterior)
     )
 
-    for idx, (tho, xo) in enumerate(zip(thetas, xs, strict=False)):
+    for idx, (tho, xo) in enumerate(zip(thetas, xs, strict=True)):
         # Log prob of true params under posterior
         if unnormalized_log_prob:
             nltp[idx] = -posterior.potential(tho, x=xo)
