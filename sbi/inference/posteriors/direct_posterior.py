@@ -390,7 +390,8 @@ class DirectPosterior(NeuralPosterior):
 
         Args:
             theta: Batch of parameters $\theta$ of shape \
-                `(*sample_shape, batch_dim, *theta_shape)`.
+                `(*sample_shape, batch_dim, *theta_shape)`. A \
+                `(batch_dim, *theta_shape)` theta is one sample.
             x: Batch of observations $x$ of shape \
                 `(batch_dim, *condition_shape)`.
             norm_posterior: Whether to enforce a normalized posterior density.
@@ -410,8 +411,10 @@ class DirectPosterior(NeuralPosterior):
                 These parameters only have an effect if `norm_posterior=True`.
 
         Returns:
-            `(len(θ), B)`-shaped log posterior probability $\\log p(\theta|x)$\\ for θ \
-            in the support of the prior, -∞ (corresponding to 0 probability) outside.
+            `(*sample_shape, batch_dim)`-shaped log posterior probability \
+            $\\log p(\theta|x)$\\ for θ in the support of the prior, -∞ (corresponding \
+            to 0 probability) outside. `sample_shape` is `(1,)` for a theta without \
+            sample axis.
         """
 
         x = self._process_x(x)

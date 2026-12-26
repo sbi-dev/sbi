@@ -499,7 +499,8 @@ class EnsemblePosterior(NeuralPosterior):
                 and rejection posteriors), or with `norm_posterior=False`.
 
         Returns:
-            Log-probabilities of shape `(*sample_shape, batch_dim)`.
+            Log-probabilities of shape `(*sample_shape, batch_dim)`, with
+            `sample_shape = (1,)` for a theta without sample axis.
         """
         self._require_normalized(1, **kwargs)
         return self._mix([
