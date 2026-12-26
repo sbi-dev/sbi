@@ -62,10 +62,7 @@ def get_posterior_samples_on_batch(
             # An amortized q covers every x; training would replace it.
             if isinstance(posterior, VIPosterior) and posterior._mode != "amortized":
                 # Train a copy, so that the caller's posterior keeps its fit and x.
-                # The copy gets a detached x: deepcopy rejects a non-leaf tensor.
-                x_old = posterior.default_x
-                memo = {} if x_old is None else {id(x_old): x_old.detach()}
-                posterior = deepcopy(posterior, memo)
+                posterior = deepcopy(posterior)
                 posterior.set_default_x(x)
                 posterior.train()
             torch.manual_seed(seed)
