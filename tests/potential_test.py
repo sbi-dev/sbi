@@ -211,6 +211,17 @@ def test_importance_posterior_rejects_invalid_inputs(
         posterior.sample((num_samples,), x=zeros(1, 2), method=method)
 
 
+def test_custom_potential_gets_float64_theta():
+    """A posterior with a float64 potential and proposal can score its own samples."""
+    precision = eye(2).double()
+    posterior = ImportanceSamplingPosterior(
+        lambda theta, x_o: -((theta @ precision) * theta).sum(-1),
+        proposal=MultivariateNormal(zeros(2).double(), precision),
+    )
+    samples = posterior.sample((3,), x=zeros(1, 2))
+    assert posterior.log_prob(samples, x=zeros(1, 2)).dtype == torch.float64
+
+
 def test_importance_posterior_zero_samples():
     """A zero-sample SIR request returns an empty tensor shaped like a non-empty
     one."""

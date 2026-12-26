@@ -359,6 +359,9 @@ class NeuralPosterior:
     def _theta_batched(self, theta: Array) -> Tensor:
         """Return `theta` as a tensor with a batch dimension.
 
+        For the potential of a trained estimator, `theta` is cast to float32, like `x`
+        and the prior. A custom potential can work in float64 and gets it as passed.
+
         Args:
             theta: Parameters.
 
@@ -366,7 +369,9 @@ class NeuralPosterior:
             ValueError: If the last axis of `theta` does not hold one value per
                 parameter of the prior.
         """
-        theta = torch.as_tensor(theta)
+        # The potentials of trained estimators declare the shape of `x`.
+        has_estimator = self.potential_fn.x_event_shape is not None
+        theta = torch.as_tensor(theta, dtype=torch.float32 if has_estimator else None)
         if theta.dim() == 0:
             theta = theta.reshape(1)
         prior = self._theta_prior

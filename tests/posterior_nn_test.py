@@ -6,6 +6,7 @@ from __future__ import annotations
 import pickle
 import warnings
 
+import numpy as np
 import pytest
 import torch
 from torch import eye, nn, ones, zeros
@@ -905,6 +906,24 @@ def test_direct_posterior_log_prob_with_theta_on_cpu(method: str):
     expected = log_prob(0.5 * ones(1, 2, device=device), x=x_o, norm_posterior=False)
 
     assert torch.equal(log_prob_cpu_theta, expected)
+
+
+@pytest.mark.parametrize("method", ["log_prob", "log_prob_batched", "potential"])
+def test_direct_posterior_takes_float64_theta(method: str):
+    """A numpy grid scores like the same grid in float32, also on the prior bounds."""
+    prior = BoxUniform(0.1 * ones(2), 0.7 * ones(2))
+    theta = prior.sample((100,))
+    posterior = DirectPosterior(posterior_nn("mdn")(theta, theta), prior)
+    evaluate = getattr(posterior, method)
+    grid = np.linspace([[0.1, 0.1]], [[0.7, 0.7]], 5)
+    if method != "log_prob_batched":
+        grid = grid[:, 0]
+
+    log_prob = evaluate(grid, x=theta[:1])
+
+    assert torch.isfinite(log_prob).all()
+    expected = evaluate(torch.tensor(grid, dtype=torch.float32), x=theta[:1])
+    assert torch.equal(log_prob, expected)
 
 
 @pytest.mark.slow
