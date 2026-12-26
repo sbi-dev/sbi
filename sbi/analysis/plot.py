@@ -1413,7 +1413,7 @@ def conditional_pairplot(
     elif isinstance(subset, int):
         plot_subset = [subset]
     else:
-        plot_subset = list(subset)
+        plot_subset = sorted(subset)
 
     raw_diag_func = get_conditional_diag_func(opts, limits, eps_margins, resolution)
 
@@ -1477,9 +1477,9 @@ def conditional_pairplot(
         fig_kwargs=fig_kwargs,
     )
 
-    # Preserve 2D axes array shape for 1-panel plots
-    if len(plot_subset) == 1 and not isinstance(out_axes, np.ndarray):
-        out_axes = np.array([[out_axes]], dtype=object)
+    # Preserve 2D (n, n) axes array shape for all panel counts
+    n_panels = len(plot_subset)
+    out_axes = np.asarray(out_axes, dtype=object).reshape(n_panels, n_panels)
 
     return fig, out_axes 
 
