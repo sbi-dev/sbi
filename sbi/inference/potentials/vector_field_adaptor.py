@@ -861,7 +861,10 @@ class FactorizedNPEScoreFunction(IIDScoreFunction):
         """
 
         assert inputs.ndim == 3, "Inputs must have shape [b,iid,d]"
-        assert conditions.ndim == 2, "Conditions must have shape [iid,...]"
+        condition_ndim = len(self.vector_field_estimator.condition_shape)
+        assert conditions.ndim == 1 + condition_ndim, (
+            "Conditions must have shape [iid,*condition_shape]"
+        )
 
         if time is None:
             time = torch.tensor([self.vector_field_estimator.t_min])
@@ -1053,7 +1056,10 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
             Corrected score function.
         """
         assert inputs.ndim == 3, "Inputs must have shape [b,iid,d]"
-        assert conditions.ndim == 2, "Conditions must have shape [iid,...]"
+        condition_ndim = len(self.vector_field_estimator.condition_shape)
+        assert conditions.ndim == 1 + condition_ndim, (
+            "Conditions must have shape [iid,*condition_shape]"
+        )
 
         N, *_ = conditions.shape
 

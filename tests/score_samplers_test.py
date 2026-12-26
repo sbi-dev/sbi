@@ -543,13 +543,15 @@ def test_ensure_lam_positive_definite_gradient(eigenvalue_floor):
 
 @pytest.mark.parametrize("sde_type", ["vp", "ve", "subvp"])
 @pytest.mark.parametrize("iid_method", ["gauss", "jac_gauss"])
-def test_iid_score_is_exact_for_linear_gaussian(sde_type, iid_method):
+@pytest.mark.parametrize("x_shape", [(2,), (2, 1)])
+def test_iid_score_is_exact_for_linear_gaussian(sde_type, iid_method, x_shape):
     """`gauss` and `jac_gauss` must reproduce the exact iid posterior score.
 
     With exact single-trial scores, a Gaussian prior and a Gaussian likelihood, both
     methods (`gauss` given the true posterior precision) must reproduce the score of
-    the diffused posterior given all trials, at every diffusion time. Runs in float64
-    so that the comparison is exact up to rounding on any CPU.
+    the diffused posterior given all trials, at every diffusion time, also for
+    matrix-shaped observations. Runs in float64 so that the comparison is exact up to
+    rounding on any CPU.
     """
     num_dim, num_trials = 2, 5
     dtype = torch.float64
@@ -573,10 +575,10 @@ def test_iid_score_is_exact_for_linear_gaussian(sde_type, iid_method):
 
     estimator = posterior_score_nn(
         sde_type=sde_type, model=_ZeroNet(), embedding_net=torch.nn.Identity()
-    )(prior.sample((100,)), torch.randn(100, num_dim, dtype=dtype)).to(dtype)
+    )(prior.sample((100,)), torch.randn(100, *x_shape, dtype=dtype)).to(dtype)
 
     def exact_single_trial_score(input: Tensor, condition: Tensor, t: Tensor):
-        mean = (condition - likelihood_shift) @ A.T + b
+        mean = (condition.flatten(1) - likelihood_shift) @ A.T + b
         m, s = estimator.mean_t_fn(t), estimator.std_fn(t)
         return diffused_gaussian_score(input, mean, posterior_cov, m, s)
 
@@ -602,7 +604,8 @@ def test_iid_score_is_exact_for_linear_gaussian(sde_type, iid_method):
         expected = diffused_gaussian_score(
             theta, posterior.mean, posterior.covariance_matrix, m, s
         )
-        assert torch.allclose(score_fn(theta, x_o, time), expected, rtol=1e-8), t
+        score = score_fn(theta, x_o.reshape(num_trials, *x_shape), time)
+        assert torch.allclose(score, expected, rtol=1e-8), t
 
 
 def test_jac_gauss_bounds_score_for_wrong_jacobian():
