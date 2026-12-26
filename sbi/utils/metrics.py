@@ -70,6 +70,8 @@ def _as_2d_samples(x: Tensor, y: Tensor) -> Tuple[Tensor, Tensor]:
             "Expected samples of shape (n,) or (n, d), got shapes "
             f"{tuple(x.shape)} and {tuple(y.shape)}."
         )
+    if x.shape[0] == 0 or y.shape[0] == 0:
+        raise ValueError("Input samples are empty.")
     if x.shape[1] != y.shape[1]:
         raise ValueError(
             f"Expected the same number of features, got {x.shape[1]} and {y.shape[1]}."
