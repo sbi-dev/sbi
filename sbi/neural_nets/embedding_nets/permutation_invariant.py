@@ -158,9 +158,11 @@ class PermutationInvariantEmbedding(nn.Module):
                 "Input contains inf. Only NaN is allowed, to mark padded trials."
             )
 
-        # apply trial net with nan entries replaced with 0
+        # apply trial net with nan entries replaced with 0; it takes (batch, input_dim),
+        # so the trials are part of its batch dimension
         masked_x = torch.nan_to_num(x, nan=0.0)
-        trial_embeddings = self.trial_net(masked_x)
+        trial_embeddings = self.trial_net(masked_x.flatten(0, 1))
+        trial_embeddings = trial_embeddings.unflatten(0, x.shape[:2])
         # replace embeddings of padded trials with zeros
         trial_embeddings = trial_embeddings * is_real_trial.unsqueeze(-1).float()
 

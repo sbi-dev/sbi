@@ -795,6 +795,19 @@ def test_permutation_invariant_embedding_ignores_padding_per_observation(
     assert torch.allclose(batched[1], embedding(x[1:])[0], atol=1e-6)
 
 
+@pytest.mark.parametrize("num_trials", (1, 3))
+def test_permutation_invariant_embedding_applies_trial_net_to_each_trial(num_trials):
+    """The trial_net gets (batch, input_dim), which a CNN needs, unlike an MLP."""
+    trial_net = CNNEmbedding(input_shape=(32,), output_dim=4)
+    embedding = PermutationInvariantEmbedding(trial_net, trial_net_output_dim=4)
+    x = torch.randn(5, num_trials, 32)
+
+    aggregate = sum(trial_net(x[:, i]) for i in range(num_trials))
+    log_trial_count = torch.full((5, 1), math.log1p(num_trials))
+    expected = embedding.fc_subnet(torch.cat([aggregate, log_trial_count], dim=1))
+    assert torch.allclose(embedding(x), expected, atol=1e-5)
+
+
 def test_permutation_invariant_embedding_appends_log_trial_count():
     """The fc_subnet gets log(1 + N) of the real trials, not N of order 100."""
     embedding = PermutationInvariantEmbedding(
