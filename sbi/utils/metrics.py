@@ -68,6 +68,8 @@ def _as_2d_samples(x: Tensor, y: Tensor) -> Tuple[Tensor, Tensor]:
             "Expected samples of shape (n,) or (n, d), got shapes "
             f"{tuple(x.shape)} and {tuple(y.shape)}."
         )
+    if x.shape[0] == 0 or y.shape[0] == 0:
+        raise ValueError("Input samples are empty.")
     if x.shape[1] != y.shape[1]:
         raise ValueError(
             f"Expected the same number of features, got {x.shape[1]} and {y.shape[1]}."
@@ -271,10 +273,6 @@ def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
     """
     x, y = _as_2d_samples(x, y)
     nx, ny = x.shape[0], y.shape[0]
-    if nx == 0 or ny == 0:
-        raise ValueError("Input samples are empty.")
-    if scale is not None and scale <= 0:
-        raise ValueError(f"scale must be positive, got {scale}.")
     assert nx != 1 and ny != 1, (
         "The unbiased MMD estimator is not defined "
         "for empirical distributions of size 1."
@@ -330,10 +328,6 @@ def biased_mmd(x: Tensor, y: Tensor, scale: Optional[float] = None):
     """
     x, y = _as_2d_samples(x, y)
     nx, ny = x.shape[0], y.shape[0]
-    if nx == 0 or ny == 0:
-        raise ValueError("Input samples are empty.")
-    if scale is not None and scale <= 0:
-        raise ValueError(f"scale must be positive, got {scale}.")
 
     def f(a, b):
         return torch.sum((a[None, ...] - b[:, None, :]) ** 2, dim=-1).reshape(-1)
