@@ -613,6 +613,28 @@ def test_vector_field_sample_uses_configured_iid_params():
     assert torch.equal(draw(posterior), reference)
 
 
+def test_vector_field_potential_is_nan_only_for_non_finite_theta():
+    """A NaN or infinite row does not keep the ODE solver from finishing."""
+    theta = torch.randn(20, 2)
+    estimator = posterior_flow_nn()(theta, torch.randn(20, 3))
+    num_calls = 0
+
+    def stop_endless_solve(*_):
+        nonlocal num_calls
+        num_calls += 1
+        assert num_calls < 2000, "The ODE solver does not finish."
+
+    estimator.net.register_forward_pre_hook(stop_endless_solve)
+    potential = VectorFieldBasedPotential(estimator, prior=None).bind(zeros(1, 3))
+    theta_o = theta[:4].clone()
+    theta_o[1, 0], theta_o[2, 1] = torch.nan, torch.inf
+
+    log_probs = potential(theta_o, track_gradients=False)
+    assert log_probs[1:3].isnan().all()
+    expected = potential(theta_o[[0, 3]], track_gradients=False)
+    assert torch.allclose(log_probs[[0, 3]], expected, atol=1e-3)
+
+
 def test_vector_field_potential_marginalizes_1d_prior_exactly():
     """A processed 1-D prior keeps the exact marginal, not a Gaussian mixture fit."""
     prior, _, _ = process_prior(Normal(zeros(1), ones(1)))
