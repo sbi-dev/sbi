@@ -1366,17 +1366,39 @@ def conditional_pairplot(
     diag = "cond"
     offdiag = "cond"
 
-    opts = _get_default_opts()
-    # update the defaults dictionary by the current values of the variables (passed by
-    # the user)
-    opts = update(opts, locals())
-    opts = update(opts, kwargs)
-    opts["lower"] = None
+    # Keep backwards compatibility with any legacy opts passed via kwargs
+    opts = {
+        "density": density,
+        "condition": condition,
+        "limits": limits,
+        "points": points,
+        "subset": subset,
+        "resolution": resolution,
+        "figsize": figsize,
+        "labels": labels,
+        "ticks": ticks,
+        "diag": diag,
+        "upper": offdiag,
+        "lower": None,
+        "samples_colors": plt.rcParams["axes.prop_cycle"].by_key()["color"],
+        **kwargs,
+    }
 
     dim, limits, eps_margins = prepare_for_conditional_plot(condition, opts)
-    diag_func = get_conditional_diag_func(opts, limits, eps_margins, resolution)
+    raw_diag_func = get_conditional_diag_func(opts, limits, eps_margins, resolution)
+    plot_subset = subset if subset is not None else list(range(dim))
 
-    def offdiag_func(row, col, **kwargs):
+    def diag_func(ax, sample_col, lim_col, kw):
+        plt.sca(ax)
+        spec = ax.get_subplotspec()
+        col_idx = plot_subset[spec.colspan.start]
+        return raw_diag_func(col_idx)
+
+    def offdiag_func(ax, sample_row, sample_col, lim_row, lim_col, kw):
+        plt.sca(ax)
+        spec = ax.get_subplotspec()
+        row = plot_subset[spec.rowspan.start]
+        col = plot_subset[spec.colspan.start]
         p_image = ensure_numpy(
             eval_conditional_density(
                 opts["density"],
@@ -1389,7 +1411,7 @@ def conditional_pairplot(
                 eps_margins2=eps_margins[col],
             )
         )
-        plt.imshow(
+        ax.imshow(
             p_image.T,
             origin="lower",
             extent=(
@@ -1401,8 +1423,27 @@ def conditional_pairplot(
             aspect="auto",
         )
 
-    return _arrange_plots(
-        diag_func, offdiag_func, dim, limits, points, opts, fig=fig, axes=axes
+    fig_kwargs = opts.get("fig_kwargs", {})
+    if isinstance(fig_kwargs, dict):
+        fig_kwargs = FigOptions(**fig_kwargs)
+
+    return _arrange_grid(
+        diag_funcs=[diag_func],
+        upper_funcs=[offdiag_func],
+        lower_funcs=[None],
+        diag_kwargs=[opts],
+        upper_kwargs=[opts],
+        lower_kwargs=[None],
+        samples=[np.empty((0, dim))],
+        points=points,
+        limits=limits,
+        subset=subset,
+        figsize=figsize,
+        labels=labels,
+        ticks=ticks,
+        fig=fig,
+        axes=axes,
+        fig_kwargs=fig_kwargs,
     )
 
 
