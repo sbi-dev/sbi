@@ -1387,21 +1387,25 @@ def conditional_pairplot(
     dim, limits, eps_margins = prepare_for_conditional_plot(condition, opts)
     samples = [np.empty((0, dim))]
 
+    raw_fig_kwargs = opts.get("fig_kwargs")
     # Normalize fig_kwargs via shared helper (handles None and legend defaults)
-    fig_kwargs = _prepare_fig_kwargs(opts.get("fig_kwargs"), samples)
-    # Preserve legacy top-level sample color override if fig_kwargs didn't specify one
-    if opts.get("samples_colors") is not None and "samples_colors" not in (
-        opts.get("fig_kwargs") or {}
-    ):
-        opts["samples_colors"] = opts["samples_colors"]
-    elif fig_kwargs.samples_colors is not None:
-        opts["samples_colors"] = fig_kwargs.samples_colors
+    fig_kwargs = _prepare_fig_kwargs(raw_fig_kwargs, samples)
 
-    # Preserve legacy top-level title / points_colors overrides
+    # Preserve legacy top-level sample color override if fig_kwargs didn't specify one
+    if isinstance(raw_fig_kwargs, dict) and "samples_colors" in raw_fig_kwargs:
+        opts["samples_colors"] = fig_kwargs.samples_colors
+    elif isinstance(raw_fig_kwargs, FigOptions):
+        if fig_kwargs.samples_colors is not None:
+            opts["samples_colors"] = fig_kwargs.samples_colors
+
+    # Preserve legacy top-level title / points_colors overrides on frozen FigOptions
+    fig_overrides = {}
     if "title" in kwargs and fig_kwargs.title is None:
-        fig_kwargs.title = kwargs["title"]
+        fig_overrides["title"] = kwargs["title"]
     if "points_colors" in kwargs:
-        fig_kwargs.points_colors = kwargs["points_colors"]
+        fig_overrides["points_colors"] = kwargs["points_colors"]
+    if fig_overrides:
+        fig_kwargs = replace(fig_kwargs, **fig_overrides)
 
     # Normalize subset (handles int, list, or None)
     if subset is None:
