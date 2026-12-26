@@ -25,7 +25,7 @@ from sbi.simulators.linear_gaussian import (
     linear_gaussian,
     true_posterior_linear_gaussian_mvn_prior,
 )
-from sbi.utils import BoxUniform
+from sbi.utils import BoxUniform, MultipleIndependent
 from sbi.utils.metrics import check_c2st
 from tests.test_utils import (
     PosteriorPotential,
@@ -266,6 +266,22 @@ def test_ensemble_takes_the_observation_shape_its_components_declare():
         assert EnsemblePosterior(components)._process_x(zeros(2, 3)).shape == (1, 2, 3)
     with pytest.raises(ValueError, match="disagree on the shape of one observation"):
         EnsemblePosterior([known, _posterior_with_x_shape((2, 4))])
+
+
+def test_ensemble_rejects_priors_with_different_supports():
+    """The joint `map()` moves in the support of the first prior, so it would miss a
+    mode in another one. Priors with a discrete parameter (MNPE) still form an
+    ensemble."""
+
+    def posterior(prior):
+        return TractablePosterior(PosteriorPotential(prior, prior))
+
+    boxes = [BoxUniform(low * ones(1), (low + 1) * ones(1)) for low in (-2.0, 1.0)]
+    with pytest.raises(ValueError, match="must have the same prior"):
+        EnsemblePosterior([posterior(box) for box in boxes])
+
+    mixed = MultipleIndependent([boxes[0], Categorical(ones(1, 2))])
+    assert EnsemblePosterior([posterior(mixed)] * 2).num_components == 2
 
 
 def test_ensemble_set_default_x_keeps_defaults_after_rejection():
