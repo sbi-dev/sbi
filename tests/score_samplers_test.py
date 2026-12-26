@@ -415,6 +415,33 @@ def test_fnpe_is_deprecated():
         score_fn.bind(torch.ones((1, 1)), x_is_iid=True, iid_method="fnpe")
 
 
+def test_gaussian_iid_methods_share_the_option_enable_lam_psd():
+    """All Gaussian iid methods take `enable_lam_psd`; the old name of `jac_gauss`
+    warns and does the same."""
+    # The score of a posterior wider than the prior makes the correction necessary.
+    estimator = _build_estimator("vp", torch.randn(100, 1), torch.randn(100, 1))
+    _use_exact_gaussian_score(estimator, posterior_var=3.0)
+    potential, _ = vector_field_estimator_based_potential(
+        estimator, MultivariateNormal(torch.zeros(1), torch.eye(1))
+    )
+    x_o, theta, time = torch.randn(3, 1), torch.randn(4, 1, 1), torch.tensor([0.4])
+
+    def score(iid_method, **iid_params):
+        bound = potential.bind(
+            x_o, x_is_iid=True, iid_method=iid_method, iid_params=iid_params
+        )
+        return bound.gradient(theta, time)
+
+    budget = {"precision_est_budget": 100, "precision_initial_sampler_steps": 5}
+    score("gauss", enable_lam_psd=False)
+    score("auto_gauss", enable_lam_psd=False, **budget)
+    disabled = score("jac_gauss", enable_lam_psd=False)
+    assert not torch.allclose(disabled, score("jac_gauss"))
+    with pytest.warns(FutureWarning, match="enable_lam_psd"):
+        deprecated = score("jac_gauss", ensure_lam_psd=False)
+    torch.testing.assert_close(deprecated, disabled)
+
+
 @pytest.mark.parametrize(
     "num_trials, magnitude, prior_scale",
     (

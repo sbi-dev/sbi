@@ -5,6 +5,7 @@
 
 import functools
 import math
+import warnings
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Callable, Optional, Type, TypeVar, Union
@@ -910,7 +911,7 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
         self,
         vector_field_estimator: Union[ConditionalVectorFieldEstimator, ScoreAdaptation],
         prior: Distribution,
-        ensure_lam_psd: bool = True,
+        enable_lam_psd: bool = True,
         lam_psd_nugget: float = 0.01,
         device: Union[str, torch.device] = "cpu",
     ) -> None:
@@ -919,7 +920,7 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
         Args:
             vector_field_estimator: The neural network modelling the score.
             prior: The prior distribution.
-            ensure_lam_psd: Whether to make the combined precision positive definite
+            enable_lam_psd: Whether to make the combined precision positive definite
                 where it is not, see `ensure_lam_positive_definite`. Positive
                 definite directions stay unchanged.
             lam_psd_nugget: The nugget added along directions that are not positive
@@ -927,7 +928,7 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
             device: The device on which to evaluate the potential. Defaults to "cpu".
         """
         super().__init__(vector_field_estimator, prior, device)
-        self.ensure_lam_psd = ensure_lam_psd
+        self.enable_lam_psd = enable_lam_psd
         self.lam_psd_nugget = lam_psd_nugget
 
     @abstractmethod
@@ -1090,7 +1091,7 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
         )
 
         # One observation has nothing to combine, and the guard divides by N - 1.
-        if self.ensure_lam_psd and N > 1:
+        if self.enable_lam_psd and N > 1:
             prior_precision, posterior_precisions = ensure_lam_positive_definite(
                 prior_precision,
                 posterior_precisions,
@@ -1387,13 +1388,48 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
     iteration which can be computationally expensive and lead to numerical instabilities
     in some cases.
 
-    With `ensure_lam_psd`, the combined precision `Lam` is floored at :math:`m^2 / s^2`
+    With `enable_lam_psd`, the combined precision `Lam` is floored at :math:`m^2 / s^2`
     (see `combined_precision_floor`). This limits how much the solve with `Lam`
     amplifies errors of a trained Jacobian near the noise end; a trial with a wrong
     precision still enters the weighted scores. The floor leaves exact scores of
     Gaussian models unchanged. With trained estimators and more than about 10 iid
     observations, a few samples can still land far outside the posterior.
     """
+
+    def __init__(
+        self,
+        vector_field_estimator: Union[ConditionalVectorFieldEstimator, ScoreAdaptation],
+        prior: Distribution,
+        enable_lam_psd: bool = True,
+        lam_psd_nugget: float = 0.01,
+        device: Union[str, torch.device] = "cpu",
+        ensure_lam_psd: Optional[bool] = None,
+    ) -> None:
+        """Initializes Gauss-corrected scores with Jacobian-based precisions.
+
+        Args:
+            vector_field_estimator: The neural network modeling the score.
+            prior: The prior distribution.
+            enable_lam_psd: Whether to make the combined precision positive definite
+                where it is not, see `ensure_lam_positive_definite`, and to floor it,
+                see `combined_precision_floor`.
+            lam_psd_nugget: The nugget added along directions that are not positive
+                definite, relative to the largest posterior precision.
+            device: The device on which to evaluate the potential. Defaults to "cpu".
+            ensure_lam_psd: Deprecated, will be removed in sbi v0.30.0. Use
+                `enable_lam_psd` instead.
+        """
+        if ensure_lam_psd is not None:
+            warnings.warn(
+                "`ensure_lam_psd` is deprecated and will be removed in sbi v0.30.0. "
+                "Use `enable_lam_psd` instead.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            enable_lam_psd = ensure_lam_psd
+        super().__init__(
+            vector_field_estimator, prior, enable_lam_psd, lam_psd_nugget, device=device
+        )
 
     def posterior_precision_est_fn(self, conditions: Tensor) -> Tensor:
         raise ValueError("This method does not use the posterior precision estimation.")
