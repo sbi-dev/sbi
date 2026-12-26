@@ -705,6 +705,28 @@ def test_flow_log_prob_takes_float64_theta():
     assert torch.allclose(log_prob.float(), posterior.log_prob(theta), atol=1e-5)
 
 
+@pytest.mark.parametrize("independent", [True, False])
+def test_custom_q_log_prob_on_the_edge_and_outside_of_the_support(independent: bool):
+    """A custom q has density zero at 0 and below for a positive prior, also when it
+    validates its arguments."""
+    prior = Independent(Gamma(2 * ones(2), ones(2)), 1)
+    loc, scale = zeros(2, requires_grad=True), ones(2, requires_grad=True)
+    q = Normal(loc, scale, validate_args=True)
+    if independent:
+        q = Independent(q, 1, validate_args=True)
+    posterior = VIPosterior(
+        FakePotential(prior=prior), prior, q=q, parameters=[loc, scale]
+    )
+    posterior.train(x=zeros(1, 2), **TRAIN_KWARGS)
+
+    # In float32, 1e-50 would be 0.
+    theta = torch.tensor([[1e-50, 1.0], [0.0, 1.0], [-0.5, 1.0]], dtype=torch.float64)
+    log_prob = posterior.log_prob(theta)
+
+    assert torch.isfinite(log_prob[0])
+    assert torch.isneginf(log_prob[1:]).all()
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_parameters_outside_q_and_its_base_must_be_passed(nested: bool):
     """sbi only looks on `q` and its base, so anything else must fail loudly.

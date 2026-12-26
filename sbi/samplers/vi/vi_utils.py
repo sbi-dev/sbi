@@ -501,6 +501,7 @@ class AdaptedVariationalDistribution(Distribution):
         self._user_modules = list(modules) if modules is not None else []
 
         self._source = q
+        given_q = q
         if not self._user_parameters and not hasattr(q, "parameters"):
             # A `TransformedDistribution` holds its trainable tensors on the base.
             base = getattr(q, "base_dist", None)
@@ -527,6 +528,7 @@ class AdaptedVariationalDistribution(Distribution):
             else:
                 q = TransformedDistribution(q, [link_transform])
         self._q = q
+        self._is_linked = q is not given_q
 
         super().__init__(
             batch_shape=q.batch_shape,
@@ -584,7 +586,15 @@ class AdaptedVariationalDistribution(Distribution):
         return self._q.rsample(sample_shape)
 
     def log_prob(self, value: Tensor) -> Tensor:
-        return self._q.log_prob(value)
+        # Pickles of older sbi versions do not have `_is_linked`.
+        if not getattr(self, "_is_linked", False):
+            return self._q.log_prob(value)
+        # Unlike torch's `TransformedDistribution`, `_linked_log_prob` never evaluates
+        # `q` at a non-finite point, where it raises or gives NaN.
+        assert isinstance(self._q, TransformedDistribution)
+        *transforms, link = self._q.transforms
+        unlinked_q = TransformedDistribution(self._q.base_dist, transforms)
+        return _linked_log_prob(value, link, unlinked_q.log_prob)
 
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}({self._q})"
