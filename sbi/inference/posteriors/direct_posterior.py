@@ -431,7 +431,7 @@ class DirectPosterior(NeuralPosterior):
                 norm_posterior,
                 track_gradients,
                 leakage_correction_params,
-            ).reshape(theta.shape[:num_leading])
+            ).unflatten(0, theta.shape[: num_leading - 1])
         theta_density_estimator = reshape_to_sample_batch_event(
             theta, event_shape, leading_is_sample=(num_leading > 1)
         )

@@ -182,6 +182,9 @@ def test_batched_sample_log_prob_with_different_x(
         assert torch.allclose(
             log_probs_4d, batched_log_probs.reshape(2, 5, -1), atol=1e-4
         ), "Several sample axes give other values than the flat call."
+        # An observation axis of length one broadcasts over `x_o`.
+        shared = posterior.log_prob_batched(theta_4d[:, :, :1], x_o)
+        assert shared.shape == (2, 5, x_o_batch_dim)
 
     # Test consistency with non-batched log_prob
     # NOTE: Leakage factor is a MC estimate, so we need to relax the tolerance here.
