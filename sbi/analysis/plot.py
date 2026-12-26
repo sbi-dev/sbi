@@ -1385,20 +1385,51 @@ def conditional_pairplot(
     }
 
     dim, limits, eps_margins = prepare_for_conditional_plot(condition, opts)
+    samples = [np.empty((0, dim))]
+
+    # Normalize fig_kwargs via shared helper (handles None and legend defaults)
+    fig_kwargs = _prepare_fig_kwargs(opts.get("fig_kwargs"), samples)
+    # Preserve legacy top-level sample color override if fig_kwargs didn't specify one
+    if opts.get("samples_colors") is not None and "samples_colors" not in (
+        opts.get("fig_kwargs") or {}
+    ):
+        opts["samples_colors"] = opts["samples_colors"]
+    elif fig_kwargs.samples_colors is not None:
+        opts["samples_colors"] = fig_kwargs.samples_colors
+
+    # Preserve legacy top-level title / points_colors overrides
+    if "title" in kwargs and fig_kwargs.title is None:
+        fig_kwargs.title = kwargs["title"]
+    if "points_colors" in kwargs:
+        fig_kwargs.points_colors = kwargs["points_colors"]
+
+    # Normalize subset (handles int, list, or None)
+    if subset is None:
+        plot_subset = list(range(dim))
+    elif isinstance(subset, int):
+        plot_subset = [subset]
+    else:
+        plot_subset = list(subset)
+
     raw_diag_func = get_conditional_diag_func(opts, limits, eps_margins, resolution)
-    plot_subset = subset if subset is not None else list(range(dim))
 
     def diag_func(ax, sample_col, lim_col, kw):
+        if opts.get("diag") is None:
+            ax.axis("off")
+            return
         plt.sca(ax)
         spec = ax.get_subplotspec()
-        col_idx = plot_subset[spec.colspan.start]
+        col_idx = plot_subset[spec.colspan.start] if spec is not None else 0
         return raw_diag_func(col_idx)
 
     def offdiag_func(ax, sample_row, sample_col, lim_row, lim_col, kw):
+        if "offdiag" in opts and opts["offdiag"] is None:
+            ax.axis("off")
+            return
         plt.sca(ax)
         spec = ax.get_subplotspec()
-        row = plot_subset[spec.rowspan.start]
-        col = plot_subset[spec.colspan.start]
+        row = plot_subset[spec.rowspan.start] if spec is not None else 0
+        col = plot_subset[spec.colspan.start] if spec is not None else 0
         p_image = ensure_numpy(
             eval_conditional_density(
                 opts["density"],
@@ -1423,21 +1454,17 @@ def conditional_pairplot(
             aspect="auto",
         )
 
-    fig_kwargs = opts.get("fig_kwargs", {})
-    if isinstance(fig_kwargs, dict):
-        fig_kwargs = FigOptions(**fig_kwargs)
-
-    return _arrange_grid(
+    fig, out_axes = _arrange_grid(
         diag_funcs=[diag_func],
         upper_funcs=[offdiag_func],
         lower_funcs=[None],
         diag_kwargs=[opts],
         upper_kwargs=[opts],
         lower_kwargs=[None],
-        samples=[np.empty((0, dim))],
+        samples=samples,
         points=points,
         limits=limits,
-        subset=subset,
+        subset=plot_subset,
         figsize=figsize,
         labels=labels,
         ticks=ticks,
@@ -1445,6 +1472,12 @@ def conditional_pairplot(
         axes=axes,
         fig_kwargs=fig_kwargs,
     )
+
+    # Preserve 2D axes array shape for 1-panel plots
+    if len(plot_subset) == 1 and not isinstance(out_axes, np.ndarray):
+        out_axes = np.array([[out_axes]], dtype=object)
+
+    return fig, out_axes 
 
 
 _OFFDIAG_NEEDS_DISCRETE_FALLBACK = {plt_kde_2d, plt_contour_2d, plt_hist_2d}
