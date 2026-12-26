@@ -152,7 +152,10 @@ class TransformedZukoFlow(nn.Module):
         Returns:
             Log probabilities with shape (*batch_shape,).
         """
-        return _linked_log_prob(theta, self._link.transform, self._flow.log_prob)
+        dtype = next(self.parameters()).dtype
+        return _linked_log_prob(
+            theta, self._link.transform, lambda z: self._flow.log_prob(z.to(dtype))
+        )
 
     def sample_and_log_prob(self, sample_shape: Shape) -> tuple[Tensor, Tensor]:
         """Sample from the flow and compute log probabilities efficiently.

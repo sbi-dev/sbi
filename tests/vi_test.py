@@ -694,6 +694,17 @@ def test_samples_and_log_prob_respect_a_restricted_prior():
         posterior.sample((1,), x=zeros(1, 1))
 
 
+def test_flow_log_prob_takes_float64_theta():
+    prior = BoxUniform(zeros(2), ones(2))
+    posterior = VIPosterior(FakePotential(prior=prior), prior, q="nsf")
+    posterior.train(x=zeros(1, 2), **TRAIN_KWARGS)
+    theta = torch.tensor([[0.2, 0.7], [0.5, 1.5]])
+
+    log_prob = posterior.log_prob(theta.double())
+
+    assert torch.allclose(log_prob.float(), posterior.log_prob(theta), atol=1e-5)
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_parameters_outside_q_and_its_base_must_be_passed(nested: bool):
     """sbi only looks on `q` and its base, so anything else must fail loudly.
