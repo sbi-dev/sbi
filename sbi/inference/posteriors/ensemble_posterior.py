@@ -187,23 +187,20 @@ class EnsemblePosterior(NeuralPosterior):
             weights = torch.ones(self.num_components)
         elif not isinstance(weights, (Tensor, List)):
             raise TypeError
-        weights = torch.as_tensor(weights, dtype=torch.float32).cpu()
+        weights = torch.as_tensor(weights, dtype=torch.float64, device="cpu")
         if (
             weights.shape != (self.num_components,)
             or not torch.isfinite(weights).all()
             or (weights < 0).any()
-            or weights.sum() <= 0
+            or not (weights > 0).any()
         ):
             raise ValueError(
                 f"Expected {self.num_components} finite, non-negative weights with a "
                 f"positive sum, one per posterior, got {weights}."
             )
-        total = weights.sum()
-        if torch.isinf(total):
-            # Finite relative weights can sum to infinity in float32.
-            weights = weights / weights.max()
-            total = weights.sum()
-        self._weights = weights / total
+        # Scale before summing or casting to avoid overflow and underflow.
+        weights = weights / weights.max()
+        self._weights = (weights / weights.sum()).to(torch.float32)
 
     @property
     def default_x(self) -> Optional[Tensor]:

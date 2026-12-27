@@ -153,6 +153,8 @@ def test_c2st_posterior_ensemble_on_linearGaussian(
         ((0.5, 0.5), TypeError),
         ([0.2, 0.3, 0.5], ValueError),
         ([-1.0, 2.0], ValueError),
+        ([-1e-50, 1.0], ValueError),
+        (tensor([-1e-320, 1.0], dtype=torch.float64), ValueError),
         ([0.0, 0.0], ValueError),
         ([float("nan"), 1.0], ValueError),
         ([float("inf"), 1.0], ValueError),
@@ -186,14 +188,30 @@ def test_ensemble_posterior_weights(weights, expected_exception):
 
 
 @pytest.mark.parametrize(
-    "weights, expected",
+    "weights, expected, dtype",
     [
-        ([3e38, 3e38], [0.5, 0.5]),
-        ([3e38, 1e38], [0.75, 0.25]),
-        ([3e38, 0.0], [1.0, 0.0]),
+        pytest.param(weights, expected, dtype)
+        for weights, expected in [
+            ([3.0, 1.0], [0.75, 0.25]),
+            ([3e38, 3e38], [0.5, 0.5]),
+            ([3e38, 1e38], [0.75, 0.25]),
+            ([3e38, 0.0], [1.0, 0.0]),
+            ([1e-40, 3e-40], [0.25, 0.75]),
+        ]
+        for dtype in (None, torch.float32, torch.float64)
+    ]
+    + [
+        pytest.param(weights, expected, dtype)
+        for weights, expected in [
+            ([1e-50, 3e-50], [0.25, 0.75]),
+            ([1e-320, 3e-320], [0.25, 0.75]),
+            ([1e-320, 0.0], [1.0, 0.0]),
+            ([1e308, 1e308], [0.5, 0.5]),
+            ([1e308, 0.0], [1.0, 0.0]),
+        ]
+        for dtype in (None, torch.float64)
     ],
 )
-@pytest.mark.parametrize("dtype", [None, torch.float32, torch.float64])
 def test_ensemble_weights_stable_under_rescaling(weights, expected, dtype):
     """Finite relative weights must give the same mixture at a different scale."""
     prior = MultivariateNormal(zeros(1), 10 * eye(1))
