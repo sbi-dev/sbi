@@ -159,13 +159,6 @@ class ActiveSubspace:
             1,
         ), "The `emergent_property` must have shape (N, 1)."
 
-        self._theta = theta
-        self._emergent_property = emergent_property
-        # The regression net of a previous property was built and z-scored for that
-        # property, so `train()` must build a new one.
-        self._regression_net = None
-        self._validation_log_probs = []
-
         def build_resnet(theta):
             classifier = nets.ResidualNet(
                 in_features=theta.shape[1],
@@ -216,6 +209,13 @@ class ActiveSubspace:
                 raise NameError
         else:
             self._build_nn = model
+
+        self._theta = theta
+        self._emergent_property = emergent_property
+        # The regression net of a previous property was built and z-scored for that
+        # property, so `train()` must build a new one.
+        self._regression_net = None
+        self._validation_log_probs = []
 
         return self
 

@@ -302,6 +302,23 @@ def test_find_directions_after_new_property_requires_train(
         a.find_directions(num_monte_carlo_samples=16)
 
 
+def test_add_property_with_unknown_model_keeps_trained_net(
+    toy_theta_property, posterior_stub
+) -> None:
+    """A rejected `model` leaves the previous property and its net untouched."""
+    theta, y = toy_theta_property
+    a = ActiveSubspace(posterior_stub)
+    a.add_property(theta=theta, emergent_property=y, model="mlp", hidden_features=8)
+    a.train(training_batch_size=16, stop_after_epochs=1, max_num_epochs=2)
+    net = a._regression_net
+
+    with pytest.raises(NameError):
+        a.add_property(theta=theta, emergent_property=-y, model="unknown")
+    assert a._regression_net is net
+    assert a._emergent_property is y
+    assert len(a._validation_log_probs) > 0
+
+
 @pytest.mark.parametrize("norm_gradients", [True, False])
 def test_find_directions_with_regression_net(
     norm_gradients, toy_theta_property, posterior_stub
