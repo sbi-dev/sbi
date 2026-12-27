@@ -12,12 +12,9 @@ from torch import Tensor, nn
 from torch.distributions import Distribution
 
 from sbi.utils.sbiutils import _stacklevel_to_caller
-from sbi.utils.torchutils import canonical_device, process_device
+from sbi.utils.torchutils import process_device
 from sbi.utils.user_input_checks import maybe_wrap_batched_1d_prior, process_x
-from sbi.utils.user_input_checks_utils import (
-    copy_distribution_to_device,
-    move_distribution_to_device,
-)
+from sbi.utils.user_input_checks_utils import copy_distribution_to_device
 
 
 def resolve_track_gradients(track_gradients: Optional[bool]) -> bool:
@@ -206,10 +203,7 @@ class BasePotential(metaclass=ABCMeta):
         device = process_device(device)
         # The prior moves first: if it cannot, the potential keeps its old device.
         if self.prior is not None:
-            if canonical_device(device) == canonical_device(self.device):
-                self.prior = move_distribution_to_device(self.prior, device)
-            else:
-                self.prior = copy_distribution_to_device(self.prior, device)
+            self.prior = copy_distribution_to_device(self.prior, device)
         self.device = device
         if self._x_o is not None:
             self._x_o = self._x_o.to(device)

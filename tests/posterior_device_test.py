@@ -319,8 +319,9 @@ def test_vi_copy_on_another_device_leaves_the_source_prior(
 def test_to_leaves_the_prior_of_other_posteriors(prior_name: str):
     """Two posteriors of one trainer share its prior; moving one leaves the other,
     the trainer and the user's prior on the CPU."""
-    npe, _ = _train(prior_name)
-    prior = npe._prior
+    prior = _prior(prior_name)
+    npe = NPE(prior, show_progress_bars=False)
+    npe.append_simulations(*_simulate(prior)).train(max_num_epochs=1)
     x_o = torch.zeros(1, NUM_DIM)
     first, second = npe.build_posterior(), npe.build_posterior()
 
@@ -332,6 +333,32 @@ def test_to_leaves_the_prior_of_other_posteriors(prior_name: str):
     assert rebuilt.sample((2,), x=x_o, show_progress_bars=False).device.type == "cpu"
     moved = second.sample((2,), x=x_o, show_progress_bars=False)
     assert moved.device.type != "cpu"
+
+
+@pytest.mark.gpu
+def test_to_leaves_a_prior_that_only_the_posterior_holds():
+    """With a callable potential, the VI posterior holds the user's prior itself."""
+    prior = _prior("box")
+    posterior = VIPosterior(_quadratic_potential, prior, q="gaussian")
+
+    posterior.to(process_device("gpu"))
+
+    assert prior.sample((1,)).device.type == "cpu"
+    assert posterior._prior.sample((1,)).device.type != "cpu"
+
+
+@pytest.mark.gpu
+def test_moved_npe_a_posterior_is_a_valid_proposal():
+    """NPE-A compares prior objects; a moved posterior holds a copy of the prior."""
+    prior = _prior("box")
+    npe_a = NPE_A(prior, num_components=1, show_progress_bars=False)
+    theta, x = _simulate(prior)
+    npe_a.append_simulations(theta, x).train(max_num_epochs=1)
+    proposal = npe_a.build_posterior().set_default_x(torch.zeros(1, NUM_DIM))
+
+    proposal.to(process_device("gpu")).to("cpu")
+
+    npe_a.append_simulations(theta, x, proposal=proposal)
 
 
 def test_prior_that_cannot_be_copied_moves_in_place():

@@ -504,6 +504,8 @@ class NPE_A(PosteriorEstimatorTrainer):
             **parameter_kwargs,
             **kwargs,
         )
+        # `_check_proposal()` compares it; the posterior may hold a copy on its device.
+        self._posterior._passed_prior = prior
 
         return self._posterior
 
@@ -529,7 +531,7 @@ class NPE_A(PosteriorEstimatorTrainer):
         if not isinstance(proposal, MultivariateNormal):
             super()._check_proposal(proposal)
         if isinstance(proposal, NPE_A_Posterior):
-            if proposal.prior is not self._prior:
+            if getattr(proposal, "_passed_prior", proposal.prior) is not self._prior:
                 raise ValueError(
                     "The proposal posterior uses a different prior object than "
                     "this trainer, so its samples may follow another support, "
