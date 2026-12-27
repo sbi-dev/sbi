@@ -361,6 +361,26 @@ def test_moved_npe_a_posterior_is_a_valid_proposal():
     npe_a.append_simulations(theta, x, proposal=proposal)
 
 
+@pytest.mark.gpu
+def test_npe_a_posterior_moved_to_the_cpu_saves_no_gpu_tensor(tmp_path):
+    """Else the file cannot be loaded on a machine without a GPU."""
+    device = process_device("gpu")
+    prior = BoxUniform(torch.zeros(NUM_DIM), torch.ones(NUM_DIM), device=device)
+    npe_a = NPE_A(prior, num_components=1, device=device, show_progress_bars=False)
+    npe_a.append_simulations(*_simulate(prior)).train(max_num_epochs=1)
+    file = tmp_path / "posterior.pt"
+    npe_a.build_posterior().to("cpu").save(file)
+    locations = []
+
+    def record_location(storage, location):
+        locations.append(location)
+        return storage
+
+    torch.load(file, map_location=record_location, weights_only=False)
+
+    assert set(locations) == {"cpu"}
+
+
 def test_prior_that_cannot_be_copied_moves_in_place():
     """`deepcopy` fails for a prior that holds a module; it still has to move."""
     prior = _CustomNormal(loc=torch.zeros(NUM_DIM))

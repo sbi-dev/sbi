@@ -83,6 +83,18 @@ class NPE_A_Posterior(DirectPosterior):
             enable_transform=enable_transform,
         )
 
+    def __getstate__(self) -> Dict:
+        """Leave out the trainer's prior, which can be on another device.
+
+        It only identifies the trainer, and a loaded copy could not do that.
+
+        Returns:
+            Dictionary containing the state.
+        """
+        state = super().__getstate__()
+        state.pop("_passed_prior", None)
+        return state
+
     def __setstate__(self, state_dict: Dict):
         """Sets the state when being loaded from pickle.
 
