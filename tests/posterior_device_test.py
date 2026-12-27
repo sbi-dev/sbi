@@ -37,6 +37,7 @@ from sbi.inference.posteriors.posterior_parameters import (
     VIPosteriorParameters,
     VectorFieldPosteriorParameters,
 )
+from sbi.inference.posteriors.vi_posterior import _same_support
 from sbi.utils import BoxUniform
 from sbi.utils.torchutils import process_device
 from sbi.utils.user_input_checks_utils import (
@@ -376,6 +377,27 @@ def test_npe_a_rejects_a_proposal_with_another_support():
 
     with pytest.raises(ValueError, match="another support"):
         npe_a.append_simulations(theta, x, proposal=proposal)
+
+
+@pytest.mark.gpu
+def test_same_support_accepts_a_copy_on_another_device():
+    """The GPU rounds differently, which shows where the support maps close to 0."""
+    prior = BoxUniform(-3 * torch.ones(NUM_DIM), torch.ones(NUM_DIM))
+    moved = copy_distribution_to_device(prior, process_device("gpu"))
+
+    assert _same_support(prior, moved)
+    assert _same_support(moved, prior)
+
+
+@pytest.mark.parametrize("low", [0.0, 1e6])
+def test_same_support_rejects_a_shifted_box(low: float):
+    """A shift by half the width counts, also far from 0."""
+    prior = BoxUniform(torch.tensor([low]), torch.tensor([low + 1.0]))
+    shifted = BoxUniform(torch.tensor([low + 0.5]), torch.tensor([low + 1.5]))
+    same = BoxUniform(torch.tensor([low]), torch.tensor([low + 1.0]))
+
+    assert not _same_support(prior, shifted)
+    assert _same_support(prior, same)
 
 
 @pytest.mark.gpu
