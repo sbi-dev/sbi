@@ -13,6 +13,7 @@ import pytest
 import torch
 import torch.distributions.transforms as torch_tf
 from torch.distributions import (
+    Dirichlet,
     Distribution,
     Independent,
     MultivariateNormal,
@@ -365,13 +366,30 @@ def test_npe_a_accepts_a_loaded_proposal(prior_name: str, tmp_path):
     npe_a.append_simulations(theta, x, proposal=proposal)
 
 
-def test_npe_a_rejects_a_proposal_with_another_support():
+class _NormalWithoutSupport(MultivariateNormal):
+    """A custom prior can leave `support` undefined, whatever its density does."""
+
+    @property
+    def support(self):
+        raise NotImplementedError
+
+
+@pytest.mark.parametrize(
+    "prior, other",
+    [
+        (_prior("box"), BoxUniform(-torch.ones(NUM_DIM), torch.ones(NUM_DIM))),
+        (
+            _prior("mvn"),
+            _NormalWithoutSupport(torch.zeros(NUM_DIM), torch.eye(NUM_DIM)),
+        ),
+    ],
+    ids=["other-box", "unknown"],
+)
+def test_npe_a_rejects_a_proposal_with_another_support(prior, other):
     """The proposal correction ignores a difference in the support."""
-    prior = _prior("box")
     npe_a = NPE_A(prior, num_components=1, show_progress_bars=False)
     theta, x = _simulate(prior)
     npe_a.append_simulations(theta, x).train(max_num_epochs=1)
-    other = BoxUniform(-torch.ones(NUM_DIM), torch.ones(NUM_DIM))
     proposal = npe_a.build_posterior(prior=other)
     proposal.set_default_x(torch.zeros(1, NUM_DIM))
 
@@ -397,7 +415,15 @@ def test_same_support_rejects_a_shifted_box(low: float):
     same = BoxUniform(torch.tensor([low]), torch.tensor([low + 1.0]))
 
     assert not _same_support(prior, shifted)
-    assert _same_support(prior, same)
+    with torch.device("meta"):  # The default device does not matter.
+        assert _same_support(prior, same)
+
+
+def test_same_support_rejects_a_simplex_for_a_box():
+    """Their maps from the real space have different output shapes."""
+    box = BoxUniform(torch.zeros(NUM_DIM), torch.ones(NUM_DIM))
+
+    assert not _same_support(box, Dirichlet(torch.ones(NUM_DIM)))
 
 
 @pytest.mark.gpu
