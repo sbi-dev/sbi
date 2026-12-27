@@ -164,8 +164,8 @@ def copy_distribution_to_device(dist: Any, device: Union[str, torch.device]) -> 
 def match_prior_to_device(prior: Any, device: Union[str, torch.device]) -> Any:
     """Return `prior` if its tensors are on `device`, else a copy that is.
 
-    A prior without tensors, e.g. a wrapped scipy prior, is returned as it is. If it
-    works only on the CPU, the posterior can still move there.
+    A prior that works only on the CPU, e.g. a wrapped scipy prior, is returned as it
+    is: the posterior can still move to the CPU.
 
     Args:
         prior: The prior, or None.
@@ -177,7 +177,10 @@ def match_prior_to_device(prior: Any, device: Union[str, torch.device]) -> Any:
     """
     if all_tensors_on_device(prior, device):
         return prior
-    return copy_distribution_to_device(prior, device)
+    try:
+        return copy_distribution_to_device(prior, device)
+    except NotImplementedError:
+        return prior
 
 
 def convert_distribution_to_float32(dist: Distribution) -> Distribution:

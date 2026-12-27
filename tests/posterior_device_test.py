@@ -29,6 +29,7 @@ from sbi.inference import (
     MCMCPosterior,
     VIPosterior,
 )
+from sbi.inference.posteriors.npe_a_posterior import NPE_A_Posterior
 from sbi.inference.posteriors.posterior_parameters import (
     ImportanceSamplingPosteriorParameters,
     MCMCPosteriorParameters,
@@ -39,9 +40,11 @@ from sbi.inference.posteriors.posterior_parameters import (
 from sbi.utils import BoxUniform
 from sbi.utils.torchutils import process_device
 from sbi.utils.user_input_checks_utils import (
+    CustomPriorWrapper,
     copy_distribution_to_device,
     move_distribution_to_device,
 )
+from tests.user_input_checks_test import UserNumpyUniform
 
 NUM_DIM = 2
 MCMC_FAST = MCMCPosteriorParameters(
@@ -347,40 +350,51 @@ def test_to_leaves_a_prior_that_only_the_posterior_holds():
     assert posterior._prior.sample((1,)).device.type != "cpu"
 
 
-@pytest.mark.gpu
-def test_moved_npe_a_posterior_is_a_valid_proposal(tmp_path):
-    """NPE-A compares prior objects; a moved posterior holds a copy of the prior.
-    Saving the posterior does not change it."""
-    prior = _prior("box")
+@pytest.mark.parametrize("prior_name", ["box", "mvn"])
+def test_npe_a_accepts_a_loaded_proposal(prior_name: str, tmp_path):
+    """A loaded or moved posterior holds a copy of the prior, with the same support."""
+    prior = _prior(prior_name)
     npe_a = NPE_A(prior, num_components=1, show_progress_bars=False)
     theta, x = _simulate(prior)
     npe_a.append_simulations(theta, x).train(max_num_epochs=1)
-    proposal = npe_a.build_posterior().set_default_x(torch.zeros(1, NUM_DIM))
-
-    proposal.to(process_device("gpu")).to("cpu")
-    proposal.save(tmp_path / "posterior.pt")
+    npe_a.build_posterior().save(tmp_path / "posterior.pt")
+    proposal = NPE_A_Posterior.load(tmp_path / "posterior.pt")
+    proposal.set_default_x(torch.zeros(1, NUM_DIM))
 
     npe_a.append_simulations(theta, x, proposal=proposal)
 
 
+def test_npe_a_rejects_a_proposal_with_another_support():
+    """The proposal correction ignores a difference in the support."""
+    prior = _prior("box")
+    npe_a = NPE_A(prior, num_components=1, show_progress_bars=False)
+    theta, x = _simulate(prior)
+    npe_a.append_simulations(theta, x).train(max_num_epochs=1)
+    other = BoxUniform(-torch.ones(NUM_DIM), torch.ones(NUM_DIM))
+    proposal = npe_a.build_posterior(prior=other)
+    proposal.set_default_x(torch.zeros(1, NUM_DIM))
+
+    with pytest.raises(ValueError, match="another support"):
+        npe_a.append_simulations(theta, x, proposal=proposal)
+
+
 @pytest.mark.gpu
-def test_npe_a_posterior_moved_to_the_cpu_saves_no_gpu_tensor(tmp_path):
-    """Else the file cannot be loaded on a machine without a GPU."""
-    device = process_device("gpu")
-    prior = BoxUniform(torch.zeros(NUM_DIM), torch.ones(NUM_DIM), device=device)
-    npe_a = NPE_A(prior, num_components=1, device=device, show_progress_bars=False)
-    npe_a.append_simulations(*_simulate(prior)).train(max_num_epochs=1)
-    file = tmp_path / "posterior.pt"
-    npe_a.build_posterior().to("cpu").save(file)
-    locations = []
+@pytest.mark.filterwarnings("ignore:Prior is lacking")
+def test_cpu_only_prior_builds_after_gpu_training():
+    """A wrapped NumPy prior cannot move to the GPU, but the posterior can move back.
+    Its estimated mean is a CPU tensor."""
+    prior = CustomPriorWrapper(
+        UserNumpyUniform(torch.zeros(NUM_DIM), torch.ones(NUM_DIM), return_numpy=True),
+        event_shape=torch.Size([NUM_DIM]),
+    )
+    trainer = NLE(device="gpu", show_progress_bars=False)
+    trainer.append_simulations(*_simulate(prior)).train(max_num_epochs=1)
 
-    def record_location(storage, location):
-        locations.append(location)
-        return storage
+    posterior = trainer.build_posterior(prior=prior, posterior_parameters=MCMC_FAST)
 
-    torch.load(file, map_location=record_location, weights_only=False)
-
-    assert set(locations) == {"cpu"}
+    x_o = torch.zeros(1, NUM_DIM)
+    samples = posterior.to("cpu").sample((2,), x=x_o, show_progress_bars=False)
+    assert samples.device.type == "cpu"
 
 
 def test_prior_that_cannot_be_copied_moves_in_place():

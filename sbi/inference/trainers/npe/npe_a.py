@@ -12,6 +12,7 @@ from torch.distributions import Distribution, MultivariateNormal
 
 from sbi.inference.posteriors.npe_a_posterior import NPE_A_Posterior
 from sbi.inference.posteriors.posterior_parameters import DirectPosteriorParameters
+from sbi.inference.posteriors.vi_posterior import _same_support
 from sbi.inference.trainers.npe.npe_base import (
     PosteriorEstimatorTrainer,
     _z_scored_prior_mog,
@@ -29,7 +30,7 @@ from sbi.neural_nets.estimators.mog import MoG, _check_single_gaussian_proposal
 from sbi.neural_nets.net_builders.estimator_configs import MDNConfig
 from sbi.sbi_types import Tracker
 from sbi.utils import RestrictedPrior
-from sbi.utils.sbiutils import del_entries
+from sbi.utils.sbiutils import del_entries, has_prior_restriction
 from sbi.utils.user_input_checks_utils import match_prior_to_device
 
 _MDN_DEFAULT_COMPONENTS = MDNConfig().num_components
@@ -504,8 +505,6 @@ class NPE_A(PosteriorEstimatorTrainer):
             **parameter_kwargs,
             **kwargs,
         )
-        # `_check_proposal()` compares it; the posterior may hold a copy on its device.
-        self._posterior._passed_prior = prior
 
         return self._posterior
 
@@ -518,7 +517,7 @@ class NPE_A(PosteriorEstimatorTrainer):
         Raises:
             ValueError: If the proposal is a mixture, e.g. a final-round posterior,
                 a `RestrictedPrior` other than the trainer's prior, or a posterior
-                built with a different prior.
+                whose prior has another support.
         """
         if proposal is not None and proposal is self._prior:
             return
@@ -531,13 +530,16 @@ class NPE_A(PosteriorEstimatorTrainer):
         if not isinstance(proposal, MultivariateNormal):
             super()._check_proposal(proposal)
         if isinstance(proposal, NPE_A_Posterior):
-            if getattr(proposal, "_passed_prior", proposal.prior) is not self._prior:
+            # A posterior that was moved or loaded holds its own copy of the prior.
+            priors = (proposal.prior, self._prior)
+            if proposal.prior is not self._prior and (
+                any(map(has_prior_restriction, priors)) or not _same_support(*priors)
+            ):
                 raise ValueError(
-                    "The proposal posterior uses a different prior object than "
-                    "this trainer, so its samples may follow another support, "
-                    "which the correction ignores. Build the proposal with this "
-                    "trainer's `build_posterior()` without `prior=`; a posterior "
-                    "loaded from disk has its own copy of the prior, so rebuild it."
+                    "The prior of the proposal posterior has another support than the "
+                    "prior of this trainer, or is a RestrictedPrior. The correction "
+                    "ignores such a difference. Build the proposal with this "
+                    "trainer's `build_posterior()` without `prior=`."
                 )
             estimator = proposal.posterior_estimator
             if isinstance(estimator, ProposalCorrectedMDN):
