@@ -319,6 +319,59 @@ def test_biased_mmd_of_permuted_sample_is_finite():
         assert mmd < 1e-3
 
 
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+@pytest.mark.parametrize("mmd_fn", (biased_mmd, unbiased_mmd_squared))
+def test_mmd_half_precision_avoids_intermediate_overflow(dtype, mmd_fn):
+    """Half-precision inputs must not overflow kernel sums, squared distances, or
+    median-heuristic clamps in intermediates while preserving the output dtype."""
+    # Kernel sum > FP16 max (65504): 512**2 = 262144 and 512*511/2 = 130816.
+    x = torch.zeros(512, dtype=dtype)
+    y = torch.ones_like(x)
+    actual = mmd_fn(x, y, scale=1.0)
+    expected = mmd_fn(x.double(), y.double(), scale=1.0).to(dtype)
+    assert actual.dtype == dtype
+    assert torch.isfinite(actual)
+    torch.testing.assert_close(actual, expected)
+
+    # Repeated samples with median heuristic (1e-16 clamp underflows to 0 in FP16).
+    actual_median = mmd_fn(x[:16], y[:16])
+    expected_median = mmd_fn(x[:16].double(), y[:16].double()).to(dtype)
+    assert actual_median.dtype == dtype
+    assert torch.isfinite(actual_median)
+    torch.testing.assert_close(actual_median, expected_median)
+
+    # Squared distance > FP16 max (300**2 = 90000 > 65504).
+    y_far = torch.full((16,), 300.0, dtype=dtype)
+    actual_far = mmd_fn(x[:16], y_far, scale=300.0)
+    expected_far = mmd_fn(x[:16].double(), y_far.double(), scale=300.0).to(dtype)
+    assert actual_far.dtype == dtype
+    assert torch.isfinite(actual_far)
+    torch.testing.assert_close(actual_far, expected_far)
+
+
+def test_mmd_mixed_precision_gradients_and_vmap():
+    """Mixed dtypes promote before self-distances; float16 supports grad and vmap."""
+    x16 = torch.zeros(256, dtype=torch.float16)
+    y32 = torch.ones(256, dtype=torch.float32)
+    mixed = biased_mmd(x16, y32, scale=1.0)
+    assert mixed.dtype == torch.float32
+    assert torch.isfinite(mixed)
+    torch.testing.assert_close(mixed, biased_mmd(x16.float(), y32, scale=1.0))
+
+    xg = torch.randn(32, 2, dtype=torch.float16, requires_grad=True)
+    yg = torch.randn(32, 2, dtype=torch.float16) + 1.0
+    loss = biased_mmd(xg, yg, scale=1.0) + unbiased_mmd_squared(xg, yg, scale=1.0)
+    loss.backward()
+    assert xg.grad is not None
+    assert torch.isfinite(xg.grad).all()
+
+    xo = torch.zeros(256, 2, dtype=torch.float16)
+    xb = torch.ones(2, 256, 2, dtype=torch.float16)
+    batched = mmd_distance(xo, xb, scale=1.0)
+    assert batched.dtype == torch.float16
+    assert torch.isfinite(batched).all()
+
+
 @pytest.mark.parametrize(
     "prior_samples, post_samples, expected_shrinkage, raises_exception",
     [

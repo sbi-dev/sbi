@@ -232,6 +232,22 @@ def check_c2st(x: Tensor, y: Tensor, alg: str, tol: float = 0.1) -> None:
     )
 
 
+def _promote_mmd_inputs(
+    x: Tensor, y: Tensor
+) -> Tuple[Tensor, Tensor, Optional[torch.dtype]]:
+    """Promote sub-32-bit float inputs to float32 for MMD intermediates.
+
+    Returns the converted inputs and the target output dtype when a cast back
+    is required, or ``None`` if the computation already runs in the output dtype.
+    """
+    out_dtype = torch.promote_types(x.dtype, y.dtype)
+    if not out_dtype.is_floating_point:
+        return x, y, None
+    compute_dtype = torch.float32 if torch.finfo(out_dtype).bits < 32 else out_dtype
+    target_dtype = out_dtype if out_dtype != compute_dtype else None
+    return x.to(compute_dtype), y.to(compute_dtype), target_dtype
+
+
 def _mmd_lengthscale(
     scale: Optional[float], *squared_distances: Tensor
 ) -> Union[Tensor, float]:
@@ -272,6 +288,7 @@ def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
         [1] Gretton, A., et al. (2012). A kernel two-sample test.
     """
     x, y = _as_2d_samples(x, y)
+    x, y, target_dtype = _promote_mmd_inputs(x, y)
     nx, ny = x.shape[0], y.shape[0]
     assert nx != 1 and ny != 1, (
         "The unbiased MMD estimator is not defined "
@@ -305,7 +322,7 @@ def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
     mmd_square = 2 * (kxx + kyy - kxy)
     del kxx, kxy, kyy
 
-    return mmd_square
+    return mmd_square.to(target_dtype) if target_dtype is not None else mmd_square
 
 
 def biased_mmd(x: Tensor, y: Tensor, scale: Optional[float] = None):
@@ -327,6 +344,7 @@ def biased_mmd(x: Tensor, y: Tensor, scale: Optional[float] = None):
         [1] Gretton, A., et al. (2012). A kernel two-sample test.
     """
     x, y = _as_2d_samples(x, y)
+    x, y, target_dtype = _promote_mmd_inputs(x, y)
     nx, ny = x.shape[0], y.shape[0]
 
     def f(a, b):
@@ -353,7 +371,8 @@ def biased_mmd(x: Tensor, y: Tensor, scale: Optional[float] = None):
 
     # The estimate is non-negative, but rounding can make it slightly negative when the
     # samples are (almost) the same, which would give a NaN from the square root.
-    return torch.sqrt(torch.clamp(mmd_square, min=0.0))
+    mmd = torch.sqrt(torch.clamp(mmd_square, min=0.0))
+    return mmd.to(target_dtype) if target_dtype is not None else mmd
 
 
 def biased_mmd_hypothesis_test(x: Tensor, y: Tensor, alpha=0.05):
