@@ -179,8 +179,9 @@ def warn_if_invalid_for_zscoring(
         >>> x_outlier[0, 0] = 1000.0  # Add extreme outlier
         >>> warn_if_invalid_for_zscoring(x_outlier)  # Warns about dimension 0
     """
-    # Bring to 2D (N, D), also images and scalar data of shape (N,)
-    x = x.unsqueeze(-1).flatten(start_dim=1)
+    # Bring to 2D (N, D), also images and scalar data of shape (N,). Detach, as autograd
+    # would keep the intermediate results of every block below in memory.
+    x = x.detach().unsqueeze(-1).flatten(start_dim=1)
 
     # Handle edge case of single sample
     if x.shape[0] <= 1:
