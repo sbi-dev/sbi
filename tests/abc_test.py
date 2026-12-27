@@ -466,6 +466,26 @@ def test_smcabc_resampling_keeps_particles_paired_with_simulations():
         assert torch.allclose(distances, smcabc.distance(zeros(1, 2), xs))
 
 
+@pytest.mark.parametrize("option", ["sass", "lra"])
+@pytest.mark.parametrize("distance", ["mmd", "wasserstein"])
+def test_mcabc_rejects_sass_and_lra_with_iid_distance(option: str, distance: str):
+    """The unsupported combination must raise before any simulation runs."""
+
+    def simulator(theta):
+        pytest.fail("MCABC simulated before it rejected the options.")
+
+    mcabc = MCABC(simulator, BoxUniform(-ones(2), ones(2)), distance=distance)
+
+    with pytest.raises(ValueError, match="sets of iid samples"):
+        mcabc(
+            zeros(5, 2),
+            num_simulations=100,
+            quantile=0.1,
+            num_iid_samples=5,
+            **{option: True},
+        )
+
+
 @pytest.mark.parametrize("first_call_sass", [False, True])
 def test_smcabc_second_call_matches_a_fresh_instance(first_call_sass: bool):
     """A second call must not reuse the budget or the SASS simulator of the first."""

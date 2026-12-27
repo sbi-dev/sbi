@@ -103,9 +103,11 @@ class MCABC(ABCBASE):
                 one of quantile or `eps` have to be passed.
             lra: Whether to run linear regression adjustment as in Beaumont et al. 2002.
                 Adjusted parameters outside the prior support are removed, so fewer
-                samples than accepted can be returned.
+                samples than accepted can be returned. Not supported for distances
+                between sets of iid samples, such as `mmd` or `wasserstein`.
             sass: Whether to determine semi-automatic summary statistics as in
-                Fearnhead & Prangle 2012.
+                Fearnhead & Prangle 2012. Not supported for distances between sets of
+                iid samples, such as `mmd` or `wasserstein`.
             sass_fraction: Fraction of simulation budget used for the initial sass run.
             sass_expansion_degree: Degree of the polynomial feature expansion for the
                 sass regression, default 1 - no expansion.
@@ -142,6 +144,14 @@ class MCABC(ABCBASE):
         assert (eps is not None) ^ (quantile is not None), (
             "Eps or quantile must be passed, but not both."
         )
+        if self.distance.requires_iid_data and (sass or lra):
+            raise ValueError(
+                "`sass` and `lra` do not support a distance between sets of iid "
+                "samples, such as 'mmd' or 'wasserstein'. Turn both off, or let the "
+                "simulator return summary statistics of the whole set, compute the "
+                "same statistics for x_o, and use a distance such as 'l2' with "
+                "`num_iid_samples=1`."
+            )
         if kde_kwargs is None:
             kde_kwargs = {}
 
