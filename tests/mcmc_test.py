@@ -364,8 +364,11 @@ def test_latest_sample_raises_for_another_x():
     kwargs = dict(num_chains=2, show_progress_bars=False)
     posterior.sample((4,), x=ones(1, 2), **kwargs)
 
+    last_sampler = posterior.posterior_sampler
+
     with pytest.raises(ValueError, match="sampled another x"):
         posterior.sample((4,), x=-ones(1, 2), init_strategy="latest_sample", **kwargs)
+    assert posterior.posterior_sampler is last_sampler  # for its diagnostics
 
     posterior.sample((4,), x=ones(1, 2), init_strategy="latest_sample", **kwargs)
 
@@ -396,7 +399,9 @@ def test_latest_sample_batched_continues_each_x_own_chains():
 
     # States belong to the x they were sampled for, not to a row.
     with pytest.raises(ValueError, match="another order"):
-        posterior.sample_batched((5,), x=x.flip(0), init_strategy="latest_sample")
+        posterior.sample_batched(
+            (5,), x=x.flip(0), num_chains=3, init_strategy="latest_sample"
+        )
 
     # The stored chains belong to two x; a single x cannot continue them.
     with pytest.raises(ValueError, match="sampled 2 x"):

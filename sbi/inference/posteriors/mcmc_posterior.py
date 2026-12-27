@@ -29,6 +29,7 @@ from sbi.utils import mcmc_transform
 from sbi.utils.pbar import progress_disabled, sampling_desc, tqdm
 from sbi.utils.potentialutils import pyro_potential_wrapper, transformed_potential
 from sbi.utils.torchutils import (
+    move_tensors,
     tensor2numpy,
 )
 from sbi.utils.typechecks import validate_target_accept
@@ -159,6 +160,9 @@ class MCMCPosterior(NeuralPosterior):
         init_params = getattr(self, "_mcmc_init_params", None)
         if init_params is not None:
             self._mcmc_init_params = init_params.to(self._device)
+            self._mcmc_init_x = move_tensors(
+                getattr(self, "_mcmc_init_x", None), self._device
+            )
         self.potential_ = self._prepare_potential(self.method)
         return self
 
@@ -275,8 +279,8 @@ class MCMCPosterior(NeuralPosterior):
 
         sampler = self._posterior_sampler
         x = self._x_else_default_x(x)
+        self._posterior_sampler = sampler  # Keep the last one until a new run ends.
         if torch.Size(sample_shape).numel() == 0:
-            self._posterior_sampler = sampler  # No chain runs: keep the last one.
             return self._no_samples(sample_shape)
         self.potential_fn = self._bind_iid(x)
 
@@ -594,9 +598,14 @@ class MCMCPosterior(NeuralPosterior):
                 f"call samples {num_xos}. Pass the same batch of x, or use another "
                 "init strategy."
             )
-        # Missing in posteriors that an older sbi version saved.
         stored_x = getattr(self, "_mcmc_init_x", None)
-        if stored_x is None or not self._cached_value((stored_x, None, True), x, None):
+        if stored_x is None:
+            raise ValueError(
+                "`init_strategy='latest_sample'` needs the x of the last run, but this "
+                "posterior was saved by an older sbi version, which did not store it. "
+                "Sample once with another init strategy, for example 'resample'."
+            )
+        if not self._cached_value((stored_x, None, True), x, None):
             raise ValueError(
                 "`init_strategy='latest_sample'` continues the chains of the last run, "
                 "but that run sampled another x, or the same x in another order. Pass "
