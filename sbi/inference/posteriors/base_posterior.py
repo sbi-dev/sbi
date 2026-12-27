@@ -109,6 +109,9 @@ class NeuralPosterior:
 
         Moves the potential (with the estimator and the prior), the parameter
         transform, the default `x`, the cached MAP and the leakage correction cache.
+        The potential moves a copy of its prior, so the prior object that was passed to
+        the trainer stays on its device. The estimator moves in place, also for other
+        posteriors that hold the same potential.
         A prior or proposal that is the potential's prior keeps pointing to it, and a
         proposal that is a posterior moves with its own `to()`. A proposal that is
         neither a posterior nor a torch `Distribution` is left as it is. Subclasses

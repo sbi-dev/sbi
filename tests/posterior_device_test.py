@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import functools
+import math
 from dataclasses import asdict
 
 import pytest
@@ -19,7 +20,15 @@ from torch.distributions import (
     constraints,
 )
 
-from sbi.inference import FMPE, NPE, EnsemblePosterior, MCMCPosterior, VIPosterior
+from sbi.inference import (
+    FMPE,
+    NLE,
+    NPE,
+    NPE_A,
+    EnsemblePosterior,
+    MCMCPosterior,
+    VIPosterior,
+)
 from sbi.inference.posteriors.posterior_parameters import (
     ImportanceSamplingPosteriorParameters,
     MCMCPosteriorParameters,
@@ -29,7 +38,10 @@ from sbi.inference.posteriors.posterior_parameters import (
 )
 from sbi.utils import BoxUniform
 from sbi.utils.torchutils import process_device
-from sbi.utils.user_input_checks_utils import move_distribution_to_device
+from sbi.utils.user_input_checks_utils import (
+    copy_distribution_to_device,
+    move_distribution_to_device,
+)
 
 NUM_DIM = 2
 MCMC_FAST = MCMCPosteriorParameters(
@@ -300,3 +312,51 @@ def test_vi_copy_on_another_device_leaves_the_source_prior(
         assert source.potential_fn.prior is prior
         estimator = source.potential_fn.posterior_estimator
         assert all(p.device.type == "cpu" for p in estimator.parameters())
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("prior_name", ["box", "mvn"])
+def test_to_leaves_the_prior_of_other_posteriors(prior_name: str):
+    """Two posteriors of one trainer share its prior; moving one leaves the other,
+    the trainer and the user's prior on the CPU."""
+    npe, _ = _train(prior_name)
+    prior = npe._prior
+    x_o = torch.zeros(1, NUM_DIM)
+    first, second = npe.build_posterior(), npe.build_posterior()
+
+    second.to(process_device("gpu"))
+
+    assert prior.sample((1,)).device.type == "cpu"
+    assert first.sample((2,), x=x_o, show_progress_bars=False).device.type == "cpu"
+    rebuilt = npe.build_posterior()
+    assert rebuilt.sample((2,), x=x_o, show_progress_bars=False).device.type == "cpu"
+    moved = second.sample((2,), x=x_o, show_progress_bars=False)
+    assert moved.device.type != "cpu"
+
+
+def test_prior_that_cannot_be_copied_moves_in_place():
+    """`deepcopy` fails for a prior that holds a module; it still has to move."""
+    prior = _CustomNormal(loc=torch.zeros(NUM_DIM))
+    prior.xp = math
+
+    assert copy_distribution_to_device(prior, "meta") is prior
+    assert prior.loc.device.type == "meta"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("prior_name", ["box", "mvn"])
+@pytest.mark.parametrize("method", [NPE, NPE_A, NLE, FMPE])
+def test_build_posterior_takes_a_cpu_prior_after_gpu_training(method, prior_name: str):
+    """The posterior gets a copy of the prior on its own device."""
+    prior = _prior(prior_name)
+    theta, x = _simulate(prior)
+    trainer = method(device="gpu", show_progress_bars=False)
+    trainer.append_simulations(theta, x).train(max_num_epochs=1)
+    kwargs = dict(posterior_parameters=MCMC_FAST) if method is NLE else {}
+
+    posterior = trainer.build_posterior(prior=prior, **kwargs)
+
+    x_o = torch.zeros(1, NUM_DIM)
+    samples = posterior.sample((2,), x=x_o, show_progress_bars=False)
+    assert samples.device.type == torch.device(process_device("gpu")).type
+    assert prior.sample((1,)).device.type == "cpu"

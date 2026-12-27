@@ -3,6 +3,8 @@
 
 import inspect
 import warnings
+from contextlib import suppress
+from copy import deepcopy
 from typing import Any, Dict, Optional, Self, Sequence, Union
 
 import torch
@@ -133,6 +135,40 @@ def move_distribution_to_device(dist: Any, device: Union[str, torch.device]) -> 
     # Not a constructor argument: a user subclass need not accept `validate_args`.
     set_validate_args(rebuilt, dist._validate_args)
     return rebuilt
+
+
+def copy_distribution_to_device(dist: Any, device: Union[str, torch.device]) -> Any:
+    """Return a copy of a distribution on `device`; the original stays where it is.
+
+    A distribution that cannot be copied, e.g. because it holds a Python module, is
+    moved with `move_distribution_to_device()`, which can move it in place.
+
+    Args:
+        dist: The distribution to copy.
+        device: The target device.
+
+    Returns:
+        The distribution on the target device.
+    """
+    with suppress(Exception):
+        dist = deepcopy(dist)
+    return move_distribution_to_device(dist, device)
+
+
+def match_prior_to_device(prior: Any, device: Union[str, torch.device]) -> Any:
+    """Return `prior` if its tensors are on `device`, else a copy that is.
+
+    Args:
+        prior: The prior, or None.
+        device: Device of the posterior that evaluates the prior.
+
+    Returns:
+        The prior on `device`. The passed prior stays where it is, see
+        `copy_distribution_to_device()` for the exception.
+    """
+    if all_tensors_on_device(prior, device):
+        return prior
+    return copy_distribution_to_device(prior, device)
 
 
 def convert_distribution_to_float32(dist: Distribution) -> Distribution:

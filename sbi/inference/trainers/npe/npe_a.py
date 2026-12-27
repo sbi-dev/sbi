@@ -30,6 +30,7 @@ from sbi.neural_nets.net_builders.estimator_configs import MDNConfig
 from sbi.sbi_types import Tracker
 from sbi.utils import RestrictedPrior
 from sbi.utils.sbiutils import del_entries
+from sbi.utils.user_input_checks_utils import match_prior_to_device
 
 _MDN_DEFAULT_COMPONENTS = MDNConfig().num_components
 
@@ -496,7 +497,7 @@ class NPE_A(PosteriorEstimatorTrainer):
         # Build the posterior
         self._posterior = NPE_A_Posterior(
             posterior_estimator=density_estimator,
-            prior=prior,
+            prior=match_prior_to_device(prior, device),
             proposal_mog=proposal_mog,
             prior_mog=prior_mog,
             device=device,

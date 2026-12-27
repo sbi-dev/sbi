@@ -103,7 +103,10 @@ from sbi.utils.user_input_checks import (
     process_simulator,
     reject_scalar_prior,
 )
-from sbi.utils.user_input_checks_utils import move_distribution_to_device
+from sbi.utils.user_input_checks_utils import (
+    match_prior_to_device,
+    move_distribution_to_device,
+)
 
 
 def infer(
@@ -900,6 +903,7 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
             NeuralPosterior object.
         """
 
+        prior = match_prior_to_device(prior, device)
         if isinstance(posterior_parameters, DirectPosteriorParameters):
             posterior_estimator = estimator
             if not isinstance(posterior_estimator, ConditionalDensityEstimator):
