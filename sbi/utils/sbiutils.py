@@ -162,7 +162,7 @@ def warn_if_invalid_for_zscoring(
     Extreme outliers are detected using a robust IQR-based method: values more than
     `outlier_iqr_factor * IQR` away from the quartiles are considered extreme.
     This is robust because IQR is not affected by the outliers themselves. The
-    quartiles come from at most 10,000 evenly spaced samples; all samples are checked
+    quartiles come from at most 10,000 randomly chosen samples; all samples are checked
     against them.
 
     Args:
@@ -206,10 +206,12 @@ def warn_if_invalid_for_zscoring(
     # Check for extreme outliers using IQR-based detection (robust to outliers).
     # `torch.quantile` needs many times the memory of its input, and torch < 2.14
     # refuses more than 2**24 rows: take at most 10,000 rows, in blocks of features.
-    # The + 1 gives uneven strides (101, not 100), which do not line up with a grid.
-    rows = x[:: len(x) // 10_000 + 1]
+    # The rows are random, as evenly spaced ones can line up with periodic data. The
+    # local generator leaves the global random state untouched.
+    rng = torch.Generator("cpu").manual_seed(0)
+    rows = torch.randperm(len(x), generator=rng, device="cpu")[:10_000]
     probs = torch.tensor([0.25, 0.75], device=x.device, dtype=x.dtype)
-    blocks = [torch.quantile(b, probs, dim=0) for b in rows.split(1_000, dim=1)]
+    blocks = [torch.quantile(b[rows], probs, dim=0) for b in x.split(1_000, dim=1)]
     q1, q3 = torch.cat(blocks, dim=1)
     iqr = q3 - q1
 

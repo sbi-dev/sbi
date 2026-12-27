@@ -927,6 +927,15 @@ class TestWarnIfInvalidForZscoring:
             warn_if_invalid_for_zscoring(x)
             assert len(w) == 0, f"Unexpected warning: {w[0].message if w else ''}"
 
+    def test_alternating_conditions_no_warning(self):
+        """Two conditions in alternating rows are not outliers of each other, also in a
+        large batch, where the quartiles come from a subsample."""
+        x = torch.randn(15_000, 1)
+        x[1::2] += 100.0
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            warn_if_invalid_for_zscoring(x)
+
     def test_constant_feature_warns(self):
         """Test that constant features produce a warning."""
         x = torch.randn(100, 2)
