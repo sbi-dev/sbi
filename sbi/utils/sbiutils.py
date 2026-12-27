@@ -208,8 +208,10 @@ def warn_if_invalid_for_zscoring(
     # refuses more than 2**24 rows: take at most 10,000 rows, in blocks of features.
     # The rows are random, as evenly spaced ones can line up with periodic data. The
     # local generator leaves the global random state untouched.
-    rng = torch.Generator("cpu").manual_seed(0)
-    rows = torch.randperm(len(x), generator=rng, device="cpu")[:10_000]
+    rows = slice(None)
+    if len(x) > 10_000:
+        rng = torch.Generator("cpu").manual_seed(0)
+        rows = torch.randint(len(x), (10_000,), generator=rng, device="cpu")
     probs = torch.tensor([0.25, 0.75], device=x.device, dtype=x.dtype)
     blocks = [torch.quantile(b[rows], probs, dim=0) for b in x.split(1_000, dim=1)]
     q1, q3 = torch.cat(blocks, dim=1)
