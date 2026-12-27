@@ -348,8 +348,9 @@ def test_to_leaves_a_prior_that_only_the_posterior_holds():
 
 
 @pytest.mark.gpu
-def test_moved_npe_a_posterior_is_a_valid_proposal():
-    """NPE-A compares prior objects; a moved posterior holds a copy of the prior."""
+def test_moved_npe_a_posterior_is_a_valid_proposal(tmp_path):
+    """NPE-A compares prior objects; a moved posterior holds a copy of the prior.
+    Saving the posterior does not change it."""
     prior = _prior("box")
     npe_a = NPE_A(prior, num_components=1, show_progress_bars=False)
     theta, x = _simulate(prior)
@@ -357,6 +358,7 @@ def test_moved_npe_a_posterior_is_a_valid_proposal():
     proposal = npe_a.build_posterior().set_default_x(torch.zeros(1, NUM_DIM))
 
     proposal.to(process_device("gpu")).to("cpu")
+    proposal.save(tmp_path / "posterior.pt")
 
     npe_a.append_simulations(theta, x, proposal=proposal)
 

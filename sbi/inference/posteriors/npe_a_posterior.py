@@ -91,7 +91,7 @@ class NPE_A_Posterior(DirectPosterior):
         Returns:
             Dictionary containing the state.
         """
-        state = super().__getstate__()
+        state = dict(super().__getstate__())  # a copy: the base returns `__dict__`
         state.pop("_passed_prior", None)
         return state
 
