@@ -55,7 +55,7 @@ from sbi.neural_nets.estimators.shape_handling import (
 from sbi.neural_nets.net_builders.estimator_configs import (
     _DENSITY_CONFIGS,
     DensityConfigBase,
-    MAFConfig,
+    NSFConfig,
     PretrainedConfigBase,
     _PerModelConfigBase,
 )
@@ -111,7 +111,7 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
                 first batch of simulations. Alternatively, a function that builds a
                 custom neural network, which adheres to
                 ``ConditionalEstimatorBuildFn`` protocol can be provided. If None,
-                it uses ``MAFConfig()``.
+                it uses ``NSFConfig(tail_bound=10.0)``.
 
         See docstring of `NeuralInference` class for all other arguments.
         """
@@ -133,7 +133,7 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
         if density_estimator is not None:
             check_estimator_arg(density_estimator)
         if density_estimator is None:
-            self._build_neural_net = self._wrap_builder(MAFConfig())
+            self._build_neural_net = self._wrap_builder(NSFConfig(tail_bound=10.0))
         elif isinstance(density_estimator, str):
             pretrained = _DENSITY_CONFIGS.get(density_estimator)
             if pretrained is not None and issubclass(pretrained, PretrainedConfigBase):
@@ -328,7 +328,7 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
         training_batch_size: int = 200,
         learning_rate: float = 5e-4,
         validation_fraction: float = 0.1,
-        stop_after_epochs: int = 20,
+        stop_after_epochs: int = 50,
         max_num_epochs: int = 2**31 - 1,
         clip_max_norm: Optional[float] = 5.0,
         calibration_kernel: Optional[Callable] = None,

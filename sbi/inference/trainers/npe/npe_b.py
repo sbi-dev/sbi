@@ -101,7 +101,7 @@ class NPE_B(PosteriorEstimatorTrainer):
                 a per-model config, its ``build()`` method will be
                 called with the first batch of simulations. Alternatively, a function
                 that builds a custom neural network can be provided. If None, it
-                uses ``MAFConfig()``.
+                uses ``NSFConfig(tail_bound=10.0)``.
             device: Training device, e.g., "cpu", "cuda" or "cuda:{0, 1, ...}".
             logging_level: Deprecated, it has no effect and goes in sbi v0.29.0.
                 Use `logging.getLogger("sbi").setLevel(...)` instead.

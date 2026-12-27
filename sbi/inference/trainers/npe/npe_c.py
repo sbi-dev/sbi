@@ -129,7 +129,7 @@ class NPE_C(PosteriorEstimatorTrainer):
                 a per-model config, its ``build()`` method will be
                 called with the first batch of simulations. Alternatively, a function
                 that builds a custom neural network can be provided. If None, it
-                uses ``MAFConfig()``.
+                uses ``NSFConfig(tail_bound=10.0)``.
             device: Training device, e.g., "cpu", "cuda" or "cuda:{0, 1, ...}".
             logging_level: Deprecated, it has no effect and goes in sbi v0.29.0.
                 Use `logging.getLogger("sbi").setLevel(...)` instead.
@@ -152,7 +152,7 @@ class NPE_C(PosteriorEstimatorTrainer):
         training_batch_size: int = 200,
         learning_rate: float = 5e-4,
         validation_fraction: float = 0.1,
-        stop_after_epochs: int = 20,
+        stop_after_epochs: int = 50,
         max_num_epochs: int = 2**31 - 1,
         clip_max_norm: Optional[float] = 5.0,
         calibration_kernel: Optional[Callable] = None,

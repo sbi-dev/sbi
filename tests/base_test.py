@@ -1,6 +1,7 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
+import inspect
 import re
 import warnings
 
@@ -11,9 +12,19 @@ import sbi.inference
 from sbi import utils
 from sbi.diagnostics import LC2ST
 from sbi.inference import (
+    BNRE,
     FMPE,
+    MNLE,
+    MNPE,
+    NLE_A,
     NPE,
+    NPE_A,
+    NPE_B,
+    NPE_C,
     NPSE,
+    NRE_A,
+    NRE_B,
+    NRE_C,
     DirectPosterior,
     ImportanceSamplingPosterior,
     MCMCPosterior,
@@ -272,6 +283,21 @@ def _trainer_with_scripted_validation(losses, method=NPE):
     scripted = iter(losses)
     inference._validate_epoch = lambda *_a, **_kw: next(scripted, losses[-1])
     return inference
+
+
+@pytest.mark.parametrize(
+    "trainer_cls",
+    [NPE_A, NPE_B, NPE_C, MNPE, NLE_A, MNLE, NRE_A, NRE_B, NRE_C, BNRE, FMPE, NPSE],
+)
+def test_trainers_stop_after_fifty_fruitless_epochs_by_default(trainer_cls):
+    """Every inference trainer waits 50 epochs without improvement by default.
+
+    The default sits in each trainer's own `train()` signature, so one left at the
+    old 20 would go unnoticed.
+    """
+    parameters = inspect.signature(trainer_cls.train).parameters
+
+    assert parameters["stop_after_epochs"].default == 50
 
 
 def test_max_num_epochs_is_the_number_of_epochs_trained():
