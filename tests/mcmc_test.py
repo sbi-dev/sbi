@@ -355,6 +355,22 @@ def test_latest_sample_raises_when_more_chains_than_stored():
 
 
 @pytest.mark.mcmc
+def test_latest_sample_raises_for_another_x():
+    """The chains of one x are no valid start for another x without long warmup."""
+    prior = BoxUniform(low=-2 * ones(2), high=2 * ones(2))
+    posterior = build_from_potential(
+        lambda theta, x: -((theta - x) ** 2).sum(axis=-1), prior, x=zeros(1, 2)
+    )
+    kwargs = dict(num_chains=2, show_progress_bars=False)
+    posterior.sample((4,), x=ones(1, 2), **kwargs)
+
+    with pytest.raises(ValueError, match="sampled another x"):
+        posterior.sample((4,), x=-ones(1, 2), init_strategy="latest_sample", **kwargs)
+
+    posterior.sample((4,), x=ones(1, 2), init_strategy="latest_sample", **kwargs)
+
+
+@pytest.mark.mcmc
 def test_latest_sample_batched_continues_each_x_own_chains():
     """Each x of `sample_batched` continues its own chains, also with fewer chains."""
     prior = BoxUniform(low=-2 * ones(2), high=2 * ones(2))
@@ -373,6 +389,14 @@ def test_latest_sample_batched_continues_each_x_own_chains():
         x, "latest_sample", 2, num_workers=1, show_progress_bars=False
     )
     assert torch.equal(initial_params, stored[[0, 1, 3, 4]])
+
+    # Six states are stored, but the limit is per x.
+    with pytest.raises(ValueError, match="has 3 chain state.* per x"):
+        posterior.sample_batched((5,), x=x, num_chains=4, init_strategy="latest_sample")
+
+    # States belong to the x they were sampled for, not to a row.
+    with pytest.raises(ValueError, match="another order"):
+        posterior.sample_batched((5,), x=x.flip(0), init_strategy="latest_sample")
 
     # The stored chains belong to two x; a single x cannot continue them.
     with pytest.raises(ValueError, match="sampled 2 x"):
