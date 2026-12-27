@@ -4,14 +4,12 @@
 import inspect
 import math
 import warnings
-from contextlib import nullcontext
 from dataclasses import dataclass, field, fields, replace
 from typing import Callable, ClassVar, Literal, Optional, Sequence, Union
 
 import torch
 import torch.nn as nn
 from torch import Tensor
-from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from sbi.neural_nets.estimators.base import (
     ConditionalVectorFieldEstimator,
@@ -670,13 +668,21 @@ class DiTBlock(nn.Module):
         self.norm1 = nn.LayerNorm(hidden_features)
         self.norm2 = nn.LayerNorm(hidden_features)
 
-    def forward(self, x: Tensor, cond: Tensor, mask: Optional[Tensor] = None) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        cond: Tensor,
+        mask: Optional[Tensor] = None,
+        twice_differentiable: bool = False,
+    ) -> Tensor:
         """Forward pass through the block.
 
         args:
             x: input tensor
             cond: conditioning tensor
             mask: attention mask
+            twice_differentiable: whether the output needs second derivatives. The
+                fused attention kernels are faster, but have none.
 
         returns:
             output tensor
@@ -706,8 +712,9 @@ class DiTBlock(nn.Module):
 
         # self-attention
         mask = _per_head_attn_mask(mask, batch_size, self.attn.num_heads)
+        # PyTorch uses the fused kernels only if no weights are requested.
         attn_out, _ = self.attn(
-            x_norm, x_norm, x_norm, attn_mask=mask, need_weights=False
+            x_norm, x_norm, x_norm, attn_mask=mask, need_weights=twice_differentiable
         )
         x = x + attn_gate * attn_out
 
@@ -969,23 +976,18 @@ class VectorFieldTransformer(VectorFieldNet):
         )[None, ...]
         h = h + pos_emb
 
-        # The fused attention kernels have no second derivative. Gradients of
-        # `log_prob()` need one, and an input that requires grad announces them. In
-        # training, the input does not require grad, so it keeps the fused kernels.
-        attention = (
-            sdpa_kernel(SDPBackend.MATH) if input.requires_grad else nullcontext()
-        )
         # pass through transformer blocks
-        with attention:
-            for block in self.blocks:
-                if self.is_x_emb_seq:
-                    h = block(
-                        h,
-                        cross_attention_condition=condition,
-                        time_condition=cond_emb,
-                    )
-                else:
-                    h = block(h, cond_emb)
+        for _, block in enumerate(self.blocks):
+            if self.is_x_emb_seq:
+                h = block(
+                    h,
+                    cross_attention_condition=condition,
+                    time_condition=cond_emb,
+                )
+            else:
+                # Gradients of `log_prob()` need second derivatives in the input. In
+                # training, the input does not require grad.
+                h = block(h, cond_emb, twice_differentiable=input.requires_grad)
 
         # project to output dimension
         h = self.output_proj(h)
