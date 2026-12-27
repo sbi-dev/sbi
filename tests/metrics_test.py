@@ -292,6 +292,48 @@ def test_mmd_squared_distance(test, sigma):
         assert estimate > threshold, "Accepting 0-hypothesis even though q!=p."
 
 
+@pytest.mark.parametrize("n", [255, 256, 512])
+def test_biased_mmd_half_kernel_sum(n):
+    """The constant within-sample kernels sum to n**2 before normalization."""
+    x = torch.zeros(n, dtype=torch.float16)
+    y = torch.ones_like(x)
+    expected = math.sqrt(2 * (1 - math.exp(-0.5)))
+    actual = biased_mmd(x, y, scale=1.0)
+    assert actual.dtype == x.dtype
+    assert actual.item() == torch.tensor(expected, dtype=x.dtype).item()
+
+
+@pytest.mark.parametrize("same", [False, True])
+def test_biased_mmd_half_zero_median(same):
+    """Repeated samples need the positive bandwidth floor even in half precision."""
+    x = torch.zeros(8, dtype=torch.float16)
+    y = torch.full_like(x, 0 if same else 1)
+    expected = torch.tensor(0 if same else math.sqrt(2), dtype=x.dtype)
+    torch.testing.assert_close(biased_mmd(x, y), expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
+def test_biased_mmd_half_mixed_inputs(dtype):
+    """Either within-sample kernel can overflow independently of the other."""
+    x = torch.zeros(257, 2, dtype=torch.float16)
+    y = torch.ones(7, 2, dtype=dtype)
+    expected = biased_mmd(x.double(), y.double(), scale=1.0).to(dtype)
+    for a, b in ((x, y), (y, x)):
+        torch.testing.assert_close(biased_mmd(a, b, scale=1.0), expected)
+
+
+def test_biased_mmd_half_large_distances():
+    """Square distances in higher precision before applying the kernel."""
+    x = torch.zeros(4, dtype=torch.float16, requires_grad=True)
+    y = torch.full_like(x, 512)
+    actual = biased_mmd(x, y, scale=512.0)
+    expected = biased_mmd(x.double(), y.double(), scale=512.0)
+    torch.testing.assert_close(actual, expected.half())
+    (grad,) = torch.autograd.grad(actual, x)
+    (ref_grad,) = torch.autograd.grad(expected, x)
+    torch.testing.assert_close(grad, ref_grad, atol=1e-6, rtol=1e-3)
+
+
 def test_biased_mmd_with_repeated_values():
     """Most pairwise distances are zero for discrete data, so the median bandwidth is
     zero. The test must still return a finite MMD below the threshold for two samples
