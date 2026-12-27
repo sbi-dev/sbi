@@ -119,7 +119,9 @@ def rejection_sample(
         num_samples_to_find_max: Number of samples that are used to find the maximum
             of the `potential_fn / proposal` ratio.
         num_iter_to_find_max: Number of gradient ascent iterations to find the maximum
-            of the `potential_fn / proposal` ratio.
+            of the `potential_fn / proposal` ratio. Use 0 for a potential without
+            gradients, e.g. a constant one: the maximum is then the best of the
+            `num_samples_to_find_max` draws.
         m: Multiplier to the maximum ratio between potential function and the
             proposal. This factor is applied after already having scaled the proposal
             with the maximum ratio of the `potential_fn / proposal` ratio. A higher
