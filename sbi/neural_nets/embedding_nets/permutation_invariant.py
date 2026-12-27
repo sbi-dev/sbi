@@ -167,6 +167,10 @@ class PermutationInvariantEmbedding(nn.Module):
             real_embeddings = self.trial_net(real_trials)
         else:  # not every trial net accepts an empty batch
             real_embeddings = x.new_zeros(0, self.trial_net_output_dim)
+        # aggregate in float32 or higher, also if the trial net returns half precision
+        real_embeddings = real_embeddings.to(
+            torch.promote_types(real_embeddings.dtype, torch.float32)
+        )
         # the embeddings of padded trials are zeros
         trial_embeddings = real_embeddings.new_zeros(
             *is_real_trial.shape, real_embeddings.shape[-1]

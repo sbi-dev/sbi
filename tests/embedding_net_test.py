@@ -835,6 +835,15 @@ def test_permutation_invariant_embedding_without_any_real_trial():
     assert torch.allclose(output, embedding.fc_subnet(torch.zeros(2, 5)), atol=1e-6)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_permutation_invariant_embedding_aggregates_in_float32(dtype):
+    """Half-precision trial embeddings are promoted before the aggregation."""
+    embedding = PermutationInvariantEmbedding(nn.Identity(), trial_net_output_dim=2)
+    x = torch.randn(3, 4, 2, dtype=dtype)
+    x[0, 2:] = float("nan")
+    assert torch.allclose(embedding(x), embedding(x.float()), atol=1e-6)
+
+
 def test_permutation_invariant_embedding_appends_log_trial_count():
     """The fc_subnet gets log(1 + N) of the real trials, not N of order 100."""
     embedding = PermutationInvariantEmbedding(
