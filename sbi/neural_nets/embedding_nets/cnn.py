@@ -159,7 +159,7 @@ class CNNEmbedding(nn.Module):
                 layer, doubling in each further layer, e.g., `[6, 12]` for two
                 layers.
             num_conv_layers: Number of convolutional layers.
-            num_linear_layers: Number of fully connected layers.
+            num_linear_layers: Number of fully connected layers, at least 2.
             num_linear_units: Number of hidden units in the fully connected layers.
             output_dim: Number of output units of the final layer.
             kernel_size: Kernel size of every convolutional layer.

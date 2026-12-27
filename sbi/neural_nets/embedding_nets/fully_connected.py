@@ -41,13 +41,20 @@ class FCEmbedding(nn.Module):
         Args:
             input_dim: Dimensionality of input that will be passed to the embedding net.
             output_dim: Dimensionality of the output.
-            num_layers: Number of layers of the embedding network. (Minimum of 2).
+            num_layers: Number of linear layers, at least 2: the first and the last
+                layer are always built.
             num_hiddens: Number of hidden units in each layer of the embedding network.
             enable_layer_norm: Enable layer normalization. Default is False.
             activation: Activation function of the hidden layers. Default is nn.ReLU.
                 The output layer is linear.
         """
         super().__init__()
+        if num_layers < 2:
+            raise ValueError(
+                f"A fully-connected embedding net needs at least 2 layers, got "
+                f"{num_layers}. Earlier sbi versions built 2 layers in this case, so "
+                "pass 2 to get the same net."
+            )
         layer_norm = nn.LayerNorm if enable_layer_norm else nn.Identity
         layers = [
             nn.Linear(input_dim, num_hiddens),

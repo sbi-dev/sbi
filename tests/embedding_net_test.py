@@ -102,6 +102,22 @@ def test_fc_embedding_output_takes_negative_values():
     assert (embedding(torch.randn(100, 2)) < 0).any()
 
 
+@pytest.mark.parametrize("num_layers", [-1, 0, 1])
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda n: FCEmbedding(input_dim=2, num_layers=n),
+        lambda n: CNNEmbedding((32, 32), num_linear_layers=n),
+        lambda n: PermutationInvariantEmbedding(nn.Identity(), 2, num_layers=n),
+    ],
+    ids=["fc", "cnn", "permutation_invariant"],
+)
+def test_fully_connected_layers_below_two_raise(build: Callable, num_layers: int):
+    """The first and last layer are always built, so fewer than two are impossible."""
+    with pytest.raises(ValueError, match="at least 2 layers"):
+        build(num_layers)
+
+
 def test_mnle_combined_embedding_output_takes_negative_values():
     """MNLE's default combined embedding must not end in a ReLU either."""
     x = torch.cat([torch.rand(50, 1) + 0.1, torch.randint(0, 2, (50, 1))], dim=1)
