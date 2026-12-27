@@ -265,6 +265,43 @@ def test_train_reuses_existing_net(toy_theta_property, posterior_stub) -> None:
     assert id(a._regression_net) == first_id  # net is reused, not rebuilt
 
 
+def test_add_property_rebuilds_net_for_the_new_property(
+    toy_theta_property, posterior_stub
+) -> None:
+    """A new property gets a new net, z-scored for that property."""
+    theta, y = toy_theta_property
+    a = ActiveSubspace(posterior_stub)
+    a.add_property(theta=theta, emergent_property=y, model="mlp", hidden_features=8)
+    a.train(training_batch_size=16, stop_after_epochs=1, max_num_epochs=2)
+    first_net = a._regression_net
+
+    y_new = 1000.0 * y
+    a.add_property(theta=theta, emergent_property=y_new, model="mlp", hidden_features=4)
+    assert a._regression_net is None
+    assert a._validation_log_probs == []
+
+    a.train(training_batch_size=16, stop_after_epochs=1, max_num_epochs=2)
+    assert a._regression_net is not first_net
+    assert a._regression_net[1][0].out_features == 4
+    destandardize = a._regression_net[-1]
+    assert isinstance(destandardize, Destandardize)
+    assert destandardize.std.item() > 100.0  # `y_new` has std ~1700, `y` ~1.7
+
+
+def test_find_directions_after_new_property_requires_train(
+    toy_theta_property, posterior_stub
+) -> None:
+    """Directions are not computed from the net of the previous property."""
+    theta, y = toy_theta_property
+    a = ActiveSubspace(posterior_stub)
+    a.add_property(theta=theta, emergent_property=y, model="mlp", hidden_features=8)
+    a.train(training_batch_size=16, stop_after_epochs=1, max_num_epochs=2)
+
+    a.add_property(theta=theta, emergent_property=-y, model="mlp", hidden_features=8)
+    with pytest.raises(AssertionError, match="call `.train\\(\\)` first"):
+        a.find_directions(num_monte_carlo_samples=16)
+
+
 @pytest.mark.parametrize("norm_gradients", [True, False])
 def test_find_directions_with_regression_net(
     norm_gradients, toy_theta_property, posterior_stub
