@@ -4,12 +4,14 @@
 import inspect
 import math
 import warnings
+from contextlib import nullcontext
 from dataclasses import dataclass, field, fields, replace
 from typing import Callable, ClassVar, Literal, Optional, Sequence, Union
 
 import torch
 import torch.nn as nn
 from torch import Tensor
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from sbi.neural_nets.estimators.base import (
     ConditionalVectorFieldEstimator,
@@ -967,16 +969,23 @@ class VectorFieldTransformer(VectorFieldNet):
         )[None, ...]
         h = h + pos_emb
 
+        # The fused attention kernels have no second derivative. Gradients of
+        # `log_prob()` need one, and an input that requires grad announces them. In
+        # training, the input does not require grad, so it keeps the fused kernels.
+        attention = (
+            sdpa_kernel(SDPBackend.MATH) if input.requires_grad else nullcontext()
+        )
         # pass through transformer blocks
-        for _, block in enumerate(self.blocks):
-            if self.is_x_emb_seq:
-                h = block(
-                    h,
-                    cross_attention_condition=condition,
-                    time_condition=cond_emb,
-                )
-            else:
-                h = block(h, cond_emb)
+        with attention:
+            for block in self.blocks:
+                if self.is_x_emb_seq:
+                    h = block(
+                        h,
+                        cross_attention_condition=condition,
+                        time_condition=cond_emb,
+                    )
+                else:
+                    h = block(h, cond_emb)
 
         # project to output dimension
         h = self.output_proj(h)

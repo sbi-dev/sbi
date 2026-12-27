@@ -266,3 +266,20 @@ def test_simformer_shared_and_per_sample_edge_masks_agree(ada_time):
             edge_mask=per_sample[i],
         )
         assert torch.allclose(batched[i : i + 1], single, atol=1e-5)
+
+
+def test_transformer_has_second_derivatives_in_the_input():
+    """`log_prob()` gradients differentiate the net twice; fused attention cannot."""
+    net = build_transformer_network(
+        batch_x=torch.randn(10, 2),
+        batch_y=torch.randn(10, 3),
+        hidden_features=8,
+        num_layers=1,
+        num_heads=2,
+    ).double()
+    # Initialized to zero, which would make every derivative in the input zero.
+    torch.nn.init.normal_(net.output_proj.weight)
+    condition, time = torch.randn(2, 3).double(), torch.rand(2).double()
+    inputs = torch.randn(2, 2).double().requires_grad_()
+
+    assert torch.autograd.gradgradcheck(lambda i: net(i, condition, time), inputs)
