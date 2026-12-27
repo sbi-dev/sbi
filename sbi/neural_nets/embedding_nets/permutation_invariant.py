@@ -50,7 +50,8 @@ class PermutationInvariantEmbedding(nn.Module):
         (batch, trial_net_output_dim + 1).
 
         If the data x has varying number of trials per batch element, missing trials
-        should be encoded as NaNs. In the forward pass, the NaNs are masked.
+        should be encoded as NaNs. In the forward pass, the trial_net is applied only
+        to the real trials.
 
         Args:
             trial_net: Network to process one trial. The combining_operation is
@@ -79,6 +80,7 @@ class PermutationInvariantEmbedding(nn.Module):
                 f"(batch, trials, features); got {aggregation_dim}."
             )
         self.trial_net = trial_net
+        self.trial_net_output_dim = trial_net_output_dim
         self.aggregation_dim = aggregation_dim
         if not isinstance(aggregation_fn, str):
             raise TypeError(
@@ -158,13 +160,18 @@ class PermutationInvariantEmbedding(nn.Module):
                 "Input contains inf. Only NaN is allowed, to mark padded trials."
             )
 
-        # apply trial net with nan entries replaced with 0; it takes (batch, input_dim),
-        # so the trials are part of its batch dimension
-        masked_x = torch.nan_to_num(x, nan=0.0)
-        trial_embeddings = self.trial_net(masked_x.flatten(0, 1))
-        trial_embeddings = trial_embeddings.unflatten(0, x.shape[:2])
-        # replace embeddings of padded trials with zeros
-        trial_embeddings = trial_embeddings * is_real_trial.unsqueeze(-1).float()
+        # Apply the trial net to the real trials only, as a (num_real, input_dim) batch:
+        # padded trials would change the statistics of batch normalization layers.
+        real_trials = torch.nan_to_num(x[is_real_trial], nan=0.0)
+        if len(real_trials) > 0:
+            real_embeddings = self.trial_net(real_trials)
+        else:  # not every trial net accepts an empty batch
+            real_embeddings = x.new_zeros(0, self.trial_net_output_dim)
+        # the embeddings of padded trials are zeros
+        trial_embeddings = real_embeddings.new_zeros(
+            *is_real_trial.shape, real_embeddings.shape[-1]
+        )
+        trial_embeddings[is_real_trial] = real_embeddings
 
         # Take mean over permutation dimension divide by number of trials
         # (instead of just taking torch.mean) to account for masking. Observations
