@@ -463,10 +463,11 @@ class SMCABC(ABCBASE):
         num_particles = particles.shape[0]
 
         while num_accepted_particles < num_particles:
-            # Upperbound for batch size to not exceed simulation budget.
+            # Upperbound for batch size to not exceed simulation budget. Each
+            # candidate uses `num_iid_samples` simulations.
             num_batch = min(
                 num_particles - num_accepted_particles,
-                self.num_simulations - self.simulation_counter,
+                (self.num_simulations - self.simulation_counter) // num_iid_samples,
             )
 
             # Sample from previous population and perturb.
