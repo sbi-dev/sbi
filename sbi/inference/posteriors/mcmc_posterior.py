@@ -797,7 +797,9 @@ class MCMCPosterior(NeuralPosterior):
         def multi_obs_potential(params):
             # Params are of shape (num_chains * num_obs, event).
             all_potentials = potential_function(params)  # Shape: (num_chains, num_obs)
-            return all_potentials.flatten()
+            # Convert once per evaluation: the slice samplers read the log probs one
+            # by one, which is slow for a torch tensor.
+            return tensor2numpy(all_potentials.flatten())
 
         posterior_sampler = SliceSamplerMultiChain(
             init_params=tensor2numpy(initial_params),
