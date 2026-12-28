@@ -271,4 +271,14 @@ class CustomPotentialWrapper(BasePotential):
         Note, x_o is the observation bound with `bind()`.
         """
         with torch.set_grad_enabled(resolve_track_gradients(track_gradients)):
-            return self.potential_fn(theta, self.x_o)
+            log_probs = self.potential_fn(theta, self.x_o)
+
+        num_thetas = theta.shape[:-1].numel()
+        if log_probs.numel() != num_thetas:
+            raise ValueError(
+                "The potential must return one log-probability per theta, but returned "
+                f"shape {tuple(log_probs.shape)} for {num_thetas} thetas. Check that x "
+                "does not broadcast against theta: with several observations, row i of "
+                "x belongs to row i of theta."
+            )
+        return log_probs
