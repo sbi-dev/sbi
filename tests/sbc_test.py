@@ -421,14 +421,17 @@ def test_sbc_ranks_single_x_vi_posterior_with_the_fit_that_drew_the_samples(
         return posterior.log_prob(theta, x=x)
 
     theta = prior.sample((3,))
-    ranks, dap_samples = run_sbc(
-        theta,
-        theta,
-        posterior,
-        num_posterior_samples=10,
-        reduce_fns=[reduce_fn] * num_reduce_fns,
-        show_progress_bar=False,
-    )
+    # Fits run one after another, so asking for workers only warns.
+    with pytest.warns(UserWarning, match="`num_workers` is ignored"):
+        ranks, dap_samples = run_sbc(
+            theta,
+            theta,
+            posterior,
+            num_posterior_samples=10,
+            reduce_fns=[reduce_fn] * num_reduce_fns,
+            num_workers=2,
+            show_progress_bar=False,
+        )
 
     assert num_fits == 3
     # Per x and reduce function: one call for the samples, one for the true theta.
