@@ -53,8 +53,9 @@ def run_sbc(
             string `"marginals"`. Sample-based expected coverage can be recovered
             by setting it to `posterior.log_prob` (as a Callable), or to
             `posterior.potential` for MCMC and rejection posteriors.
-        num_workers: Number of CPU cores to use in parallel. Ignored for a callable
-            `reduce_fns` with a `VIPosterior` that is not amortized.
+        num_workers: Number of CPU cores to use in parallel. This and
+            `use_batched_sampling` are ignored for a callable `reduce_fns` with a
+            `VIPosterior` that is not amortized.
         show_progress_bar: Whether to display a progress bar over SBC runs.
         use_batched_sampling: Whether to use batched sampling for posterior samples.
 
@@ -87,9 +88,24 @@ def run_sbc(
                 "`VIPosterior` that is not amortized.",
                 stacklevel=2,
             )
-        return _run_sbc_one_fit_per_x(
-            thetas, xs, posterior, num_posterior_samples, reduce_fns, show_progress_bar
-        )
+        thetas = posterior._theta_batched(thetas)
+        # `reduce_fns` can read `posterior` or its `q`: fit in place, then restore.
+        state = posterior.__dict__.copy()
+        parameters = list(posterior.q.parameters())  # type: ignore
+        values = [parameter.detach().clone() for parameter in parameters]
+        try:
+            return _run_sbc_one_fit_per_x(
+                thetas,
+                xs,
+                posterior,
+                num_posterior_samples,
+                reduce_fns,
+                show_progress_bar,
+            )
+        finally:
+            posterior.__dict__ = state
+            for parameter, value in zip(parameters, values, strict=True):
+                parameter.data.copy_(value)
 
     # Get posterior samples, batched or parallelized.
     posterior_samples = get_posterior_samples_on_batch(
@@ -124,7 +140,7 @@ def _run_sbc_one_fit_per_x(
 ) -> Tuple[Tensor, Tensor]:
     """Sample and rank each x before the fit to the next x replaces `q`.
 
-    Trains `posterior` in place, so it is left fit to the last x.
+    Trains `posterior` in place; `run_sbc` restores it afterwards.
 
     Args:
         thetas: Ground-truth parameters.

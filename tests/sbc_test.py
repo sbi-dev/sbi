@@ -395,46 +395,78 @@ def test_sbc_keeps_an_amortized_vi_posterior():
     assert posterior._amortized_q is amortized_q
 
 
-@pytest.mark.parametrize("num_reduce_fns", (1, 2))
-def test_sbc_ranks_single_x_vi_posterior_with_the_fit_that_drew_the_samples(
-    num_reduce_fns: int,
-):
-    """A callable `reduce_fns` sees the samples and the true theta under one fit."""
+@pytest.fixture
+def single_x_vi_posterior():
+    """A VIPosterior that is not amortized, with short fits."""
     prior = MultivariateNormal(zeros(2), eye(2))
 
     def potential(theta, x_o):
         return prior.log_prob(theta) - ((theta - x_o) ** 2).sum(-1)
 
     posterior = VIPosterior(potential, prior, q="gaussian")
-    train, num_fits = posterior.train, 0
+    train = posterior.train
 
     def short_train(**kwargs):
-        nonlocal num_fits
-        num_fits += 1
         return train(max_num_iters=2, quality_control=False, **kwargs)
 
     posterior.train = short_train
-    fits_seen = []
+    return posterior
 
-    def reduce_fn(theta, x):
-        fits_seen.append(num_fits)
-        return posterior.log_prob(theta, x=x)
 
-    theta = prior.sample((3,))
+@pytest.mark.parametrize("as_list", (False, True))
+def test_sbc_ranks_single_x_vi_posterior_with_the_fit_that_drew_the_samples(
+    single_x_vi_posterior, as_list: bool
+):
+    """A callable `reduce_fns` sees the samples and the true theta under one fit."""
+    posterior = single_x_vi_posterior
+    train, sample = posterior.train, posterior.sample
+    fitted_xs, expected_ranks = [], []
+
+    def recording_train(**kwargs):
+        fitted_xs.append(posterior.default_x)
+        return train(**kwargs)
+
+    def ranking_sample(*args, **kwargs):
+        samples = sample(*args, **kwargs)
+        # The true theta equals x in this test.
+        true_log_prob = posterior.log_prob(posterior.default_x)
+        expected_ranks.append((posterior.log_prob(samples) < true_log_prob).sum())
+        return samples
+
+    posterior.train, posterior.sample = recording_train, ranking_sample
+    theta = torch.randn(3, 2)
     # Fits run one after another, so asking for workers only warns.
     with pytest.warns(UserWarning, match="`num_workers` is ignored"):
         ranks, dap_samples = run_sbc(
             theta,
             theta,
             posterior,
-            num_posterior_samples=10,
-            reduce_fns=[reduce_fn] * num_reduce_fns,
+            num_posterior_samples=100,
+            reduce_fns=[posterior.log_prob] * 2 if as_list else posterior.log_prob,
             num_workers=2,
             show_progress_bar=False,
         )
 
-    assert num_fits == 3
-    # Per x and reduce function: one call for the samples, one for the true theta.
-    assert fits_seen == [fit for fit in (1, 2, 3) for _ in range(2 * num_reduce_fns)]
-    assert ranks.shape == (3, num_reduce_fns)
+    assert torch.equal(torch.cat(fitted_xs), theta)
+    expected = torch.stack(expected_ranks)[:, None].expand(3, 1 + as_list)
+    assert torch.equal(ranks, expected.float())
     assert dap_samples.shape == theta.shape
+
+
+def test_sbc_restores_single_x_vi_posterior_when_reduce_fn_raises(
+    single_x_vi_posterior,
+):
+    """The caller's posterior keeps its fit and default x."""
+    posterior = single_x_vi_posterior
+    x_o, theta = ones(1, 2), zeros(3, 2)
+    posterior.set_default_x(x_o).train(show_progress_bar=False)
+    log_prob = posterior.log_prob(theta)
+
+    def raising_reduce_fn(theta, x):
+        raise RuntimeError("reduce_fn failed")
+
+    with pytest.raises(RuntimeError, match="reduce_fn failed"):
+        run_sbc(theta, theta, posterior, reduce_fns=raising_reduce_fn)
+
+    assert torch.equal(posterior.default_x, x_o)
+    assert torch.equal(posterior.log_prob(theta), log_prob)
