@@ -965,6 +965,8 @@ class MCMCPosterior(NeuralPosterior):
             progressbar=show_progress_bars and not progress_disabled(),
             param_name=self.param_name,
             device=self._device,
+            # Without a seed, PyMC ignores `torch.manual_seed()`.
+            seed=int(torch.randint(high=2**31, size=(1,))),
             target_accept=target_accept,
         )
         samples = sampler.run()
