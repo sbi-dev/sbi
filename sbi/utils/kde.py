@@ -34,10 +34,8 @@ class KDEWrapper:
             parameters_constrained = parameters_constrained.unsqueeze(0)
         parameters_unconstrained = self.transform(parameters_constrained)
         log_probs = torch.from_numpy(
-            self.kde.score_samples(
-                parameters_unconstrained.detach().cpu().numpy()
-            ).astype(np.float32)
-        ).to(parameters_constrained.device)
+            self.kde.score_samples(parameters_unconstrained.numpy()).astype(np.float32)
+        )
         log_probs += self.transform.log_abs_det_jacobian(
             parameters_constrained, parameters_unconstrained
         )
