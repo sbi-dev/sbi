@@ -436,3 +436,36 @@ def test_direct_mcmc_conditional():
         f"Potential evals have incorrect shape. "
         f"Expected (1, {num_samples}), got {log_p.shape}"
     )
+
+
+def test_resample_given_potential_fn_handles_non_finite_weights():
+    """resample_given_potential_fn handles partial -inf and rejects all -inf weights."""
+    from torch.distributions import transforms as torch_tf
+
+    from sbi.samplers.mcmc.init_strategy import resample_given_potential_fn
+
+    prior = BoxUniform(zeros(2), ones(2))
+
+    # Partial -inf: only the first candidate has finite potential, so it must be picked.
+    def partial_inf_potential(theta: torch.Tensor) -> torch.Tensor:
+        out = torch.full((theta.shape[0],), float("-inf"))
+        out[0] = 0.0
+        return out
+
+    sample = resample_given_potential_fn(
+        prior,
+        partial_inf_potential,
+        torch_tf.identity_transform,
+        num_candidate_samples=5,
+    )
+    assert sample.shape == (1, 2)
+    assert torch.isfinite(sample).all()
+
+    # All -inf: raises a clear ValueError instead of RuntimeError from multinomial.
+    with pytest.raises(ValueError, match="non-finite"):
+        resample_given_potential_fn(
+            prior,
+            lambda t: torch.full((t.shape[0],), float("-inf")),
+            torch_tf.identity_transform,
+            num_candidate_samples=5,
+        )
