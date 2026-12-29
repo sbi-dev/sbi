@@ -104,22 +104,21 @@ def resample_given_potential_fn(
 
         # Norm weights in log space
         log_weights = log_weights.view(-1)
+        if torch.isnan(log_weights).any() or torch.isposinf(log_weights).any():
+            raise ValueError(
+                "Candidate potential values contain NaN or +inf; "
+                "cannot resample MCMC initial state."
+            )
         finite_mask = torch.isfinite(log_weights)
         if not finite_mask.any():
             raise ValueError(
-                "All candidate samples have non-finite potential values; "
+                "All candidate samples have -inf potential values; "
                 "cannot resample MCMC initial state."
             )
         log_weights = log_weights - torch.logsumexp(log_weights[finite_mask], dim=0)
         probs = torch.zeros_like(log_weights)
         probs[finite_mask] = torch.exp(log_weights[finite_mask])
-        probs_sum = probs.sum()
-        if probs_sum <= 0 or not torch.isfinite(probs_sum):
-            raise ValueError(
-                "All candidate samples have zero or non-finite weight; "
-                "cannot resample MCMC initial state."
-            )
-        probs = probs / probs_sum
+        probs = probs / probs.sum()
 
         idxs = torch.multinomial(probs, 1, replacement=False).cpu()
         # Return transformed sample.

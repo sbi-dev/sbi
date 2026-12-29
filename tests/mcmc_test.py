@@ -439,33 +439,39 @@ def test_direct_mcmc_conditional():
 
 
 def test_resample_given_potential_fn_handles_non_finite_weights():
-    """resample_given_potential_fn handles partial -inf and rejects all -inf weights."""
+    """resample_given_potential_fn excludes -inf and rejects all--inf, +inf, and nan."""
     from torch.distributions import transforms as torch_tf
 
     from sbi.samplers.mcmc.init_strategy import resample_given_potential_fn
 
-    prior = BoxUniform(zeros(2), ones(2))
+    candidates = torch.arange(10, dtype=torch.float32).reshape(5, 2)
 
-    # Partial -inf: only the first candidate has finite potential, so it must be picked.
+    class _FixedProposal:
+        def sample(self, sample_shape):
+            return candidates
+
+    proposal = _FixedProposal()
+
+    # Partial -inf: only index 2 has finite potential, so it must be picked.
     def partial_inf_potential(theta: torch.Tensor) -> torch.Tensor:
         out = torch.full((theta.shape[0],), float("-inf"))
-        out[0] = 0.0
+        out[2] = 0.0
         return out
 
     sample = resample_given_potential_fn(
-        prior,
+        proposal,  # type: ignore[arg-type]
         partial_inf_potential,
         torch_tf.identity_transform,
         num_candidate_samples=5,
     )
-    assert sample.shape == (1, 2)
-    assert torch.isfinite(sample).all()
+    assert torch.equal(sample, candidates[2:3])
 
-    # All -inf: raises a clear ValueError instead of RuntimeError from multinomial.
-    with pytest.raises(ValueError, match="non-finite"):
-        resample_given_potential_fn(
-            prior,
-            lambda t: torch.full((t.shape[0],), float("-inf")),
-            torch_tf.identity_transform,
-            num_candidate_samples=5,
-        )
+    # All -inf, +inf, or nan: raise a clear ValueError.
+    for bad_val in (float("-inf"), float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="cannot resample MCMC initial state"):
+            resample_given_potential_fn(
+                proposal,  # type: ignore[arg-type]
+                lambda t, v=bad_val: torch.full((t.shape[0],), v),
+                torch_tf.identity_transform,
+                num_candidate_samples=5,
+            )
