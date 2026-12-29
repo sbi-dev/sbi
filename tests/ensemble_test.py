@@ -245,6 +245,22 @@ def test_ensemble_weights_stable_under_rescaling(weights, expected, dtype):
     assert_close(ensemble.log_prob(theta), expected_log_prob)
 
 
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
+def test_ensemble_weights_accept_mps_tensor():
+    """Transfer accelerator weights before converting them to double precision."""
+    prior = MultivariateNormal(zeros(1), 10 * eye(1))
+    posteriors = [
+        TractablePosterior(
+            PosteriorPotential(MultivariateNormal(tensor([mean]), eye(1)), prior)
+        )
+        for mean in (-2.0, 2.0)
+    ]
+    ensemble = EnsemblePosterior(posteriors, weights=tensor([3.0, 1.0], device="mps"))
+    assert_close(ensemble.weights, tensor([0.75, 0.25]))
+    ensemble.weights = tensor([1.0, 3.0], device="mps")
+    assert_close(ensemble.weights, tensor([0.25, 0.75]))
+
+
 class _GaussianShiftPotential(PosteriorPotential):
     """Potential whose MAP is at the bound `x`."""
 

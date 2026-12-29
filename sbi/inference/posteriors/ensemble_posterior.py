@@ -187,6 +187,9 @@ class EnsemblePosterior(NeuralPosterior):
             weights = torch.ones(self.num_components)
         elif not isinstance(weights, (Tensor, List)):
             raise TypeError
+        if isinstance(weights, Tensor):
+            # Move first: MPS does not support float64 conversion on-device.
+            weights = weights.cpu()
         weights = torch.as_tensor(weights, dtype=torch.float64, device="cpu")
         if (
             weights.shape != (self.num_components,)
