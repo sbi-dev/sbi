@@ -406,18 +406,31 @@ class RatioEstimatorTrainer(NeuralInference[RatioEstimator], ABC):
         The logits are obtained from atomic sets of (theta,x) pairs.
         """
         batch_size = theta.shape[0]
+        if batch_size < 2:
+            raise ValueError(
+                "Expected batch_size >= 2 to sample contrasting theta pairs, "
+                f"got {batch_size}."
+            )
         repeated_x = repeat_rows(x, num_atoms)
 
         # Choose `1` or `num_atoms - 1` thetas from the rest of the batch for each x.
-        probs = ones(batch_size, batch_size) * (1 - eye(batch_size)) / (batch_size - 1)
+        probs = (
+            ones(batch_size, batch_size, device=theta.device)
+            * (1 - eye(batch_size, device=theta.device))
+            / (batch_size - 1)
+        )
 
-        choices = torch.multinomial(probs, num_samples=num_atoms - 1, replacement=False)
+        choices = torch.multinomial(
+            probs,
+            num_samples=num_atoms - 1,
+            replacement=batch_size < num_atoms,
+        )
 
         contrasting_theta = theta[choices]
 
-        atomic_theta = torch.cat((theta[:, None, :], contrasting_theta), dim=1).reshape(
-            batch_size * num_atoms, -1
-        )
+        atomic_theta = torch.cat(
+            (theta.unsqueeze(1), contrasting_theta), dim=1
+        ).reshape(batch_size * num_atoms, *theta.shape[1:])
 
         return self._neural_net(atomic_theta, repeated_x)
 
