@@ -197,6 +197,12 @@ class PyMCSampler:
             # PyMC's Slice keeps the dtype of `w` and writes its tuned widths into
             # it, so integer widths would truncate, possibly to zero.
             step_kwargs["w"] = np.asarray(step_kwargs["w"], dtype=float)
+            # Nor does it check `w`: a zero width freezes the chain silently.
+            if not np.all((step_kwargs["w"] > 0) & np.isfinite(step_kwargs["w"])):
+                raise ValueError(
+                    f"PyMC slice width w must be positive and finite, got "
+                    f"{self._step_kwargs['w']!r}."
+                )
         if self._target_accept is not None and self._step in ("hmc", "nuts"):
             step_kwargs["target_accept"] = self._target_accept
         with self._model:

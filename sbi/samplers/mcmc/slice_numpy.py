@@ -38,7 +38,8 @@ def _bracket_step_out_budget(width: float, max_width: float, rng):
     Returns:
         Bracket width, number of lower steps, number of upper steps.
     """
-    if np.isinf(max_width):
+    # A finite `max_width` so large that the budget overflows does not bind either.
+    if np.isinf(max_width) or np.isinf(max_width // width):
         return width, np.inf, np.inf
     width = min(width, max_width)
     num_steps = int(max_width // width)

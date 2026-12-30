@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import sys
 import warnings
 
 import numpy as np
@@ -348,6 +349,47 @@ def test_slice_np_accepts_numpy_and_torch_scalars(slice_sampler, max_width, tuni
     )
     assert sampler.max_width == 2.0 and type(sampler.max_width) is float
     assert sampler.tuning == 3 and type(sampler.tuning) is int
+
+
+@pytest.mark.parametrize("w", (0, -1.0, float("inf"), [1.0, 0.0]))
+def test_pymc_slice_rejects_invalid_width(w):
+    """A zero width would freeze PyMC's slice chain without an error."""
+    from sbi.samplers.mcmc.pymc_wrapper import PyMCSampler
+
+    sampler = PyMCSampler(
+        potential_fn=lambda theta, track_gradients=False: -0.5 * (theta**2).sum(-1),
+        initvals=np.zeros((1, 2)),
+        step="slice",
+        step_kwargs={"w": w},
+        draws=1,
+        tune=1,
+        chains=1,
+    )
+    with pytest.raises(ValueError, match="positive and finite"):
+        sampler.run()
+
+
+@pytest.mark.parametrize("slice_sampler", (SliceSamplerVectorized, SliceSamplerSerial))
+def test_slice_np_huge_finite_max_width_does_not_overflow(slice_sampler):
+    """A `max_width` whose step budget overflows behaves like `inf`."""
+    sampler = slice_sampler(
+        log_prob_fn=lambda theta: -0.5 * (theta**2).sum(-1),
+        init_params=np.zeros((2, 1)),
+        num_chains=2,
+        max_width=sys.float_info.max,
+        verbose=False,
+    )
+    assert np.all(np.isfinite(sampler.run(3)))
+
+
+def test_method_parameters_accept_any_mapping():
+    """A read-only mapping (like a config object) works and is stored as a dict."""
+    from types import MappingProxyType
+
+    posterior = _gaussian_potential_posterior()
+    posterior.set_mcmc_method("slice_np", MappingProxyType({"max_width": 2.0}))
+    assert posterior.method_parameters == {"max_width": 2.0}
+    assert type(posterior.method_parameters) is dict
 
 
 @pytest.mark.mcmc

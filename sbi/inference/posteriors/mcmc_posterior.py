@@ -2,6 +2,7 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 import inspect
 import warnings
+from collections.abc import Mapping
 from functools import partial
 from math import ceil
 from typing import Any, Callable, Dict, Literal, Optional, Self, Union
@@ -143,8 +144,9 @@ class MCMCPosterior(NeuralPosterior):
                 heavy-tailed or flat potentials as in Neal (2003), so sampling
                 stays unbiased. Pyro and PyMC keys are forwarded unchanged; an
                 invalid one fails when the sampler is built. Arguments that
-                `MCMCPosterior` sets itself (e.g. `potential_fn`, `model`) and
-                `target_accept` (use the argument above) are rejected. The options
+                `MCMCPosterior` sets itself are rejected: `potential_fn`, `model`
+                and `target_accept` (use the argument above) right away, others
+                such as `num_chains` when the sampler is built. The options
                 belong to `method`: `sample()` with another method does not use
                 them (except between `slice_np` and `slice_np_vectorized`), and
                 `set_mcmc_method()` switches method and options together.
@@ -1231,10 +1233,11 @@ def _check_method_parameters(method: str, method_parameters: Any) -> None:
         method_parameters: Keyword arguments for the sampler backend.
 
     Raises:
-        TypeError: If `method_parameters` is not a dict with str keys.
+        TypeError: If `method_parameters` is not a mapping with str keys.
         ValueError: If a key is not supported, reserved, or a slice value invalid.
     """
-    if not isinstance(method_parameters, dict) or not all(
+    # Any mapping, e.g. an OmegaConf `DictConfig` from a config file.
+    if not isinstance(method_parameters, Mapping) or not all(
         isinstance(key, str) for key in method_parameters
     ):
         raise TypeError(
