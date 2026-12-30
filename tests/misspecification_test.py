@@ -234,6 +234,18 @@ def test_marginal_log_prob_x_space(D: int, N: int):
     )
 
 
+def test_log_prob_p_value_is_never_zero():
+    """The p-value counts x_o as one draw under H_0, so it is never 0."""
+    estimator = dist.MultivariateNormal(torch.zeros(2), torch.eye(2))
+    x_val = estimator.sample((200,))
+    x_o = torch.tensor([[50.0, 50.0]])
+
+    p_val, reject_H0 = calc_misspecification_logprob(x_val, x_o, estimator)
+
+    assert p_val == pytest.approx(1 / 201)
+    assert reject_H0
+
+
 def test_mmd_embedding_mode_requires_trained_inference():
     """An untrained trainer must raise a `ValueError`, not crash."""
     x = torch.randn(10, 2)

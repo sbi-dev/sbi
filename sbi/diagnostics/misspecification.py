@@ -251,7 +251,7 @@ def _log_prob_hypothesis_test(
 ):
     """Perform a hypothesis test to check if log_prob_xo is unusually low.
 
-    The lo_prob_xo is compared to the given log probabilities from the distribution.
+    The log_prob_xo is compared to the given log probabilities from the distribution.
 
     Args:
         log_probs: array-like, log probabilities of known samples
@@ -259,11 +259,11 @@ def _log_prob_hypothesis_test(
         alpha: significance level (default 0.05)
 
     Returns:
-        - p_value: float, proportion of log_probs below log_prob_xo
+        - p_value: float, ``(1 + #{log_probs <= log_prob_xo}) / (1 + len(log_probs))``
         - reject_H0: bool, whether to reject H0 at the given alpha level
     """
-    # Compute empirical CDF value (proportion of samples with lower log prob)
-    p_value = (log_probs <= log_prob_xo).float().mean()
+    # x_o counts as one draw under H_0, so the p-value is never 0.
+    p_value = (1 + (log_probs <= log_prob_xo).sum()) / (1 + log_probs.shape[0])
 
     # Reject H0 if p_value is below the significance level
     reject_H0 = p_value < alpha
@@ -279,19 +279,22 @@ def calc_misspecification_logprob(
 ):
     """Perform hypothesis test to check if ``estimator.log_prob(x_o)`` is unusually low.
 
-    The ``estimator.log_prob(x_o)`` logcompared to the log probabilities of samples
+    The ``estimator.log_prob(x_o)`` is compared to the log probabilities of samples
     in ``x_val``. First it performs a c2st check of the `estimator`
     using ``x_val``, and warns the user if c2st is poor as test
     results might not be meaningful.
 
     Args:
-        x_val: array-like, known samples to compute baseline logprobs
+        x_val: simulations the estimator was not trained on, to compute the baseline
+            log probabilities. Do not pass the training data: where the estimator
+            overfits, their log probabilities are too high, and the test rejects
+            well-specified observations more often than ``alpha``.
         x_o: array-like, the test sample or the observation
         estimator: marginal distribution estimator
         alpha: significance level (default 0.05)
 
     Returns:
-        - p_value: float, proportion of log_probs below log_prob_xo
+        - p_value: float, ``(1 + #{log_probs_val <= log_prob_xo}) / (1 + len(x_val))``
         - reject_H0: bool, whether to reject H0 at the given alpha level
     """
     # first do a c2st check and raise Warning if c2st is high (bad)
