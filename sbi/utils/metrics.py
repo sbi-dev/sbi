@@ -329,6 +329,14 @@ def biased_mmd(x: Tensor, y: Tensor, scale: Optional[float] = None):
     x, y = _as_2d_samples(x, y)
     nx, ny = x.shape[0], y.shape[0]
 
+    # FP16 can overflow when squaring distances or summing kernel values,
+    # and cannot represent the bandwidth floor for repeated samples.
+    output_dtype = None
+    if x.dtype == torch.float16 or y.dtype == torch.float16:
+        output_dtype = torch.promote_types(x.dtype, y.dtype)
+        compute_dtype = torch.promote_types(output_dtype, torch.float32)
+        x, y = x.to(compute_dtype), y.to(compute_dtype)
+
     def f(a, b):
         return torch.sum((a[None, ...] - b[:, None, :]) ** 2, dim=-1).reshape(-1)
 
@@ -353,7 +361,8 @@ def biased_mmd(x: Tensor, y: Tensor, scale: Optional[float] = None):
 
     # The estimate is non-negative, but rounding can make it slightly negative when the
     # samples are (almost) the same, which would give a NaN from the square root.
-    return torch.sqrt(torch.clamp(mmd_square, min=0.0))
+    mmd = torch.sqrt(torch.clamp(mmd_square, min=0.0))
+    return mmd.to(output_dtype) if output_dtype is not None else mmd
 
 
 def biased_mmd_hypothesis_test(x: Tensor, y: Tensor, alpha=0.05):
