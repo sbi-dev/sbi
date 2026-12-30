@@ -952,6 +952,7 @@ class TransformerEmbedding(nn.Module):
             input = input.unsqueeze(-1)  # (B, T, 1)
             input = self.scalar_projection(input)  # (B, T, feature_space_dim)
 
+        padding_mask = attention_mask
         if self.is_causal:
             dtype, device = input.dtype, input.device
 
@@ -983,6 +984,19 @@ class TransformerEmbedding(nn.Module):
                         attention_mask,
                         key,
                     )
+        elif padding_mask is not None and not self.config["vit"]:
+            # Without the causal triangle, padding still has to be hidden from every
+            # query, so the mask only suppresses padded keys.
+            attention_mask = torch.zeros(
+                input.shape[0],
+                1,
+                input.shape[1],
+                input.shape[1],
+                dtype=input.dtype,
+                device=input.device,
+            ).masked_fill(
+                padding_mask[:, None, None, :] == 0, torch.finfo(input.dtype).min
+            )
         else:
             attention_mask = None
 
@@ -999,4 +1013,16 @@ class TransformerEmbedding(nn.Module):
 
         hidden_states = self.norm(hidden_states)
 
-        return self.aggregator(hidden_states[:, -1, :])
+        if padding_mask is None or self.config["vit"]:
+            last_hidden_state = hidden_states[:, -1, :]
+        else:
+            # Read the embedding from the last real token, so that right padding
+            # does not leak into the output.
+            is_real = padding_mask != 0
+            last_real = is_real.shape[1] - 1 - is_real.flip(1).int().argmax(dim=1)
+            batch_index = torch.arange(
+                hidden_states.shape[0], device=hidden_states.device
+            )
+            last_hidden_state = hidden_states[batch_index, last_real]
+
+        return self.aggregator(last_hidden_state)
