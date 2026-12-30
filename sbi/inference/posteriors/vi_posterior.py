@@ -37,6 +37,7 @@ from sbi.inference.potentials.base_potential import BasePotential, CustomPotenti
 from sbi.neural_nets.estimators.zuko_flow import ZukoUnconditionalFlow
 from sbi.neural_nets.factory import ZukoFlowType
 from sbi.neural_nets.net_builders.flow import (
+    _zuko_hidden_layers,
     build_zuko_flow,
     build_zuko_unconditional_flow,
 )
@@ -1335,7 +1336,11 @@ class VIPosterior(NeuralPosterior):
             stop_after_iters: Stop training after this many iterations without
                 improvement in validation loss.
             show_progress_bar: Whether to show progress.
-            retrain_from_scratch: If True, rebuild the flow from scratch.
+            retrain_from_scratch: If True, rebuild the flow from scratch. If False, a
+                second call trains the existing flow further, and raises if
+                `flow_type`, `num_transforms`, `hidden_features`, `z_score_theta` or
+                `z_score_x`, passed directly or in `params`, differ from the settings
+                that flow was built with.
             flow_type: Flow architecture for the variational distribution.
                 Use ZukoFlowType.NSF, ZukoFlowType.MAF, etc., or a string.
                 If None, uses `params.q`, else the flow passed as `q` to the
@@ -1367,7 +1372,8 @@ class VIPosterior(NeuralPosterior):
                 when given, else the posterior's `vi_method`. `params.vi_method`
                 applies to this call only.
             ValueError: If, with a `RestrictedPrior`, q draws a parameter where the
-                potential is -inf.
+                potential is -inf, or if a further call asks for another flow than the
+                existing one without `retrain_from_scratch=True`.
         """
         vi_method = self.vi_method
         if params is not None and params.vi_method is not None:
@@ -1380,27 +1386,40 @@ class VIPosterior(NeuralPosterior):
             )
 
         builds_q = self._amortized_q is None or retrain_from_scratch
-        # Resolve parameters: explicit args > params dataclass > instance attrs
+        settings: Dict[str, Any] = dict(
+            num_transforms=num_transforms,
+            hidden_features=hidden_features,
+            z_score_theta=z_score_theta,
+            z_score_x=z_score_x,
+        )
+        # Explicit args > params dataclass > instance attrs. An existing q has its own
+        # settings, so only the ones asked for in this call are compared with it.
+        for name in settings:
+            if settings[name] is None and params is not None:
+                settings[name] = getattr(params, name)
+            if settings[name] is None and builds_q:
+                settings[name] = getattr(self, f"_{name}")
+        if settings["hidden_features"] is not None:
+            settings["hidden_features"] = _zuko_hidden_layers(
+                settings["hidden_features"]
+            )
         if builds_q or flow_type is not None or (params is not None and params.q):
-            flow_type = self._resolve_amortized_flow_type(flow_type, params)
-        if params is not None:
-            if num_transforms is None:
-                num_transforms = params.num_transforms
-            if hidden_features is None:
-                hidden_features = params.hidden_features
-            if z_score_theta is None:
-                z_score_theta = params.z_score_theta
-            if z_score_x is None:
-                z_score_x = params.z_score_x
-
-        if num_transforms is None:
-            num_transforms = self._num_transforms
-        if hidden_features is None:
-            hidden_features = self._hidden_features
-        if z_score_theta is None:
-            z_score_theta = self._z_score_theta
-        if z_score_x is None:
-            z_score_x = self._z_score_x
+            settings["flow_type"] = self._resolve_amortized_flow_type(flow_type, params)
+        if not builds_q:
+            assert self._amortized_q is not None
+            built = self._amortized_q.build_settings
+            changed = [
+                f"{name}={value} (built with {built.get(name, 'an unknown value')})"
+                for name, value in settings.items()
+                if value is not None and value != built.get(name)
+            ]
+            if changed:
+                raise ValueError(
+                    "The amortized q is already built, and training it further cannot "
+                    f"change {', '.join(changed)}. Pass retrain_from_scratch=True to "
+                    "build a new q, or leave these settings (or `params`) out to keep "
+                    "the existing one."
+                )
 
         # Detached: a simulator's autograd graph would break the second backward pass.
         theta = atleast_2d_float32_tensor(theta).detach().to(self._device)
@@ -1497,15 +1516,8 @@ class VIPosterior(NeuralPosterior):
 
         # A separate flow (z-scored on training data), so a failed fit changes nothing.
         if builds_q:
-            q = self._build_conditional_flow(
-                theta_train,
-                x_train,
-                flow_type=flow_type,
-                num_transforms=num_transforms,
-                hidden_features=hidden_features,
-                z_score_theta=z_score_theta,
-                z_score_x=z_score_x,
-            )
+            q = self._build_conditional_flow(theta_train, x_train, **settings)
+            q.build_settings = settings
         else:
             assert self._amortized_q is not None
             if x.shape[1:] != self._amortized_q.condition_shape:

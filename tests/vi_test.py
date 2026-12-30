@@ -694,6 +694,39 @@ def test_samples_and_log_prob_respect_a_restricted_prior():
         posterior.sample((1,), x=zeros(1, 1))
 
 
+def test_flow_log_prob_takes_float64_theta():
+    prior = BoxUniform(zeros(2), ones(2))
+    posterior = VIPosterior(FakePotential(prior=prior), prior, q="nsf")
+    posterior.train(x=zeros(1, 2), **TRAIN_KWARGS)
+    theta = torch.tensor([[0.2, 0.7], [0.5, 1.5]])
+
+    log_prob = posterior.log_prob(theta.double())
+
+    assert torch.allclose(log_prob.float(), posterior.log_prob(theta), atol=1e-5)
+
+
+@pytest.mark.parametrize("independent", [True, False])
+def test_custom_q_log_prob_on_the_edge_and_outside_of_the_support(independent: bool):
+    """A custom q has density zero at 0 and below for a positive prior, also when it
+    validates its arguments."""
+    prior = Independent(Gamma(2 * ones(2), ones(2)), 1)
+    loc, scale = zeros(2, requires_grad=True), ones(2, requires_grad=True)
+    q = Normal(loc, scale, validate_args=True)
+    if independent:
+        q = Independent(q, 1, validate_args=True)
+    posterior = VIPosterior(
+        FakePotential(prior=prior), prior, q=q, parameters=[loc, scale]
+    )
+    posterior.train(x=zeros(1, 2), **TRAIN_KWARGS)
+
+    # In float32, 1e-50 would be 0.
+    theta = torch.tensor([[1e-50, 1.0], [0.0, 1.0], [-0.5, 1.0]], dtype=torch.float64)
+    log_prob = posterior.log_prob(theta)
+
+    assert torch.isfinite(log_prob[0])
+    assert torch.isneginf(log_prob[1:]).all()
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_parameters_outside_q_and_its_base_must_be_passed(nested: bool):
     """sbi only looks on `q` and its base, so anything else must fail loudly.
@@ -1834,6 +1867,68 @@ def test_amortized_vi_builds_the_flow_given_as_q(monkeypatch, q, params, expecte
         theta, theta, max_num_iters=1, show_progress_bar=False, params=params
     )
     assert built == [expected]
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        dict(flow_type="maf"),
+        dict(num_transforms=2),
+        dict(hidden_features=[8, 8, 8]),
+        dict(z_score_theta="none"),
+        dict(z_score_x="none"),
+        dict(
+            params=VIPosteriorParameters(q="maf", num_transforms=1, hidden_features=8)
+        ),
+    ],
+    ids=lambda changed: next(iter(changed)),
+)
+def test_resumed_amortized_vi_rejects_another_flow(changed):
+    """Training an amortized q further cannot change its flow, also in a copy."""
+    posterior, prior = _fast_amortized_posterior()
+    copy = VIPosterior(posterior.potential_fn, prior, q=posterior)
+    theta = prior.sample((100,))
+    kwargs = dict(max_num_iters=1, show_progress_bar=False)
+
+    for candidate in (posterior, copy):
+        with pytest.raises(ValueError, match="retrain_from_scratch=True"):
+            candidate.train_amortized(theta, theta, **changed, **kwargs)
+    posterior.train_amortized(
+        theta, theta, retrain_from_scratch=True, **changed, **kwargs
+    )
+    # The new flow's own settings can be repeated.
+    posterior.train_amortized(theta, theta, **changed, **kwargs)
+
+
+def test_resumed_amortized_vi_accepts_the_settings_of_its_flow():
+    """Repeating the settings trains further; an int width equals two such layers."""
+    posterior, prior = _fast_amortized_posterior()
+    theta = prior.sample((100,))
+    kwargs = dict(max_num_iters=1, show_progress_bar=False)
+
+    posterior.train_amortized(theta, theta, **kwargs)
+    posterior.train_amortized(
+        theta,
+        theta,
+        flow_type=ZukoFlowType.NSF,
+        hidden_features=(8, 8),
+        params=VIPosteriorParameters(q="nsf", num_transforms=1),
+        **kwargs,
+    )
+
+
+def test_resumed_amortized_vi_from_an_older_pickle():
+    """Older sbi versions did not save the flow's settings: the flow trains further,
+    but a requested setting cannot be checked and raises."""
+    posterior, prior = _fast_amortized_posterior()
+    del posterior._amortized_q.build_settings
+    theta = prior.sample((100,))
+
+    loaded = pickle.loads(pickle.dumps(posterior))
+    kwargs = dict(max_num_iters=1, show_progress_bar=False)
+    loaded.train_amortized(theta, theta, **kwargs)
+    with pytest.raises(ValueError, match="built with an unknown value"):
+        loaded.train_amortized(theta, theta, num_transforms=1, **kwargs)
 
 
 @pytest.mark.parametrize("amortized", [False, True])
