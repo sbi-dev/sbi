@@ -254,6 +254,21 @@ def _mmd_lengthscale(
     return scale
 
 
+def _pairwise_squared_distances(
+    a: Tensor, b: Tensor, max_num_elements: int = 1_000_000
+) -> Tensor:
+    """Return the squared distances between all rows, of shape (len(b), len(a)).
+
+    The differences per feature take `a.shape[1]` times the memory of the result, so
+    they are computed for a few rows of `b` at a time.
+    """
+    chunk_size = max(1, max_num_elements // max(1, a.numel()))
+    return torch.cat([
+        torch.sum((a[None, ...] - chunk[:, None, :]) ** 2, dim=-1)
+        for chunk in b.split(chunk_size)
+    ])
+
+
 def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
     """Unbiased approximation of the squared maximum-mean discrepancy (MMD) [1].
     The sample-based MMD relies on kernel evaluations between x_i and y_i. This
@@ -279,14 +294,13 @@ def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
     )
 
     def f(a, b, diag=False):
+        squared_distances = _pairwise_squared_distances(a, b)
         if diag:
-            return torch.sum((a[None, ...] - b[:, None, :]) ** 2, dim=-1).reshape(-1)
+            return squared_distances.reshape(-1)
         else:
             m, n = a.shape[0], b.shape[0]
             ix = torch.tril_indices(m, n, offset=-1)
-            return torch.sum(
-                (a[None, ...] - b[:, None, :]) ** 2, dim=-1, keepdim=False
-            )[ix[0, :], ix[1, :]].reshape(-1)
+            return squared_distances[ix[0, :], ix[1, :]].reshape(-1)
 
     xx = f(x, x)
     xy = f(x, y, diag=True)
@@ -330,7 +344,7 @@ def biased_mmd(x: Tensor, y: Tensor, scale: Optional[float] = None):
     nx, ny = x.shape[0], y.shape[0]
 
     def f(a, b):
-        return torch.sum((a[None, ...] - b[:, None, :]) ** 2, dim=-1).reshape(-1)
+        return _pairwise_squared_distances(a, b).reshape(-1)
 
     xx = f(x, x)
     xy = f(x, y)
@@ -799,7 +813,11 @@ def mmd_distance(x_o: Tensor, x: Tensor, scale: Optional[float] = None) -> Tenso
     """
 
     dist_fn = partial(unbiased_mmd_squared, scale=scale)
-    return torch.vmap(dist_fn, in_dims=(None, 0))(x_o, x)
+    # As many datasets at once as keep the pairwise differences below 1e7 numbers.
+    largest = max(x_o.shape[0], x.shape[1])
+    limit = max(1, 10_000_000 // max(1, largest**2 * x_o.shape[-1]))
+    chunk_size = limit if x.shape[0] > limit else None
+    return torch.vmap(dist_fn, in_dims=(None, 0), chunk_size=chunk_size)(x_o, x)
 
 
 def wasserstein_distance(
