@@ -29,7 +29,12 @@ from sbi.neural_nets.estimators.shape_handling import (
 )
 from sbi.samplers.ode_solvers import build_neural_ode
 from sbi.sbi_types import TorchTransform
-from sbi.utils.sbiutils import ImproperEmpirical, mcmc_transform, within_support
+from sbi.utils.sbiutils import (
+    ImproperEmpirical,
+    log_prob_within_support,
+    mcmc_transform,
+    within_support,
+)
 from sbi.utils.torchutils import ensure_theta_batched
 
 
@@ -336,9 +341,12 @@ class VectorFieldBasedPotential(BasePotential):
                 )
                 # Apply the adjustment for iid observations i.e. we have to subtract
                 # (num_iid-1) times the log prior.
-                log_probs = iid_posteriors_prob - (num_iid - 1) * self.prior.log_prob(
-                    theta_density_estimator
+                # Outside of the prior support, the log prob is masked below.
+                log_prior = log_prob_within_support(
+                    self.prior, theta_density_estimator
                 ).squeeze(-1)
+                log_prior = torch.where(torch.isneginf(log_prior), 0.0, log_prior)
+                log_probs = iid_posteriors_prob - (num_iid - 1) * log_prior
             else:
                 log_probs = self.flow.log_prob(flow_input)
                 if compose:

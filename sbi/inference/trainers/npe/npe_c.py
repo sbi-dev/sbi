@@ -35,6 +35,7 @@ from sbi.utils import (
     del_entries,
     repeat_rows,
 )
+from sbi.utils.sbiutils import log_prob_within_support
 from sbi.utils.torchutils import assert_all_finite
 
 _DEGENERATE_MOG_LOSS_MSG = (
@@ -428,8 +429,15 @@ class NPE_C(PosteriorEstimatorTrainer):
         )
 
         # Get (batch_size * num_atoms) log prob prior evals.
-        log_prob_prior = self._prior.log_prob(atomic_theta)
+        log_prob_prior = log_prob_within_support(self._prior, atomic_theta)
         log_prob_prior = log_prob_prior.reshape(batch_size, num_atoms)
+        if torch.isneginf(log_prob_prior).any():
+            raise ValueError(
+                "Some of the parameters passed to `append_simulations()` lie outside "
+                "of the support of the prior. The atomic loss divides by the prior "
+                "density, which is zero there. Remove these simulations, or use a "
+                "prior that covers them."
+            )
         assert_all_finite(log_prob_prior, "prior eval")
 
         # Evaluate large batch giving (batch_size * num_atoms) log prob posterior evals.

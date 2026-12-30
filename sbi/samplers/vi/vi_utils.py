@@ -25,7 +25,12 @@ from torch.nn import Module
 
 from sbi.neural_nets.estimators.zuko_flow import ZukoFlow, ZukoUnconditionalFlow
 from sbi.sbi_types import Shape, TorchTransform, VariationalDistribution
-from sbi.utils.sbiutils import CallableTransform, _apply_to_transform
+from sbi.utils.sbiutils import (
+    CallableTransform,
+    _apply_to_transform,
+    _within_base_support,
+    support_bijection,
+)
 from sbi.utils.torchutils import _base_recursor
 
 _CopyableT = TypeVar("_CopyableT")
@@ -418,9 +423,9 @@ def check_sample_shape_and_support(q: Distribution, prior: Distribution) -> None
     except (NotImplementedError, AttributeError):
         has_support = False
     if has_support:
-        assert all(
-            prior.support.check(samples)  # type: ignore
-        ), "The support of q must match that of the prior"
+        assert _within_base_support(prior, samples).all(), (
+            "The support of q must match that of the prior"
+        )
     assert samples.shape == samples_prior.shape, (
         "sample_shape and event_shape or batch_shape do not match."
     )
@@ -512,7 +517,10 @@ class AdaptedVariationalDistribution(Distribution):
                 )
             self._source = base
 
-        if hasattr(prior, "support") and q.support != prior.support:
+        # A derived support, e.g. of a shifted prior, differs from the declared one.
+        if hasattr(prior, "support") and (
+            q.support != prior.support or support_bijection(prior) is not None
+        ):
             if isinstance(q, TransformedDistribution):
                 q = TransformedDistribution(
                     q.base_dist, list(q.transforms) + [link_transform]

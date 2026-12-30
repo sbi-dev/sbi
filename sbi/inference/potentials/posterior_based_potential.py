@@ -23,6 +23,7 @@ from sbi.neural_nets.estimators.shape_handling import (
 )
 from sbi.sbi_types import TorchTransform
 from sbi.utils.sbiutils import (
+    log_prob_within_support,
     mcmc_transform,
     within_support,
 )
@@ -198,9 +199,10 @@ class PosteriorBasedPotential(BasePotential):
                     theta_expanded, condition=x_iid
                 )
                 posterior_log_prob = iid_log_probs.sum(dim=1)
-                posterior_log_prob = posterior_log_prob - (
-                    num_iid - 1
-                ) * self.prior.log_prob(theta)
+                # Outside of the prior support, the potential is masked below.
+                log_prior = log_prob_within_support(self.prior, theta)
+                log_prior = torch.where(in_prior_support, log_prior, 0.0)
+                posterior_log_prob = posterior_log_prob - (num_iid - 1) * log_prior
             else:
                 x = reshape_to_batch_event(
                     self.x_o,

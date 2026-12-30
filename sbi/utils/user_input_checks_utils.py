@@ -165,7 +165,7 @@ def convert_distribution_to_float32(dist: Distribution) -> Distribution:
                 return rebuilt
         except Exception:
             pass
-    return PytorchReturnTypeWrapper(dist, return_type=float32, validate_args=False)
+    return PytorchReturnTypeWrapper(dist, return_type=float32)
 
 
 class CustomPriorWrapper(Distribution):

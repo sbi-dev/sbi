@@ -3,6 +3,7 @@
 
 """Various PyTorch utility functions."""
 
+import copy
 import os
 import warnings
 from itertools import chain
@@ -1025,11 +1026,48 @@ def unwrap_mixture_support(
     except NotImplementedError:
         return support
     if probe_shape != probe.shape:
+        shared = _shared_component_support(component_support)
+        if shared is not None:
+            return shared
         raise ValueError(
             "The support of this mixture prior depends on the parameters of its "
             "components, e.g. the bounds of uniform components or the scale of "
-            "Pareto components. sbi supports mixture priors only when the support "
-            "of the components is fixed, e.g. Gaussian, LogNormal or Gamma "
-            "components."
+            "Pareto components. sbi supports mixture priors only when the components "
+            "share one support, e.g. Gaussian, LogNormal or Gamma components."
         )
     return component_support
+
+
+def _shared_component_support(
+    support: constraints.Constraint, event_dim: int = 0
+) -> Optional[constraints.Constraint]:
+    """Return the support of one mixture component if all components have the same.
+
+    Args:
+        support: Support of the components, with bounds of shape
+            `(*batch_shape, num_components, *event_shape)`.
+        event_dim: Number of event axes of the bounds.
+
+    Returns:
+        The support without the component axis, or None if the bounds differ between
+        the components.
+    """
+    if isinstance(support, constraints.independent):
+        base = _shared_component_support(
+            support.base_constraint, event_dim + support.reinterpreted_batch_ndims
+        )
+        if base is None:
+            return None
+        return constraints.independent(base, support.reinterpreted_batch_ndims)
+    # The component axis is the last batch axis, e.g. the first of two axes for
+    # `Independent(Uniform)` components and the last for a mixture per parameter.
+    component_axis = -1 - event_dim
+    shared = copy.copy(support)
+    for name, bound in vars(support).items():
+        if not isinstance(bound, Tensor) or bound.dim() <= event_dim:
+            continue
+        first = bound.select(component_axis, 0)
+        if not (bound == first.unsqueeze(component_axis)).all():
+            return None
+        setattr(shared, name, first)
+    return shared
