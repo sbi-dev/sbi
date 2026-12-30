@@ -427,10 +427,11 @@ class SMCABC(ABCBASE):
         assert_all_finite(self.x_o, "Observed data x_o")
 
         distances = self.distance(self.x_o, x)
-        sortidx = torch.argsort(distances)
-        particles = theta[sortidx][:num_particles]
+        # Index with the accepted only: a slice of all sorted rows keeps them alive.
+        sortidx = torch.argsort(distances)[:num_particles]
+        particles = theta[sortidx]
         # Take last accepted distance as epsilon.
-        initial_epsilon = distances[sortidx][num_particles - 1].item()
+        initial_epsilon = distances[sortidx][-1].item()
 
         if not math.isfinite(initial_epsilon):
             initial_epsilon = 1e8
@@ -438,8 +439,8 @@ class SMCABC(ABCBASE):
         return (
             particles,
             initial_epsilon,
-            distances[sortidx][:num_particles],
-            x[sortidx][:num_particles],
+            distances[sortidx],
+            x[sortidx],
         )
 
     def _sample_next_population(
