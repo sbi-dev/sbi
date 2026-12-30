@@ -42,6 +42,9 @@ def get_1d_marginal_peaks_from_kde(
     num_workers = min(num_workers, samples.shape[1])
 
     def get_max(s):
+        # A KDE needs spread in the samples, a constant marginal peaks at its value.
+        if s.min() == s.max():
+            return s[0]
         # get KDE
         kde = gaussian_kde(s, bw_method=bw_method)
         # Sample candidates and get log probs

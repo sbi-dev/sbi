@@ -74,3 +74,12 @@ def test_1d_marginals_peaks_from_kde(num_candidates):
 
     peaks = get_1d_marginal_peaks_from_kde(samples, num_candidates=num_candidates)
     assert torch.allclose(peaks, torch.ones(num_dim), atol=1e-1)
+
+
+def test_1d_marginals_peaks_from_kde_constant_dim():
+    samples = torch.randn(1_000, 2)
+    samples[:, 1] = 1.0
+
+    peaks = get_1d_marginal_peaks_from_kde(samples, num_candidates=1_000)
+    assert peaks[1] == 1.0
+    assert torch.abs(peaks[0]) < 0.5
