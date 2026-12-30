@@ -153,6 +153,53 @@ def test_slice_np_serial_thins_once(monkeypatch):
     assert len(num_updates) == num_dim * (tuning + num_steps)
 
 
+def _potential_nan_below_zero(theta, x_o):
+    """Log-density with its maximum at 1, and NaN below 0 as from `sqrt(theta)`."""
+    return -50.0 * (torch.sqrt(theta[:, 0]) - 1.0) ** 2
+
+
+@pytest.mark.mcmc
+@pytest.mark.parametrize("method", ("slice_np", "slice_np_vectorized"))
+@pytest.mark.parametrize("init_strategy", ("resample", "sir"))
+def test_slice_np_never_samples_where_the_potential_is_nan(method, init_strategy):
+    """A potential that is NaN on part of the prior is sampled as if -inf there."""
+    posterior = MCMCPosterior(
+        _potential_nan_below_zero,
+        proposal=BoxUniform(-ones(1), 3 * ones(1)),
+        method=method,
+        init_strategy=init_strategy,
+        num_chains=4,
+        warmup_steps=50,
+        thin=1,
+    ).set_default_x(zeros(1, 1))
+
+    samples = posterior.sample((2000,), show_progress_bars=False)
+
+    grid = torch.linspace(0, 3, 10_000).unsqueeze(1)
+    weights = _potential_nan_below_zero(grid, None).softmax(0)
+    mean = weights @ grid[:, 0]
+    std = (weights @ (grid[:, 0] - mean) ** 2).sqrt()
+    assert (samples >= 0).all()
+    assert torch.allclose(samples.mean(), mean, atol=0.05)
+    assert torch.allclose(samples.std(), std, atol=0.05)
+
+
+@pytest.mark.mcmc
+@pytest.mark.parametrize("method", ("slice_np", "slice_np_vectorized"))
+def test_slice_np_raises_when_a_chain_starts_where_the_potential_is_nan(method):
+    """From such a start, the bracket would step out forever."""
+    posterior = MCMCPosterior(
+        _potential_nan_below_zero,
+        proposal=BoxUniform(-ones(1), -0.5 * ones(1)),
+        method=method,
+        init_strategy="proposal",
+        num_chains=2,
+    ).set_default_x(zeros(1, 1))
+
+    with pytest.raises(RuntimeError, match="2 of 2 MCMC chains"):
+        posterior.sample((10,), show_progress_bars=False)
+
+
 def test_mcmc_method_sets_the_sampling_method():
     prior = BoxUniform(-ones(2), ones(2))
     posterior = MCMCPosterior(
@@ -308,6 +355,25 @@ def test_latest_sample_raises_when_more_chains_than_stored():
 
 
 @pytest.mark.mcmc
+def test_latest_sample_raises_for_another_x():
+    """The chains of one x are no valid start for another x without long warmup."""
+    prior = BoxUniform(low=-2 * ones(2), high=2 * ones(2))
+    posterior = build_from_potential(
+        lambda theta, x: -((theta - x) ** 2).sum(axis=-1), prior, x=zeros(1, 2)
+    )
+    kwargs = dict(num_chains=2, show_progress_bars=False)
+    posterior.sample((4,), x=ones(1, 2), **kwargs)
+
+    last_sampler = posterior.posterior_sampler
+
+    with pytest.raises(ValueError, match="sampled another x"):
+        posterior.sample((4,), x=-ones(1, 2), init_strategy="latest_sample", **kwargs)
+    assert posterior.posterior_sampler is last_sampler  # for its diagnostics
+
+    posterior.sample((4,), x=ones(1, 2), init_strategy="latest_sample", **kwargs)
+
+
+@pytest.mark.mcmc
 def test_latest_sample_batched_continues_each_x_own_chains():
     """Each x of `sample_batched` continues its own chains, also with fewer chains."""
     prior = BoxUniform(low=-2 * ones(2), high=2 * ones(2))
@@ -326,6 +392,16 @@ def test_latest_sample_batched_continues_each_x_own_chains():
         x, "latest_sample", 2, num_workers=1, show_progress_bars=False
     )
     assert torch.equal(initial_params, stored[[0, 1, 3, 4]])
+
+    # Six states are stored, but the limit is per x.
+    with pytest.raises(ValueError, match="has 3 chain state.* per x"):
+        posterior.sample_batched((5,), x=x, num_chains=4, init_strategy="latest_sample")
+
+    # States belong to the x they were sampled for, not to a row.
+    with pytest.raises(ValueError, match="another order"):
+        posterior.sample_batched(
+            (5,), x=x.flip(0), num_chains=3, init_strategy="latest_sample"
+        )
 
     # The stored chains belong to two x; a single x cannot continue them.
     with pytest.raises(ValueError, match="sampled 2 x"):

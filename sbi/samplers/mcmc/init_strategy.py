@@ -102,11 +102,12 @@ def resample_given_potential_fn(
         log_weights = torch.cat(log_weights)
         init_param_candidates = torch.cat(init_param_candidates)
 
+        # NaN and +inf count as zero weight. One of them would make all weights NaN.
+        log_weights[~torch.isfinite(log_weights)] = float("-inf")
+
         # Norm weights in log space
         log_weights -= torch.logsumexp(log_weights, dim=0)
         probs = torch.exp(log_weights.view(-1))
-        probs[torch.isnan(probs)] = 0.0
-        probs[torch.isinf(probs)] = 0.0
         probs /= probs.sum()
 
         idxs = torch.multinomial(probs, 1, replacement=False).cpu()

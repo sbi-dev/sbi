@@ -21,7 +21,7 @@ def transformed_potential(
     """Return potential after a transformation by adding the log-abs-determinant.
 
     In addition, this function takes care of moving the parameters to the correct
-    device.
+    device, and returns -inf where the potential is NaN.
 
     Args:
         theta:  Parameters $\theta$ in transformed space.
@@ -45,7 +45,11 @@ def transformed_potential(
     posterior_potential_transformed = posterior_potential.to(device) - log_abs_det.to(
         device
     )
-    return posterior_potential_transformed
+    # Comparisons with NaN are always false, so the slice samplers would accept every
+    # location where the potential is NaN. As -inf, all samplers reject it.
+    return posterior_potential_transformed.masked_fill(
+        posterior_potential_transformed.isnan(), float("-inf")
+    )
 
 
 def pyro_potential_wrapper(theta: Dict[str, Tensor], potential: Callable) -> Callable:

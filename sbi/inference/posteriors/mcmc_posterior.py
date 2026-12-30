@@ -29,6 +29,7 @@ from sbi.utils import mcmc_transform
 from sbi.utils.pbar import progress_disabled, sampling_desc, tqdm
 from sbi.utils.potentialutils import pyro_potential_wrapper, transformed_potential
 from sbi.utils.torchutils import (
+    move_tensors,
     tensor2numpy,
 )
 from sbi.utils.typechecks import validate_target_accept
@@ -131,6 +132,7 @@ class MCMCPosterior(NeuralPosterior):
         self.target_accept = target_accept
         self._posterior_sampler = None
         self._mcmc_init_params: Optional[Tensor] = None
+        self._mcmc_init_x: Optional[Tensor] = None
 
         # Hardcode parameter name to reduce clutter kwargs.
         self.param_name = "theta"
@@ -158,6 +160,9 @@ class MCMCPosterior(NeuralPosterior):
         init_params = getattr(self, "_mcmc_init_params", None)
         if init_params is not None:
             self._mcmc_init_params = init_params.to(self._device)
+            self._mcmc_init_x = move_tensors(
+                getattr(self, "_mcmc_init_x", None), self._device
+            )
         self.potential_ = self._prepare_potential(self.method)
         return self
 
@@ -253,8 +258,9 @@ class MCMCPosterior(NeuralPosterior):
             num_chains: Number of MCMC chains to run. If not provided, uses the
                 value specified at initialization.
             init_strategy: Initialization strategy for chains (`proposal`, `sir`,
-                or `resample`). If not provided, uses the value specified at
-                initialization.
+                `resample` or `latest_sample`). If not provided, uses the value
+                specified at initialization. `latest_sample` continues the chains of
+                the last slice sampling run, which must have used the same `x`.
             init_strategy_parameters: Parameters for the initialization strategy.
                 If not provided, uses the value specified at initialization.
             num_workers: Number of CPU cores for parallelization. If not provided,
@@ -273,8 +279,8 @@ class MCMCPosterior(NeuralPosterior):
 
         sampler = self._posterior_sampler
         x = self._x_else_default_x(x)
+        self._posterior_sampler = sampler  # Keep the last one until a new run ends.
         if torch.Size(sample_shape).numel() == 0:
-            self._posterior_sampler = sampler  # No chain runs: keep the last one.
             return self._no_samples(sample_shape)
         self.potential_fn = self._bind_iid(x)
 
@@ -298,6 +304,7 @@ class MCMCPosterior(NeuralPosterior):
         self.potential_ = self._prepare_potential(method)  # type: ignore
 
         initial_params = self._get_initial_params(
+            x,
             init_strategy,  # type: ignore
             num_chains,  # type: ignore
             num_workers,
@@ -310,6 +317,7 @@ class MCMCPosterior(NeuralPosterior):
         with torch.set_grad_enabled(track_gradients):
             if method in ("slice_np", "slice_np_vectorized"):
                 transformed_samples = self._slice_np_mcmc(
+                    x=x,
                     num_samples=num_samples,
                     potential_function=self.potential_,
                     initial_params=initial_params,
@@ -466,6 +474,7 @@ class MCMCPosterior(NeuralPosterior):
 
         with torch.set_grad_enabled(False):
             transformed_samples = self._slice_np_mcmc(
+                x=x,
                 num_samples=num_samples,
                 potential_function=self.potential_,
                 initial_params=initial_params,
@@ -562,18 +571,20 @@ class MCMCPosterior(NeuralPosterior):
             )
 
     def _check_latest_sample_supply(
-        self, init_strategy: str, num_needed: int, num_xos: int = 1
+        self, x: Tensor, init_strategy: str, num_chains_per_x: int, num_xos: int = 1
     ) -> None:
-        """Fail before sampling if `latest_sample` cannot supply enough chain states.
+        """Fail before sampling if `latest_sample` cannot continue the stored chains.
 
         Args:
+            x: The observations this call samples for.
             init_strategy: The requested init strategy.
-            num_needed: Number of initial parameters this call draws.
-            num_xos: Number of observations this call samples for.
+            num_chains_per_x: Number of chains this call runs for each observation.
+            num_xos: Number of observations this call samples for. 1 if `x` holds
+                several iid trials.
 
         Raises:
-            ValueError: If the last run sampled another number of observations, or
-                stored fewer states than this call needs.
+            ValueError: If the last run sampled other observations, or stored fewer
+                states than this call needs.
         """
         stored_params = getattr(self, "_mcmc_init_params", None)
         if init_strategy != "latest_sample" or stored_params is None:
@@ -587,16 +598,31 @@ class MCMCPosterior(NeuralPosterior):
                 f"call samples {num_xos}. Pass the same batch of x, or use another "
                 "init strategy."
             )
-        stored = len(stored_params)
-        if num_needed > stored:
+        stored_x = getattr(self, "_mcmc_init_x", None)
+        if stored_x is None:
             raise ValueError(
-                f"`init_strategy='latest_sample'` has {stored} chain state(s) from "
-                f"the last run, but this call needs {num_needed}. Run at most "
-                f"{stored} chain(s), or use another init strategy."
+                "`init_strategy='latest_sample'` needs the x of the last run, but this "
+                "posterior was saved by an older sbi version, which did not store it. "
+                "Sample once with another init strategy, for example 'resample'."
+            )
+        if not self._cached_value((stored_x, None, True), x, None):
+            raise ValueError(
+                "`init_strategy='latest_sample'` continues the chains of the last run, "
+                "but that run sampled another x, or the same x in another order. Pass "
+                "the x of the last run, or use another init strategy, for example "
+                "'resample'."
+            )
+        stored = len(stored_params) // num_xos
+        if num_chains_per_x > stored:
+            raise ValueError(
+                f"`init_strategy='latest_sample'` has {stored} chain state(s) per x "
+                f"from the last run, but this call needs {num_chains_per_x}. Run at "
+                f"most {stored} chain(s), or use another init strategy."
             )
 
     def _get_initial_params(
         self,
+        x: Tensor,
         init_strategy: str,
         num_chains: int,
         num_workers: int,
@@ -608,6 +634,7 @@ class MCMCPosterior(NeuralPosterior):
         Parallelizes across CPU cores only for resample and SIR.
 
         Args:
+            x: The observation, or several iid trials.
             init_strategy: Specifies the initialization method. Either of
                 [`proposal`|`sir`|`resample`|`latest_sample`].
             num_chains: number of MCMC chains, generates initial params for each
@@ -618,7 +645,7 @@ class MCMCPosterior(NeuralPosterior):
         Returns:
             Tensor: initial parameters, one for each chain
         """
-        self._check_latest_sample_supply(init_strategy, num_chains)
+        self._check_latest_sample_supply(x, init_strategy, num_chains)
 
         # Build init function
         init_fn = self._build_mcmc_init_fn(
@@ -695,7 +722,7 @@ class MCMCPosterior(NeuralPosterior):
         """
 
         self._check_latest_sample_supply(
-            init_strategy, len(x) * num_chains_per_x, num_xos=len(x)
+            x, init_strategy, num_chains_per_x, num_xos=len(x)
         )
 
         stored = getattr(self, "_mcmc_init_params", None)
@@ -752,6 +779,7 @@ class MCMCPosterior(NeuralPosterior):
 
     def _slice_np_mcmc(
         self,
+        x: Tensor,
         num_samples: int,
         potential_function: Callable,
         initial_params: Tensor,
@@ -767,6 +795,8 @@ class MCMCPosterior(NeuralPosterior):
         """Custom implementation of slice sampling using Numpy.
 
         Args:
+            x: The observations, stored with the last state of each chain for
+                `init_strategy="latest_sample"`.
             num_samples: Desired number of samples, summed over all observations.
             potential_function: A callable **class**.
             initial_params: Initial parameters for MCMC chain.
@@ -799,6 +829,20 @@ class MCMCPosterior(NeuralPosterior):
             all_potentials = potential_function(params)  # Shape: (num_chains, num_obs)
             return all_potentials.flatten()
 
+        # From a start at -inf, the slice is unbounded and the bracket grows forever.
+        # The serial sampler passes one chain at a time to the potential.
+        starts = [initial_params] if vectorized else initial_params.split(1)
+        num_invalid = sum(
+            int(multi_obs_potential(start).isneginf().sum()) for start in starts
+        )
+        if num_invalid > 0:
+            raise RuntimeError(
+                f"The potential is -inf or NaN at the initial location of {num_invalid}"
+                f" of {num_chains} MCMC chains, so slice sampling cannot start there. "
+                "Use `init_strategy='resample'` or `'sir'`, which start only where the "
+                "potential is finite."
+            )
+
         posterior_sampler = SliceSamplerMultiChain(
             init_params=tensor2numpy(initial_params),
             log_prob_fn=multi_obs_potential,
@@ -829,6 +873,7 @@ class MCMCPosterior(NeuralPosterior):
         # A float32 copy: a view would keep the whole trace alive and in pickles.
         self._mcmc_init_params = samples[:, -1, :].to(torch.float32, copy=True)
         self._mcmc_init_num_xos = num_xos
+        self._mcmc_init_x = x.detach().clone()
 
         # Update: If chains are interchangeable, return concatenated samples. Otherwise
         # return samples per chain.
