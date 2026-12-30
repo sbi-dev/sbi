@@ -873,3 +873,22 @@ def test_npe_pfn_without_prior_builds_its_default_posterior():
         posterior = inference.build_posterior()
 
     assert isinstance(posterior, FilteredDirectPosterior)
+
+
+@pytest.mark.parametrize("sample_shape", [(), (2, 3)])
+def test_importance_sampling_preserves_sample_shape(sample_shape):
+    """Importance sampling reshapes both samples and log-weights to sample_shape."""
+    proposal = MultivariateNormal(zeros(2), eye(2))
+    target = MultivariateNormal(ones(2), eye(2))
+    posterior = ImportanceSamplingPosterior(
+        lambda theta, x_o: target.log_prob(theta),
+        proposal,
+        method="importance",
+    )
+
+    samples, log_weights = posterior.sample(sample_shape, x=ones(2))
+
+    assert samples.shape == (*sample_shape, 2)
+    assert log_weights.shape == torch.Size(sample_shape)
+    expected_log_weights = target.log_prob(samples) - proposal.log_prob(samples)
+    assert torch.allclose(log_weights, expected_log_weights)

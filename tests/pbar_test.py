@@ -10,7 +10,7 @@ import pytest
 import torch
 from torch.distributions import MultivariateNormal
 
-from sbi.inference.posteriors import VectorFieldPosterior
+from sbi.inference.posteriors import ImportanceSamplingPosterior, VectorFieldPosterior
 from sbi.inference.posteriors.mcmc_posterior import build_from_potential
 from sbi.neural_nets import posterior_score_nn
 from sbi.samplers.importance import sir
@@ -213,6 +213,21 @@ def test_importance_sample_shows_proposal_bar_only_on_request(show_progress_bars
         num_samples=5,
         show_progress_bars=show_progress_bars,
     )
+
+    assert proposal.nested_at_sample == [not show_progress_bars]
+
+
+@pytest.mark.parametrize("show_progress_bars", [True, False])
+def test_importance_posterior_forwards_show_progress_bars(show_progress_bars):
+    """`ImportanceSamplingPosterior.sample` forwards `show_progress_bars`."""
+    proposal = RecordingProposal(MultivariateNormal(torch.zeros(2), torch.eye(2)))
+    posterior = ImportanceSamplingPosterior(
+        lambda theta, x_o: -0.5 * (theta**2).sum(-1),
+        proposal,
+        method="importance",
+    )
+
+    posterior.sample((4,), x=torch.ones(2), show_progress_bars=show_progress_bars)
 
     assert proposal.nested_at_sample == [not show_progress_bars]
 
