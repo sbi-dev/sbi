@@ -9,6 +9,7 @@ from torch.distributions import Distribution
 
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.inference.posteriors.importance_posterior import ImportanceSamplingPosterior
+from sbi.inference.posteriors.vi_posterior import _same_support
 from sbi.sbi_types import Shape, TorchTransform
 from sbi.utils.sbiutils import _apply_to_transform, gradient_ascent, mcmc_transform
 from sbi.utils.torchutils import process_device
@@ -685,19 +686,31 @@ def _shared_x(xs: List[Optional[Tensor]]) -> Optional[Tensor]:
 
 
 def _check_posteriors_share_prior(priors: List[Optional[Distribution]]) -> None:
-    """Raise unless the priors have the type and the shape of the first one."""
-    first = priors[0]
+    """Raise unless the priors have the type, shape and support of the first one."""
     for prior in priors[1:]:
-        if not isinstance(prior, type(first)) or (
-            isinstance(first, Distribution)
-            and isinstance(prior, Distribution)
-            and prior.batch_shape + prior.event_shape
-            != first.batch_shape + first.event_shape
-        ):
+        if not _is_same_prior(priors[0], prior):
             raise ValueError(
                 "All posteriors in ensemble must have the same prior: "
                 f"{prior} {priors[0]}"
             )
+
+
+def _is_same_prior(first: Optional[Distribution], prior: Any) -> bool:
+    """Return whether `prior` has the type, shape and support of `first`.
+
+    A support without a map to the real space, e.g. a discrete one, is not compared:
+    the joint `map()` cannot move in it.
+    """
+    if not isinstance(first, Distribution):
+        return isinstance(prior, type(first))
+    if not isinstance(prior, type(first)):
+        return False
+    if prior.batch_shape + prior.event_shape != first.batch_shape + first.event_shape:
+        return False
+    try:
+        return _same_support(first, prior)
+    except (NotImplementedError, ValueError):
+        return True
 
 
 def _require_all_samples(num_returned: int, num_requested: int) -> None:
