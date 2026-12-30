@@ -11,7 +11,12 @@ from torch.distributions import MultivariateNormal
 
 from sbi.inference import DirectPosterior, VectorFieldPosterior
 from sbi.inference.posteriors.npe_a_posterior import NPE_A_Posterior
-from sbi.neural_nets import posterior_flow_nn, posterior_nn, posterior_score_nn
+from sbi.neural_nets import (
+    FlowMatchingConfig,
+    posterior_flow_nn,
+    posterior_nn,
+    posterior_score_nn,
+)
 from sbi.samplers.rejection.rejection import count_accepted
 from sbi.utils import BoxUniform, RestrictedPrior
 from sbi.utils.torchutils import process_device
@@ -321,3 +326,88 @@ def test_vector_field_log_prob_batched_pairs_theta_with_observations(
     torch.testing.assert_close(unnormalized, expected, rtol=1e-3, atol=1e-3)
     torch.testing.assert_close(one_row_each, expected[:1], rtol=1e-3, atol=1e-3)
     torch.testing.assert_close(normalized, unnormalized - mass.log())
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+@pytest.mark.parametrize("estimator_type", ["flow", "score", "compose"])
+def test_vector_field_sample_and_log_prob_matches_log_prob(estimator_type, bounded):
+    """The returned density must match `log_prob()`, from the one-solve path
+    (unbounded prior) and the rejection path (a box that cuts off part of the
+    mass)."""
+    torch.manual_seed(0)
+    if bounded:
+        prior = BoxUniform(-torch.ones(2), torch.ones(2))
+    else:
+        prior = MultivariateNormal(torch.zeros(2), torch.eye(2))
+    if estimator_type == "compose":
+        theta = torch.randn(200, 2)
+        estimator = FlowMatchingConfig(compose_standardization=True).build(
+            theta, theta + 0.1 * torch.randn_like(theta)
+        )
+        estimator._theta_scale.copy_(torch.tensor([[2.0, 3.0]]))
+        posterior = VectorFieldPosterior(estimator, prior)
+    else:
+        posterior = _posterior(estimator_type, prior)
+    x_o = torch.zeros(1, 2)
+
+    samples, log_probs = posterior.sample_and_log_prob((5, 4), x=x_o)
+
+    assert samples.shape == (5, 4, 2)
+    assert log_probs.shape == (5, 4)
+    if bounded:
+        assert (samples.abs() <= 1).all()
+    expected = posterior.log_prob(samples.reshape(-1, 2), x=x_o).reshape(5, 4)
+    assert torch.allclose(log_probs, expected, atol=1e-3)
+
+
+def test_vector_field_sample_and_log_prob_rejected_samples_get_no_density(
+    monkeypatch,
+):
+    """With rejection, only the accepted samples may get the expensive density
+    solve: rejecting after it would make heavy leakage several times slower."""
+    torch.manual_seed(0)
+    posterior = _posterior(
+        "flow", BoxUniform(-0.3 * torch.ones(2), 0.3 * torch.ones(2))
+    )
+    num_density_rows = []
+    log_prob = posterior.log_prob
+
+    def counting_log_prob(theta, **kwargs):
+        num_density_rows.append(theta.shape[0])
+        return log_prob(theta, **kwargs)
+
+    monkeypatch.setattr(posterior, "log_prob", counting_log_prob)
+    samples, _ = posterior.sample_and_log_prob((50,), x=torch.zeros(1, 2))
+
+    assert samples.shape == (50, 2)
+    assert num_density_rows == [50]
+
+
+def test_vector_field_sample_and_log_prob_without_rejection():
+    torch.manual_seed(0)
+    prior = BoxUniform(-0.5 * torch.ones(2), 0.5 * torch.ones(2))
+    posterior = _posterior("flow", prior)
+
+    samples, log_probs = posterior.sample_and_log_prob(
+        (200,), x=torch.zeros(1, 2), reject_outside_prior=False
+    )
+
+    outside = (samples.abs() > 0.5).any(-1)
+    assert outside.any() and not outside.all()
+    assert torch.isneginf(log_probs[outside]).all()
+    assert torch.isfinite(log_probs[~outside]).all()
+
+
+def test_vector_field_sample_and_log_prob_rejects_iid_x():
+    posterior = _posterior("flow", BoxUniform(-torch.ones(2), torch.ones(2)))
+    with pytest.raises(ValueError, match="single observation"):
+        posterior.sample_and_log_prob((3,), x=torch.zeros(2, 2))
+
+
+@pytest.mark.parametrize("sample_shape", [(0,), (2, 0)])
+def test_vector_field_sample_and_log_prob_empty_sample_shape(sample_shape):
+    posterior = _posterior("flow", BoxUniform(-torch.ones(2), torch.ones(2)))
+    x_o = torch.zeros(1, 2)
+    samples, log_probs = posterior.sample_and_log_prob(sample_shape, x=x_o)
+    assert samples.shape == (*sample_shape, 2)
+    assert log_probs.shape == sample_shape
