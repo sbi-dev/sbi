@@ -278,7 +278,11 @@ class CustomPotentialWrapper(BasePotential):
             raise ValueError(
                 "The potential must return one log-probability per theta, but returned "
                 f"shape {tuple(log_probs.shape)} for {num_thetas} thetas. Check that x "
-                "does not broadcast against theta: with several observations, row i of "
-                "x belongs to row i of theta."
+                "does not broadcast against theta. In `sample_batched()`, row i of x "
+                "belongs to row i of theta. Otherwise, the rows of x are iid trials "
+                "and the potential has to sum over them."
             )
+        # A column of shape (N, 1) would broadcast to (N, N) in later computations.
+        if log_probs.shape == (num_thetas, 1):
+            log_probs = log_probs.squeeze(-1)
         return log_probs

@@ -439,14 +439,14 @@ def test_direct_mcmc_conditional():
 
 
 @pytest.mark.mcmc
-def test_custom_potential_that_broadcasts_raises():
-    """`theta[:, 0] - x` has shape (N, N) for x of shape (N, 1). The sampler then used
-    the first row, so all observations got the posterior of the first one."""
+def test_batched_sampling_with_custom_potential_that_returns_a_column():
+    """Log probs of shape (N, 1) must not broadcast against the prior transform."""
     prior = BoxUniform(-2 * torch.ones(1), 2 * torch.ones(1))
 
     def potential_fn(theta, x):
-        return -((theta[:, 0] - x) ** 2)
+        return -0.5 * ((theta - x) / 0.3) ** 2
 
-    posterior = build_from_potential(potential_fn, prior, x=torch.tensor([0.0]))
-    with pytest.raises(ValueError, match="one log-probability per theta"):
-        posterior.sample_batched((10,), x=torch.tensor([[-1.0], [0.0], [1.0]]))
+    x = torch.tensor([[-1.0], [0.0], [1.0]])
+    posterior = build_from_potential(potential_fn, prior, x=x[:1])
+    samples = posterior.sample_batched((1000,), x=x)
+    assert torch.allclose(samples.mean(0), x, atol=0.15)
