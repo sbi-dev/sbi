@@ -331,6 +331,47 @@ def test_slice_np_rejects_invalid_bracket_arguments(slice_sampler, argument, val
         )
 
 
+@pytest.mark.parametrize("slice_sampler", (SliceSamplerVectorized, SliceSamplerSerial))
+@pytest.mark.parametrize(
+    ("max_width", "tuning"),
+    [(np.float32(2.0), np.int64(3)), (np.int64(2), 3), (torch.tensor(2.0), 3)],
+)
+def test_slice_np_accepts_numpy_and_torch_scalars(slice_sampler, max_width, tuning):
+    """Bracket arguments from numpy or torch, e.g. a config sweep, are numbers too."""
+    sampler = slice_sampler(
+        log_prob_fn=lambda theta: np.zeros(len(theta)),
+        init_params=np.zeros((2, 1)),
+        num_chains=2,
+        max_width=max_width,
+        tuning=tuning,
+        verbose=False,
+    )
+    assert sampler.max_width == 2.0 and type(sampler.max_width) is float
+    assert sampler.tuning == 3 and type(sampler.tuning) is int
+
+
+@pytest.mark.mcmc
+def test_pymc_slice_tunes_integer_width():
+    """An integer `w` must not truncate PyMC's tuned slice widths to zero."""
+    from sbi.samplers.mcmc.pymc_wrapper import PyMCSampler
+
+    def narrow_potential(theta, track_gradients=False):
+        return -0.5 * ((theta / 0.01) ** 2).sum(axis=-1)
+
+    sampler = PyMCSampler(
+        potential_fn=narrow_potential,
+        initvals=np.zeros((1, 1)),
+        step="slice",
+        step_kwargs={"w": 1},
+        draws=200,
+        tune=200,
+        chains=1,
+        seed=0,
+    )
+    samples = sampler.run()
+    assert 0.005 < samples.std() < 0.02
+
+
 @pytest.mark.mcmc
 @pytest.mark.parametrize(
     "slice_sampler",
@@ -349,7 +390,9 @@ def test_slice_np_binding_max_width_keeps_uniform_target_invariant(slice_sampler
         inside = np.all((theta >= 0.0) & (theta <= 1.0), axis=-1)
         return np.where(inside, 0.0, -np.inf)
 
-    num_chains = 1000
+    # Enough chains to tell Neal's random split of the step-out budget from a
+    # fixed split, which also stays within `max_width` but biases the edges.
+    num_chains = 8000
     np.random.seed(0)
     torch.manual_seed(0)  # `SliceSamplerSerial` seeds its chains from torch.
     sampler = slice_sampler(
@@ -361,7 +404,7 @@ def test_slice_np_binding_max_width_keeps_uniform_target_invariant(slice_sampler
         tuning=0,
         verbose=False,
     )
-    final_states = sampler.run(100)[:, -1, 0]
+    final_states = sampler.run(25)[:, -1, 0]
 
     assert kstest(final_states, "uniform").pvalue > 0.01
 
@@ -517,6 +560,7 @@ def test_method_parameters_reach_pymc_step(
         ("nuts_pyro", {"potential_fn": None}, ValueError, "sets them itself"),
         ("hmc_pyro", {"model": None}, ValueError, "sets them itself"),
         ("nuts_pymc", {"vars": None}, ValueError, "sets them itself"),
+        ("hmc_pymc", {"logp_dlogp_func": None}, ValueError, "sets them itself"),
         ("hmc_pymc", {"target_accept": 0.9}, ValueError, "`target_accept` argument"),
         ("nuts_pyro", {"target_accept": 0.9}, ValueError, "target_accept_prob"),
     ],

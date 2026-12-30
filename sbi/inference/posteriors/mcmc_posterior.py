@@ -39,7 +39,7 @@ _SLICE_NP_PARAMETERS = ("init_width", "max_width", "tuning")
 # Backend arguments that `method_parameters` must not set, because `MCMCPosterior`
 # sets them itself or they only act together with a Pyro or PyMC model.
 _PYRO_RESERVED = ("model", "potential_fn", "transforms", "init_strategy")
-_PYMC_RESERVED = ("vars", "model", "initial_point")
+_PYMC_RESERVED = ("vars", "model", "initial_point", "logp_dlogp_func")
 _RESERVED_METHOD_PARAMETERS = dict(
     hmc_pyro=_PYRO_RESERVED,
     nuts_pyro=_PYRO_RESERVED,

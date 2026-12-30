@@ -1,9 +1,10 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
+import numbers
 import os
 import sys
-from typing import Callable, Optional, Sequence, Union
+from typing import Any, Callable, Optional, Sequence, Union
 from warnings import warn
 
 import numpy as np
@@ -15,7 +16,7 @@ from matplotlib.figure import FigureBase
 
 from sbi.simulators.simutils import tqdm_joblib
 from sbi.utils.pbar import tqdm, trange
-from sbi.utils.typechecks import is_nonnegative_int, validate_max_width
+from sbi.utils.typechecks import validate_max_width
 
 
 def _bracket_step_out_budget(width: float, max_width: float, rng):
@@ -66,10 +67,22 @@ def validate_bracket_arguments(
         (init_width_array > 0) & np.isfinite(init_width_array)
     ):
         raise ValueError(f"init_width must be positive and finite, got {init_width!r}.")
-    validate_max_width(max_width)
+    validate_max_width(_python_scalar(max_width))
     # A negative `tuning` would leave entries of the sample buffer uninitialized.
-    if not is_nonnegative_int(tuning):
+    tuning_value = _python_scalar(tuning)
+    if (
+        isinstance(tuning_value, (bool, np.bool_))
+        or not isinstance(tuning_value, numbers.Integral)
+        or tuning_value < 0
+    ):
         raise ValueError(f"tuning must be a non-negative int, got {tuning!r}.")
+
+
+def _python_scalar(value: Any) -> Any:
+    """`value.item()` for a 0-d numpy array or tensor (e.g. from a config sweep)."""
+    if isinstance(value, (np.ndarray, torch.Tensor)) and value.ndim == 0:
+        return value.item()
+    return value
 
 
 class MCMCSampler:
@@ -311,12 +324,12 @@ class SliceSamplerSerial:
         self.x = init_params
         self.num_chains = num_chains
         self.thin = thin
-        self.tuning = tuning
         self.verbose = verbose
 
         validate_bracket_arguments(init_width, max_width, tuning)
+        self.tuning = int(tuning)
         self.init_width = init_width
-        self.max_width = max_width
+        self.max_width = float(max_width)
 
         self.n_dims = self.x.size
         self.num_workers = num_workers
@@ -449,12 +462,12 @@ class SliceSamplerVectorized:
         self.x = init_params
         self.num_chains = num_chains
         self.thin = 1 if thin is None else thin
-        self.tuning = tuning
         self.verbose = verbose
 
         validate_bracket_arguments(init_width, max_width, tuning)
+        self.tuning = int(tuning)
         self.init_width = init_width
-        self.max_width = max_width
+        self.max_width = float(max_width)
 
         self.n_dims = self.x.size
 

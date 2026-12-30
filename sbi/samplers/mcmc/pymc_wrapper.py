@@ -193,6 +193,10 @@ class PyMCSampler:
         # target_accept only applies to the gradient-based samplers; Slice
         # does not take it.
         step_kwargs = dict(self._step_kwargs)
+        if "w" in step_kwargs:
+            # PyMC's Slice keeps the dtype of `w` and writes its tuned widths into
+            # it, so integer widths would truncate, possibly to zero.
+            step_kwargs["w"] = np.asarray(step_kwargs["w"], dtype=float)
         if self._target_accept is not None and self._step in ("hmc", "nuts"):
             step_kwargs["target_accept"] = self._target_accept
         with self._model:

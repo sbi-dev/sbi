@@ -3,7 +3,10 @@
 
 """Functions that check types."""
 
+import numbers
 from typing import Any
+
+import numpy as np
 
 
 def is_bool(x):
@@ -109,7 +112,7 @@ def validate_max_width(x: Any) -> None:
         x: The value to validate.
     """
 
-    if isinstance(x, bool) or not isinstance(x, (int, float)) or not x > 0:
+    if isinstance(x, (bool, np.bool_)) or not isinstance(x, numbers.Real) or not x > 0:
         raise ValueError(f"max_width must be a positive number or inf, got {x!r}.")
 
 
