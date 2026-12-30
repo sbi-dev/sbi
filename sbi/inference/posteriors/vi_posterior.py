@@ -932,10 +932,8 @@ class VIPosterior(NeuralPosterior):
             if theta.numel() == 0:
                 return theta.to(dtype).sum(-1)
             # The inverse link clamps θ outside the support onto its boundary, which
-            # would give such θ a finite density. Check before casting to the flow's
-            # dtype, which could round θ onto the boundary. Amortized sample() does
-            # not reject outside a `RestrictedPrior`'s restriction, so neither does
-            # the density.
+            # would give such θ a finite density. Amortized sample() does not reject
+            # outside a `RestrictedPrior`'s restriction, so neither does the density.
             in_support = _within_base_support(self._prior, theta.reshape(-1, theta_dim))
             num_samples = torch.Size(sample_shape).numel()
             log_probs = self._amortized_q.log_prob(

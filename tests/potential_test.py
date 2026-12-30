@@ -174,6 +174,18 @@ def test_importance_posterior_normalization_constant_is_estimated_at_given_x():
     assert torch.allclose(log_z, true_log_z, atol=0.2)
 
 
+def test_importance_posterior_without_overlap_raises():
+    """`log_prob()` was +inf inside the target and NaN outside, if no sample of the
+    proposal hit the target."""
+
+    def potential(theta, x_o):
+        return torch.where((theta > 100.0).all(-1), 0.0, -torch.inf)
+
+    posterior = ImportanceSamplingPosterior(potential, proposal=_GAUSS2)
+    with pytest.raises(RuntimeError, match="proposal overlaps"):
+        posterior.log_prob(101 * ones(1, 2), x=zeros(1, 2))
+
+
 def _quadratic_potential(theta, x_o):
     return -((theta - x_o) ** 2).sum(-1)
 
@@ -209,6 +221,17 @@ def test_importance_posterior_rejects_invalid_inputs(
     posterior = ImportanceSamplingPosterior(potential, proposal=proposal)
     with pytest.raises(ValueError, match="one log-probability|must be positive"):
         posterior.sample((num_samples,), x=zeros(1, 2), method=method)
+
+
+def test_custom_potential_gets_float64_theta():
+    """A posterior with a float64 potential and proposal can score its own samples."""
+    precision = eye(2).double()
+    posterior = ImportanceSamplingPosterior(
+        lambda theta, x_o: -((theta @ precision) * theta).sum(-1),
+        proposal=MultivariateNormal(zeros(2).double(), precision),
+    )
+    samples = posterior.sample((3,), x=zeros(1, 2))
+    assert posterior.log_prob(samples, x=zeros(1, 2)).dtype == torch.float64
 
 
 def test_importance_posterior_zero_samples():

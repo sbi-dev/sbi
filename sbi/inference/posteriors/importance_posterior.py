@@ -109,6 +109,10 @@ class ImportanceSamplingPosterior(NeuralPosterior):
 
         Returns:
             `len($\theta$)`-shaped log-probability.
+
+        Raises:
+            RuntimeError: If the normalization constant cannot be estimated, see
+                `estimate_normalization_constant()`.
         """
         x = self._x_else_default_x(x)
         self.potential_fn = self._bind_iid(x)
@@ -142,6 +146,10 @@ class ImportanceSamplingPosterior(NeuralPosterior):
 
         Returns:
             The normalization constant as a scalar tensor.
+
+        Raises:
+            RuntimeError: If the potential is -inf for all importance samples or NaN
+                for any.
         """
         x = self._x_else_default_x(x)
         self.potential_fn = self._bind_iid(x)
@@ -164,7 +172,11 @@ class ImportanceSamplingPosterior(NeuralPosterior):
             log_normalization_constant = self._cached_value(
                 self._log_normalization_cache, x, num_samples
             )
-        if log_normalization_constant is None:
+        # sbi 0.28 also saved estimates that are not finite, e.g. in a pickle.
+        if (
+            log_normalization_constant is None
+            or not log_normalization_constant.isfinite()
+        ):
             _, log_importance_weights = importance_sample(
                 self.potential_fn,
                 proposal=self.proposal,
@@ -173,6 +185,14 @@ class ImportanceSamplingPosterior(NeuralPosterior):
             log_normalization_constant = torch.logsumexp(
                 log_importance_weights, dim=0
             ) - math.log(log_importance_weights.shape[0])
+            if not log_normalization_constant.isfinite():
+                raise RuntimeError(
+                    f"The log normalization constant, estimated with {num_samples} "
+                    f"samples of the proposal, is {log_normalization_constant.item()}. "
+                    "It is -inf if the potential is -inf for all samples, and NaN if "
+                    "it is NaN for any. Check that the proposal overlaps with the "
+                    "support of the target."
+                )
             self._log_normalization_cache = (
                 x.clone(),
                 num_samples,
