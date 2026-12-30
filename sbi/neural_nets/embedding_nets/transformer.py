@@ -393,7 +393,7 @@ class MoeBlock(nn.Module):
         """
         batch_size, sequence_length, hidden_dim = hidden_states.shape
         if self.training and self.jitter_noise > 0:
-            hidden_states *= torch.empty_like(hidden_states).uniform_(
+            hidden_states = hidden_states * torch.empty_like(hidden_states).uniform_(
                 1.0 - self.jitter_noise, 1.0 + self.jitter_noise
             )
         hidden_states = hidden_states.view(-1, hidden_dim)
@@ -404,7 +404,7 @@ class MoeBlock(nn.Module):
         routing_weights, selected_experts = torch.topk(
             routing_weights, self.top_k, dim=-1
         )
-        routing_weights /= routing_weights.sum(dim=-1, keepdim=True)
+        routing_weights = routing_weights / routing_weights.sum(dim=-1, keepdim=True)
         # we cast back to the input dtype
         routing_weights = routing_weights.to(hidden_states.dtype)
 

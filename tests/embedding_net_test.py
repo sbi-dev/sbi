@@ -31,6 +31,7 @@ from sbi.neural_nets.embedding_nets import (
     TransformerEmbedding,
 )
 from sbi.neural_nets.embedding_nets.lru import LRU, _SCAN_SUPPORTED, LRUBlock
+from sbi.neural_nets.embedding_nets.transformer import MoeBlock
 from sbi.neural_nets.net_builders.mixed_nets import build_mnle
 from sbi.simulators.linear_gaussian import (
     linear_gaussian,
@@ -600,6 +601,30 @@ def test_transformer_embedding_attention_mask_cache():
         out = net(x, attention_mask=attention_mask)
         expected = net(x, attention_mask=attention_mask, cache_attention_mask=False)
         assert torch.allclose(out, expected)
+
+
+def test_moe_block_train_jitter_noise_supports_leaf_grad():
+    """MoeBlock.forward must avoid in-place ops that break autograd with jitter."""
+    torch.manual_seed(0)
+    moe = MoeBlock({
+        "feature_space_dim": 8,
+        "intermediate_size": 16,
+        "num_local_experts": 4,
+        "num_experts_per_tok": 2,
+        "mlp_activation": "gelu",
+        "router_jitter_noise": 0.1,
+    }).train()
+    x = torch.randn(2, 5, 8, requires_grad=True)
+    x_original = x.detach().clone()
+
+    out = moe(x)
+    out.sum().backward()
+
+    assert torch.equal(x.detach(), x_original)
+    assert out.shape == x.shape
+    assert torch.isfinite(out).all()
+    assert x.grad is not None
+    assert torch.isfinite(x.grad).all()
 
 
 def _train_and_infer_with_embedding(
