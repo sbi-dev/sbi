@@ -504,8 +504,17 @@ def regularized_ot_dual(
     epsilon = relative_epsilon * cost.mean(dim=(1, 2), keepdim=True)
     epsilon = epsilon.clamp(min=finfo.tiny)
 
+    # Zero-weight entries must contribute zero mass without triggering -inf - (-inf).
+    a_pos = a > 0
+    b_pos = b > 0
+    zero_a = torch.zeros_like(a)
+    zero_b = torch.zeros_like(b)
+    log_a = torch.where(a_pos, a, torch.ones_like(a)).log()
+    log_b = torch.where(b_pos, b, torch.ones_like(b)).log()
+
     # Define potentials
-    f, g = torch.zeros_like(a), torch.zeros_like(b)
+    f = zero_a.masked_fill(~a_pos, -torch.inf)
+    g = zero_b.masked_fill(~b_pos, -torch.inf)
 
     def s(f, g):
         return (cost - f.unsqueeze(2) - g.unsqueeze(1)) / epsilon
@@ -529,9 +538,14 @@ def regularized_ot_dual(
                 stacklevel=2,
             )
             break
-        f_tmp = f + epsilon[..., 0] * (torch.log(a) - log_row_marginal)
-        g_tmp = g + epsilon[..., 0] * (
-            torch.log(b) - torch.logsumexp(-s(f_tmp, g), dim=1)
+        safe_row_log = torch.where(a_pos, log_row_marginal, zero_a)
+        f_tmp = torch.where(
+            a_pos, f + epsilon[..., 0] * (log_a - safe_row_log), -torch.inf
+        )
+        log_col_marginal = torch.logsumexp(-s(f_tmp, g), dim=1)
+        safe_col_log = torch.where(b_pos, log_col_marginal, zero_b)
+        g_tmp = torch.where(
+            b_pos, g + epsilon[..., 0] * (log_b - safe_col_log), -torch.inf
         )
         f = torch.where(terminated.unsqueeze(-1), f, f_tmp)
         g = torch.where(terminated.unsqueeze(-1), g, g_tmp)
