@@ -9,7 +9,9 @@ import pytest
 import torch
 from torch.distributions import MultivariateNormal
 
+from sbi.analysis import ConditionedMDN
 from sbi.neural_nets.estimators.mog import MoG
+from sbi.neural_nets.net_builders.mdn import build_mdn
 
 
 class TestMoGBasics:
@@ -220,9 +222,13 @@ class TestMoGCondition:
         expected = log_weights - torch.logsumexp(log_weights, dim=-1)
         assert torch.allclose(cond_mog.logits[0], expected, rtol=1e-5, atol=1e-3)
 
-    @pytest.mark.parametrize("dims_to_sample", [[0], [1], [2], [1, 3]])
+    @pytest.mark.parametrize(
+        "dims_to_sample",
+        [[0], [1], [2], [1, 3], [3, 1], [2, 0, 3], [-1, 0], [2, 0, 1, 3]],
+    )
     def test_condition_matches_analytic_gaussian(self, dims_to_sample):
-        """Means, covariances and weights match the analytic Gaussian conditional."""
+        """Means, covariances and weights match the analytic Gaussian conditional,
+        preserving the order of `dims_to_sample`."""
         torch.manual_seed(0)
         batch_size, num_components, dim = 2, 3, 4
         factors = torch.randn(batch_size, num_components, dim, dim).double().triu()
@@ -234,23 +240,28 @@ class TestMoGCondition:
             precision_factors=factors,
         )
         condition = torch.randn(batch_size, dim).double()
-        free = torch.zeros(dim, dtype=torch.bool)
-        free[dims_to_sample] = True
+        free = [range(dim)[i] for i in dims_to_sample]
+        fixed = [i for i in range(dim) if i not in free]
 
         cond_mog = mog.condition(condition, dims_to_sample)
 
         cov = torch.linalg.inv(mog.precisions)
         cov_xx = cov[..., free, :][..., free]
-        cov_xy = cov[..., free, :][..., ~free]
-        cov_yy = cov[..., ~free, :][..., ~free]
-        y = condition[:, None, ~free]
-        gain = cov_xy @ torch.linalg.inv(cov_yy)
-        diff_y = (y - mog.means[..., ~free]).unsqueeze(-1)
-        expected_means = mog.means[..., free] + (gain @ diff_y).squeeze(-1)
-        expected_cov = cov_xx - gain @ cov_xy.transpose(-2, -1)
-        log_weights = mog.logits + MultivariateNormal(
-            mog.means[..., ~free], cov_yy
-        ).log_prob(y)
+        if fixed:
+            cov_xy = cov[..., free, :][..., fixed]
+            cov_yy = cov[..., fixed, :][..., fixed]
+            y = condition[:, None, fixed]
+            gain = cov_xy @ torch.linalg.inv(cov_yy)
+            diff_y = (y - mog.means[..., fixed]).unsqueeze(-1)
+            expected_means = mog.means[..., free] + (gain @ diff_y).squeeze(-1)
+            expected_cov = cov_xx - gain @ cov_xy.transpose(-2, -1)
+            log_weights = mog.logits + MultivariateNormal(
+                mog.means[..., fixed], cov_yy
+            ).log_prob(y)
+        else:
+            expected_means = mog.means[..., free]
+            expected_cov = cov_xx
+            log_weights = mog.logits
 
         assert cond_mog.precision_factors is not None
         cond_factors = cond_mog.precision_factors.triu()
@@ -271,6 +282,42 @@ class TestMoGCondition:
             dim=-1,
         )
         assert torch.allclose(cond_mog.log_prob(theta), expected_log_prob)
+
+    @pytest.mark.parametrize(
+        "invalid_dims",
+        [[], [1, 1], [0, -4], [4], [-5]],
+    )
+    def test_condition_invalid_dims_raises(self, invalid_dims):
+        """Empty, duplicate, or out-of-range `dims_to_sample` raises ValueError."""
+        mog = _create_random_mog(batch_size=1, num_components=2, dim=4)
+        condition = torch.randn(1, 4)
+        with pytest.raises(ValueError):
+            mog.condition(condition, invalid_dims)
+
+    def test_conditioned_mdn_preserves_dims_to_sample_order(self):
+        """`ConditionedMDN` evaluates log-probs in the caller's `dims_to_sample`
+        order, matching full-MDN density differences."""
+        torch.manual_seed(0)
+        theta = torch.randn(32, 3)
+        x = torch.randn(32, 2)
+        mdn = build_mdn(theta, x, num_components=3)
+        mdn.eval()
+
+        x_o = torch.randn(1, 2)
+        cond = torch.tensor([[0.5, -0.5, 1.5]])
+        dims = [2, 0]
+        cmdn = ConditionedMDN(mdn, x_o, cond, dims_to_sample=dims)
+
+        t1 = torch.tensor([[1.0, -2.0]])
+        t2 = torch.tensor([[-2.0, 1.0]])
+        full_t1 = cond.clone()
+        full_t1[:, dims] = t1
+        full_t2 = cond.clone()
+        full_t2[:, dims] = t2
+
+        diff_full = mdn.log_prob(full_t1, x_o) - mdn.log_prob(full_t2, x_o)
+        diff_cmdn = cmdn.log_prob(t1) - cmdn.log_prob(t2)
+        assert torch.allclose(diff_cmdn.reshape(()), diff_full.reshape(()), atol=1e-4)
 
 
 class TestMoGFromGaussian:
