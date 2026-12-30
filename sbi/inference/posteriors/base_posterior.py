@@ -21,6 +21,7 @@ from sbi.utils.sbiutils import (
     _apply_to_transform,
     _stacklevel_to_caller,
     gradient_ascent,
+    has_prior_restriction,
     load_with_version,
     nan_tolerant_input_net,
     prior_support_is_bounded,
@@ -217,6 +218,19 @@ class NeuralPosterior:
         """
         pass
 
+    def _log_prob_is_normalized(self, num_observations: int) -> bool:
+        """Whether `log_prob()` is a normalized density of the parameters.
+
+        A weighted mixture of posteriors (`EnsemblePosterior`) needs normalized
+        components. Posteriors that know their density only up to a constant, e.g.
+        MCMC and rejection posteriors, return False (default).
+
+        Args:
+            num_observations: Number of observations in `x`. Some posteriors are
+                normalized for one observation, but not for several iid ones.
+        """
+        return False
+
     @property
     def default_x(self) -> Optional[Tensor]:
         """Return default x used by `.sample(), .log_prob` as conditioning context."""
@@ -275,9 +289,14 @@ class NeuralPosterior:
         """
         if x is None:
             raise ValueError("x is None. Pass an observation.")
-        x = process_x(x, x_event_shape=self.potential_fn.x_event_shape)
+        x = process_x(x, x_event_shape=self._x_event_shape)
         self._assert_finite_x(x)
         return x.to(self._device)
+
+    @property
+    def _x_event_shape(self) -> Optional[torch.Size]:
+        """Shape of one observation, or None if the potential does not declare it."""
+        return self.potential_fn.x_event_shape
 
     @property
     def _one_observation_hint(self) -> Optional[str]:
@@ -299,8 +318,7 @@ class NeuralPosterior:
         """Raise if this posterior cannot answer for the processed `x`.
 
         The default accepts any `x`. Posteriors with further conditions on `x` override
-        it, so that an ensemble can check all components before it draws one. `kwargs`
-        holds the options of `sample()`.
+        it. `kwargs` holds the options of `sample()`.
         """
 
     def _bind_iid(
@@ -394,10 +412,11 @@ class NeuralPosterior:
         """Return the leakage correction factor for `x`, from saved or new counts.
 
         The factor is the share of the draws of `count_fn` inside the prior support,
-        or 1 for priors with unbounded support. The counts are saved for the last `x`
-        and `key`, unless `use_cache=False`. A low share warns with `hint`.
+        or 1 if the prior supports the whole parameter space. The counts are saved
+        for the last `x` and `key`, unless `use_cache=False`.
         """
-        if prior_support_is_bounded(prior) is False:
+        restricted = has_prior_restriction(prior)
+        if prior_support_is_bounded(prior) is False and not restricted:
             return torch.ones((), device=self._device)
         counts = None
         if use_cache and not force_update:

@@ -4,6 +4,7 @@
 import logging
 import math
 import warnings
+from copy import deepcopy
 
 import pytest
 import torch
@@ -29,6 +30,7 @@ from sbi.simulators.linear_gaussian import (
 )
 from sbi.utils import RestrictionEstimator
 from sbi.utils.metrics import check_c2st
+from sbi.utils.restriction_estimator import _class_weights
 from sbi.utils.sbiutils import handle_invalid_x
 from sbi.utils.user_input_checks import (
     check_sbi_inputs,
@@ -305,6 +307,39 @@ def test_inference_with_restriction_estimator():
     check_c2st(samples, target_samples, alg=f"{NPE_C}")
 
 
+def test_restriction_estimator_runs_max_num_epochs_and_keeps_the_best_weights():
+    """A run that hits `max_num_epochs` trains that many epochs, then its best one."""
+    prior = utils.BoxUniform(-2 * ones(2), 2 * ones(2))
+    theta = prior.sample((200,))
+    x = theta.clone()
+    x[theta[:, 0] > 1.0] = float("nan")
+
+    estimator = RestrictionEstimator(prior=prior)
+    estimator.append_simulations(theta, x)
+    with pytest.raises(ValueError, match="max_num_epochs"):
+        estimator.train(max_num_epochs=0)
+
+    # Epoch 2 scores best; `snapshots` holds the weights each epoch ended with.
+    scores, snapshots = iter([-2.0, -1.0, -3.0]), []
+    converged = estimator._converged
+
+    def scripted_converged(stop_after_epochs):
+        estimator._val_log_prob = next(scores, -3.0)
+        snapshots.append(deepcopy(estimator._classifier.state_dict()))
+        return converged(stop_after_epochs)
+
+    estimator._converged = scripted_converged
+    # `stop_after_epochs` is large so the run cannot converge early.
+    classifier = estimator.train(
+        training_batch_size=50, stop_after_epochs=50, max_num_epochs=3
+    )
+
+    assert len(snapshots) == 3
+    assert all(
+        torch.equal(classifier.state_dict()[k], v) for k, v in snapshots[1].items()
+    )
+
+
 def _restricted_box_prior(num_simulations: int = 300, max_num_epochs: int = 2):
     prior = utils.BoxUniform(-2 * ones(2), 2 * ones(2))
     theta = prior.sample((num_simulations,))
@@ -578,9 +613,86 @@ def test_restriction_estimator_rejects_fewer_than_two_draws():
     prior = utils.BoxUniform(-ones(2), ones(2))
     theta = prior.sample((10,))
     restriction_estimator = RestrictionEstimator(
-        prior=prior, decision_criterion=lambda x: zeros(len(x))
+        prior=prior, decision_criterion=lambda x: torch.arange(len(x)) == 0
     )
     restriction_estimator.append_simulations(theta, theta.clone())
     with pytest.raises(ValueError, match="subsample_invalid_sims"):
-        # Nine invalid training rows at weight 0.15 draw one row per epoch.
-        restriction_estimator.train(subsample_invalid_sims=0.15)
+        # One valid and eight invalid training rows at weight 0.1 draw 1.8 rows.
+        restriction_estimator.train(subsample_invalid_sims=0.1)
+
+
+def test_restriction_estimator_returns_the_best_epoch_scored_on_all_rows():
+    """At `max_num_epochs`, `train()` returns the weights of its best epoch, and each
+    epoch is scored on every validation row."""
+    prior = utils.BoxUniform(-ones(2), ones(2))
+    theta = prior.sample((1000,))
+    label = (theta[:, 0] >= 0).long()
+    x = theta.clone()
+    x[label == 0] = float("nan")
+    estimator = RestrictionEstimator(prior=prior, model="mlp")
+    estimator.append_simulations(theta, x)
+    # 250 validation rows fill one batch of 200 and part of a second.
+    classifier = estimator.train(
+        training_batch_size=50,
+        learning_rate=5e-2,
+        validation_fraction=0.25,
+        max_num_epochs=5,
+        stop_after_epochs=50,
+    )
+
+    holdout = estimator._calibration_indices
+    with torch.no_grad():
+        logits = classifier.eval()(theta[holdout])
+    log_prob = -nn.functional.cross_entropy(logits, label[holdout]).item()
+    assert log_prob == pytest.approx(max(estimator._validation_log_probs), rel=1e-5)
+
+
+def test_restriction_estimator_never_trains_on_the_calibration_rows():
+    """The rows that tune the threshold stay out of training in later rounds."""
+    trained = []
+
+    def build(batch_theta):
+        net = nn.Sequential(nn.Linear(2, 10), nn.ReLU(), nn.Linear(10, 2))
+        net.register_forward_hook(
+            lambda module, inputs, _: (
+                trained.append(inputs[0]) if module.training else None
+            )
+        )
+        return net
+
+    prior = utils.BoxUniform(-ones(2), ones(2))
+    estimator = RestrictionEstimator(prior=prior, model=build)
+    for _ in range(2):
+        theta = prior.sample((500,))
+        x = theta.clone()
+        x[theta[:, 0] < 0] = float("nan")
+        estimator.append_simulations(theta, x)
+        estimator.train(training_batch_size=50, max_num_epochs=1)
+
+    calibration = torch.cat(estimator._theta_roundwise)[estimator._calibration_indices]
+    trained_rows = torch.cat(trained)
+    assert not (calibration[:, None] == trained_rows[None]).all(-1).any()
+
+
+def test_restriction_estimator_labels_rows_with_any_nan_or_inf_invalid():
+    """A row with a NaN or Inf in any entry is invalid, also in a batch without any
+    valid row."""
+    prior = utils.BoxUniform(-ones(2), ones(2))
+    estimator = RestrictionEstimator(prior=prior)
+    x = zeros(3, 2)
+    x[1, 0] = float("nan")
+    x[2, 1] = float("inf")
+    estimator.append_simulations(prior.sample((3,)), x)
+    estimator.append_simulations(prior.sample((2,)), torch.full((2, 2), float("nan")))
+    assert estimator.get_simulations()[2].tolist() == [1, 0, 0, 0, 0]
+
+
+@pytest.mark.parametrize(
+    "loss_importance_weights, label, expected",
+    [(0.0, [0, 1], [0.0, 2.0]), (True, [1, 1], [1.0, 1.0])],
+)
+def test_restriction_estimator_class_weights(loss_importance_weights, label, expected):
+    """`0.0` is used as given, and `True` with one class present keeps both weights
+    positive."""
+    weights = _class_weights(torch.tensor(label), loss_importance_weights)
+    assert weights.tolist() == expected

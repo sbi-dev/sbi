@@ -10,6 +10,7 @@ from joblib import parallel_config
 
 from sbi.inference import simulate_for_sbi, simulate_from_theta
 from sbi.utils import BoxUniform
+from sbi.utils.simulation_utils import _call_seeds
 from sbi.utils.torchutils import process_device
 
 
@@ -167,6 +168,13 @@ def test_seeded_outputs_do_not_depend_on_the_number_of_simulations():
     ]
 
     assert np.array_equal(x[:3], x_of_first_rows)
+
+
+def test_call_seeds_differ_in_the_bits_torch_reads():
+    """PyTorch's CPU generator reads only the lowest 32 bits of a seed."""
+    lowest_bits = [seed % 2**32 for seed in _call_seeds(1_000_000, 0)]
+
+    assert len(set(lowest_bits)) == 1_000_000
 
 
 @pytest.mark.gpu

@@ -449,6 +449,53 @@ def test_npe_pfn_posterior_parameters_select_the_sampler(
     assert type(posterior) is posterior_cls
 
 
+@pytest.mark.parametrize("sample_with", ["direct", "importance"])
+def test_npe_pfn_warns_when_it_leaves_simulations_out(sample_with):
+    prior = MultivariateNormal(zeros(2), eye(2))
+    trainer = NPE_PFN(
+        prior,
+        density_estimator=TabPFNConfig(max_context_size=10),
+        show_progress_bars=False,
+    )
+    theta = prior.sample((20,))
+    trainer.append_simulations(theta, theta + torch.randn_like(theta))
+
+    with pytest.warns(UserWarning, match="random subset of 10 of 20 simulations"):
+        trainer.build_posterior(sample_with=sample_with)
+
+
+def test_filtered_direct_raises_when_filter_returns_too_many_indices():
+    prior = MultivariateNormal(zeros(2), eye(2))
+    trainer = NPE_PFN(prior, show_progress_bars=False)
+    theta = prior.sample((20,))
+    trainer.append_simulations(theta, theta + torch.randn_like(theta))
+
+    def too_many(x_embedded, full_theta, full_x_embedded, k):
+        return torch.arange(k + 1)
+
+    posterior = trainer.build_posterior(
+        posterior_parameters=FilteredDirectPosteriorParameters(
+            filter_size=5, filter_type=too_many
+        )
+    )
+    with pytest.raises(ValueError, match="too_many returned 6 indices"):
+        posterior.sample((1,), x=zeros(1, 2))
+
+
+@pytest.mark.slow
+def test_npe_pfn_map_raises_without_gradients():
+    pytest.importorskip("tabpfn")
+    prior = BoxUniform(-2 * torch.ones(1), 2 * torch.ones(1))
+    trainer = NPE_PFN(prior, show_progress_bars=False)
+    theta = prior.sample((20,))
+    trainer.append_simulations(theta, theta + 0.3 * torch.randn_like(theta))
+
+    posterior = trainer.build_posterior(sample_with="direct")
+    posterior.set_default_x(zeros(1, 1))
+    with pytest.raises(NotImplementedError, match="TabPFN provides no gradients"):
+        posterior.map(init_method=prior.sample((10,)), num_to_optimize=2)
+
+
 @pytest.mark.parametrize("trainer_cls", [MNPE, MNLE], ids=["mnpe", "mnle"])
 def test_mixed_trainer_rejects_plain_density_config(trainer_cls):
     """MNPE/MNLE require the mixed config, not a plain density config."""

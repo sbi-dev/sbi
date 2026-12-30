@@ -18,7 +18,7 @@ from torch import (
     tensor,
     zeros,
 )
-from torch.distributions import Normal, Uniform
+from torch.distributions import MultivariateNormal, Normal, Uniform
 from torch.nn import L1Loss
 
 from sbi.analysis.plot import plot_tarp
@@ -476,7 +476,8 @@ def test_consistent_run_tarp_results_with_posterior(method):
     """Tests running inference and checking samples with tarp."""
 
     num_dim = 2
-    prior = BoxUniform(-ones(num_dim), ones(num_dim))
+    # Unbounded: a box prior's sharp posterior edges would test the flow's fit instead.
+    prior = MultivariateNormal(zeros(num_dim), eye(num_dim))
 
     num_simulations = 1500
     num_tarp_sims = 500

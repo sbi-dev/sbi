@@ -16,12 +16,12 @@ from sbi.inference.potentials.base_potential import (
 )
 from sbi.neural_nets.estimators import ConditionalDensityEstimator
 from sbi.neural_nets.estimators.shape_handling import (
-    reshape_to_batch_event,
     reshape_to_sample_batch_event,
 )
 from sbi.sbi_types import TorchTransform
-from sbi.utils.sbiutils import mcmc_transform
+from sbi.utils.sbiutils import log_prob_within_support, mcmc_transform
 from sbi.utils.torchutils import BoxUniform
+from sbi.utils.user_input_checks import reject_scalar_prior
 from sbi.utils.user_input_checks_utils import (
     MultipleIndependent,
     move_distribution_to_device,
@@ -86,6 +86,7 @@ class LikelihoodBasedPotential(BasePotential):
 
         self.likelihood_estimator = likelihood_estimator
         self.likelihood_estimator.eval()
+        reject_scalar_prior(prior)
         super().__init__(prior, x_o, device)
 
     @property
@@ -138,8 +139,13 @@ class LikelihoodBasedPotential(BasePotential):
         Returns:
             The potential $\log(p(x_o|\theta)p(\theta))$.
         """
+        if theta.dim() != len(self.likelihood_estimator.condition_shape) + 1:
+            raise ValueError(
+                "`theta` must have one batch dimension, `(batch_dim, *theta_shape)`, "
+                f"got shape {tuple(theta.shape)}."
+            )
         with torch.set_grad_enabled(resolve_track_gradients(track_gradients)):
-            log_prior = self.prior.log_prob(theta)  # type: ignore
+            log_prior = log_prob_within_support(self.prior, theta)
             if self.x_is_iid:
                 # For each theta, calculate the likelihood sum over all x in batch.
                 log_likelihood_trial_sum = _log_likelihoods_over_trials(
@@ -178,13 +184,19 @@ class LikelihoodBasedPotential(BasePotential):
         time.
 
         Args:
-            local_theta: The condition values to be conditioned.
-            dims_global_theta: The indices of the columns in `theta` that will be
-                sampled, i.e., that *not* conditioned. For example, if original theta
-                has shape `(batch_dim, 3)`, and `dims_global_theta=[0, 1]`, then the
-                potential will set `theta[:, 2] = local_theta` at inference time.
-            prior: Prior over the `global_theta`. If None, the marginal of the prior
-                of this potential over `dims_global_theta` is used. This requires a
+            local_theta: The values of the conditioned parameters, one row per iid
+                trial in `x_o`. Its columns are the parameters not in
+                `dims_global_theta`, in increasing order.
+            dims_global_theta: The indices in the original `theta` of the parameters
+                that will be sampled, i.e., that are *not* conditioned. Column `j` of
+                the input of the returned potential is parameter
+                `dims_global_theta[j]`. For example, if original theta has shape
+                `(batch_dim, 3)` and `dims_global_theta=[2, 0]`, then the potential
+                evaluates the estimator at `theta[:, [2, 0]] = global_theta` and
+                `theta[:, 1] = local_theta`.
+            prior: Prior over the `global_theta`, with its columns in the order of
+                `dims_global_theta`. If None, the marginal of the prior of this
+                potential over `dims_global_theta` is used. This requires a
                 `BoxUniform` prior, or a `MultipleIndependent` prior whose components
                 cover exactly these dimensions, given in increasing order. The prior
                 is moved to the device of this potential.
@@ -194,11 +206,27 @@ class LikelihoodBasedPotential(BasePotential):
             likelihood summed over the trials plus the log prior of `global_theta`.
 
         Raises:
+            ValueError: If `dims_global_theta` has duplicate or out-of-range indices, or
+                `local_theta` does not have one column for each other parameter.
             ValueError: If `prior` is None and the prior of this potential has no
                 marginal over `dims_global_theta`.
         """
 
         assert self.x_is_iid, "Conditioning is only supported for iid data."
+        # Plain ints, also for a tensor or tuple of indices.
+        dims_global_theta = [int(dim) for dim in dims_global_theta]
+        num_parameters = self.likelihood_estimator.condition_shape[0]
+        dims_local_theta = set(range(num_parameters)) - set(dims_global_theta)
+        num_local = local_theta.shape[-1]
+        if (
+            len(dims_local_theta) != num_local
+            or len(dims_global_theta) + num_local != num_parameters
+        ):
+            raise ValueError(
+                f"dims_global_theta={dims_global_theta} must hold distinct indices in "
+                f"[0, {num_parameters}), and `local_theta` one column for each of the "
+                f"other parameters, but it has {num_local}."
+            )
         global_prior = (
             _marginal_prior(self.prior, dims_global_theta) if prior is None else prior
         )
@@ -219,7 +247,7 @@ class LikelihoodBasedPotential(BasePotential):
                         "condition_on_theta does not support sample shape for theta."
                     )
                     theta = theta.squeeze(0)
-                global_theta = theta[:, dims_global_theta].to(self.device)
+                global_theta = theta.to(self.device)
                 x_o = x_o if x_o is not None else self.x_o
                 # x needs shape (sample_dim (iid), batch_dim (xs), *event_shape)
                 if x_o.dim() < 3:
@@ -231,6 +259,7 @@ class LikelihoodBasedPotential(BasePotential):
                     x=x_o.to(self.device),
                     global_theta=global_theta,
                     local_theta=local_theta.to(self.device),
+                    dims_global_theta=dims_global_theta,
                     estimator=self.likelihood_estimator,
                 )
                 # Follow the device of this potential, also after `.to()`.
@@ -239,9 +268,9 @@ class LikelihoodBasedPotential(BasePotential):
                         global_prior, self.device
                     )
                     global_prior_device = self.device
-                # Priors with batch_shape [1] return one log prob per dimension.
-                log_prior = global_prior.log_prob(global_theta)
-                return log_likelihood + log_prior.reshape(len(global_theta), -1).sum(-1)
+                return log_likelihood + log_prob_within_support(
+                    global_prior, global_theta
+                )
 
         return conditioned_potential
 
@@ -251,7 +280,8 @@ def _marginal_prior(prior: Distribution, dims: List[int]) -> Distribution:
 
     Args:
         prior: Prior over all dimensions of `theta`.
-        dims: Dimensions of the marginal, in increasing order.
+        dims: Dimensions of the marginal, in the order of its columns. A
+            `MultipleIndependent` prior needs them in increasing order.
 
     Raises:
         ValueError: If `prior` is neither a `BoxUniform` nor a `MultipleIndependent`
@@ -323,11 +353,6 @@ def _log_likelihoods_over_trials(
         {next(estimator.parameters()).device}, {x.device},
         {theta.device}."""
 
-    # Shape of `theta` is (batch_dim, *event_shape). Therefore, the call below should
-    # not change anything, and we just have it as "best practice" before calling
-    # `DensityEstimator.log_prob`.
-    theta = reshape_to_batch_event(theta, event_shape=theta.shape[1:])
-
     # Calculate likelihood in one batch, then sum over trial-log likelihoods.
     return estimator.log_prob(x, condition=theta).sum(0)
 
@@ -336,6 +361,7 @@ def _log_likelihood_over_iid_trials_and_local_theta(
     x: Tensor,
     global_theta: Tensor,
     local_theta: Tensor,
+    dims_global_theta: List[int],
     estimator: ConditionalDensityEstimator,
 ) -> Tensor:
     """Returns $\\prod_{i=1}^N \\log(p(x_i|\theta, local_theta_i)$.
@@ -358,6 +384,9 @@ def _log_likelihood_over_iid_trials_and_local_theta(
             num_parameters)`.
         local_theta: Batch of conditions of shape `(sample_dim, num_local_thetas)`, must
             match x's `sample_dim`.
+        dims_global_theta: Positions of the columns of `global_theta` in the theta the
+            estimator is conditioned on. `local_theta` fills the other positions in
+            increasing order.
         estimator: DensityEstimator.
 
     Returns:
@@ -391,6 +420,11 @@ def _log_likelihood_over_iid_trials_and_local_theta(
         ],
         dim=-1,
     )
+    num_parameters = theta_with_condition.shape[-1]
+    dims_local_theta = [d for d in range(num_parameters) if d not in dims_global_theta]
+    # Column k of the concatenation is parameter (dims_global + dims_local)[k].
+    positions = torch.tensor([*dims_global_theta, *dims_local_theta]).argsort()
+    theta_with_condition = theta_with_condition[:, positions]
 
     # Calculate likelihood in one batch. Returns (1, num_trials * num_theta)
     log_likelihood_trial_batch = estimator.log_prob(

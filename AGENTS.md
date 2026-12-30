@@ -37,8 +37,12 @@ Tests live in `*_test.py` files. Available markers include `slow`, `gpu`, `mcmc`
 - Keep string identifiers for estimators lowercase (for example, `"maf"`, `"nsf"`,
   and `"mdn"`).
 - Add or update tests when behavior changes.
-- Preserve unrelated local changes. If a checkout is already in use, work in a
-  separate Git worktree.
+
+## Pull requests
+
+- Do not edit `CHANGELOG.md`: the maintainers write it at release time from the squash
+  messages and PR descriptions. For a breaking change, state the migration hint in the
+  PR description.
 
 ## Code map
 

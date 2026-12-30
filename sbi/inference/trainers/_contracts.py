@@ -88,6 +88,11 @@ class TrainConfig:
         validate_bool(self.resume_training, "resume_training")
         validate_bool(self.retrain_from_scratch, "retrain_from_scratch")
         validate_bool(self.show_train_summary, "show_train_summary")
+        if self.resume_training and self.retrain_from_scratch:
+            raise ValueError(
+                "`resume_training=True` continues the previous network, and "
+                "`retrain_from_scratch=True` replaces it: set only one of them."
+            )
         if self.clip_max_norm is not None:
             validate_positive_float(self.clip_max_norm, "clip_max_norm")
 

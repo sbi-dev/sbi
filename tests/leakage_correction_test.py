@@ -7,12 +7,13 @@ import pickle
 
 import pytest
 import torch
+from torch.distributions import MultivariateNormal
 
 from sbi.inference import DirectPosterior, VectorFieldPosterior
 from sbi.inference.posteriors.npe_a_posterior import NPE_A_Posterior
 from sbi.neural_nets import posterior_flow_nn, posterior_nn, posterior_score_nn
 from sbi.samplers.rejection.rejection import count_accepted
-from sbi.utils import BoxUniform
+from sbi.utils import BoxUniform, RestrictedPrior
 from sbi.utils.torchutils import process_device
 from tests.test_utils import mps_fallback_disabled
 
@@ -31,10 +32,15 @@ def _posterior(estimator_type: str, prior, device: str = "cpu"):
     return posterior_class[estimator_type](estimator, prior, device=device)
 
 
+@pytest.mark.parametrize("restricted", [False, True])
 @pytest.mark.parametrize("estimator_type", ["direct", "flow", "score"])
-def test_log_prob_is_normalized_inside_bounded_prior(estimator_type):
+def test_log_prob_is_normalized_inside_bounded_prior(estimator_type, restricted):
     """`exp(log_prob)` must integrate to one over a box that cuts off most mass."""
-    prior = BoxUniform(torch.zeros(2), 3 * torch.ones(2))
+    if restricted:
+        normal = MultivariateNormal(torch.zeros(2), torch.eye(2))
+        prior = RestrictedPrior(normal, lambda th: ((th > 0) & (th < 3)).all(-1))
+    else:
+        prior = BoxUniform(torch.zeros(2), 3 * torch.ones(2))
     posterior = _posterior(estimator_type, prior).set_default_x(torch.zeros(1, 2))
 
     num_cells = 60

@@ -871,7 +871,8 @@ def test_flow_matching_score_is_the_marginal_score(masked):
 @pytest.mark.parametrize("num_features", [None, 2])
 def test_simformer_iid_sampling_runs(iid_method, num_features):
     """Posterior sampling with several iid observations must work for every iid
-    method, including `jac_gauss`, which vmaps through the fixed-mask wrapper."""
+    method, including `jac_gauss`, which differentiates through the fixed-mask
+    wrapper."""
     from sbi.inference import Simformer
     from sbi.inference.posteriors.posterior_parameters import (
         VectorFieldPosteriorParameters,

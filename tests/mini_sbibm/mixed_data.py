@@ -48,7 +48,7 @@ class MixedData(Task):
         """Return the single trial observation dimensionality."""
         return 2
 
-    def get_prior(self) -> Distribution:
+    def get_prior(self, device=None) -> Distribution:
         """Return the Gamma and Beta prior used by the MNLE tests."""
         return MultipleIndependent(
             [
@@ -56,11 +56,16 @@ class MixedData(Task):
                 Beta(torch.tensor([2.0]), torch.tensor([2.0])),
             ],
             validate_args=False,
+            device=device,
         )
 
-    def get_simulator(self) -> Callable:
-        """Return the mixed data simulator."""
-        return mixed_simulator
+    def get_simulator(self, device=None) -> Callable:
+        """Return the mixed data simulator at the task's stimulus condition."""
+
+        def simulator(theta: Tensor) -> Tensor:
+            return mixed_simulator(theta.to(device), self.stimulus_condition)
+
+        return simulator
 
     def get_true_parameters(self, idx: int) -> Tensor:
         """Generate reproducible true parameters for an observation."""

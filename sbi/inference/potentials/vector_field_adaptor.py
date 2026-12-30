@@ -15,7 +15,7 @@ from torch import Tensor
 from torch.distributions import Distribution
 
 from sbi.neural_nets.estimators import ConditionalVectorFieldEstimator
-from sbi.utils.sbiutils import ImproperEmpirical
+from sbi.utils.sbiutils import ImproperEmpirical, within_support
 from sbi.utils.torchutils import ensure_theta_batched
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
 from sbi.utils.vector_field_utils import (
@@ -338,6 +338,7 @@ class UniversalGuidance(ScoreAdaptation):
             def guidance_fn_score(
                 input: Tensor, condition: Tensor, m: Tensor, std: Tensor
             ) -> Tensor:
+                raise_under_inference_mode("Guidance without `guidance_fn_score`")
                 with torch.enable_grad():
                     input = input.detach().clone().requires_grad_(True)
                     score = torch.autograd.grad(
@@ -610,6 +611,7 @@ class PriorGuide(ScoreAdaptation):
                 "Marginals are not defined for this vector field estimator."
             )
         self.config = config
+        raise_under_inference_mode("Prior guidance")
         self.weights, self.means, self.cov = fit_gmm_ratio(
             config.train_prior,
             config.test_prior,
@@ -632,6 +634,7 @@ class PriorGuide(ScoreAdaptation):
         d = input.shape[-1]
         # The Jacobian of the score, one backward pass per dimension. Each particle's
         # score depends only on that particle, for any layout of inputs and conditions.
+        raise_under_inference_mode("Prior guidance")
         with torch.enable_grad():
             input_ = input.detach().requires_grad_(True)
             score = self.vf_estimator.score(input_, condition, time)
@@ -791,9 +794,16 @@ class IIDScoreFunction(ABC):
 class FactorizedNPEScoreFunction(IIDScoreFunction):
     r"""Factorized Neural Posterior Estimation for score-based models.
 
-    Accumulates per-observation scores with a weighted prior subtraction. Does not
-    apply corrections for the marginal score at :math:`t > 0`, so post-hoc adjustment
-    (e.g., predictor-corrector samplers) may be needed for many observations.
+    Deprecated, will be removed in sbi v0.30.0. Use `AutoGaussCorrectedScoreFn`
+    (`iid_method="auto_gauss"`) instead.
+
+    Sums the per-observation scores and adds the prior score with weight
+    :math:`(1 - N)(1 - t / t_{max})` (Geffner et al., 2023, Eq. 7). This is the
+    score of the iid posterior only at :math:`t = 0`; for :math:`t > 0` it is not
+    the score of the diffused iid posterior, so reverse diffusion with it gives
+    biased samples. Geffner et al. sample it with annealed Langevin dynamics, for a
+    standard normal prior; with trained estimators, that was not more accurate than
+    `auto_gauss` either.
 
     Example
     --------
@@ -862,10 +872,14 @@ class FactorizedNPEScoreFunction(IIDScoreFunction):
         inputs = ensure_theta_batched(inputs)
         base_score = self.vector_field_estimator.score(inputs, conditions, time)
 
-        # Compute the prior score
-
-        prior_score = self.prior_score_weight_fn(time) * compute_score(
-            self.prior, inputs
+        # Compute the prior score, zero for the samples outside the prior's support.
+        flat_inputs = inputs.reshape(-1, inputs.shape[-1])
+        inside = within_support(self.prior, flat_inputs)
+        prior_score = torch.zeros_like(flat_inputs)
+        if inside.any():
+            prior_score[inside] = compute_score(self.prior, flat_inputs[inside])
+        prior_score = self.prior_score_weight_fn(time) * prior_score.reshape(
+            inputs.shape
         )
 
         # Accumulate
@@ -961,6 +975,17 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
         marginal_precisions = m**2 / std**2 * Ident + precisions_posteriors
         return marginal_precisions
 
+    def combined_precision_floor(self, time: Tensor) -> Optional[Tensor]:
+        r"""Lower bound for the eigenvalues of the combined precision `Lam`, or None.
+
+        Args:
+            time: Time tensor.
+
+        Returns:
+            None: `Lam` is only made positive definite.
+        """
+        return None
+
     def marginal_prior_score_fn(self, time: Tensor, inputs: Tensor) -> Tensor:
         r"""Computes the score of the marginal prior distribution.
 
@@ -971,15 +996,9 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
         Returns:
             Marginal prior score.
         """
-        # NOTE: This is for the uniform distribution and distributions that do not
-        # implement a log_prob.
         m = self.vector_field_estimator.mean_t_fn(time)
         std = self.vector_field_estimator.std_fn(time)
-        try:
-            marginal_prior = marginalize(self.prior, m, std)
-        except Exception:
-            return torch.zeros_like(inputs)
-        return compute_score(marginal_prior, inputs)
+        return compute_score(marginalize(self.prior, m, std), inputs)
 
     def marginal_denoising_prior_precision_fn(
         self, time: Tensor, inputs: Tensor
@@ -1055,6 +1074,15 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
             conditions,
         )
 
+        # The prior may differ in dtype from the estimator, whose scores set the
+        # precision (and the guard's rounding tolerance) of the combination; at
+        # least float32, which the linear solves need.
+        dtype = torch.promote_types(base_score.dtype, torch.float32)
+        base_score, prior_score, prior_precision, posterior_precisions = (
+            term.to(dtype)
+            for term in (base_score, prior_score, prior_precision, posterior_precisions)
+        )
+
         # One observation has nothing to combine, and the guard divides by N - 1.
         if self.ensure_lam_psd and N > 1:
             prior_precision, posterior_precisions = ensure_lam_positive_definite(
@@ -1062,6 +1090,7 @@ class BaseGaussCorrectedScoreFunction(IIDScoreFunction):
                 posterior_precisions,
                 N,
                 precision_nugget=self.lam_psd_nugget,
+                eigenvalue_floor=self.combined_precision_floor(time),
             )
 
         # Total precision
@@ -1351,6 +1380,13 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
     however, it requires the computation of the Jacobian of the score function at each
     iteration which can be computationally expensive and lead to numerical instabilities
     in some cases.
+
+    With `ensure_lam_psd`, the combined precision `Lam` is floored at :math:`m^2 / s^2`
+    (see `combined_precision_floor`). This limits how much the solve with `Lam`
+    amplifies errors of a trained Jacobian near the noise end; a trial with a wrong
+    precision still enters the weighted scores. The floor leaves exact scores of
+    Gaussian models unchanged. With trained estimators and more than about 10 iid
+    observations, a few samples can still land far outside the posterior.
     """
 
     def posterior_precision_est_fn(self, conditions: Tensor) -> Tensor:
@@ -1366,7 +1402,9 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
         Estimates the marginal posterior precision using the Jacobian of the score
         function.
 
-        Based on Tweedie's denoising covariance estimator.
+        Based on Tweedie's denoising covariance estimator. Assumes that the score
+        network treats each row of its input batch independently, as sbi's networks
+        do.
 
         Args:
             time: Time tensor.
@@ -1377,13 +1415,21 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
             Estimated marginal posterior precision.
         """
         d = inputs.shape[-1]
+        N = conditions.shape[0]
         with torch.enable_grad():
-            # NOTE: torch.func can be relatively unstable...
-            jac_fn = torch.func.jacrev(  # type: ignore
-                lambda x: self.vector_field_estimator.score(x, conditions, time)
+            # Each trial gets its own copy of the inputs, so one backward pass per
+            # dimension gives that row of every trial's Jacobian. A Jacobian against
+            # all trials at once would take a pass per trial and dimension.
+            scores, vjp_fn = torch.func.vjp(  # type: ignore
+                lambda x: self.vector_field_estimator.score(x, conditions, time),
+                inputs.expand(-1, N, -1),
             )
-            jac_fn = torch.func.vmap(torch.func.vmap(jac_fn))  # type: ignore
-            jac = jac_fn(inputs).squeeze(1)
+            rows = []
+            for i in range(d):
+                cotangent = torch.zeros_like(scores)
+                cotangent[..., i] = 1.0
+                rows.append(vjp_fn(cotangent)[0])
+            jac = torch.stack(rows, dim=-2)
 
         # Must be symmetrical
         jac = 0.5 * (jac + jac.transpose(-1, -2))
@@ -1412,12 +1458,42 @@ class JacCorrectedScoreFn(BaseGaussCorrectedScoreFunction):
 
         return denoising_posterior_precision
 
+    def combined_precision_floor(self, time: Tensor) -> Tensor:
+        r"""Lower bound :math:`m^2 / s^2` for the eigenvalues of `Lam`.
+
+        `Lam` estimates the denoising precision of the posterior given all trials,
+        which is at least :math:`m^2 / s^2` (the precision of the noise alone) for a
+        log-concave posterior. Trained Jacobians near the noise end can leave `Lam`
+        far below it, and solving with it then gives a huge score. The floor leaves
+        exact scores of Gaussian models unchanged; where `Lam` is only approximate,
+        e.g. for non-Gaussian priors or multimodal posteriors, it can change them.
+
+        Args:
+            time: Time tensor.
+
+        Returns:
+            The floor, of shape `(-1, 1, 1)`.
+        """
+        m = self.vector_field_estimator.mean_t_fn(time)
+        std = self.vector_field_estimator.std_fn(time)
+        return (m**2 / std**2).reshape(-1, 1, 1)
+
+
+def raise_under_inference_mode(purpose: str) -> None:
+    """`torch.enable_grad()` does not override `torch.inference_mode()`, so the
+    autograd calls of `purpose` would silently return wrong values or fail."""
+    if torch.is_inference_mode_enabled():
+        raise RuntimeError(
+            f"{purpose} needs autograd, which torch.inference_mode() disables. "
+            "Use torch.no_grad() instead."
+        )
+
 
 def compute_score(p: Distribution, inputs: Tensor) -> Tensor:
     """Computes the score (gradient of log-probability) of a distribution.
 
-    Falls back to zero if the distribution does not support ``log_prob`` or
-    autodiff (e.g., uniform priors).
+    The score is zero if ``log_prob`` has no gradient (e.g., uniform priors) or is not
+    implemented. Other errors propagate.
 
     Args:
         p: The distribution to compute the score for.
@@ -1428,21 +1504,26 @@ def compute_score(p: Distribution, inputs: Tensor) -> Tensor:
     """
     # Differentiable in `inputs` when they require grad, so that the Jacobian of a
     # combined iid score (prior_guide) includes the prior term.
+    raise_under_inference_mode("The prior score of iid and guided sampling")
     keep_graph = inputs.requires_grad
-    try:
-        with torch.enable_grad():
-            if not keep_graph:
-                inputs = inputs.detach().clone().requires_grad_(True)
+    with torch.enable_grad():
+        if not keep_graph:
+            inputs = inputs.detach().clone().requires_grad_(True)
+        try:
             log_prob = p.log_prob(inputs)
-            score = torch.autograd.grad(
-                log_prob,
-                inputs,
-                grad_outputs=torch.ones_like(log_prob),
-                create_graph=keep_graph,
-            )[0]
-    except Exception:
-        score = torch.zeros_like(inputs)
-    return score
+        except NotImplementedError:
+            return torch.zeros_like(inputs)
+        if not log_prob.requires_grad:
+            return torch.zeros_like(inputs)
+        # None if only the prior's parameters, e.g. uniform bounds, require grad.
+        (score,) = torch.autograd.grad(
+            log_prob,
+            inputs,
+            grad_outputs=torch.ones_like(log_prob),
+            create_graph=keep_graph,
+            allow_unused=True,
+        )
+    return torch.zeros_like(inputs) if score is None else score
 
 
 def ensure_lam_positive_definite(
@@ -1450,6 +1531,7 @@ def ensure_lam_positive_definite(
     denoising_posterior_precision: torch.Tensor,
     N: int,
     precision_nugget: float = 0.1,
+    eigenvalue_floor: Optional[Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""
     Make the combined precision `Lam` positive definite where it is not.
@@ -1460,6 +1542,9 @@ def ensure_lam_positive_definite(
     precision gets the eigenvalue's magnitude divided by `N - 1`, plus a nugget. The
     other directions stay unchanged, so exact precisions give exact scores.
 
+    With `eigenvalue_floor`, every eigenvalue of the corrected `Lam` below the floor
+    is raised to it, again split equally over the posterior precisions.
+
     Args:
         denoising_prior_precision: The prior precision tensor.
         denoising_posterior_precision: The posterior precision tensor.
@@ -1468,6 +1553,8 @@ def ensure_lam_positive_definite(
             posterior precision, so that it does not depend on the scale of the
             parameters. It is at least the rounding tolerance of `Lam` divided by
             `N`. For a diagonal `Lam`, the scales are taken per diagonal entry.
+        eigenvalue_floor: Optional lower bound for the eigenvalues of `Lam`,
+            broadcastable to the batch shape of `Lam` with one trailing dimension.
 
     Returns:
         A tuple of (denoising_prior_precision, denoising_posterior_precision) where the
@@ -1515,10 +1602,24 @@ def ensure_lam_positive_definite(
         eigenvalues.abs() / (N - 1) + nugget.clamp(min=finfo.tiny),
         torch.zeros_like(eigenvalues),
     )
+    floored = torch.zeros_like(corrected)
+    if eigenvalue_floor is not None:
+        # One floor per batch entry, aligned with the eigenvalues of any layout.
+        eigenvalue_floor = torch.as_tensor(eigenvalue_floor).to(eigenvalues)
+        eigenvalue_floor = eigenvalue_floor.reshape(
+            *eigenvalue_floor.shape, *[1] * (eigenvalues.ndim - eigenvalue_floor.ndim)
+        )
+        floored = eigenvalues + N * correction < eigenvalue_floor
+        correction = torch.where(
+            floored, (eigenvalue_floor - eigenvalues) / N, correction
+        )
     if dense:
         slopes = torch.where(corrected, eigenvalues.sign() / (N - 1), 0.0)
+        slopes = torch.where(floored, -1.0 / N, slopes)
+        # 0: unchanged, 1: made positive, 2: floored; the map jumps between 0 and 1.
+        pieces = torch.where(floored, 2, corrected.long())
         correction = _EigenvalueMap.apply(
-            Lam, eigenvalues, eigenvectors, correction, slopes, corrected
+            Lam, eigenvalues, eigenvectors, correction, slopes, pieces
         )
         correction = torch.where(finite, correction, torch.nan)
     denoising_posterior_precision = add_diag_or_dense(

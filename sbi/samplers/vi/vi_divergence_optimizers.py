@@ -37,6 +37,7 @@ from sbi.samplers.vi.vi_utils import (
     filter_kwargs_for_func,
 )
 from sbi.sbi_types import Array
+from sbi.utils.sbiutils import has_prior_restriction
 from sbi.utils.torchutils import set_validate_args
 from sbi.utils.user_input_checks import check_prior
 from sbi.utils.user_input_checks_utils import move_distribution_to_device
@@ -49,6 +50,24 @@ VariationalDistribution = Union[
 ]
 
 _VI_method = {}
+
+
+def raise_if_outside_support(
+    log_potential: Tensor, vi_method: str, prior: Optional[Distribution]
+) -> None:
+    """Raise if a VI particle has zero target density under a `RestrictedPrior`.
+
+    Without a restriction, such a particle comes from a link that rounds onto the
+    support's boundary, and the step is rolled back instead.
+    """
+    if has_prior_restriction(prior) and torch.isneginf(log_potential).any():
+        raise ValueError(
+            f"VI with {vi_method} drew a parameter where the potential is -inf, for "
+            "example outside the restriction of the `RestrictedPrior`. q has mass "
+            f"there, so {vi_method} is infinite. Use `posterior.set_vi_method()` with "
+            "'IW', 'fKL' or 'alpha' (alpha < 1) and single-x `train()`, which leave "
+            "out such parameters, or sample with MCMC or rejection sampling."
+        )
 
 
 class DivergenceOptimizer(ABC):
@@ -280,7 +299,14 @@ class DivergenceOptimizer(ABC):
         """
         self._optimizer.zero_grad()
         surrogate_loss, loss = self.loss(x_o.to(self.device))
-        surrogate_loss.backward(retain_graph=self.retain_graph)
+        # Gradients for q only, not for parameters of the potential.
+        q_params = [
+            p
+            for group in self._optimizer.param_groups
+            for p in group["params"]
+            if p.requires_grad
+        ]
+        surrogate_loss.backward(retain_graph=self.retain_graph, inputs=q_params)
         grad_norm = nn.utils.clip_grad.clip_grad_norm_(
             self.q.parameters(), self.clip_value
         )
@@ -500,6 +526,7 @@ class ElboOptimizer(DivergenceOptimizer):
     def _compute_elbo_loss(self, x_o: Tensor) -> Tuple[Tensor, Tensor]:
         """Computes the ELBO"""
         elbo_particles = self.generate_elbo_particles(x_o)
+        raise_if_outside_support(elbo_particles, "the reverse KL (rKL)", self.prior)
         loss = -elbo_particles.mean()
         return loss, loss.clone().detach()
 
@@ -719,10 +746,6 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
     NOTE: For alpha < 1 the divergence is more mass covering, for alpha > 1 the
     divergence is more mode seeking.
 
-    NOTE: For alpha >= 1, a particle where the potential is -inf (outside the support)
-    makes the alpha loss nan, so the step rolls back, as for the reverse KL. Use
-    alpha < 1 for such potentials.
-
     NOTE: For small alpha, for example alpha=0.1, you may need to turn on
     stick_the_landing or dreg.
 
@@ -814,11 +837,14 @@ class RenyiDivergenceOptimizer(ElboOptimizer):
     def loss_alpha(self, x_o: Tensor) -> Tuple[Tensor, Tensor]:
         """Rényi variational bound (RVB)."""
         elbo_particles = self.generate_elbo_particles(x_o)
+        if self.alpha >= 1:
+            raise_if_outside_support(
+                elbo_particles, f"alpha = {self.alpha}", self.prior
+            )
         weights, mean_log_weights = self.get_importance_weight(
             elbo_particles.clone().detach()
         )
         # Outside the support, the weight is 0: 0 * log 0 = 0, not 0 * -inf = nan.
-        # For alpha >= 1 it is nan there, so the step rolls back.
         outside = (weights == 0) & torch.isneginf(elbo_particles.detach())
         elbo_particles_masked = torch.where(outside, 0.0, elbo_particles)
         surrogate_loss = -torch.sum(weights * elbo_particles_masked)

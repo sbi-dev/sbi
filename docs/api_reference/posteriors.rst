@@ -10,6 +10,7 @@ Posteriors
 
    sbi.inference.DirectPosterior
    sbi.inference.EnsemblePosterior
+   sbi.inference.posteriors.FilteredDirectPosterior
    sbi.inference.ImportanceSamplingPosterior
    sbi.inference.MCMCPosterior
    sbi.inference.RejectionPosterior

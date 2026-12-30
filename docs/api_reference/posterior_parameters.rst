@@ -9,6 +9,7 @@ Posterior Parameters
    :nosignatures:
 
    sbi.inference.posteriors.DirectPosteriorParameters
+   sbi.inference.posteriors.FilteredDirectPosteriorParameters
    sbi.inference.posteriors.ImportanceSamplingPosteriorParameters
    sbi.inference.posteriors.MCMCPosteriorParameters
    sbi.inference.posteriors.RejectionPosteriorParameters

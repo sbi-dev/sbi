@@ -8,11 +8,11 @@ from typing import Callable, Dict, Optional
 import pytest
 import torch
 from torch import eye, ones, zeros
-from torch.distributions import MultivariateNormal, Uniform
+from torch.distributions import Bernoulli, Independent, MultivariateNormal, Uniform
 
 from sbi.analysis import sbc_rank_plot
 from sbi.diagnostics import check_sbc, get_nltp, run_sbc
-from sbi.inference import NLE, NPE, NPSE
+from sbi.inference import NLE, NPE, NPSE, VIPosterior
 from sbi.inference.posteriors.base_posterior import NeuralPosterior
 from sbi.inference.posteriors.posterior_parameters import (
     MCMCPosteriorParameters,
@@ -112,7 +112,8 @@ def test_running_sbc(
         posterior_kwargs = {
             "posterior_parameters": mcmc_params_fast
             if sampler == "mcmc"
-            else VIPosteriorParameters()
+            # MAF trains faster than the default NSF.
+            else VIPosteriorParameters(q="maf")
         }
 
     posterior = train_inference_method(
@@ -204,13 +205,20 @@ def test_consistent_sbc_results(
     assert (checks["c2st_dap"] < 0.6).all(), f"C2ST DAP too large: {checks['c2st_dap']}"
 
 
+@pytest.mark.parametrize("prior_type", ("continuous", "discrete"))
 @pytest.mark.parametrize("num_posterior_samples", (2, 1000))
-def test_sbc_accuracy(num_posterior_samples: int):
-    """Test SBC with prior as posterior (perfect calibration case)."""
+def test_sbc_accuracy(num_posterior_samples: int, prior_type: str):
+    """Test SBC with prior as posterior (perfect calibration case).
+
+    With a discrete prior, posterior samples tie with the true parameter.
+    """
     num_dim = 2
     # Gaussian toy problem, set posterior = prior
     simulator = lambda theta: torch.randn_like(theta) + theta
-    prior = BoxUniform(-ones(num_dim), ones(num_dim))
+    if prior_type == "continuous":
+        prior = BoxUniform(-ones(num_dim), ones(num_dim))
+    else:
+        prior = Independent(Bernoulli(probs=0.5 * ones(num_dim)), 1)
     posterior_dist = prior
 
     # Create tractable posterior for testing
@@ -359,3 +367,106 @@ def test_check_sbc_1d_inputs():
     )
 
     assert all(value.shape == (1,) for value in checks.values())
+
+
+def test_sbc_keeps_an_amortized_vi_posterior():
+    """Expected coverage scores the amortized q it was asked to check, instead of
+    replacing it with a q trained on each x."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+
+    def potential(theta, x_o):
+        return prior.log_prob(theta) - ((theta - x_o) ** 2).sum(-1)
+
+    posterior = VIPosterior(potential, prior)
+    theta = prior.sample((100,))
+    posterior.train_amortized(theta, theta, max_num_iters=2, show_progress_bar=False)
+    amortized_q = posterior._amortized_q
+
+    run_sbc(
+        theta[:3],
+        theta[:3],
+        posterior,
+        num_posterior_samples=10,
+        reduce_fns=posterior.log_prob,
+        use_batched_sampling=False,
+        show_progress_bar=False,
+    )
+
+    assert posterior._amortized_q is amortized_q
+
+
+@pytest.fixture
+def single_x_vi_posterior():
+    """A VIPosterior that is not amortized, with short fits."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+
+    def potential(theta, x_o):
+        return prior.log_prob(theta) - ((theta - x_o) ** 2).sum(-1)
+
+    posterior = VIPosterior(potential, prior, q="gaussian")
+    train = posterior.train
+
+    def short_train(**kwargs):
+        return train(max_num_iters=2, quality_control=False, **kwargs)
+
+    posterior.train = short_train
+    return posterior
+
+
+@pytest.mark.parametrize("as_list", (False, True))
+def test_sbc_ranks_single_x_vi_posterior_with_the_fit_that_drew_the_samples(
+    single_x_vi_posterior, as_list: bool
+):
+    """A callable `reduce_fns` sees the samples and the true theta under one fit."""
+    posterior = single_x_vi_posterior
+    train, sample = posterior.train, posterior.sample
+    fitted_xs, expected_ranks = [], []
+
+    def recording_train(**kwargs):
+        fitted_xs.append(posterior.default_x)
+        return train(**kwargs)
+
+    def ranking_sample(*args, **kwargs):
+        samples = sample(*args, **kwargs)
+        # The true theta equals x in this test.
+        true_log_prob = posterior.log_prob(posterior.default_x)
+        expected_ranks.append((posterior.log_prob(samples) < true_log_prob).sum())
+        return samples
+
+    posterior.train, posterior.sample = recording_train, ranking_sample
+    theta = torch.randn(3, 2)
+    # Fits run one after another, so asking for workers only warns.
+    with pytest.warns(UserWarning, match="`num_workers` is ignored"):
+        ranks, dap_samples = run_sbc(
+            theta,
+            theta,
+            posterior,
+            num_posterior_samples=100,
+            reduce_fns=[posterior.log_prob] * 2 if as_list else posterior.log_prob,
+            num_workers=2,
+            show_progress_bar=False,
+        )
+
+    assert torch.equal(torch.cat(fitted_xs), theta)
+    expected = torch.stack(expected_ranks)[:, None].expand(3, 1 + as_list)
+    assert torch.equal(ranks, expected.float())
+    assert dap_samples.shape == theta.shape
+
+
+def test_sbc_restores_single_x_vi_posterior_when_reduce_fn_raises(
+    single_x_vi_posterior,
+):
+    """The caller's posterior keeps its fit and default x."""
+    posterior = single_x_vi_posterior
+    x_o, theta = ones(1, 2), zeros(3, 2)
+    posterior.set_default_x(x_o).train(show_progress_bar=False)
+    log_prob = posterior.log_prob(theta)
+
+    def raising_reduce_fn(theta, x):
+        raise RuntimeError("reduce_fn failed")
+
+    with pytest.raises(RuntimeError, match="reduce_fn failed"):
+        run_sbc(theta, theta, posterior, reduce_fns=raising_reduce_fn)
+
+    assert torch.equal(posterior.default_x, x_o)
+    assert torch.equal(posterior.log_prob(theta), log_prob)

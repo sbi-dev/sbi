@@ -23,9 +23,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.11', '3.12', '3.13', '3.14']
-        split_size: [4]
-        group_number: [1, 2, 3, 4]
+        # Same version as refresh-test-durations.yml, which records the timings.
+        python-version: ['3.12']
+        split_size: [8]
+        group_number: [1, 2, 3, 4, 5, 6, 7, 8]
 
     steps:
     - name: Checkout
@@ -52,9 +53,11 @@ jobs:
     - name: Show the CPU model
       run: lscpu | grep -E '^(Model name|CPU\(s\)):'
 
-    - name: Run the fast and the slow CPU tests with coverage
+    - name: Run all tests except the GPU tests, with coverage
       # Shard the suite across runners with pytest-split, balanced by the
       # committed .test_durations (refreshed by refresh-test-durations.yml).
+      env:
+        COVERAGE_CORE: sysmon
       run: uv run pytest -v -x -n auto -m "not gpu" --cov=sbi --cov-report=xml --junitxml=junit.xml -o junit_family=legacy --splitting-algorithm least_duration --splits ${{ matrix.split_size }} --group ${{ matrix.group_number }} tests/
 
     - name: Upload coverage to Codecov
@@ -62,6 +65,7 @@ jobs:
       with:
         env_vars: OS,PYTHON
         files: ./coverage.xml
+        disable_search: true
         flags: full
         name: codecov-sbi-all-cpu
       env:

@@ -331,7 +331,11 @@ class MCMCPosterior(NeuralPosterior):
         method = self.method if method is None else method
         method_parameters = self._resolve_method_parameters(method, method_parameters)
 
+        sampler = self._posterior_sampler
         x = self._x_else_default_x(x)
+        if torch.Size(sample_shape).numel() == 0:
+            self._posterior_sampler = sampler  # No chain runs: keep the last one.
+            return self._no_samples(sample_shape)
         self.potential_fn = self._bind_iid(x)
         thin = self.thin if thin is None else thin
         warmup_steps = self.warmup_steps if warmup_steps is None else warmup_steps
@@ -485,6 +489,9 @@ class MCMCPosterior(NeuralPosterior):
             else init_strategy_parameters
         )
 
+        if torch.Size(sample_shape).numel() == 0:
+            return self._no_samples((*sample_shape, x.shape[0]))
+
         # warn if num_chains is larger than num requested samples
         if num_chains > torch.Size(sample_shape).numel():
             warnings.warn(
@@ -566,6 +573,14 @@ class MCMCPosterior(NeuralPosterior):
         # and reshape into (*sample_shape, batch_size, dim_theta)
         samples = samples.reshape((*sample_shape, batch_size, dim_theta))
         return samples
+
+    def _no_samples(self, shape: Shape) -> Tensor:
+        """Return the empty result of a request for zero samples, without a chain."""
+        # One draw from the proposal gives the number of parameters.
+        num_parameters = self.proposal.sample((1,)).numel()
+        return torch.empty(
+            (*shape, num_parameters), dtype=torch.float32, device=self._device
+        )
 
     def _build_mcmc_init_fn(
         self,

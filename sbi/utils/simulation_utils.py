@@ -2,7 +2,6 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 import pickle
-import random
 from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -13,7 +12,7 @@ from torch import Tensor, float32
 
 from sbi.sbi_types import Array, Proposal, SimulationOutput
 from sbi.utils.pbar import tqdm
-from sbi.utils.sbiutils import seed_all_backends
+from sbi.utils.sbiutils import _seed_python_and_numpy, seed_random_states
 
 
 def simulate_for_sbi(
@@ -65,7 +64,7 @@ def simulate_for_sbi(
         return torch.tensor([], dtype=float32), torch.tensor([], dtype=float32)
 
     seed = None if seed is None else int(seed)
-    seed_all_backends(seed)
+    seed_random_states(seed)
     theta = proposal.sample((num_simulations,))
     if theta.ndim < 2:
         raise ValueError(
@@ -343,11 +342,10 @@ def _check_backend(seed: Optional[int]) -> bool:
 def _seed_cpu_random_states(seed: int) -> None:
     """Seeds Python's `random`, numpy and PyTorch's CPU generator.
 
-    Unlike `seed_all_backends`, it leaves cuDNN alone and skips PyTorch's GPU
-    generators, which take ten times as long to seed.
+    Unlike `seed_random_states`, it skips PyTorch's GPU generators, which take ten
+    times as long to seed.
     """
-    random.seed(seed)
-    np.random.seed([seed & 0xFFFFFFFF, seed >> 32])  # It takes 32-bit words.
+    _seed_python_and_numpy(seed)
     torch.default_generator.manual_seed(seed)
 
 
@@ -358,8 +356,12 @@ def _is_int(value: Any) -> bool:
 def _call_seeds(num_seeds: int, seed: Optional[int]) -> List[int]:
     """Returns one 64-bit seed per call; call i gets the same seed for any `num_seeds`.
 
-    With `seed=None`, the seeds follow the global numpy random state.
+    The seeds are consecutive, so their lowest 32 bits, all that PyTorch's CPU
+    generator reads, differ between calls. Two runs of n calls each share a shifted
+    block of PyTorch noise when their seed ranges overlap, with probability about
+    2n / 2**32. With `seed=None`, the seeds follow the global numpy random state.
     """
     if seed is None:
-        seed = np.random.randint(2**31)
-    return np.random.default_rng(seed).integers(2**63, size=num_seeds).tolist()
+        seed = int(np.random.randint(2**63, dtype=np.int64))
+    start = int(np.random.default_rng(seed).integers(2**63))
+    return list(range(start, start + num_seeds))

@@ -67,8 +67,17 @@ class PermutationInvariantEmbedding(nn.Module):
             num_hiddens: Number of hidden dimensions in fully-connected layers.
             output_dim: Dimensionality of the output.
             aggregation_dim: Dimension along which to aggregate the trial embeddings.
+                Only 1 is supported, for input (batch, trials, features).
+
+        Raises:
+            ValueError: If `aggregation_dim` is not 1.
         """
         super().__init__()
+        if aggregation_dim != 1:
+            raise ValueError(
+                "Only aggregation_dim=1 is supported, for input of shape "
+                f"(batch, trials, features); got {aggregation_dim}."
+            )
         self.trial_net = trial_net
         self.aggregation_dim = aggregation_dim
         if not isinstance(aggregation_fn, str):
