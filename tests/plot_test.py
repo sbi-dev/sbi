@@ -135,6 +135,31 @@ def test_pairplot_offdiag_cells_plot_column_on_x(style):
     close()
 
 
+@pytest.mark.parametrize(
+    "triangles, empty_cell",
+    ((dict(upper=None, lower="hist"), (0, 1)), (dict(upper="hist"), (1, 0))),
+    ids=["lower", "upper"],
+)
+def test_pairplot_unsorted_subset_fills_the_requested_triangle(triangles, empty_cell):
+    """The triangles follow the grid position, not the order of the dimensions."""
+    _, axes = pairplot(torch.randn(100, 3), subset=[2, 0], **triangles)
+    assert not axes[empty_cell].axison
+    assert axes[empty_cell[::-1]].axison
+    close()
+
+
+@pytest.mark.parametrize("subset", ([0, 1], [2, 0]))
+def test_pairplot_subset_labels_the_bottom_row(subset):
+    """The last row of the grid has the x-labels, whichever dimensions it shows."""
+    names = ["a", "b", "c"]
+    _, axes = pairplot(
+        torch.randn(100, 3), subset=subset, labels=names, upper="hist", lower="hist"
+    )
+    assert [ax.get_xlabel() for ax in axes[0]] == ["", ""]
+    assert [ax.get_xlabel() for ax in axes[1]] == [names[dim] for dim in subset]
+    close()
+
+
 @pytest.mark.parametrize("samples", (torch.randn(100, 2), [torch.randn(100, 2)] * 2))
 @pytest.mark.parametrize("labels", (None, ["a", "b"]))
 @pytest.mark.parametrize("legend", (True, False))
