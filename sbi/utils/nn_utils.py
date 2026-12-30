@@ -1,8 +1,9 @@
 # This file is part of sbi, a toolkit for simulation-based inference. sbi is licensed
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
+from bisect import bisect_right
 from itertools import chain
-from typing import Optional
+from typing import Optional, Tuple
 from warnings import warn
 
 import nflows.nn.nde.made as made
@@ -11,6 +12,11 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from nflows import distributions as distributions_
+from nflows.transforms.autoregressive import (
+    AutoregressiveTransform,
+    MaskedAffineAutoregressiveTransform,
+    MaskedPiecewiseRationalQuadraticAutoregressiveTransform,
+)
 from torch import Tensor, nn
 
 from sbi.utils.torchutils import canonical_device
@@ -174,12 +180,125 @@ class TransformMADEWrapper(transform_made.MADE):
         )
         self.output_multiplier = output_multiplier
 
+    @property
+    def is_plain(self) -> bool:
+        """Whether every layer is `activation(linear(previous layer))` and nothing else.
+
+        Hooks count as something else, e.g. those of `torch.nn.utils.prune`.
+        """
+        if self.use_residual_blocks or any(
+            block.batch_norm or (block.dropout.training and block.dropout.p > 0)
+            for block in self.blocks
+        ):
+            return False
+        layers = [self, self.initial_layer, self.context_layer, self.final_layer]
+        layers += [block.linear for block in self.blocks]
+        return not any(m._forward_pre_hooks or m._forward_hooks for m in layers)
+
     def forward(self, inputs: Tensor, context: Optional[Tensor] = None) -> Tensor:
-        dummy_input = inputs.new_zeros(inputs.shape[:-1] + (1,))
-        outputs = super().forward(torch.cat((dummy_input, inputs), dim=-1), context)
-        # The outputs of each feature sit next to each other, so the first
-        # self.output_multiplier outputs belong to the dummy input.
-        return outputs[..., self.output_multiplier :]
+        # The outputs of each feature sit next to each other, so the first k outputs
+        # belong to the dummy input.
+        k = self.output_multiplier
+        if context is None or not self.is_plain:
+            dummy_input = inputs.new_zeros(inputs.shape[:-1] + (1,))
+            outputs = super().forward(torch.cat((dummy_input, inputs), dim=-1), context)
+            return outputs[..., k:]
+
+        # The same function, without module calls, the zero input and its outputs.
+        first, final, act = self.initial_layer, self.final_layer, self.activation
+        weight = first.weight[:, 1:] * first.mask[:, 1:]
+        temps = F.linear(inputs, weight, first.bias) + act(self.context_layer(context))
+        temps = act(temps)
+        for block in self.blocks:
+            linear = block.linear
+            temps = act(F.linear(temps, linear.weight * linear.mask, linear.bias))
+        return F.linear(temps, final.weight[k:] * final.mask[k:], final.bias[k:])
+
+
+class _InOrderInverse(AutoregressiveTransform):
+    """Autoregressive transform of nflows whose inverse costs about one network pass.
+
+    The inverse of nflows runs the whole network once per feature. But a hidden unit
+    of degree m only depends on the first m - 1 features (the dummy input has degree
+    1). So its value is final once these are inverted, and it is computed once.
+    """
+
+    def inverse(
+        self, inputs: Tensor, context: Optional[Tensor] = None
+    ) -> Tuple[Tensor, Tensor]:
+        net = self.autoregressive_net
+        degrees = net.initial_layer.degrees
+        if (
+            torch.is_grad_enabled()  # The units are written in place below.
+            or context is None
+            or type(net) is not TransformMADEWrapper  # Its `forward` may differ.
+            or not net.is_plain
+            # Random masks give each layer its own order.
+            or not all(torch.equal(b.linear.degrees, degrees) for b in net.blocks)
+        ):
+            return super().inverse(inputs, context)
+
+        # All hidden units stay in memory until the end, so large batches are split.
+        if len(inputs) > 10_000:
+            chunks = zip(inputs.split(10_000), context.split(10_000), strict=True)
+            outputs, logabsdet = zip(*(self.inverse(*c) for c in chunks), strict=True)
+            return torch.cat(outputs), torch.cat(logabsdet)
+
+        num_rows, num_features = inputs.shape
+        k, act = net.output_multiplier, net.activation
+        # `Flow.sample` expands a single context without a copy. One row is enough.
+        if num_rows > 1 and context.stride(0) == 0:
+            context = context[:1]
+
+        # Sort the hidden units by degree. `ends[m]` of them have a degree of at most m.
+        degrees, order = degrees.sort(stable=True)
+        degrees = degrees.tolist()
+        ends = [bisect_right(degrees, m) for m in range(num_features + 1)]
+        first, final = net.initial_layer, net.final_layer
+        linears = [block.linear for block in net.blocks]
+        weights = [(first.weight * first.mask)[order, 1:]]
+        weights += [(m.weight * m.mask)[order][:, order] for m in linears]
+        biases = [act(net.context_layer(context)).t()[order] + first.bias[order, None]]
+        biases += [m.bias[order, None] for m in linears]
+        final_weight = (final.weight * final.mask)[k:, order]
+        final_bias = final.bias[k:, None]
+
+        # One row per feature or unit, one column per sample.
+        outputs = inputs.new_empty(num_features, num_rows)
+        hidden = [inputs.new_empty(len(order), num_rows) for _ in weights]
+        logabsdet = inputs.new_zeros(num_rows)
+        for i in range(num_features):
+            # Compute the units of degree i + 1 from features 0 to i - 1.
+            new, below = slice(ends[i], ends[i + 1]), outputs[:i]
+            for weight, bias, units in zip(weights, biases, hidden, strict=True):
+                units[new] = act(
+                    torch.addmm(bias[new], weight[new, : len(below)], below)
+                )
+                below = units[: new.stop]
+            out = slice(i * k, (i + 1) * k)
+            params = torch.addmm(final_bias[out], final_weight[out, : new.stop], below)
+            output, logabsdet_i = self._elementwise_inverse(
+                inputs[:, i : i + 1], params.t()
+            )
+            outputs[i] = output[:, 0]
+            logabsdet += logabsdet_i
+        return outputs.t(), logabsdet
+
+
+class AffineAutoregressiveTransform(
+    _InOrderInverse, MaskedAffineAutoregressiveTransform
+):
+    """The transform of MAF."""
+
+    def _unconstrained_scale_and_shift(self, autoregressive_params):
+        # nflows reshapes to all features, but the inverse passes one at a time.
+        return autoregressive_params.unflatten(-1, (-1, 2)).unbind(-1)
+
+
+class SplineAutoregressiveTransform(
+    _InOrderInverse, MaskedPiecewiseRationalQuadraticAutoregressiveTransform
+):
+    """The transform of MAF-RQS."""
 
 
 """

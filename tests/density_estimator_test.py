@@ -8,6 +8,7 @@ from typing import Callable, Dict, Tuple
 
 import pytest
 import torch
+from nflows.transforms.made import MaskedLinear
 from torch import Tensor, eye, zeros
 from torch.distributions import (
     HalfNormal,
@@ -17,6 +18,7 @@ from torch.distributions import (
     Normal,
     Uniform,
 )
+from torch.nn.utils import prune
 
 from sbi.inference import NLE, NPE, NRE
 from sbi.inference.trainers.base import NeuralInference
@@ -56,6 +58,7 @@ from sbi.neural_nets.net_builders.flow import (
     build_zuko_flow,
 )
 from sbi.neural_nets.ratio_estimators import RatioEstimator
+from sbi.utils.nn_utils import AffineAutoregressiveTransform, TransformMADEWrapper
 from sbi.utils.torchutils import BoxUniform
 from sbi.utils.user_input_checks_utils import MultipleIndependent
 
@@ -1325,3 +1328,61 @@ def test_every_input_dimension_depends_on_the_condition(build_fn):
 
     # Spline tails are the identity, so only some draws need to move.
     assert (samples_1 != samples_2).any(dim=0).all()
+
+
+def _reorder_hidden_units(state_dict, order):
+    """Return the state dict of the same MAF with its hidden units in another order."""
+    state_dict = dict(state_dict)
+    for name, value in state_dict.items():
+        if ".autoregressive_net." not in name:
+            continue
+        if "final_layer" in name:  # Its rows are outputs, its columns hidden units.
+            value = value[:, order] if value.ndim == 2 else value
+        else:
+            value = value[order]
+            if ".blocks." in name and value.ndim == 2:
+                value = value[:, order]
+        state_dict[name] = value
+    return state_dict
+
+
+@pytest.mark.parametrize("builder", [build_maf, build_maf_rqs])
+@pytest.mark.parametrize(
+    "case", ["plain", "large", "wide", "reordered", "batch_norm", "dropout", "pruned"]
+)
+def test_maf_agrees_with_nflows(builder, case, monkeypatch):
+    """Samples and densities equal those of the nflows code that sbi shortcuts."""
+    num_dims = 60 if case == "wide" else 3  # More dimensions than hidden units.
+    num_samples = 10_001 if case == "large" else 20  # More than one chunk.
+    x, y = torch.randn(100, num_dims), torch.randn(100, 2)
+    flow = builder(
+        x,
+        y,
+        use_batch_norm=case == "batch_norm",
+        dropout_probability=0.5 if case == "dropout" else 0.0,
+    ).eval()
+    if case == "reordered":
+        state_dict = _reorder_hidden_units(flow.state_dict(), torch.randperm(50))
+        flow.load_state_dict(state_dict)
+    for module in list(flow.modules()):
+        if case == "dropout" and isinstance(module, torch.nn.Dropout):
+            module.train()
+        if case == "pruned" and isinstance(module, MaskedLinear):
+            prune.l1_unstructured(module, "weight", 0.3)
+            module.weight_orig.data *= 2.0  # A hook updates `weight` at the next call.
+
+    @torch.no_grad()
+    def evaluate():
+        torch.manual_seed(0)
+        return (
+            *flow.sample_and_log_prob((num_samples,), y[:1]),
+            *flow.sample_and_log_prob((num_samples,), y[:3]),
+            flow.log_prob(x, y),
+        )
+
+    actual = evaluate()
+    # Without these, both directions use the code of nflows.
+    monkeypatch.setattr(TransformMADEWrapper, "is_plain", False)
+    monkeypatch.delattr(AffineAutoregressiveTransform, "_unconstrained_scale_and_shift")
+    for value, reference in zip(actual, evaluate(), strict=True):
+        torch.testing.assert_close(value, reference, atol=1e-4, rtol=1e-4)
