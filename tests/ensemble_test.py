@@ -153,8 +153,11 @@ def test_c2st_posterior_ensemble_on_linearGaussian(
         ((0.5, 0.5), TypeError),
         ([0.2, 0.3, 0.5], ValueError),
         ([-1.0, 2.0], ValueError),
+        ([-1e-50, 1.0], ValueError),
+        (tensor([-1e-320, 1.0], dtype=torch.float64), ValueError),
         ([0.0, 0.0], ValueError),
         ([float("nan"), 1.0], ValueError),
+        ([float("inf"), 1.0], ValueError),
         (ones(2, 1), ValueError),
     ],
 )
@@ -182,6 +185,80 @@ def test_ensemble_posterior_weights(weights, expected_exception):
         posterior = EnsemblePosterior(posteriors, weights=weights)
         posterior.set_default_x(x_o)
         _ = posterior.sample((2,))
+
+
+@pytest.mark.parametrize(
+    "weights, expected, dtype",
+    [
+        pytest.param(weights, expected, dtype)
+        for weights, expected in [
+            ([3.0, 1.0], [0.75, 0.25]),
+            ([3e38, 3e38], [0.5, 0.5]),
+            ([3e38, 1e38], [0.75, 0.25]),
+            ([3e38, 0.0], [1.0, 0.0]),
+            ([1e-40, 3e-40], [0.25, 0.75]),
+        ]
+        for dtype in (None, torch.float32, torch.float64)
+    ]
+    + [
+        pytest.param(weights, expected, dtype)
+        for weights, expected in [
+            ([1e-50, 3e-50], [0.25, 0.75]),
+            ([1e-320, 3e-320], [0.25, 0.75]),
+            ([1e-320, 0.0], [1.0, 0.0]),
+            ([1e308, 1e308], [0.5, 0.5]),
+            ([1e308, 0.0], [1.0, 0.0]),
+        ]
+        for dtype in (None, torch.float64)
+    ],
+)
+def test_ensemble_weights_stable_under_rescaling(weights, expected, dtype):
+    """Finite relative weights must give the same mixture at a different scale."""
+    prior = MultivariateNormal(zeros(1), 10 * eye(1))
+    components = MultivariateNormal(tensor([[-2.0], [2.0]]), eye(1))
+    posteriors = [
+        TractablePosterior(PosteriorPotential(MultivariateNormal(mean, eye(1)), prior))
+        for mean in components.mean
+    ]
+    relative_weights = weights if dtype is None else tensor(weights, dtype=dtype)
+    ensemble = EnsemblePosterior(posteriors, weights=relative_weights)
+    ensemble.set_default_x(zeros(1, 1))
+    theta = tensor([[-2.0], [0.0], [2.0]])
+    expected_weights = tensor(expected)
+    # Evaluate the known mixture directly; zero-weight components contribute zero.
+    expected_log_prob = (
+        (components.log_prob(theta[:, None, :]).exp() * expected_weights)
+        .sum(dim=-1)
+        .log()
+    )
+
+    assert ensemble.weights.dtype == torch.float32
+    assert_close(ensemble.weights, expected_weights)
+    assert_close(ensemble.log_prob(theta), expected_log_prob)
+    samples = ensemble.sample((8,))
+    assert samples.shape == (8, 1)
+    assert torch.isfinite(samples).all()
+
+    ensemble.weights = [1.0, 1.0]
+    ensemble.weights = relative_weights
+    assert_close(ensemble.weights, expected_weights)
+    assert_close(ensemble.log_prob(theta), expected_log_prob)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
+def test_ensemble_weights_accept_mps_tensor():
+    """Transfer accelerator weights before converting them to double precision."""
+    prior = MultivariateNormal(zeros(1), 10 * eye(1))
+    posteriors = [
+        TractablePosterior(
+            PosteriorPotential(MultivariateNormal(tensor([mean]), eye(1)), prior)
+        )
+        for mean in (-2.0, 2.0)
+    ]
+    ensemble = EnsemblePosterior(posteriors, weights=tensor([3.0, 1.0], device="mps"))
+    assert_close(ensemble.weights, tensor([0.75, 0.25]))
+    ensemble.weights = tensor([1.0, 3.0], device="mps")
+    assert_close(ensemble.weights, tensor([0.25, 0.75]))
 
 
 class _GaussianShiftPotential(PosteriorPotential):
