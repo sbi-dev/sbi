@@ -2,7 +2,6 @@
 # under the Apache License Version 2.0, see <https://www.apache.org/licenses/>
 
 from abc import abstractmethod
-from copy import deepcopy
 from dataclasses import replace
 from typing import (
     Any,
@@ -70,7 +69,7 @@ from sbi.utils.sbiutils import (
     mask_sims_from_prior,
     simformer_msg_on_invalid_x,
 )
-from sbi.utils.torchutils import assert_all_finite
+from sbi.utils.torchutils import assert_all_finite, copy_state_dict
 from sbi.utils.user_input_checks import validate_inputs
 
 # TODO: Maybe a mixin could be a good idea for functions which are shared among the two?
@@ -112,7 +111,7 @@ def _converged_on_noisy_loss(self, stop_after_epochs: int) -> bool:
     if val_loss < self._best_val_loss:
         self._best_val_loss = val_loss
         self._epochs_since_last_improvement = 0
-        self._best_model_state_dict = deepcopy(neural_net.state_dict())
+        self._best_model_state_dict = copy_state_dict(neural_net)
     else:
         # Only start statistical analysis after we have enough data
         if len(run_losses) >= stop_after_epochs:

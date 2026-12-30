@@ -5,6 +5,7 @@
 
 import os
 import warnings
+from copy import deepcopy
 from itertools import chain
 from types import ModuleType
 from typing import (
@@ -495,6 +496,21 @@ class BatchedTensorDataset(TensorDataset):
         rows = torch.as_tensor(indices, dtype=torch.long)
         # `index_select` returns the memory layout that stacking single rows gives.
         return (t.index_select(0, rows.to(t.device)) for t in self.tensors)
+
+
+def copy_state_dict(module: Module) -> Dict[str, Any]:
+    """Return a copy of a module's state dict that training does not change.
+
+    Equal to `deepcopy(module.state_dict())`, but much faster for the many small
+    tensors of a flow.
+    """
+    state = module.state_dict()
+    # Lazy parameters without a shape, or extra state of any type.
+    if any(type(value) is not Tensor for value in state.values()):
+        return deepcopy(state)
+    for name, value in state.items():
+        state[name] = value.clone()
+    return state
 
 
 def get_num_parameters(model: Module) -> int:

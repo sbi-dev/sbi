@@ -94,6 +94,7 @@ from sbi.utils.torchutils import (
     BatchedTensorDataset,
     canonical_device,
     check_if_prior_on_device,
+    copy_state_dict,
     infer_module_device,
     process_device,
 )
@@ -1218,7 +1219,7 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         if self._val_loss < self._best_val_loss:
             self._best_val_loss = self._val_loss
             self._epochs_since_last_improvement = 0
-            self._best_model_state_dict = deepcopy(neural_net.state_dict())
+            self._best_model_state_dict = copy_state_dict(neural_net)
         else:
             self._epochs_since_last_improvement += 1
 
