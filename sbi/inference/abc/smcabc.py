@@ -509,7 +509,10 @@ class SMCABC(ABCBASE):
                 self.simulation_counter >= self.num_simulations
                 and num_accepted_particles < num_particles
             ):
-                if use_last_pop_samples:
+                # With no new particle accepted, filling up would rebuild the previous
+                # population, whose particles were not drawn from the new proposal, so
+                # recomputing their weights against it would be wrong.
+                if use_last_pop_samples and num_accepted_particles > 0:
                     num_remaining = num_particles - num_accepted_particles
                     self.logger.info(
                         """Simulation Budget exceeded, filling up with %s

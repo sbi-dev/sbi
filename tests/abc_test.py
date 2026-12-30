@@ -565,3 +565,33 @@ def test_lra_removes_parameters_outside_bounded_prior(
     assert len(summary[per_sample_key]) == len(samples)
     if method is SMCABC:
         assert torch.isclose(summary["final_weights"].exp().sum(), torch.tensor(1.0))
+
+
+def test_smcabc_keeps_weights_when_budget_runs_out_without_new_particles():
+    """Refilling a population only with old particles must not change their weights."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    num_initial_pop = 100
+
+    def simulator(theta):
+        # After the initial population, every simulation lands far away from x_o, so
+        # no new particle is accepted before the budget runs out.
+        x = theta[:, :1] + 0.1 * torch.randn_like(theta[:, :1])
+        if simulator.num_simulations >= num_initial_pop:
+            x = x + 1e6
+        simulator.num_simulations += theta.shape[0]
+        return x
+
+    simulator.num_simulations = 0
+
+    _, summary = SMCABC(simulator, prior, show_progress_bars=False)(
+        zeros(1, 1),
+        num_particles=50,
+        num_initial_pop=num_initial_pop,
+        num_simulations=num_initial_pop + 10,
+        epsilon_decay=0.5,
+        return_summary=True,
+    )
+
+    assert len(summary["particles"]) == 2
+    assert torch.equal(summary["particles"][-1], summary["particles"][0])
+    assert torch.allclose(summary["weights"][-1], summary["weights"][0])
