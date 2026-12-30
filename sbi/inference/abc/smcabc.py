@@ -3,7 +3,6 @@
 
 """Sequential Monte Carlo Approximate Bayesian Computation."""
 
-import math
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 import numpy as np
@@ -427,19 +426,34 @@ class SMCABC(ABCBASE):
         assert_all_finite(self.x_o, "Observed data x_o")
 
         distances = self.distance(self.x_o, x)
-        sortidx = torch.argsort(distances)
-        particles = theta[sortidx][:num_particles]
-        # Take last accepted distance as epsilon.
-        initial_epsilon = distances[sortidx][num_particles - 1].item()
+        # Exclude simulations with non-finite distances.
+        finite_mask = torch.isfinite(distances)
+        num_finite = int(finite_mask.sum().item())
 
-        if not math.isfinite(initial_epsilon):
-            initial_epsilon = 1e8
+        # Keep particles, simulations and distances aligned.
+        if num_finite < num_particles:
+            raise ValueError(
+                f"SMCABC initial population contains only {num_finite} simulations "
+                f"with finite distances, but {num_particles} are required. "
+                "Increase `num_initial_pop` or ensure the simulator "
+                "returns finite outputs."
+            )
+
+        finite_distances = distances[finite_mask]
+        finite_theta = theta[finite_mask]
+        finite_x = x[finite_mask]
+
+        # Sort only valid simulations by distance.
+        sortidx = torch.argsort(finite_distances)
+
+        particles = finite_theta[sortidx][:num_particles]
+        initial_epsilon = finite_distances[sortidx][num_particles - 1].item()
 
         return (
             particles,
             initial_epsilon,
-            distances[sortidx][:num_particles],
-            x[sortidx][:num_particles],
+            finite_distances[sortidx][:num_particles],
+            finite_x[sortidx][:num_particles],
         )
 
     def _sample_next_population(
