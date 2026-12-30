@@ -44,7 +44,9 @@ class RejectionPosterior(NeuralPosterior):
             num_samples_to_find_max: The number of samples that are used to find the
                 maximum of the `potential_fn / proposal` ratio.
             num_iter_to_find_max: The number of gradient ascent iterations to find the
-                maximum of the `potential_fn / proposal` ratio.
+                maximum of the `potential_fn / proposal` ratio. Use 0 for a potential
+                without gradients, e.g. a constant one: the maximum is then the best
+                of the `num_samples_to_find_max` draws.
             m: Multiplier to the `potential_fn / proposal` ratio.
             device: Training device, e.g., "cpu", "cuda" or "cuda:0". If None,
                 `potential_fn.device` is used.

@@ -20,8 +20,8 @@ Rejection sampling raises `sbi.samplers.rejection.LowAcceptanceError`, a
 - with `max_sampling_time`, when the time runs out while less than 1% of the draws are
   accepted. A timeout at a higher acceptance rate, e.g. a slow posterior at 3%
   acceptance, raises a plain `RuntimeError`.
-- without `max_sampling_time`, when no draw is accepted for an observation after a
-  million draws.
+- without `max_sampling_time`, when a million draws in a row are rejected for an
+  observation.
 
 Catch it to fall back to another sampler, e.g. MCMC:
 

@@ -350,6 +350,25 @@ def test_rejection_sample_raises_without_finite_envelope():
         )
 
 
+def test_rejection_sample_recovers_from_a_missed_maximum():
+    """A narrow target that the search misses must not come out too wide."""
+    torch.manual_seed(0)
+    target = Normal(0.3, 0.02)
+
+    def potential(theta):
+        # NaN in every batch, which must not hide the draws above the envelope.
+        return torch.where(theta < -1.9, torch.nan, target.log_prob(theta)).sum(-1)
+
+    samples, _ = rejection_sample(
+        potential,
+        BoxUniform(-2 * torch.ones(1), 2 * torch.ones(1)),
+        num_samples=2000,
+        num_samples_to_find_max=3,
+        num_iter_to_find_max=0,
+    )
+    assert torch.allclose(samples.std(), torch.tensor(0.02), rtol=0.1)
+
+
 def test_rejection_sample_under_no_grad():
     target = Independent(Normal(torch.zeros(2), torch.ones(2)), 1)
     with torch.no_grad():
@@ -363,28 +382,35 @@ def test_rejection_sample_under_no_grad():
     assert samples.shape == (5, 2)
 
 
-def test_accept_reject_sample_stops_without_progress():
-    """Stops after a million draws when one observation accepts nothing, even if
-    the batch size is small."""
+@pytest.mark.parametrize("num_lucky", (0, 1))
+def test_accept_reject_sample_stops_without_progress(num_lucky):
+    """Stops after a million rejected draws in a row for one observation, even if the
+    batch size is small or that observation accepted a draw before."""
+    num_calls = 0
 
-    def accept_first_observation_only(theta):
-        return torch.tensor([True, False]).expand(theta.shape[0], 2)
+    def accept_first_observation(theta):
+        nonlocal num_calls
+        accepted = torch.tensor([True, False]).repeat(theta.shape[0], 1)
+        if num_calls == 0:
+            accepted[:num_lucky, 1] = True
+        num_calls += 1
+        assert num_calls < 1100, "Sampling must stop after about 1000 batches."
+        return accepted
 
     with pytest.raises(
-        LowAcceptanceError, match="no sample after 100000[0-9] draws"
+        LowAcceptanceError, match="no sample in the last 1000000 draws"
     ) as error:
         accept_reject_sample(
             proposal=lambda shape, **kwargs: torch.randn(shape[0], 2, 1),
-            accept_reject_fn=accept_first_observation_only,
-            num_samples=1,
+            accept_reject_fn=accept_first_observation,
+            num_samples=1000,
             num_xos=2,
             max_sampling_batch_size=1000,
         )
     assert not error.value.timed_out
-    assert error.value.num_accepted[1] == 0
-    assert error.value.acceptance_rate[1] == 0.0
-    assert error.value.num_drawn >= 1_000_000
-    assert error.value.num_samples == 1
+    assert error.value.num_accepted[1] == num_lucky
+    assert error.value.num_drawn == 1_000_000 + 1000 * num_lucky
+    assert error.value.num_samples == 1000
 
 
 def test_warn_if_outside_prior_support():
