@@ -41,6 +41,7 @@ from sbi.utils import (
     warn_if_invalid_for_zscoring,
 )
 from sbi.utils.sbiutils import ImproperEmpirical, mask_sims_from_prior
+from sbi.utils.user_input_checks_utils import match_prior_to_device
 
 _Sampler = Literal["direct", "filtered_direct", "importance"]
 _SAMPLE_WITH: Dict[type, _Sampler] = {
@@ -323,7 +324,7 @@ class NPE_PFN(NeuralInference[ConditionalDensityEstimator]):
         if sample_with == "filtered_direct":
             self._posterior = FilteredDirectPosterior(
                 estimator=estimator,
-                prior=prior,
+                prior=match_prior_to_device(prior, device),
                 full_context_input=full_theta,
                 full_context_condition=full_x,
                 device=device,

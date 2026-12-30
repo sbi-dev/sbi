@@ -98,7 +98,8 @@ def _same_support(prior: Distribution, other: Distribution) -> bool:
     """Return whether two priors have the same support.
 
     Bounded supports are compared through their bijection from the real space, the
-    map that `mcmc_transform()` builds, on a grid of points.
+    map that `mcmc_transform()` builds, on a grid of points. The tolerance follows the
+    width of the support, not its distance from zero.
     """
     if prior.event_shape != other.event_shape:
         return False
@@ -108,13 +109,20 @@ def _same_support(prior: Distribution, other: Distribution) -> bool:
     if not all(bounded):
         return False
     num_dims = prior.event_shape.numel()
-    z = torch.linspace(-5.0, 5.0, 11).unsqueeze(-1).expand(-1, num_dims)
+    z = torch.linspace(-5.0, 5.0, 11, device="cpu").unsqueeze(-1).expand(-1, num_dims)
     mapped = []
     for p in (prior, other):
         device = infer_tensor_device(p) or "cpu"
         support = unwrap_mixture_support(p.support, p.event_shape, device)
-        mapped.append(biject_to(support)(z.to(device)).cpu().double())
-    return torch.allclose(*mapped, rtol=1e-6, atol=0.0)
+        transform = biject_to(support)
+        # The CPU and the GPU round differently, so both maps run on the CPU.
+        _apply_to_transform(transform, lambda t: t.cpu())
+        mapped.append(transform(z).double())
+    if mapped[0].shape != mapped[1].shape:  # E.g. a simplex and a box.
+        return False
+    # The step from z=0 to z=1 covers about a quarter of a bounded interval.
+    tolerance = 4e-6 * (mapped[0][6] - mapped[0][5]).abs()
+    return bool(((mapped[0] - mapped[1]).abs() <= tolerance).all())
 
 
 @dataclass

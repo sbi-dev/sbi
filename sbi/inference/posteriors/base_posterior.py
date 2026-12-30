@@ -36,7 +36,7 @@ from sbi.utils.torchutils import (
     process_device,
 )
 from sbi.utils.user_input_checks import process_x
-from sbi.utils.user_input_checks_utils import move_distribution_to_device
+from sbi.utils.user_input_checks_utils import copy_distribution_to_device
 
 
 class NeuralPosterior:
@@ -109,6 +109,10 @@ class NeuralPosterior:
 
         Moves the potential (with the estimator and the prior), the parameter
         transform, the default `x`, the cached MAP and the leakage correction cache.
+        It moves copies of the prior and of a proposal that is a `Distribution`, so the
+        objects that were passed to sbi stay on their device. The estimator moves in
+        place, also for other posteriors that hold the same potential.
+
         A prior or proposal that is the potential's prior keeps pointing to it, and a
         proposal that is a posterior moves with its own `to()`. A proposal that is
         neither a posterior nor a torch `Distribution` is left as it is. Subclasses
@@ -123,17 +127,20 @@ class NeuralPosterior:
         device = process_device(device)
         shared_prior = getattr(self.potential_fn, "prior", None)
         self.potential_fn.to(device)  # type: ignore[union-attr]
+        # Attributes that hold one object keep holding one object.
+        moved = {id(shared_prior): getattr(self.potential_fn, "prior", None)}
         for attr in ("prior", "_prior", "proposal"):
             value = getattr(self, attr, None)
             if value is None:
                 continue
-            if value is shared_prior:
-                value = self.potential_fn.prior  # type: ignore[union-attr]
-            elif isinstance(value, NeuralPosterior):
-                value = value.to(device)
-            elif isinstance(value, Distribution):
-                value = move_distribution_to_device(value, device)
-            setattr(self, attr, value)
+            if id(value) not in moved:
+                if isinstance(value, NeuralPosterior):
+                    moved[id(value)] = value.to(device)
+                elif isinstance(value, Distribution):
+                    moved[id(value)] = copy_distribution_to_device(value, device)
+                else:
+                    continue
+            setattr(self, attr, moved[id(value)])
 
         if self.theta_transform is not None:
             _apply_to_transform(self.theta_transform, lambda t: t.to(device))

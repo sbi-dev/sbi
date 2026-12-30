@@ -3,6 +3,8 @@
 
 import inspect
 import warnings
+from contextlib import suppress
+from copy import deepcopy
 from typing import Any, Dict, Optional, Self, Sequence, Union
 
 import torch
@@ -20,6 +22,7 @@ from torch.distributions import (
 from sbi.utils.torchutils import (
     all_tensors_on_device,
     canonical_device,
+    infer_tensor_device,
     move_all_tensor_to_device,
     process_device,
     set_validate_args,
@@ -133,6 +136,51 @@ def move_distribution_to_device(dist: Any, device: Union[str, torch.device]) -> 
     # Not a constructor argument: a user subclass need not accept `validate_args`.
     set_validate_args(rebuilt, dist._validate_args)
     return rebuilt
+
+
+def copy_distribution_to_device(dist: Any, device: Union[str, torch.device]) -> Any:
+    """Return a distribution on `device`; the original stays where it is.
+
+    If all its tensors are on `device`, this is the same object, else a copy. A
+    distribution that cannot be copied, e.g. because it holds a Python module, is
+    moved with `move_distribution_to_device()`, which can move it in place.
+
+    Args:
+        dist: The distribution to copy.
+        device: The target device.
+
+    Returns:
+        The distribution on the target device.
+    """
+    has_tensors = infer_tensor_device(dist) is not None
+    if not (has_tensors and all_tensors_on_device(dist, device)):
+        with suppress(Exception):
+            dist = deepcopy(dist)
+    # Also without a copy: after `torch.load(map_location=...)`, the tensors are on
+    # `device`, but a `BoxUniform` still names the old one.
+    return move_distribution_to_device(dist, device)
+
+
+def match_prior_to_device(prior: Any, device: Union[str, torch.device]) -> Any:
+    """Return `prior` if its tensors are on `device`, else a copy that is.
+
+    A prior that works only on the CPU, e.g. a wrapped scipy prior, is returned as it
+    is: the posterior can still move to the CPU.
+
+    Args:
+        prior: The prior, or None.
+        device: Device of the posterior that evaluates the prior.
+
+    Returns:
+        The prior on `device`. The passed prior stays where it is, see
+        `copy_distribution_to_device()` for the exception.
+    """
+    if all_tensors_on_device(prior, device):
+        return prior
+    try:
+        return copy_distribution_to_device(prior, device)
+    except NotImplementedError:
+        return prior
 
 
 def convert_distribution_to_float32(dist: Distribution) -> Distribution:

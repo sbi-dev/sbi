@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 import functools
+import math
 from dataclasses import asdict
 
 import pytest
 import torch
 import torch.distributions.transforms as torch_tf
 from torch.distributions import (
+    Dirichlet,
     Distribution,
     Independent,
     MultivariateNormal,
@@ -19,7 +21,16 @@ from torch.distributions import (
     constraints,
 )
 
-from sbi.inference import FMPE, NPE, EnsemblePosterior, MCMCPosterior, VIPosterior
+from sbi.inference import (
+    FMPE,
+    NLE,
+    NPE,
+    NPE_A,
+    EnsemblePosterior,
+    MCMCPosterior,
+    VIPosterior,
+)
+from sbi.inference.posteriors.npe_a_posterior import NPE_A_Posterior
 from sbi.inference.posteriors.posterior_parameters import (
     ImportanceSamplingPosteriorParameters,
     MCMCPosteriorParameters,
@@ -27,9 +38,15 @@ from sbi.inference.posteriors.posterior_parameters import (
     VIPosteriorParameters,
     VectorFieldPosteriorParameters,
 )
+from sbi.inference.posteriors.vi_posterior import _same_support
 from sbi.utils import BoxUniform
 from sbi.utils.torchutils import process_device
-from sbi.utils.user_input_checks_utils import move_distribution_to_device
+from sbi.utils.user_input_checks_utils import (
+    CustomPriorWrapper,
+    copy_distribution_to_device,
+    move_distribution_to_device,
+)
+from tests.user_input_checks_test import UserNumpyUniform
 
 NUM_DIM = 2
 MCMC_FAST = MCMCPosteriorParameters(
@@ -300,3 +317,157 @@ def test_vi_copy_on_another_device_leaves_the_source_prior(
         assert source.potential_fn.prior is prior
         estimator = source.potential_fn.posterior_estimator
         assert all(p.device.type == "cpu" for p in estimator.parameters())
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("prior_name", ["box", "mvn"])
+def test_to_leaves_the_prior_of_other_posteriors(prior_name: str):
+    """Two posteriors of one trainer share its prior; moving one leaves the other,
+    the trainer and the user's prior on the CPU."""
+    prior = _prior(prior_name)
+    npe = NPE(prior, show_progress_bars=False)
+    npe.append_simulations(*_simulate(prior)).train(max_num_epochs=1)
+    x_o = torch.zeros(1, NUM_DIM)
+    first, second = npe.build_posterior(), npe.build_posterior()
+
+    second.to(process_device("gpu"))
+
+    assert prior.sample((1,)).device.type == "cpu"
+    assert first.sample((2,), x=x_o, show_progress_bars=False).device.type == "cpu"
+    rebuilt = npe.build_posterior()
+    assert rebuilt.sample((2,), x=x_o, show_progress_bars=False).device.type == "cpu"
+    moved = second.sample((2,), x=x_o, show_progress_bars=False)
+    assert moved.device.type != "cpu"
+
+
+@pytest.mark.gpu
+def test_to_leaves_a_prior_that_only_the_posterior_holds():
+    """With a callable potential, the VI posterior holds the user's prior itself."""
+    prior = _prior("box")
+    posterior = VIPosterior(_quadratic_potential, prior, q="gaussian")
+
+    posterior.to(process_device("gpu"))
+
+    assert prior.sample((1,)).device.type == "cpu"
+    assert posterior._prior.sample((1,)).device.type != "cpu"
+
+
+@pytest.mark.parametrize("prior_name", ["box", "mvn"])
+def test_npe_a_accepts_a_loaded_proposal(prior_name: str, tmp_path):
+    """A loaded or moved posterior holds a copy of the prior, with the same support."""
+    prior = _prior(prior_name)
+    npe_a = NPE_A(prior, num_components=1, show_progress_bars=False)
+    theta, x = _simulate(prior)
+    npe_a.append_simulations(theta, x).train(max_num_epochs=1)
+    npe_a.build_posterior().save(tmp_path / "posterior.pt")
+    proposal = NPE_A_Posterior.load(tmp_path / "posterior.pt")
+    proposal.set_default_x(torch.zeros(1, NUM_DIM))
+
+    npe_a.append_simulations(theta, x, proposal=proposal)
+
+
+class _NormalWithoutSupport(MultivariateNormal):
+    """A custom prior can leave `support` undefined, whatever its density does."""
+
+    @property
+    def support(self):
+        raise NotImplementedError
+
+
+@pytest.mark.parametrize(
+    "prior, other",
+    [
+        (_prior("box"), BoxUniform(-torch.ones(NUM_DIM), torch.ones(NUM_DIM))),
+        (
+            _prior("mvn"),
+            _NormalWithoutSupport(torch.zeros(NUM_DIM), torch.eye(NUM_DIM)),
+        ),
+    ],
+    ids=["other-box", "unknown"],
+)
+def test_npe_a_rejects_a_proposal_with_another_support(prior, other):
+    """The proposal correction ignores a difference in the support."""
+    npe_a = NPE_A(prior, num_components=1, show_progress_bars=False)
+    theta, x = _simulate(prior)
+    npe_a.append_simulations(theta, x).train(max_num_epochs=1)
+    proposal = npe_a.build_posterior(prior=other)
+    proposal.set_default_x(torch.zeros(1, NUM_DIM))
+
+    with pytest.raises(ValueError, match="another support"):
+        npe_a.append_simulations(theta, x, proposal=proposal)
+
+
+@pytest.mark.gpu
+def test_same_support_accepts_a_copy_on_another_device():
+    """The GPU rounds differently, which shows where the support maps close to 0."""
+    prior = BoxUniform(-3 * torch.ones(NUM_DIM), torch.ones(NUM_DIM))
+    moved = copy_distribution_to_device(prior, process_device("gpu"))
+
+    assert _same_support(prior, moved)
+    assert _same_support(moved, prior)
+
+
+@pytest.mark.parametrize("low", [0.0, 1e6])
+def test_same_support_rejects_a_shifted_box(low: float):
+    """A shift by half the width counts, also far from 0."""
+    prior = BoxUniform(torch.tensor([low]), torch.tensor([low + 1.0]))
+    shifted = BoxUniform(torch.tensor([low + 0.5]), torch.tensor([low + 1.5]))
+    same = BoxUniform(torch.tensor([low]), torch.tensor([low + 1.0]))
+
+    assert not _same_support(prior, shifted)
+    with torch.device("meta"):  # The default device does not matter.
+        assert _same_support(prior, same)
+
+
+def test_same_support_rejects_a_simplex_for_a_box():
+    """Their maps from the real space have different output shapes."""
+    box = BoxUniform(torch.zeros(NUM_DIM), torch.ones(NUM_DIM))
+
+    assert not _same_support(box, Dirichlet(torch.ones(NUM_DIM)))
+
+
+@pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:Prior is lacking")
+def test_cpu_only_prior_builds_after_gpu_training():
+    """A wrapped NumPy prior cannot move to the GPU, but the posterior can move back.
+    Its estimated mean is a CPU tensor."""
+    prior = CustomPriorWrapper(
+        UserNumpyUniform(torch.zeros(NUM_DIM), torch.ones(NUM_DIM), return_numpy=True),
+        event_shape=torch.Size([NUM_DIM]),
+    )
+    trainer = NLE(device="gpu", show_progress_bars=False)
+    trainer.append_simulations(*_simulate(prior)).train(max_num_epochs=1)
+
+    posterior = trainer.build_posterior(prior=prior, posterior_parameters=MCMC_FAST)
+
+    x_o = torch.zeros(1, NUM_DIM)
+    samples = posterior.to("cpu").sample((2,), x=x_o, show_progress_bars=False)
+    assert samples.device.type == "cpu"
+
+
+def test_prior_that_cannot_be_copied_moves_in_place():
+    """`deepcopy` fails for a prior that holds a module; it still has to move."""
+    prior = _CustomNormal(loc=torch.zeros(NUM_DIM))
+    prior.xp = math
+
+    assert copy_distribution_to_device(prior, "meta") is prior
+    assert prior.loc.device.type == "meta"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("prior_name", ["box", "mvn"])
+@pytest.mark.parametrize("method", [NPE, NPE_A, NLE, FMPE])
+def test_build_posterior_takes_a_cpu_prior_after_gpu_training(method, prior_name: str):
+    """The posterior gets a copy of the prior on its own device."""
+    prior = _prior(prior_name)
+    theta, x = _simulate(prior)
+    trainer = method(device="gpu", show_progress_bars=False)
+    trainer.append_simulations(theta, x).train(max_num_epochs=1)
+    kwargs = dict(posterior_parameters=MCMC_FAST) if method is NLE else {}
+
+    posterior = trainer.build_posterior(prior=prior, **kwargs)
+
+    x_o = torch.zeros(1, NUM_DIM)
+    samples = posterior.sample((2,), x=x_o, show_progress_bars=False)
+    assert samples.device.type == torch.device(process_device("gpu")).type
+    assert prior.sample((1,)).device.type == "cpu"
