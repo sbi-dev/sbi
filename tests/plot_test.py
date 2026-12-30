@@ -48,6 +48,25 @@ def test_pairplot1D(samples, limits):
     close()
 
 
+@pytest.mark.parametrize(
+    "plot_fn", (plt.marginal_plot, plt.marginal_plot_dep, plt.pairplot_dep)
+)
+def test_inferred_limits_include_points(plot_fn):
+    samples = torch.linspace(-1.0, 1.0, 100).unsqueeze(1).repeat(1, 2)
+    fig, axes = plot_fn(samples, points=torch.tensor([[8.0, 8.0]]))
+    assert np.atleast_1d(axes).flat[0].get_xlim()[1] > 8.0
+    close(fig)
+
+
+@pytest.mark.parametrize(
+    "points", ([], torch.tensor([[float("inf"), float("nan")]]), torch.ones(1, 1))
+)
+def test_inferred_limits_skip_unusable_points(points):
+    samples = [np.linspace(-1.0, 1.0, 100)[:, None].repeat(2, axis=1)]
+    _, _, limits = plt.prepare_for_plot(samples, None, points)
+    assert torch.allclose(limits, torch.tensor([[-1.2, 1.2]] * 2).to(limits))
+
+
 def test_pairplot_accepts_numpy_limits():
     limits = np.array([[-1.0, 1.0], [-2.0, 2.0]])
 
