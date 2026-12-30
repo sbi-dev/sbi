@@ -124,23 +124,31 @@ class RejectionPosterior(NeuralPosterior):
             m: Multiplier for the proposal distribution. If not provided, uses the
                 value from initialization.
             show_progress_bars: Whether to show sampling progress monitor.
-            reject_outside_prior: If True (default), rejection sampling is used to
-                ensure samples lie within the prior support. If False, samples are drawn
-                directly from the proposal without rejection, which is faster but may
-                include samples outside the prior support.
+            reject_outside_prior: Must be True (default). Rejection sampling is
+                what turns proposal draws into posterior samples, so passing False
+                raises a ValueError instead of returning draws from the proposal
+                (the prior for posteriors from `build_posterior()`).
             max_sampling_time: Optional maximum allowed sampling time in seconds.
                 If exceeded, sampling is aborted and a RuntimeError is raised. The
                 limit is checked between sampling batches, so a running batch is not
-                interrupted. Only applies when `reject_outside_prior=True` (no
-                effect otherwise since direct sampling from the proposal is fast).
+                interrupted.
             return_partial_on_timeout: If True and `max_sampling_time` is exceeded,
                 return the samples collected so far instead of raising a RuntimeError.
-                A warning will be issued. Only applies when `reject_outside_prior=True`
-                (default).
+                A warning will be issued.
 
         Returns:
             Samples from posterior.
+
+        Raises:
+            ValueError: If `reject_outside_prior=False`.
         """
+        if not reject_outside_prior:
+            raise ValueError(
+                "`reject_outside_prior=False` is not supported for "
+                "`RejectionPosterior`: without rejection sampling, the samples "
+                "would come from the proposal, not the posterior. Remove the "
+                "argument to draw posterior samples."
+            )
         num_samples = torch.Size(sample_shape).numel()
         self.potential_fn = self._bind_iid(self._x_else_default_x(x))
 
@@ -162,36 +170,24 @@ class RejectionPosterior(NeuralPosterior):
         )
         m = self.m if m is None else m
 
-        if reject_outside_prior:
-            potential_fn = self.potential_fn
-            samples, _ = rejection_sample(
-                # Gradients to fit the envelope, none to accept or reject, also for a
-                # custom potential whose default is `track_gradients=False`.
-                lambda theta: potential_fn(
-                    theta, track_gradients=torch.is_grad_enabled()
-                ),
-                proposal=self.proposal,
-                theta_transform=self.theta_transform,
-                num_samples=num_samples,
-                show_progress_bars=show_progress_bars,
-                warn_acceptance=0.01,
-                max_sampling_batch_size=max_sampling_batch_size,
-                num_samples_to_find_max=num_samples_to_find_max,
-                num_iter_to_find_max=num_iter_to_find_max,
-                m=m,
-                max_sampling_time=max_sampling_time,
-                return_partial_on_timeout=return_partial_on_timeout,
-                device=self._device,
-            )
-        else:
-            # Bypass rejection sampling entirely.
-            samples = self.proposal.sample((num_samples,))
-            warn(
-                "Samples drawn with reject_outside_prior=False are taken directly "
-                "from the proposal without rejection sampling. These samples may lie "
-                "outside the prior support, which could lead to incorrect inference.",
-                stacklevel=2,
-            )
+        potential_fn = self.potential_fn
+        samples, _ = rejection_sample(
+            # Gradients to fit the envelope, none to accept or reject, also for a
+            # custom potential whose default is `track_gradients=False`.
+            lambda theta: potential_fn(theta, track_gradients=torch.is_grad_enabled()),
+            proposal=self.proposal,
+            theta_transform=self.theta_transform,
+            num_samples=num_samples,
+            show_progress_bars=show_progress_bars,
+            warn_acceptance=0.01,
+            max_sampling_batch_size=max_sampling_batch_size,
+            num_samples_to_find_max=num_samples_to_find_max,
+            num_iter_to_find_max=num_iter_to_find_max,
+            m=m,
+            max_sampling_time=max_sampling_time,
+            return_partial_on_timeout=return_partial_on_timeout,
+            device=self._device,
+        )
 
         samples = samples.unsqueeze(-1) if samples.ndim == 1 else samples.flatten(1)
         return reshape_to_sample_shape(samples, sample_shape)

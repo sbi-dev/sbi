@@ -171,13 +171,10 @@ def test_reject_outside_prior_support_behavior():
     )
     unbounded_posterior.set_default_x(torch.zeros(1))
 
-    with patch(
-        "sbi.inference.posteriors.rejection_posterior.rejection_sample"
-    ) as patched:
-        patched.return_value = (torch.full((5, 1), 5.0), torch.tensor(1.0))
-        no_reject = unbounded_posterior.sample((5,), reject_outside_prior=False)
-
-    assert torch.all(no_reject == 5.0)
+    # Without rejection the samples would come from the proposal, not the
+    # posterior, so this must raise instead of returning proposal draws.
+    with pytest.raises(ValueError, match="reject_outside_prior=False"):
+        unbounded_posterior.sample((5,), reject_outside_prior=False)
 
 
 def test_rejection_posterior_keeps_partial_results_flat():
