@@ -20,6 +20,18 @@ from sbi.utils import torchutils
 from tests.test_utils import kl_d_via_monte_carlo
 
 
+@pytest.mark.parametrize("shape", [(3,), (2, 3), (0,)])
+def test_sum_except_batch_preserves_batch_only_tensors(shape):
+    x = torch.randn(shape)
+    assert_close(torchutils.sum_except_batch(x, num_batch_dims=x.ndim), x)
+
+
+def test_sum_except_batch_reduces_only_event_dimensions():
+    x = torch.arange(24).reshape(2, 3, 4)
+    assert_close(torchutils.sum_except_batch(x), x.sum(dim=(1, 2)))
+    assert_close(torchutils.sum_except_batch(x, num_batch_dims=0), x.sum())
+
+
 def test_base_recursor_handles_cyclic_object_graph():
     root = SimpleNamespace()
     tensor = torch.tensor(1.0)

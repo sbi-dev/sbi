@@ -357,6 +357,9 @@ def sum_except_batch(x: Tensor, num_batch_dims: int = 1) -> Tensor:
     if not is_nonnegative_int(num_batch_dims):
         raise TypeError("Number of batch dimensions must be a non-negative integer.")
     reduce_dims = list(range(num_batch_dims, x.ndimension()))
+    # PyTorch treats an empty list of reduction dimensions as all dimensions.
+    if not reduce_dims:
+        return x
     return torch.sum(x, dim=reduce_dims)
 
 
