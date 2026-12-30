@@ -13,10 +13,107 @@ from sbi.simulators.linear_gaussian import (
     samples_true_posterior_linear_gaussian_uniform_prior,
     true_posterior_linear_gaussian_mvn_prior,
 )
-from sbi.utils.kde import KDEWrapper
+from sbi.utils.kde import KDEWrapper, get_kde
 from sbi.utils.metrics import check_c2st
 from sbi.utils.sbiutils import within_support
 from sbi.utils.torchutils import BoxUniform
+
+
+@pytest.mark.parametrize("num_valid", [0, 2])
+def test_mcabc_quantile_rejects_nonfinite_distances(num_valid: int):
+    """Failed simulations cannot be returned as posterior samples."""
+
+    def simulator(theta):
+        return torch.cat((
+            theta[:num_valid],
+            torch.full_like(theta[num_valid:], torch.nan),
+        ))
+
+    inference = MCABC(
+        simulator,
+        BoxUniform(zeros(1), ones(1)),
+        simulation_batch_size=4,
+        show_progress_bars=False,
+    )
+    if num_valid == 0:
+        with pytest.raises(ValueError, match="No finite distances"):
+            inference(zeros(1), num_simulations=4, quantile=1.0)
+    else:
+        with pytest.warns(UserWarning, match="Dropped 2 non-finite distances"):
+            samples, summary = inference(
+                zeros(1), num_simulations=4, quantile=1.0, return_summary=True
+            )
+        assert samples.shape == (num_valid, 1)
+        torch.testing.assert_close(summary["x"], samples)
+        torch.testing.assert_close(summary["distances"], samples[:, 0])
+
+
+@pytest.mark.parametrize("lra", [False, True])
+def test_mcabc_quantile_shortage_keeps_ranked_kde_weights(lra: bool):
+    def simulator(theta):
+        return torch.cat((theta[:2], torch.full_like(theta[2:], torch.nan)))
+
+    inference = MCABC(
+        simulator,
+        BoxUniform(zeros(1), ones(1)),
+        simulation_batch_size=4,
+        show_progress_bars=False,
+    )
+    sample_weights = torch.tensor([1.0, 3.0, 7.0, 9.0])
+    kde_kwargs = {"sample_weights": sample_weights, "bandwidth": 0.15}
+    with pytest.warns(UserWarning, match="Dropped 2 non-finite distances"):
+        kde, summary = inference(
+            torch.tensor([0.5]),
+            num_simulations=4,
+            quantile=1.0,
+            lra=lra,
+            kde=True,
+            kde_kwargs=kde_kwargs,
+            return_summary=True,
+        )
+
+    expected = get_kde(
+        summary["theta"], bandwidth=0.15, sample_weights=sample_weights[:2]
+    )
+    points = torch.tensor([[0.25], [0.75]])
+    torch.testing.assert_close(kde.log_prob(points), expected.log_prob(points))
+    assert kde_kwargs["sample_weights"] is sample_weights
+
+
+def test_mcabc_quantile_counts_only_finite_distances():
+    def simulator(theta):
+        return torch.tensor([[0.4], [0.1], [0.3], [0.2]] + [[float("nan")]] * 4)
+
+    inference = MCABC(
+        simulator,
+        BoxUniform(zeros(1), ones(1)),
+        simulation_batch_size=8,
+        show_progress_bars=False,
+    )
+    with pytest.warns(UserWarning, match="Dropped 4 non-finite distances"):
+        samples, summary = inference(
+            zeros(1), num_simulations=8, quantile=0.75, return_summary=True
+        )
+    assert samples.shape == (3, 1)
+    torch.testing.assert_close(summary["x"][:, 0], torch.tensor([0.1, 0.2, 0.3]))
+    torch.testing.assert_close(summary["distances"], torch.tensor([0.1, 0.2, 0.3]))
+
+
+def test_mcabc_quantile_raises_when_valid_count_rounds_to_zero():
+    def simulator(theta):
+        return torch.cat((theta[:1], torch.full_like(theta[1:], torch.nan)))
+
+    inference = MCABC(
+        simulator,
+        BoxUniform(zeros(1), ones(1)),
+        simulation_batch_size=4,
+        show_progress_bars=False,
+    )
+    with (
+        pytest.warns(UserWarning, match="Dropped 3 non-finite distances"),
+        pytest.raises(ValueError, match="quantile is too small"),
+    ):
+        inference(zeros(1), num_simulations=4, quantile=0.5)
 
 
 @pytest.mark.slow
