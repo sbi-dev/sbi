@@ -1366,17 +1366,74 @@ def conditional_pairplot(
     diag = "cond"
     offdiag = "cond"
 
-    opts = _get_default_opts()
-    # update the defaults dictionary by the current values of the variables (passed by
-    # the user)
-    opts = update(opts, locals())
-    opts = update(opts, kwargs)
-    opts["lower"] = None
+    # Keep backwards compatibility with any legacy opts passed via kwargs
+    opts = {
+        "density": density,
+        "condition": condition,
+        "limits": limits,
+        "points": points,
+        "subset": subset,
+        "resolution": resolution,
+        "figsize": figsize,
+        "labels": labels,
+        "ticks": ticks,
+        "diag": diag,
+        "upper": offdiag,
+        "lower": None,
+        "samples_colors": plt.rcParams["axes.prop_cycle"].by_key()["color"],
+        **kwargs,
+    }
 
     dim, limits, eps_margins = prepare_for_conditional_plot(condition, opts)
-    diag_func = get_conditional_diag_func(opts, limits, eps_margins, resolution)
+    samples = [np.empty((0, dim))]
 
-    def offdiag_func(row, col, **kwargs):
+    raw_fig_kwargs = opts.get("fig_kwargs")
+    # Normalize fig_kwargs via shared helper (handles None and legend defaults)
+    fig_kwargs = _prepare_fig_kwargs(raw_fig_kwargs, samples)
+
+    # Preserve legacy top-level sample color override if fig_kwargs didn't specify one
+    if isinstance(raw_fig_kwargs, dict) and "samples_colors" in raw_fig_kwargs:
+        opts["samples_colors"] = fig_kwargs.samples_colors
+    elif isinstance(raw_fig_kwargs, FigOptions):
+        if fig_kwargs.samples_colors is not None:
+            opts["samples_colors"] = fig_kwargs.samples_colors
+
+    # Preserve legacy top-level title / points_colors overrides on frozen FigOptions
+    fig_overrides = {}
+    if "title" in kwargs and fig_kwargs.title is None:
+        fig_overrides["title"] = kwargs["title"]
+    if "points_colors" in kwargs:
+        fig_overrides["points_colors"] = kwargs["points_colors"]
+    if fig_overrides:
+        fig_kwargs = replace(fig_kwargs, **fig_overrides)
+
+    # Normalize subset (handles int, list, or None)
+    if subset is None:
+        plot_subset = list(range(dim))
+    elif isinstance(subset, int):
+        plot_subset = [subset]
+    else:
+        plot_subset = sorted(subset)
+
+    raw_diag_func = get_conditional_diag_func(opts, limits, eps_margins, resolution)
+
+    def diag_func(ax, sample_col, lim_col, kw):
+        if opts.get("diag") is None:
+            ax.axis("off")
+            return
+        plt.sca(ax)
+        spec = ax.get_subplotspec()
+        col_idx = plot_subset[spec.colspan.start] if spec is not None else 0
+        return raw_diag_func(col_idx)
+
+    def offdiag_func(ax, sample_row, sample_col, lim_row, lim_col, kw):
+        if "offdiag" in opts and opts["offdiag"] is None:
+            ax.axis("off")
+            return
+        plt.sca(ax)
+        spec = ax.get_subplotspec()
+        row = plot_subset[spec.rowspan.start] if spec is not None else 0
+        col = plot_subset[spec.colspan.start] if spec is not None else 0
         p_image = ensure_numpy(
             eval_conditional_density(
                 opts["density"],
@@ -1389,7 +1446,7 @@ def conditional_pairplot(
                 eps_margins2=eps_margins[col],
             )
         )
-        plt.imshow(
+        ax.imshow(
             p_image.T,
             origin="lower",
             extent=(
@@ -1401,9 +1458,30 @@ def conditional_pairplot(
             aspect="auto",
         )
 
-    return _arrange_plots(
-        diag_func, offdiag_func, dim, limits, points, opts, fig=fig, axes=axes
+    fig, out_axes = _arrange_grid(
+        diag_funcs=[diag_func],
+        upper_funcs=[offdiag_func],
+        lower_funcs=[None],
+        diag_kwargs=[{}],
+        upper_kwargs=[{}],
+        lower_kwargs=[None],
+        samples=samples,
+        points=points,
+        limits=limits,
+        subset=plot_subset,
+        figsize=figsize,
+        labels=labels,
+        ticks=ticks,
+        fig=fig,
+        axes=axes,
+        fig_kwargs=fig_kwargs,
     )
+
+    # Preserve 2D (n, n) axes array shape for all panel counts
+    n_panels = len(plot_subset)
+    out_axes = np.asarray(out_axes, dtype=object).reshape(n_panels, n_panels)
+
+    return fig, out_axes 
 
 
 _OFFDIAG_NEEDS_DISCRETE_FALLBACK = {plt_kde_2d, plt_contour_2d, plt_hist_2d}
