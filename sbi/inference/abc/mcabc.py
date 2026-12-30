@@ -185,7 +185,7 @@ class MCABC(ABCBASE):
         else:
             self.x_shape = x[0, 0].shape
 
-        self.x_o = process_x(x_o, self.x_shape)
+        self.x_o = process_x(x_o, self.x_shape).to(x.device)
         assert_all_finite(self.x_o, "Observed data x_o")
         distances = self.distance(self.x_o, x)
 

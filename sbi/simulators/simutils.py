@@ -3,96 +3,62 @@
 
 
 import contextlib
-from typing import Callable, List, Optional
+import warnings
+from typing import Callable, Optional
 
 import joblib
 import torch
-from joblib import Parallel, delayed
 from torch import Tensor
 
-from sbi.utils.pbar import tqdm
 from sbi.utils.sbiutils import seed_random_states
+from sbi.utils.simulation_utils import simulate_from_theta
 
 
 def simulate_in_batches(
     simulator: Callable[[Tensor], Tensor],
     theta: Tensor,
-    sim_batch_size: int = 1,
+    sim_batch_size: Optional[int] = 1,
     num_workers: int = 1,
     seed: Optional[int] = None,
     show_progress_bars: bool = True,
 ) -> Tensor:
-    r"""
-    Return simulations $x$ for parameters $\theta$ conducted batchwise.
-
-    Parameters are batched with size `sim_batch_size`. Multiprocessing is used when
-    `num_workers > 1`.
+    r"""Deprecated, removed in sbi 0.30: use `simulate_from_theta`.
 
     Args:
-        simulator: Simulator callable (a function or a class with `__call__`).
-        theta: All parameters $\theta$ sampled from prior or posterior.
-        sim_batch_size: Number of simulations per batch. When using multiple
-            workers, increasing this batch size can further speed up simulations by
-            reducing overhead.
+        simulator: Simulator that takes a batch of parameter sets.
+        theta: Parameters of shape (num_simulations, \*parameter_shape).
+        sim_batch_size: Number of parameter sets per simulator call. If None, all
+            are simulated in one call.
         num_workers: Number of workers for multiprocessing.
-        seed: seed for reproducibility.
+        seed: Seed for reproducibility. Every simulator call gets its own seed
+            derived from it.
         show_progress_bars: Whether to show a progress bar during simulation.
 
     Returns:
         Simulations $x$.
     """
-
-    num_sims, *_ = theta.shape
+    warnings.warn(
+        "`simulate_in_batches` is deprecated and will be removed in sbi 0.30. Use "
+        "`simulate_from_theta(simulator, theta, simulator_is_batched=True)` from "
+        "`sbi.inference`.",
+        FutureWarning,
+        stacklevel=2,
+    )
     seed_random_states(seed)
-
-    if num_sims == 0:
-        x = torch.tensor([])
-    elif sim_batch_size is not None and sim_batch_size < num_sims:
-        # Dev note: pyright complains of torch.split lacking a type stub
-        # as of PyTorch 1.4.0, see https://github.com/microsoft/pyright/issues/291
-        batches = torch.split(theta, sim_batch_size, dim=0)
-
-        if num_workers != 1:
-            batch_seeds = torch.randint(high=1_000_000, size=(len(batches),))
-
-            # define seeded simulator.
-            def simulator_seeded(theta: Tensor, seed) -> Tensor:
-                seed_random_states(seed)
-                return simulator(theta)
-
-            # Parallelize the sequence of batches across workers.
-            # We use the solution proposed here: https://stackoverflow.com/a/61689175
-            # to update the pbar only after the workers finished a task.
-            with tqdm_joblib(
-                tqdm(
-                    batches,
-                    disable=not show_progress_bars,
-                    desc=f"Running {num_sims} simulations in {len(batches)} batches.",
-                    total=len(batches),
-                )
-            ) as _:
-                simulation_outputs: List[Tensor] = Parallel(n_jobs=num_workers)(  # pyright: ignore[reportAssignmentType]
-                    delayed(simulator_seeded)(batch, batch_seed)
-                    for batch, batch_seed in zip(batches, batch_seeds, strict=False)
-                )
-        else:
-            pbar = tqdm(
-                total=num_sims,
-                disable=not show_progress_bars,
-                desc=f"Running {num_sims} simulations.",
-            )
-
-            with pbar:
-                simulation_outputs: List[Tensor] = []
-                for batch in batches:
-                    simulation_outputs.append(simulator(batch))
-                    pbar.update(sim_batch_size)
-
-        x = torch.cat(simulation_outputs, dim=0)
-    else:
-        x = simulator(theta)
-
-    return x
+    if theta.ndim == 1:
+        # A scalar parameter: the simulator still gets batches of shape (batch_size,).
+        base = simulator
+        simulator, theta = (lambda batch: base(batch[:, 0])), theta[:, None]
+    x = simulate_from_theta(
+        simulator,
+        theta,
+        num_workers=num_workers,
+        simulation_batch_size=sim_batch_size,
+        simulator_is_batched=True,
+        seed=seed,
+        show_progress_bar=show_progress_bars,
+    )
+    return torch.as_tensor(x)
 
 
 @contextlib.contextmanager

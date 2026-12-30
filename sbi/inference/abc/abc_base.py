@@ -12,9 +12,9 @@ from sklearn.linear_model import LinearRegression
 from sklearn.preprocessing import PolynomialFeatures
 from torch import Tensor
 
-from sbi.simulators.simutils import simulate_in_batches
 from sbi.utils.metrics import Distance
-from sbi.utils.sbiutils import within_support
+from sbi.utils.sbiutils import seed_random_states, within_support
+from sbi.utils.simulation_utils import simulate_from_theta
 
 
 class ABCBASE:
@@ -75,15 +75,46 @@ class ABCBASE:
             distance, requires_iid_data, distance_kwargs, batch_size=distance_batch_size
         )
 
-        self._batched_simulator = lambda theta: simulate_in_batches(
-            simulator=self._simulator,
-            theta=theta,
-            sim_batch_size=simulation_batch_size,
-            num_workers=num_workers,
-            show_progress_bars=self._show_progress_bars,
-        )
+        self._num_workers = num_workers
+        self._simulation_batch_size = simulation_batch_size
 
         self.logger = logging.getLogger(__name__)
+
+    def _batched_simulator(self, theta: Tensor) -> Tensor:
+        """Returns simulations for `theta` on its device.
+
+        Python and numpy are seeded from PyTorch first, so `torch.manual_seed` fixes
+        the simulations, as in `simulate_for_sbi`.
+        """
+        seed_random_states()
+        simulator = base = self._simulator
+        if theta.ndim == 1:
+            # A scalar prior: the simulator still gets batches of shape (batch_size,).
+            simulator, theta = (lambda batch: base(batch[:, 0])), theta[:, None]
+        try:
+            x = simulate_from_theta(
+                simulator,
+                theta,
+                num_workers=self._num_workers,
+                simulation_batch_size=self._simulation_batch_size,
+                simulator_is_batched=True,
+                show_progress_bar=self._show_progress_bars,
+            )
+        except Exception as error:
+            # The engine's hints name `simulator_is_batched`, which ABC does not have.
+            hint = (
+                "ABC calls the simulator with a batch of parameter sets, of shape "
+                "(simulation_batch_size, *parameter_shape), and needs one output per "
+                "parameter set."
+            )
+            if isinstance(error, ValueError) and "simulator_is_batched" in str(error):
+                raise ValueError(f"{hint} {str(error).split('. ')[0]}.") from None
+            notes = getattr(error, "__notes__", [])
+            error.__notes__ = [
+                hint if "simulator_is_batched" in n else n for n in notes
+            ]
+            raise
+        return torch.as_tensor(x).to(theta.device)
 
     @staticmethod
     def _get_sass_transform(
