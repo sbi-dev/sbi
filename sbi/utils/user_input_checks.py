@@ -208,6 +208,10 @@ def process_custom_prior(
         prior, custom_prior_wrapper_kwargs
     )
     check_prior_return_type(prior)
+
+    if prior.log_prob(prior.sample(torch.Size((10,)))).shape == torch.Size([10, 1]):
+        prior = OneDimPriorWrapper(prior, validate_args=False)
+
     theta_numel = prior.sample().numel()
 
     return prior, theta_numel, is_prior_numpy
