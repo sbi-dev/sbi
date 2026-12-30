@@ -3,7 +3,10 @@
 
 """Functions that check types."""
 
+import numbers
 from typing import Any
+
+import numpy as np
 
 
 def is_bool(x):
@@ -100,6 +103,17 @@ def validate_float_range(
             raise ValueError(
                 f"{field_name} must be strictly between {min_val} and {max_val}."
             )
+
+
+def validate_max_width(x: Any) -> None:
+    """Validate that x is a positive number (`inf` allowed) for slice `max_width`.
+
+    Args:
+        x: The value to validate.
+    """
+
+    if isinstance(x, (bool, np.bool_)) or not isinstance(x, numbers.Real) or not x > 0:
+        raise ValueError(f"max_width must be a positive number or inf, got {x!r}.")
 
 
 def validate_target_accept(x: Any) -> None:
