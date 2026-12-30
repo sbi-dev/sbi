@@ -1122,3 +1122,17 @@ def test_nan_padded_set_of_trials_is_one_observation_for_vi_and_ensembles():
         trainer.build_posterior().set_default_x(x_o) for _ in range(2)
     ])
     assert ensemble.sample((3,), show_progress_bars=False).shape == (3, 2)
+
+
+def test_direct_sampling_without_rejection_tracks_gradients_only_for_x():
+    """The samples keep the autograd graph of the network only if `x` needs it."""
+    theta, x = torch.randn(50, 2), torch.randn(50, 2)
+    prior = MultivariateNormal(zeros(2), eye(2))
+    posterior = DirectPosterior(posterior_nn("maf")(theta, x), prior)
+
+    kwargs = dict(show_progress_bars=False, reject_outside_prior=False)
+    assert not posterior.sample((5,), x=x[:1], **kwargs).requires_grad
+    assert not posterior.sample_batched((5,), x=x[:3], **kwargs).requires_grad
+    x_o = x[:1].clone().requires_grad_(True)
+    posterior.sample((5,), x=x_o, **kwargs).sum().backward()
+    assert x_o.grad is not None and x_o.grad.abs().sum() > 0
