@@ -6,6 +6,7 @@ from __future__ import annotations
 import math
 import pickle
 import warnings
+from copy import deepcopy
 from typing import Callable
 
 import pytest
@@ -793,6 +794,54 @@ def test_permutation_invariant_embedding_ignores_padding_per_observation(
     # Batched and single-observation float32 sums differ by rounding (~1e-7).
     assert torch.allclose(batched[0], embedding(x[:1, :1])[0], atol=1e-6)
     assert torch.allclose(batched[1], embedding(x[1:])[0], atol=1e-6)
+
+
+@pytest.mark.parametrize("num_trials", (1, 3))
+def test_permutation_invariant_embedding_applies_trial_net_to_each_trial(num_trials):
+    """The trial_net gets (batch, input_dim), which a CNN needs, unlike an MLP."""
+    trial_net = CNNEmbedding(input_shape=(32,), output_dim=4)
+    embedding = PermutationInvariantEmbedding(trial_net, trial_net_output_dim=4)
+    x = torch.randn(5, num_trials, 32)
+
+    aggregate = sum(trial_net(x[:, i]) for i in range(num_trials))
+    log_trial_count = torch.full((5, 1), math.log1p(num_trials))
+    expected = embedding.fc_subnet(torch.cat([aggregate, log_trial_count], dim=1))
+    assert torch.allclose(embedding(x), expected, atol=1e-5)
+
+
+def test_permutation_invariant_embedding_padding_keeps_batch_norm_statistics():
+    """Padded trials change neither the embedding nor the running statistics."""
+    trial_net = CNNEmbedding(input_shape=(32,), output_dim=4, normalization="batch")
+    embedding = PermutationInvariantEmbedding(trial_net, trial_net_output_dim=4)
+    embedding_padded = deepcopy(embedding)
+    x = torch.randn(5, 2, 32)
+    x_padded = torch.cat([x, torch.full((5, 3, 32), float("nan"))], dim=1)
+
+    # Modules are in training mode, so batch norm uses and updates batch statistics.
+    assert torch.allclose(embedding_padded(x_padded), embedding(x), atol=1e-5)
+    buffers = dict(embedding.named_buffers())
+    assert any("running_mean" in name for name in buffers)
+    for name, buffer in embedding_padded.named_buffers():
+        assert torch.allclose(buffer, buffers[name], atol=1e-6), name
+
+
+def test_permutation_invariant_embedding_without_any_real_trial():
+    """A batch of only padded trials gets a zero aggregate, also with a CNN."""
+    embedding = PermutationInvariantEmbedding(
+        CNNEmbedding(input_shape=(32,), output_dim=4), trial_net_output_dim=4
+    )
+    with pytest.warns(UserWarning, match="only padded trials"):
+        output = embedding(torch.full((2, 3, 32), float("nan")))
+    assert torch.allclose(output, embedding.fc_subnet(torch.zeros(2, 5)), atol=1e-6)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_permutation_invariant_embedding_aggregates_in_float32(dtype):
+    """Half-precision trial embeddings are promoted before the aggregation."""
+    embedding = PermutationInvariantEmbedding(nn.Identity(), trial_net_output_dim=2)
+    x = torch.randn(3, 4, 2, dtype=dtype)
+    x[0, 2:] = float("nan")
+    assert torch.allclose(embedding(x), embedding(x.float()), atol=1e-6)
 
 
 def test_permutation_invariant_embedding_appends_log_trial_count():
