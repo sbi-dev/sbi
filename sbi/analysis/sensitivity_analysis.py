@@ -8,6 +8,7 @@ from warnings import warn
 import torch
 from nflows.nn import nets
 from torch import Tensor, nn, relu
+from torch.distributions import Distribution
 from torch.nn import MSELoss
 from torch.nn.utils.clip_grad import clip_grad_norm_
 from torch.optim.adam import Adam
@@ -434,13 +435,12 @@ class ActiveSubspace:
         predictions.sum().backward()
         gradients = thetas.grad
         if norm_gradients_to_prior:
-            if hasattr(self._posterior.prior, "stddev") and hasattr(
-                self._posterior.prior, "mean"
-            ):
-                self._prior_mean = self._posterior.prior.mean
-                self._prior_scale = self._posterior.prior.stddev
+            prior = self._get_prior()
+            if hasattr(prior, "stddev") and hasattr(prior, "mean"):
+                self._prior_mean = prior.mean
+                self._prior_scale = prior.stddev
             else:
-                prior_samples = self._posterior.prior.sample((10000,))
+                prior_samples = prior.sample((10000,))
                 self._prior_scale = torch.std(prior_samples, dim=0)
                 self._prior_mean = torch.mean(prior_samples, dim=0)
             gradients *= self._prior_scale
@@ -469,6 +469,22 @@ class ActiveSubspace:
         self._eigen_vectors = eigen_vectors
 
         return eigen_values, eigen_vectors
+
+    def _get_prior(self) -> Distribution:
+        """Return the posterior's prior, also for potential-based posteriors."""
+        prior = getattr(self._posterior, "prior", None)
+        if prior is None:
+            prior = getattr(self._posterior, "_prior", None)
+        if prior is None:
+            potential_fn = getattr(self._posterior, "potential_fn", None)
+            prior = getattr(potential_fn, "prior", None)
+        if prior is None:
+            raise ValueError(
+                "`norm_gradients_to_prior=True` needs the prior of the posterior, "
+                f"but `{type(self._posterior).__name__}` has no prior. Pass "
+                "`norm_gradients_to_prior=False`, or use a posterior with a prior."
+            )
+        return prior
 
     def project(self, theta: Tensor, num_dimensions: int) -> Tensor:
         r"""Return $\theta$ that were projected into the subspace.
