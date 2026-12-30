@@ -76,6 +76,9 @@ def eval_conditional_density(
 
     condition = ensure_theta_batched(condition)
 
+    if not condition.is_floating_point():
+        condition = condition.float()
+
     theta_grid_dim1 = torch.linspace(
         float(limits[dim1, 0] + eps_margins1),
         float(limits[dim1, 1] - eps_margins1),
@@ -308,11 +311,11 @@ def conditional_potential(
         a marginalised prior.
     """
 
+    condition = atleast_2d_float32_tensor(condition)
+
     restricted_tf = RestrictedTransformForConditional(
         theta_transform, condition, dims_to_sample
     )
-
-    condition = atleast_2d_float32_tensor(condition)
 
     conditioned_potential_fn = ConditionedPotential(
         potential_fn,
