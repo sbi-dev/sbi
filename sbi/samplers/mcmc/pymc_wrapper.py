@@ -104,6 +104,25 @@ class PyMCPotential(pt.Op):  # type: ignore
         # compute and return JVP
         return [(output_grads[0] * grad) for grad in gradients]
 
+    def pullback(self, inputs: Any, outputs: Any, cotangents: Any) -> list:
+        """Return the vector-Jacobian product using gradient from `perform`.
+
+        Used by PyTensor >= 3 instead of the deprecated `grad`, which is kept for
+        compatibility with PyTensor 2 (PyMC 5).
+
+        Args:
+            inputs: The input variables to this node, i.e., the parameters.
+            outputs: The output variables of this node, i.e., the potential and its
+                gradients with respect to the parameters, both computed in `perform`.
+            cotangents: The gradients of the final graph output with respect to
+                each output of this node.
+
+        Returns:
+            A list with the gradient of the final graph output with respect to the
+            parameters.
+        """
+        return [cotangents[0] * outputs[1]]
+
 
 class PyMCSampler:
     """Interface for PyMC samplers"""
@@ -169,9 +188,7 @@ class PyMCSampler:
             potential_fn, track_gradients=track_gradients, device=device
         )
         with self._model:
-            pymc.DensityDist(
-                self.param_name, logp=potential, size=(initvals.shape[-1],)
-            )
+            pymc.CustomDist(self.param_name, logp=potential, size=(initvals.shape[-1],))
 
     def run(self) -> np.ndarray:
         """Run MCMC with PyMC
