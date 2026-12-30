@@ -85,6 +85,16 @@ def run_tarp(
     Raises:
         ValueError: if ``references`` does not have the shape of ``thetas``, or if a
             distance is NaN, e.g. for NaN posterior samples.
+
+    Example:
+        >>> import torch
+        >>> from sbi.diagnostics import check_tarp, run_tarp
+        >>> thetas = prior.sample((200,))  # new simulations, not the training data
+        >>> xs = simulator(thetas)
+        >>> ecp, alpha = run_tarp(thetas, xs, posterior)
+        >>> # run_tarp drops simulations with NaN or inf, so count the valid ones.
+        >>> num_valid = int(torch.isfinite(xs.reshape(len(xs), -1)).all(1).sum())
+        >>> atc, ks_pval = check_tarp(ecp, alpha, num_tarp_samples=num_valid)
     """
 
     if references is not None:
@@ -297,6 +307,17 @@ def check_tarp(
             simulations. The test assumes independent posterior samples: for MCMC
             posteriors, thin the chains until the samples are close to independent.
             NaN if ``num_tarp_samples`` is not given.
+
+    Example:
+        >>> import torch
+        >>> from sbi.diagnostics import check_tarp, run_tarp
+        >>> ecp, alpha = run_tarp(thetas, xs, posterior)
+        >>> # Pass the number of simulations run_tarp used, for the p-value:
+        >>> # run_tarp drops simulations with NaN or inf, so count the valid ones.
+        >>> num_valid = int(torch.isfinite(xs.reshape(len(xs), -1)).all(1).sum())
+        >>> atc, ks_pval = check_tarp(ecp, alpha, num_tarp_samples=num_valid)
+        >>> # atc > 0 suggests a posterior that is too wide, atc < 0 one that is too
+        >>> # narrow, and ks_pval < 0.05 suggests miscalibration.
     """
 
     # index of the first grid point with alpha > 0.5
