@@ -1256,6 +1256,21 @@ def test_tabpfn_flow_redraws_non_finite_samples(first_value, dtype):
     assert estimator._model.criterion.num_draws == 4
 
 
+def test_tabpfn_flow_requires_two_context_simulations():
+    """A single context simulation is rejected; two simulations are enough to sample."""
+    pytest.importorskip("tabpfn")
+    estimator = build_tabpfn_flow(
+        batch_x=torch.randn(20, 2), batch_y=torch.randn(20, 2)
+    )
+    estimator._model = _StubTabPFNRegressor(first_value=0.0)
+
+    with pytest.raises(ValueError, match="at least two simulations"):
+        estimator.set_context(torch.randn(1, 2), torch.randn(1, 2))
+
+    estimator.set_context(torch.randn(2, 2), torch.randn(2, 2))
+    assert estimator.sample((3,), condition=torch.randn(4, 2)).shape == (3, 4, 2)
+
+
 def test_context_spline_map_hidden_layers_have_their_own_weights():
     """Repeating one layer object would make all hidden layers share weights."""
     net = ContextSplineMap(
