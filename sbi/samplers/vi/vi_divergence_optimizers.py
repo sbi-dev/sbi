@@ -556,10 +556,23 @@ class ElboOptimizer(DivergenceOptimizer):
         elbo = log_potential - log_q
         return elbo
 
+    def to(self, device: str) -> None:
+        """Move parameters, potential, prior and surrogate q to `device`."""
+        super().to(device)
+        if hasattr(self, "_surrogate_q") and hasattr(self._surrogate_q, "to"):
+            self._surrogate_q.to(self.device)
+
+    def update(self, kwargs: Dict) -> None:
+        """Update hyperparameters and rebuild `_surrogate_q` if `q` changed."""
+        old_q = self.q
+        super().update(kwargs)
+        if self.q is not old_q:
+            self._surrogate_q = detach_and_deepcopy(self.q)
+
     def update_surrogate_q(self) -> None:
         """Updates the surrogate with new parameters."""
         for param, param_surro in zip(
-            self.q.parameters(), self._surrogate_q.parameters(), strict=False
+            self.q.parameters(), self._surrogate_q.parameters(), strict=True
         ):
             param_surro.data = param.data
             param_surro.requires_grad = False

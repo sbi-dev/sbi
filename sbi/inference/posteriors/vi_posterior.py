@@ -690,6 +690,8 @@ class VIPosterior(NeuralPosterior):
             )
         self._q = q
         self._leakage_cache = None
+        # The optimizer holds references to the previous q's parameters and state.
+        self._optimizer = None
 
     @property
     def vi_method(self) -> str:
