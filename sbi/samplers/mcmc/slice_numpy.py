@@ -406,15 +406,13 @@ class SliceSamplerVectorized:
 
     def _reset(self):
         self.rng = np.random  # type: ignore
-        self.state = {}
-        for c in range(self.num_chains):
-            self.state[c] = {}
-            self.state[c]["t"] = 0
-            self.state[c]["width"] = None
-            self.state[c]["x"] = None
 
     def run(self, num_samples: int, desc: Optional[str] = None) -> np.ndarray:
         """Runs MCMC
+
+        The state of the chains is stored in arrays with one row per chain. Every pass
+        of the loop evaluates the log probs of all chains and then updates all chains
+        that are in the same stage together.
 
         Args:
             num_samples: Number of samples to generate
@@ -425,169 +423,104 @@ class SliceSamplerVectorized:
         """
         assert num_samples >= 0
 
-        self.n_dims = self.x.shape[1]
+        rng = self.rng
+        x = np.array(self.x, dtype=float)  # current position of each chain
+        num_chains, self.n_dims = x.shape
+        num_steps = int(num_samples) + self.tuning
 
-        # Init chains
-        for c in range(self.num_chains):
-            self.state[c]["x"] = self.x[c, :]  # current position of chain
+        samples = np.empty((num_chains, int(num_samples), self.n_dims))
+        width = np.full((num_chains, self.n_dims), self.init_width, dtype=float)
+        t = np.zeros(num_chains, dtype=int)  # finished steps of each chain
+        # Each step updates all dimensions in a random order. `i` is the position in it.
+        i = np.zeros(num_chains, dtype=int)
+        order = np.argsort(rng.rand(num_chains, self.n_dims), axis=1)
 
-            self.state[c]["i"] = 0  # current dimension
-            self.state[c]["order"] = list(range(self.n_dims))  # order of dimensions
-            self.rng.shuffle(self.state[c]["order"])
-            # accepted samples
-            self.state[c]["samples"] = np.empty([int(num_samples), int(self.n_dims)])
+        begin, lower, upper, sample_slice, done = range(5)
+        stage = np.full(num_chains, begin if num_steps > 0 else done)
+        logu = np.zeros(num_chains)  # log-height of the slice
+        lx, ux = np.zeros((2, num_chains))  # ends of the bracket
+        xi = np.zeros(num_chains)  # value drawn from the bracket
+        next_param = x.copy()
 
-            self.state[c]["state"] = "BEGIN"  # state of chain
+        pbar = tqdm(
+            total=num_chains * num_steps,
+            disable=not self.verbose,
+            desc=(
+                desc
+                if desc is not None
+                else f"Running vectorized MCMC with {num_chains} chains"
+            ),
+        )
 
-            self.state[c]["width"] = np.full(
-                self.n_dims, self.init_width
-            )  # bracket width per dimension
+        rows = np.arange(num_chains)
+        while (stage != done).any():
+            log_probs = np.asarray(self._log_prob_fn(next_param)).reshape(num_chains)
 
-        if self.verbose:
-            pbar = tqdm(
-                range(self.num_chains * (num_samples + self.tuning)),
-                desc=(
-                    desc
-                    if desc is not None
-                    else f"Running vectorized MCMC with {self.num_chains} chains"
-                ),
-            )
+            dim = order[rows, i]  # dimension that each chain updates
+            cxi, wi = x[rows, dim], width[rows, dim]
+            in_slice = log_probs >= logu
+            rejected = log_probs < logu
+            # Compute all masks first, because the updates below change `stage`.
+            is_begin = stage == begin
+            is_lower = stage == lower
+            is_upper = stage == upper
+            is_sample = stage == sample_slice
 
-        num_chains_finished = 0
-        while num_chains_finished != self.num_chains:
-            num_chains_finished = 0
+            # Position the bracket randomly around the current sample.
+            c = np.flatnonzero(is_begin)
+            logu[c] = log_probs[c] + np.log(1.0 - rng.rand(len(c)))
+            lx[c] = cxi[c] - wi[c] * rng.rand(len(c))
+            ux[c] = lx[c] + wi[c]
+            next_param[c, dim[c]] = lx[c]
+            stage[c] = lower
 
-            for sc in self.state.values():
-                if sc["state"] == "BEGIN":
-                    sc["cxi"] = sc["x"][sc["order"][sc["i"]]]
-                    sc["wi"] = sc["width"][sc["order"][sc["i"]]]
-                    sc["next_param"] = np.concatenate([
-                        sc["x"][: sc["order"][sc["i"]]],
-                        [sc["cxi"]],
-                        sc["x"][sc["order"][sc["i"]] + 1 :],
-                    ])
+            # Decrease the lower end of the bracket until it is outside the slice.
+            outside_lower = in_slice & (cxi - lx < self.max_width)
+            c = np.flatnonzero(is_lower & outside_lower)
+            lx[c] -= wi[c]
+            next_param[c, dim[c]] = lx[c]
+            # Lower end calibrated, move to the upper end.
+            c = np.flatnonzero(is_lower & ~outside_lower)
+            next_param[c, dim[c]] = ux[c]
+            stage[c] = upper
 
-            params = np.stack([sc["next_param"] for sc in self.state.values()])
-            log_probs = self._log_prob_fn(params)
+            # Increase the upper end of the bracket until it is outside the slice.
+            outside_upper = in_slice & (ux - cxi < self.max_width)
+            c = np.flatnonzero(is_upper & outside_upper)
+            ux[c] += wi[c]
+            next_param[c, dim[c]] = ux[c]
+            c = np.flatnonzero(is_upper & ~outside_upper)
+            stage[c] = sample_slice
 
-            for c in range(self.num_chains):
-                sc = self.state[c]
+            # If outside the slice, reject the sample and shrink the bracket.
+            r = np.flatnonzero(is_sample & rejected)
+            lx[r] = np.where(xi[r] < cxi[r], xi[r], lx[r])
+            ux[r] = np.where(xi[r] < cxi[r], ux[r], xi[r])
 
-                if sc["state"] == "BEGIN":
-                    # position the bracket randomly around the current sample.
-                    sc["logu"] = log_probs[c] + np.log(1.0 - self.rng.rand())
-                    sc["lx"] = sc["cxi"] - sc["wi"] * self.rng.rand()
-                    sc["ux"] = sc["lx"] + sc["wi"]
-                    sc["next_param"] = np.concatenate([
-                        sc["x"][: sc["order"][sc["i"]]],
-                        [sc["lx"]],
-                        sc["x"][sc["order"][sc["i"]] + 1 :],
-                    ])
-                    sc["state"] = "LOWER"
+            # Sample uniformly from the new or smaller bracket.
+            c = np.concatenate([c, r])
+            xi[c] = (ux[c] - lx[c]) * rng.rand(len(c)) + lx[c]
+            next_param[c, dim[c]] = xi[c]
 
-                elif sc["state"] == "LOWER":
-                    outside_lower = (
-                        log_probs[c] >= sc["logu"]
-                        and sc["cxi"] - sc["lx"] < self.max_width
-                    )
-                    # decrease lower end of bracket.
-                    if outside_lower:
-                        sc["lx"] -= sc["wi"]
-                        sc["next_param"] = np.concatenate([
-                            sc["x"][: sc["order"][sc["i"]]],
-                            [sc["lx"]],
-                            sc["x"][sc["order"][sc["i"]] + 1 :],
-                        ])
-                    # lower end calibrated, move to upper end.
-                    else:
-                        sc["next_param"] = np.concatenate([
-                            sc["x"][: sc["order"][sc["i"]]],
-                            [sc["ux"]],
-                            sc["x"][sc["order"][sc["i"]] + 1 :],
-                        ])
-                        sc["state"] = "UPPER"
+            # If inside the slice, accept the sample and go to the next dimension.
+            c = np.flatnonzero(is_sample & ~rejected)
+            x[c] = next_param[c]
+            stage[c] = begin
+            i[c] += 1
+            # If tuning, update the bracket width.
+            tuning = c[t[c] < self.tuning]
+            width[tuning, dim[tuning]] += (ux - lx - wi)[tuning] / (t[tuning] + 1)
 
-                elif sc["state"] == "UPPER":
-                    outside_upper = (
-                        log_probs[c] >= sc["logu"]
-                        and sc["ux"] - sc["cxi"] < self.max_width
-                    )
-                    # increase upper end of bracket.
-                    if outside_upper:
-                        sc["ux"] += sc["wi"]
-                        sc["next_param"] = np.concatenate([
-                            sc["x"][: sc["order"][sc["i"]]],
-                            [sc["ux"]],
-                            sc["x"][sc["order"][sc["i"]] + 1 :],
-                        ])
-                    else:
-                        # sample uniformly from bracket.
-                        sc["xi"] = (sc["ux"] - sc["lx"]) * self.rng.rand() + sc["lx"]
-                        sc["next_param"] = np.concatenate([
-                            sc["x"][: sc["order"][sc["i"]]],
-                            [sc["xi"]],
-                            sc["x"][sc["order"][sc["i"]] + 1 :],
-                        ])
-                        sc["state"] = "SAMPLE_SLICE"
-
-                elif sc["state"] == "SAMPLE_SLICE":
-                    # if outside slice, reject sample and shrink bracket.
-                    rejected = log_probs[c] < sc["logu"]
-
-                    if rejected:
-                        if sc["xi"] < sc["cxi"]:
-                            sc["lx"] = sc["xi"]
-                        else:
-                            sc["ux"] = sc["xi"]
-                        sc["xi"] = (sc["ux"] - sc["lx"]) * self.rng.rand() + sc["lx"]
-                        sc["next_param"] = np.concatenate([
-                            sc["x"][: sc["order"][sc["i"]]],
-                            [sc["xi"]],
-                            sc["x"][sc["order"][sc["i"]] + 1 :],
-                        ])
-
-                    else:
-                        if sc["t"] < num_samples + self.tuning:
-                            sc["state"] = "BEGIN"
-
-                            sc["x"] = sc["next_param"].copy()
-                            # if tuning, update bracket width.
-                            if sc["t"] < (self.tuning):
-                                i = sc["order"][sc["i"]]
-                                sc["width"][i] += (
-                                    (sc["ux"] - sc["lx"]) - sc["width"][i]
-                                ) / (sc["t"] + 1)
-
-                            if sc["i"] < len(sc["order"]) - 1:
-                                sc["i"] += 1
-                            # save accepted sample and shuffle dimensions.
-                            else:
-                                if sc["t"] >= self.tuning:
-                                    sc["samples"][sc["t"] - self.tuning] = sc[
-                                        "x"
-                                    ].copy()
-
-                                sc["t"] += 1
-
-                                self.state[c]["i"] = 0
-                                self.state[c]["order"] = list(range(self.n_dims))
-                                self.rng.shuffle(self.state[c]["order"])
-
-                                if self.verbose and sc["t"] % 10 == 0:
-                                    pbar.update(10)  # type: ignore
-                                elif (
-                                    self.verbose
-                                    and sc["t"] == num_samples + self.tuning
-                                ):
-                                    pbar.update(sc["t"] % 10)  # type: ignore
-
-                        else:
-                            sc["state"] = "DONE"
-
-                if sc["state"] == "DONE":
-                    num_chains_finished += 1
-
-        samples = np.stack([self.state[c]["samples"] for c in range(self.num_chains)])
+            # If all dimensions are updated, save the sample and shuffle the dimensions.
+            c = c[i[c] == self.n_dims]
+            keep = c[t[c] >= self.tuning]
+            samples[keep, t[keep] - self.tuning] = x[keep]
+            t[c] += 1
+            i[c] = 0
+            order[c] = np.argsort(rng.rand(len(c), self.n_dims), axis=1)
+            stage[c[t[c] == num_steps]] = done
+            pbar.update(len(c))
+        pbar.close()
 
         samples = samples[:, :: self.thin, :]  # thin chains
 

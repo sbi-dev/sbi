@@ -397,7 +397,7 @@ def test_direct_mcmc_conditional():
 
     def potential_fn(theta: np.ndarray, x: np.ndarray) -> np.ndarray:
         # Example: a 2D Gaussian with mean=[0,0], variance conditioned on x
-        return -x * (theta**2).sum(axis=-1)
+        return -x.squeeze(-1) * (theta**2).sum(axis=-1)
 
     # test sampling
     x = torch.tensor([0.5])
