@@ -13,7 +13,11 @@ from sbi.neural_nets.estimators.base import (
     MaskedConditionalVectorFieldEstimator,
     entries_in_masked_loss,
 )
-from sbi.utils.vector_field_utils import MaskedVectorFieldNet, VectorFieldNet
+from sbi.utils.vector_field_utils import (
+    MaskedVectorFieldNet,
+    VectorFieldNet,
+    broadcast_times_to_batch,
+)
 
 
 class ConditionalScoreEstimator(ConditionalVectorFieldEstimator):
@@ -267,16 +271,21 @@ class ConditionalScoreEstimator(ConditionalVectorFieldEstimator):
                 mean, which is not valid for large std.
 
         Returns:
-            MSE between target score and network output, scaled by the weight function.
+            MSE between target score and network output, scaled by the weight
+            function. One value per parameter set: the event dimensions are
+            averaged, so the loss does not grow with the parameter shape.
 
         """
         if self.compose_enabled:
             input = self.to_z(input)
 
-        # Sample times from the Markov chain, use batch dimension
+        # Sample times from the Markov chain, one per parameter set.
+        batch_shape = input.shape[: -len(self.input_shape)]
         if times is None:
-            times = self.train_schedule(input.shape[0])
-        times = times.to(input.device)
+            times = self.train_schedule(math.prod(batch_shape)).reshape(batch_shape)
+        times = broadcast_times_to_batch(
+            times.to(device=input.device, dtype=input.dtype), batch_shape
+        )
 
         # Sample noise.
         eps = torch.randn_like(input)
@@ -297,8 +306,9 @@ class ConditionalScoreEstimator(ConditionalVectorFieldEstimator):
         # Compute weights over time.
         weights = self.weight_fn(times)
 
-        # Mean, so that the gradient norm does not grow with the parameter dimension.
-        loss = torch.mean((score_pred - score_target) ** 2.0, dim=-1)
+        # Mean over the event, so the gradient does not grow with its size.
+        event_dims = tuple(range(-len(self.input_shape), 0))
+        loss = torch.mean((score_pred - score_target) ** 2.0, dim=event_dims)
 
         # For times -> 0 this loss has high variance a standard method to reduce the
         # variance is to use a control variate i.e. a term that has zero expectation but
@@ -309,11 +319,11 @@ class ConditionalScoreEstimator(ConditionalVectorFieldEstimator):
 
         if control_variate:
             score_mean_pred = self.forward(mean, condition, times)
-            s = torch.squeeze(std, -1)
+            s = std.reshape(times.shape)
 
             # Loss terms that depend on eps, reduced with the same mean as the loss.
-            term1 = 2 / s * torch.mean(eps * score_mean_pred, dim=-1)
-            term2 = torch.mean(eps**2, dim=-1) / s**2
+            term1 = 2 / s * torch.mean(eps * score_mean_pred, dim=event_dims)
+            term2 = torch.mean(eps**2, dim=event_dims) / s**2
             # Analytical expectation of term2: E[mean(eps**2)] = 1.
             term3 = 1.0 / s**2
 

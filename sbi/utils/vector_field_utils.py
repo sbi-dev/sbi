@@ -47,6 +47,25 @@ class VectorFieldNet(nn.Module, ABC):
         pass
 
 
+def broadcast_times_to_batch(times: Tensor, batch_shape: torch.Size) -> Tensor:
+    """Return one time per entry of `batch_shape`.
+
+    A trailing axis of length 1 is one time per batch row. It is not an event
+    axis, so `(batch, 1)` matches a batch of shape `(batch,)`.
+
+    Args:
+        times: Times to broadcast. A trailing 1 is dropped until the rank fits
+            `batch_shape`.
+        batch_shape: Batch shape of the parameters, without the event shape.
+
+    Returns:
+        Times of shape `batch_shape`.
+    """
+    while times.ndim > len(batch_shape) and times.shape[-1] == 1:
+        times = times.squeeze(-1)
+    return torch.broadcast_to(times, batch_shape)
+
+
 class MaskedVectorFieldNet(nn.Module, ABC):
     """Abstract base class for vector field networks with masking support.
 

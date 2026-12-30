@@ -57,7 +57,7 @@ def test_vector_field_estimator_loss_shapes(
     assert losses.shape == (batch_dim,)
 
 
-@pytest.mark.parametrize("input_event_shape", ((1,), (4,)))
+@pytest.mark.parametrize("input_event_shape", ((1,), (4,), (2, 3)))
 @pytest.mark.parametrize("config_cls", SCORE_CONFIGS)
 def test_score_loss_is_invariant_to_theta_dimensions(config_cls, input_event_shape):
     """Test that the score loss does not scale with the number of theta dimensions.
@@ -86,7 +86,9 @@ def test_score_loss_is_invariant_to_theta_dimensions(config_cls, input_event_sha
         input, condition, times=times, control_variate_threshold=float("inf")
     )
 
-    std = torch.squeeze(estimator.std_fn(times), -1)
+    std = estimator.std_fn(times)
+    while std.ndim > times.ndim:
+        std = std.squeeze(-1)
     expected = estimator.weight_fn(times) * (score_value**2 + 1.0 / std**2)
 
     torch.testing.assert_close(loss, expected)
@@ -104,6 +106,27 @@ def test_score_loss_weights_each_sample(config_cls, weight_fn):
     loss = estimator.loss(torch.randn(batch_dim, 3), torch.randn(batch_dim, 2))
 
     assert loss.shape == (batch_dim,)
+
+
+@pytest.mark.parametrize("input_event_shape", ((4,), (2, 3)))
+@pytest.mark.parametrize("config_cls", CONFIGS)
+def test_vector_field_loss_for_wider_parameter_shapes(config_cls, input_event_shape):
+    """One loss per parameter set, including a time column and a wide event.
+
+    `times` of shape `(batch, 1)` is one time per parameter set. An event such
+    as `(2, 3)` is still one parameter set, so the loss stays `(batch,)`.
+    """
+    batch_dim = 4
+    estimator = config_cls().build(
+        torch.randn(batch_dim, *input_event_shape), torch.randn(batch_dim, 1)
+    )
+    theta = torch.randn(batch_dim, *input_event_shape)
+    x = torch.randn(batch_dim, 1)
+
+    assert estimator.loss(theta, x).shape == (batch_dim,)
+    assert estimator.loss(theta, x, times=torch.full((batch_dim, 1), 0.5)).shape == (
+        batch_dim,
+    )
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("gpu", marks=pytest.mark.gpu)])

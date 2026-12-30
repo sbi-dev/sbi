@@ -13,7 +13,11 @@ from sbi.neural_nets.estimators.base import (
     MaskedConditionalVectorFieldEstimator,
     entries_in_masked_loss,
 )
-from sbi.utils.vector_field_utils import MaskedVectorFieldNet, VectorFieldNet
+from sbi.utils.vector_field_utils import (
+    MaskedVectorFieldNet,
+    VectorFieldNet,
+    broadcast_times_to_batch,
+)
 
 
 class _FlowMatchingSDE:
@@ -469,15 +473,23 @@ class FlowMatchingEstimator(_FlowMatchingSDE, ConditionalVectorFieldEstimator):
                 Optional, will sample from [0, 1] if not provided.
 
         Returns:
-            Loss value.
+            One loss per parameter set, with the batch shape of `input`. The
+            event dimensions are averaged, so a parameter of shape `(2, 3)`
+            still contributes a single number.
         """
         if self.compose_enabled:
             input = self.to_z(input)
 
-        # Randomly sample time steps
+        # One time per parameter set. `input.shape[:-1]` would keep part of a
+        # wider event, and a trailing 1 on `times` is not an event axis.
+        batch_shape = input.shape[: -len(self.input_shape)]
         if times is None:
-            times = torch.rand(input.shape[:-1], device=input.device, dtype=input.dtype)
-        times_ = times[..., None]
+            times = torch.rand(batch_shape, device=input.device, dtype=input.dtype)
+        else:
+            times = broadcast_times_to_batch(
+                times.to(device=input.device, dtype=input.dtype), batch_shape
+            )
+        times_ = times.reshape(batch_shape + (1,) * len(self.input_shape))
 
         # Sample from probability path at time t
         # θ_t = (1-t) * θ_data + (t + σ_min) * θ_noise, where θ_noise ~ N(0,1)
@@ -497,10 +509,11 @@ class FlowMatchingEstimator(_FlowMatchingSDE, ConditionalVectorFieldEstimator):
         # Get velocity normalization stats (constant, not time-dependent)
         v_mean, v_std = self._get_velocity_normalization()
 
-        # Reshape for broadcasting
-        theta_t_flat = theta_t.reshape(-1, *self.input_shape)
-        condition_emb_flat = condition_emb.reshape(-1, condition_emb.shape[-1])
-        vector_field_flat = vector_field.reshape(-1, *self.input_shape)
+        # Reshape for broadcasting. The condition is one vector per parameter set.
+        n_batch = times.numel()
+        theta_t_flat = theta_t.reshape(n_batch, *self.input_shape)
+        condition_emb_flat = condition_emb.reshape(n_batch, -1)
+        vector_field_flat = vector_field.reshape(n_batch, *self.input_shape)
 
         # Normalize input for network using true marginal stats
         theta_t_norm = (theta_t_flat - mu_t) / std_t
@@ -515,15 +528,19 @@ class FlowMatchingEstimator(_FlowMatchingSDE, ConditionalVectorFieldEstimator):
             # velocity mean (-mean), so the residual (v - v_affine) has E[r] = 0.
             # We only divide by v_std for scale normalization.
             residual_target = (vector_field_flat - v_affine) / v_std
-            # Loss in normalized space
-            loss = torch.mean((v_out - residual_target) ** 2, dim=-1)
+            # Loss in normalized space, averaged over the whole event.
+            loss = torch.mean(
+                (v_out - residual_target) ** 2, dim=tuple(range(1, v_out.ndim))
+            )
         else:
             # Normalize the velocity target: v_norm = (v - v_mean) / v_std
             target_norm = (vector_field_flat - v_mean) / v_std
-            # Loss in normalized space
-            loss = torch.mean((v_out - target_norm) ** 2, dim=-1)
+            # Loss in normalized space, averaged over the whole event.
+            loss = torch.mean(
+                (v_out - target_norm) ** 2, dim=tuple(range(1, v_out.ndim))
+            )
 
-        return loss.reshape(input.shape[:-1])
+        return loss.reshape(batch_shape)
 
     def ode_fn(self, input: Tensor, condition: Tensor, times: Tensor) -> Tensor:
         r"""
