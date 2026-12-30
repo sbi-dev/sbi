@@ -254,6 +254,28 @@ def test_pymc_target_accept_default_and_override(step, target_accept, expected):
 
 
 @pytest.mark.mcmc
+@pytest.mark.parametrize("method", ("nuts_pymc", "hmc_pymc", "slice_pymc"))
+def test_pymc_samplers_follow_the_torch_seed(method):
+    """PyMC got no seed, so the samples differed after the same `manual_seed`."""
+    prior = BoxUniform(-2 * torch.ones(2), 2 * torch.ones(2))
+
+    def potential_fn(theta, x):
+        return -(theta**2).sum(dim=-1)
+
+    posterior = build_from_potential(potential_fn, prior, x=torch.zeros(1))
+
+    def sample(seed):
+        torch.manual_seed(seed)
+        return posterior.sample(
+            (10,), method=method, num_chains=1, warmup_steps=10, thin=1
+        )
+
+    first = sample(0)
+    assert torch.equal(first, sample(0))
+    assert not torch.equal(first, sample(1))
+
+
+@pytest.mark.mcmc
 def test_mcmc_posterior_rejects_invalid_target_accept():
     """Per-call overrides validate target_accept at the public API boundary."""
     theta_dim = 2
