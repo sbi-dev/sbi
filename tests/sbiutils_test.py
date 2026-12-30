@@ -1328,3 +1328,26 @@ def test_within_support_finds_a_wrapped_restriction(wrap: str):
     theta = torch.tensor([[-1.0, 0.5], [1.0, 0.5]])
 
     assert within_support(prior, theta).tolist() == [False, True]
+
+
+@pytest.mark.parametrize("val", [True, False])
+def test_typechecks_rejects_bool_as_int_or_float(val: bool):
+    """Booleans are a subclass of int in Python and must not pass int/float checks."""
+    from sbi.utils.typechecks import (
+        is_int,
+        is_nonnegative_int,
+        is_positive_int,
+        validate_float_range,
+        validate_positive_float,
+        validate_positive_int,
+    )
+
+    assert not is_int(val)
+    assert not is_positive_int(val)
+    assert not is_nonnegative_int(val)
+    with pytest.raises(TypeError):
+        validate_positive_int(val, "n")
+    with pytest.raises(TypeError):
+        validate_positive_float(val, "x")
+    with pytest.raises(TypeError):
+        validate_float_range(val, "r", 0.0, 1.0, True)

@@ -11,7 +11,7 @@ def is_bool(x):
 
 
 def is_int(x):
-    return isinstance(x, int)
+    return isinstance(x, int) and not isinstance(x, bool)
 
 
 def is_float(x):
@@ -87,7 +87,7 @@ def validate_float_range(
 ) -> None:
     """Validate that x is a float within [min_val, max_val] or (min_val, max_val)."""
 
-    if not isinstance(x, (float, int)):
+    if not isinstance(x, (float, int)) or isinstance(x, bool):
         raise TypeError(f"{field_name} must be a float, but got {type(x).__name__}")
 
     if range_inclusive:
