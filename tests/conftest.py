@@ -5,6 +5,7 @@ import os
 import shutil
 from pathlib import Path
 
+import matplotlib
 import pytest
 import torch
 from pytest_harvest import get_session_results_df, is_main_process
@@ -20,6 +21,8 @@ from .mini_sbibm.results import (
     merge_results,
     write_results_tables,
 )
+
+matplotlib.use("Agg")
 
 # Seed for `set_seed` fixture. Change to random state of all seeded tests.
 seed = 1
