@@ -1256,6 +1256,40 @@ def test_tabpfn_flow_redraws_non_finite_samples(first_value, dtype):
     assert estimator._model.criterion.num_draws == 4
 
 
+@pytest.mark.parametrize(
+    "input_shape, condition_shape, expected_shape",
+    [
+        ((5, 2), (5, 2), (1, 5)),
+        ((3, 5, 2), (1, 2), (3, 5)),
+        ((3, 1, 2), (5, 2), (3, 5)),
+        ((3, 5, 2), (3, 5, 2), (3, 5)),
+    ],
+    ids=["2d_input", "broadcast_condition", "broadcast_input", "3d_condition"],
+)
+def test_tabpfn_flow_log_prob_broadcasts_and_aligns(
+    input_shape, condition_shape, expected_shape
+):
+    """TabPFNFlow.log_prob aligns and broadcasts inputs/conditions like other flows."""
+    pytest.importorskip("tabpfn")
+    estimator = build_tabpfn_flow(
+        batch_x=torch.randn(20, 2), batch_y=torch.randn(20, 2)
+    )
+    estimator._model = _StubTabPFNRegressor(first_value=0.0)
+    inputs = torch.zeros(input_shape)
+    num_cond_rows = torch.Size(condition_shape[:-1]).numel()
+    condition = (
+        torch.arange(1.0, num_cond_rows + 1.0)
+        .reshape(*condition_shape[:-1], 1)
+        .expand(*condition_shape)
+    )
+
+    log_probs = estimator.log_prob(inputs, condition=condition)
+
+    assert log_probs.shape == expected_shape
+    cond_for_expected = condition.unsqueeze(0) if condition.ndim == 2 else condition
+    assert torch.equal(log_probs, 2 * cond_for_expected[..., 0].expand(expected_shape))
+
+
 def test_context_spline_map_hidden_layers_have_their_own_weights():
     """Repeating one layer object would make all hidden layers share weights."""
     net = ContextSplineMap(
