@@ -397,7 +397,7 @@ def test_direct_mcmc_conditional():
 
     def potential_fn(theta: np.ndarray, x: np.ndarray) -> np.ndarray:
         # Example: a 2D Gaussian with mean=[0,0], variance conditioned on x
-        return -x * (theta**2).sum(axis=-1)
+        return -x.squeeze(-1) * (theta**2).sum(axis=-1)
 
     # test sampling
     x = torch.tensor([0.5])
@@ -436,3 +436,31 @@ def test_direct_mcmc_conditional():
         f"Potential evals have incorrect shape. "
         f"Expected (1, {num_samples}), got {log_p.shape}"
     )
+
+
+@pytest.mark.mcmc
+def test_batched_sampling_with_custom_potential_that_returns_a_column():
+    """Log probs of shape (N, 1) must not broadcast against the prior transform."""
+    prior = BoxUniform(-2 * torch.ones(1), 2 * torch.ones(1))
+
+    def potential_fn(theta, x):
+        return -0.5 * ((theta - x) / 0.3) ** 2
+
+    x = torch.tensor([[-1.0], [0.0], [1.0]])
+    posterior = build_from_potential(potential_fn, prior, x=x[:1])
+    samples = posterior.sample_batched((1000,), x=x)
+    assert torch.allclose(samples.mean(0), x, atol=0.15)
+
+
+@pytest.mark.mcmc
+def test_custom_potential_that_broadcasts_raises():
+    """A potential that returns an (N, N) table must give an error."""
+    prior = BoxUniform(-2 * torch.ones(1), 2 * torch.ones(1))
+
+    def potential_fn(theta, x):
+        return -0.5 * ((theta[:, 0] - x) / 0.3) ** 2
+
+    x = torch.tensor([[-1.0], [0.0], [1.0]])
+    posterior = build_from_potential(potential_fn, prior, x=x[:1])
+    with pytest.raises(ValueError, match="one log-probability per theta"):
+        posterior.sample_batched((10,), x=x)
