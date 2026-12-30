@@ -72,7 +72,6 @@ from sbi.utils.user_input_checks import (
     process_prior,
     process_simulator,
     process_x,
-    test_posterior_net_for_multi_d_x,
     validate_theta_and_x,
 )
 from sbi.utils.user_input_checks_utils import MultipleIndependent

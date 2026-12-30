@@ -43,7 +43,8 @@ from sbi.neural_nets.net_builders.estimator_configs import (
     _PerModelConfigBase,
 )
 from sbi.sbi_types import TorchTransform, Tracker
-from sbi.utils import check_estimator_arg, x_shape_from_simulation
+from sbi.utils import check_estimator_arg
+from sbi.utils.nn_utils import check_flat_rows
 from sbi.utils.torchutils import assert_all_finite
 
 
@@ -171,6 +172,9 @@ class LikelihoodEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], A
                 much VRAM can set to 'cpu' to store data on system memory instead.
         Returns:
             NeuralInference object (returned so that this function is chainable).
+
+        Raises:
+            ValueError: If `x` has more than two dimensions.
         """
 
         if exclude_invalid_x:
@@ -178,6 +182,9 @@ class LikelihoodEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], A
                 "NLE gives systematically wrong results when exclude_invalid_x=True.",
                 stacklevel=2,
             )
+
+        if isinstance(x, Tensor):
+            check_flat_rows(x)
 
         return super().append_simulations(
             theta=theta,
@@ -442,9 +449,6 @@ class LikelihoodEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], A
             self._neural_net = self._build_neural_net(
                 theta[self.train_indices].to("cpu"),
                 x[self.train_indices].to("cpu"),
-            )
-            assert len(x_shape_from_simulation(x.to("cpu"))) < 3, (
-                "NLE cannot handle multi-dimensional simulator output."
             )
             del theta, x
 

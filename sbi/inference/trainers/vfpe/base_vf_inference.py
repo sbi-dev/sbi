@@ -60,7 +60,6 @@ from sbi.utils import (
     check_estimator_arg,
     handle_invalid_x,
     npe_msg_on_invalid_x,
-    test_posterior_net_for_multi_d_x,
     validate_theta_and_x,
     warn_if_invalid_for_zscoring,
 )
@@ -800,12 +799,6 @@ class VectorFieldTrainer(
             self._neural_net = self._build_neural_net(
                 theta[self.train_indices].to("cpu"),
                 x[self.train_indices].to("cpu"),
-            )
-
-            test_posterior_net_for_multi_d_x(
-                self._neural_net,
-                theta.to("cpu"),
-                x.to("cpu"),
             )
 
             del theta, x

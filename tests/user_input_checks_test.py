@@ -27,7 +27,7 @@ from torch.distributions import (
 from torch.testing import assert_close
 
 from sbi.analysis import conditional_potential
-from sbi.inference import FMPE, NLE_A, NPE_A, NPE_C, NRE_B, simulate_for_sbi
+from sbi.inference import FMPE, NLE_A, NPE_A, NPE_C, NPSE, NRE_B, simulate_for_sbi
 from sbi.inference.posteriors import EnsemblePosterior
 from sbi.inference.posteriors.direct_posterior import DirectPosterior
 from sbi.inference.posteriors.mcmc_posterior import MCMCPosterior
@@ -54,6 +54,7 @@ from sbi.neural_nets.estimators.mixture_density_estimator import (
 )
 from sbi.neural_nets.estimators.mog import MoG
 from sbi.neural_nets.net_builders import build_categoricalmassestimator
+from sbi.neural_nets.net_builders.flow import build_zuko_unconditional_flow
 from sbi.simulators import linear_gaussian
 from sbi.simulators.linear_gaussian import diagonal_linear_gaussian
 from sbi.utils import mcmc_transform, within_support
@@ -447,6 +448,78 @@ def test_append_simulations_rejects_theta_narrower_than_prior(trainer):
     inference = trainer(prior=BoxUniform(-ones(2), ones(2)))
     with pytest.raises(ValueError, match="prior has 2 parameter"):
         inference.append_simulations(torch.zeros(10), torch.zeros(10, 3))
+
+
+@pytest.mark.parametrize(
+    "make_trainer",
+    (
+        lambda prior: NPE_C(prior, density_estimator="zuko_maf"),
+        lambda prior: NRE_B(prior),
+        lambda prior: FMPE(prior),
+    ),
+    ids=("npe_zuko", "nre", "fmpe"),
+)
+def test_multidimensional_x_without_embedding_net_raises(make_trainer):
+    """Test that x of shape (2, 3) per simulation needs an embedding net that
+    returns a flat vector. NPE with zuko used to train and fail in sample()."""
+    prior = BoxUniform(-ones(2), ones(2))
+    inference = make_trainer(prior).append_simulations(
+        prior.sample((20,)), torch.randn(20, 2, 3)
+    )
+    with pytest.raises(ValueError, match="one flat vector per simulation"):
+        inference.train(max_num_epochs=1)
+
+
+@pytest.mark.parametrize(
+    "trainer, factory", ((FMPE, posterior_flow_nn), (NPSE, posterior_score_nn))
+)
+def test_cross_attention_takes_sequence_x_without_embedding_net(trainer, factory):
+    """Test that the flat-condition check leaves out nets that take a sequence."""
+    prior = BoxUniform(-ones(2), ones(2))
+    inference = trainer(prior, vf_estimator=factory("transformer_cross_attn"))
+    x = torch.randn(20, 2, 3)
+    inference.append_simulations(prior.sample((20,)), x).train(max_num_epochs=1)
+
+
+def test_npe_zuko_samples_multidimensional_x_through_flatten_embedding():
+    """Test that zuko NPE trains and samples on x of shape (2, 3) per simulation
+    with `nn.Flatten()` as embedding net."""
+    prior = BoxUniform(-ones(2), ones(2))
+    inference = NPE_C(
+        prior,
+        density_estimator=posterior_nn("zuko_maf", embedding_net=nn.Flatten()),
+        show_progress_bars=False,
+    )
+    x = torch.randn(20, 2, 3)
+    inference.append_simulations(prior.sample((20,)), x).train(max_num_epochs=1)
+    posterior = inference.build_posterior()
+    assert posterior.sample((3,), x=x[0], show_progress_bars=False).shape == (3, 2)
+
+
+@pytest.mark.parametrize(
+    "trainer, theta_shape, x_shape",
+    ((NLE_A, (20, 2), (20, 2, 3)), (NPE_C, (20, 2, 1), (20, 3))),
+    ids=("nle_x", "npe_theta"),
+)
+def test_append_simulations_rejects_multidimensional_modeled_variable(
+    trainer, theta_shape, x_shape
+):
+    """Test that a variable whose density is modeled must come as flat rows."""
+    with pytest.raises(ValueError, match=r"reshape\(len\("):
+        trainer().append_simulations(torch.randn(theta_shape), torch.randn(x_shape))
+
+
+def test_append_simulations_rejects_matrix_prior_with_flat_theta():
+    """Test that a matrix-shaped prior raises before training, not in sample()."""
+    prior = Independent(Normal(zeros(2, 3), ones(2, 3)), 2)
+    with pytest.raises(ValueError, match="flat vector of 6 parameters"):
+        NPE_C(prior).append_simulations(torch.zeros(10, 6), torch.zeros(10, 3))
+
+
+def test_unconditional_zuko_builder_rejects_multidimensional_samples():
+    """Test that samples of shape (2, 3) raise instead of being flattened."""
+    with pytest.raises(ValueError, match=r"reshape\(len\("):
+        build_zuko_unconditional_flow("MAF", torch.randn(10, 2, 3), "independent")
 
 
 def test_npe_append_refused_for_missing_prior_stores_nothing():
