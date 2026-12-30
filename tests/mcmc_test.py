@@ -450,3 +450,17 @@ def test_batched_sampling_with_custom_potential_that_returns_a_column():
     posterior = build_from_potential(potential_fn, prior, x=x[:1])
     samples = posterior.sample_batched((1000,), x=x)
     assert torch.allclose(samples.mean(0), x, atol=0.15)
+
+
+@pytest.mark.mcmc
+def test_custom_potential_that_broadcasts_raises():
+    """A potential that returns an (N, N) table must give an error."""
+    prior = BoxUniform(-2 * torch.ones(1), 2 * torch.ones(1))
+
+    def potential_fn(theta, x):
+        return -0.5 * ((theta[:, 0] - x) / 0.3) ** 2
+
+    x = torch.tensor([[-1.0], [0.0], [1.0]])
+    posterior = build_from_potential(potential_fn, prior, x=x[:1])
+    with pytest.raises(ValueError, match="one log-probability per theta"):
+        posterior.sample_batched((10,), x=x)

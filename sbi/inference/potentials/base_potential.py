@@ -272,8 +272,11 @@ class CustomPotentialWrapper(BasePotential):
         """
         with torch.set_grad_enabled(resolve_track_gradients(track_gradients)):
             log_probs = self.potential_fn(theta, self.x_o)
+            num_thetas = theta.shape[:-1].numel()
+            # A column of shape (N, 1) would broadcast to (N, N) in later computations.
+            if log_probs.shape == (num_thetas, 1):
+                log_probs = log_probs.squeeze(-1)
 
-        num_thetas = theta.shape[:-1].numel()
         if log_probs.numel() != num_thetas:
             raise ValueError(
                 "The potential must return one log-probability per theta, but returned "
@@ -282,7 +285,4 @@ class CustomPotentialWrapper(BasePotential):
                 "belongs to row i of theta. Otherwise, the rows of x are iid trials "
                 "and the potential has to sum over them."
             )
-        # A column of shape (N, 1) would broadcast to (N, N) in later computations.
-        if log_probs.shape == (num_thetas, 1):
-            log_probs = log_probs.squeeze(-1)
         return log_probs
