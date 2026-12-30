@@ -436,3 +436,42 @@ def test_direct_mcmc_conditional():
         f"Potential evals have incorrect shape. "
         f"Expected (1, {num_samples}), got {log_p.shape}"
     )
+
+
+def test_resample_given_potential_fn_handles_non_finite_weights():
+    """resample_given_potential_fn excludes -inf and rejects all--inf, +inf, and nan."""
+    from torch.distributions import transforms as torch_tf
+
+    from sbi.samplers.mcmc.init_strategy import resample_given_potential_fn
+
+    candidates = torch.arange(10, dtype=torch.float32).reshape(5, 2)
+
+    class _FixedProposal:
+        def sample(self, sample_shape):
+            return candidates
+
+    proposal = _FixedProposal()
+
+    # Partial -inf: only index 2 has finite potential, so it must be picked.
+    def partial_inf_potential(theta: torch.Tensor) -> torch.Tensor:
+        out = torch.full((theta.shape[0],), float("-inf"))
+        out[2] = 0.0
+        return out
+
+    sample = resample_given_potential_fn(
+        proposal,  # type: ignore[arg-type]
+        partial_inf_potential,
+        torch_tf.identity_transform,
+        num_candidate_samples=5,
+    )
+    assert torch.equal(sample, candidates[2:3])
+
+    # All -inf, +inf, or nan: raise a clear ValueError.
+    for bad_val in (float("-inf"), float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="cannot resample MCMC initial state"):
+            resample_given_potential_fn(
+                proposal,  # type: ignore[arg-type]
+                lambda t, v=bad_val: torch.full((t.shape[0],), v),
+                torch_tf.identity_transform,
+                num_candidate_samples=5,
+            )
