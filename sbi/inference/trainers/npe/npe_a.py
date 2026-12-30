@@ -238,6 +238,8 @@ class NPE_A(PosteriorEstimatorTrainer):
                 prevent exploding gradients. Use None for no clipping.
             calibration_kernel: A function to calibrate the loss with respect to the
                 simulations `x`. See Lueckmann, Gonçalves et al., NeurIPS 2017.
+                Takes a batch of simulations and returns one weight per simulation,
+                shape `(batch_dim,)`.
             resume_training: Can be used in case training time is limited, e.g. on a
                 cluster. If `True`, the split between train and validation set, the
                 optimizer, the number of epochs, and the best validation log-prob will

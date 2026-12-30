@@ -91,6 +91,7 @@ from sbi.utils.sbiutils import (
 )
 from sbi.utils.simulation_utils import simulate_for_sbi
 from sbi.utils.torchutils import (
+    assert_all_finite,
     canonical_device,
     check_if_prior_on_device,
     infer_module_device,
@@ -2155,6 +2156,22 @@ def check_if_proposal_has_default_x(
             "x_o for training. Set it with "
             "`posterior.set_default_x(x_o)`."
         )
+
+
+def calibration_weights(calibration_kernel: Callable, x: Tensor) -> Tensor:
+    """Return the kernel's weights for a batch of simulations, one per simulation.
+
+    Weights of another shape, e.g. `(batch_dim, 1)`, would broadcast against the loss
+    of shape `(batch_dim,)` and weight every simulation with every weight.
+    """
+    weights = torch.as_tensor(calibration_kernel(x))
+    if weights.shape != (len(x),):
+        raise ValueError(
+            "`calibration_kernel` must return one weight per simulation, i.e. shape "
+            f"({len(x)},) for this batch, but returned shape {tuple(weights.shape)}."
+        )
+    assert_all_finite(weights, "the weights of `calibration_kernel`")
+    return weights
 
 
 class FixedMaskGenerator:

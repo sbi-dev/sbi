@@ -38,7 +38,7 @@ from sbi.inference.trainers._contracts import (
     TrainConfig,
     loss_args_to_kwargs,
 )
-from sbi.inference.trainers.base import LossArgs
+from sbi.inference.trainers.base import LossArgs, calibration_weights
 from sbi.neural_nets.estimators import (
     ConditionalVectorFieldEstimator,
     MaskedConditionalVectorFieldEstimator,
@@ -508,7 +508,8 @@ class VectorFieldTrainer(
                 prevent exploding gradients. Use None for no clipping.
             calibration_kernel: A function to calibrate the loss with respect
                 to the simulations `x` (optional). See Lueckmann, Gonçalves et al.,
-                NeurIPS 2017. If `None`, no calibration is used.
+                NeurIPS 2017. Takes a batch of simulations and returns one weight per
+                simulation, shape `(batch_dim,)`. If `None`, no calibration is used.
             ema_loss_decay: Loss decay strength for exponential moving average of
                 training and validation losses. Early stopping and the choice of
                 the best weights use the averaged validation loss.
@@ -687,7 +688,7 @@ class VectorFieldTrainer(
             )
 
         assert_all_finite(loss, f"{cls_name} loss")
-        return calibration_kernel(x) * loss
+        return calibration_weights(calibration_kernel, x) * loss
 
     def _get_losses(self, batch: Sequence[Tensor], loss_args: LossArgs) -> Tensor:
         """
@@ -1024,7 +1025,8 @@ class MaskedVectorFieldTrainer(
                 prevent exploding gradients. Use None for no clipping.
             calibration_kernel: A function to calibrate the loss with respect
                 to the simulations `x` (optional). See Lueckmann, Gonçalves et al.,
-                NeurIPS 2017. If `None`, no calibration is used.
+                NeurIPS 2017. Takes a batch of simulations and returns one weight per
+                simulation, shape `(batch_dim,)`. If `None`, no calibration is used.
             ema_loss_decay: Loss decay strength for exponential moving average of
                 training and validation losses. Early stopping and the choice of
                 the best weights use the averaged validation loss.
@@ -1289,7 +1291,7 @@ class MaskedVectorFieldTrainer(
             )
 
         assert_all_finite(loss, f"{cls_name} loss")
-        return calibration_kernel(inputs) * loss
+        return calibration_weights(calibration_kernel, inputs) * loss
 
     def _get_losses(self, batch: Sequence[Tensor], loss_args: LossArgs) -> Tensor:
         """
