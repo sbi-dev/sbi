@@ -6,6 +6,7 @@ import warnings
 
 import pytest
 import torch
+from torch.utils.data import DataLoader, default_collate
 
 import sbi.inference
 from sbi import utils
@@ -66,6 +67,46 @@ def test_get_dataloaders(training_batch_size):
     )
 
     assert len(val_loader) * val_loader.batch_size == int(validation_fraction * N)
+
+
+def test_dataloaders_equal_stacking_single_rows():
+    """Reading whole batches gives what PyTorch's default, row by row, gives."""
+    inferer = NPE().append_simulations(torch.randn(50, 2), torch.randn(50, 3, 4, 4))
+
+    def batches(**kwargs):
+        torch.manual_seed(0)
+        loaders = inferer.get_dataloaders(training_batch_size=5, **kwargs)
+        return [batch for loader in loaders for batch in loader]
+
+    by_row = batches(dataloader_kwargs={"collate_fn": default_collate})
+    for batch, expected in zip(batches(), by_row, strict=True):
+        for t, t_expected in zip(batch, expected, strict=True):
+            assert torch.equal(t, t_expected)
+
+    # Not silently wrong if the dataset is reused without sbi's `collate_fn`.
+    dataset = inferer.get_dataloaders()[0].dataset
+    with pytest.raises(TypeError, match="not subscriptable"):
+        next(iter(DataLoader(dataset, batch_size=5)))
+
+
+def test_user_code_cannot_change_the_stored_simulations():
+    """`get_simulations()`, a `collate_fn` and an embedding net all get copies."""
+
+    class InPlaceEmbedding(torch.nn.Module):
+        def forward(self, x):
+            return x.mul_(2.0)
+
+    def in_place_collate(rows):
+        for row in rows:
+            row[1].mul_(2.0)
+        return default_collate(rows)
+
+    x = torch.randn(50, 2)
+    estimator = posterior_nn("maf", z_score_x="none", embedding_net=InPlaceEmbedding())
+    inferer = NPE(density_estimator=estimator).append_simulations(torch.randn(50, 2), x)
+    inferer.get_simulations()[1].mul_(2.0)
+    inferer.train(max_num_epochs=1, dataloader_kwargs={"collate_fn": in_place_collate})
+    assert torch.equal(inferer.get_simulations()[1], x)
 
 
 @pytest.mark.parametrize(

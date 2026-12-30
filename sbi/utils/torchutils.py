@@ -16,6 +16,7 @@ from typing import (
     List,
     Optional,
     OrderedDict,
+    Sequence,
     Tuple,
     Union,
 )
@@ -25,6 +26,7 @@ import torch
 from torch import Tensor, float32
 from torch.distributions import Independent, Uniform, biject_to, constraints
 from torch.nn import Module
+from torch.utils.data import TensorDataset
 
 from sbi.sbi_types import Array, OneOrMore, Shape
 from sbi.utils.typechecks import is_nonnegative_int, is_positive_int
@@ -479,6 +481,20 @@ def random_orthogonal(size: int) -> Tensor:
     x = torch.randn(size, size)
     q, _ = torch.linalg.qr(x)
     return q
+
+
+class BatchedTensorDataset(TensorDataset):
+    """`TensorDataset` that a `DataLoader` reads in whole batches, not row by row.
+
+    The `DataLoader` needs `collate_fn=list`: `__getitems__` returns the tensors of the
+    finished batch. It returns an iterator, so that PyTorch's default `collate_fn`,
+    which stacks single rows, raises instead of stacking them.
+    """
+
+    def __getitems__(self, indices: Sequence[int]) -> Iterator[Tensor]:
+        rows = torch.as_tensor(indices, dtype=torch.long)
+        # `index_select` returns the memory layout that stacking single rows gives.
+        return (t.index_select(0, rows.to(t.device)) for t in self.tensors)
 
 
 def get_num_parameters(model: Module) -> int:

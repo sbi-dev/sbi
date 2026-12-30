@@ -437,13 +437,13 @@ class LikelihoodEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], A
         # can `sample()` and `log_prob()`. The network is accessible via `.net`.
         if self._neural_net is None or retrain_from_scratch:
             # Get theta,x to initialize NN
-            theta, x, _ = self.get_simulations(starting_round=start_idx)
+            theta, x, _ = self._training_simulations(start_idx)
             # Use only training data for building the neural net (z-scoring transforms)
             self._neural_net = self._build_neural_net(
                 theta[self.train_indices].to("cpu"),
                 x[self.train_indices].to("cpu"),
             )
-            assert len(x_shape_from_simulation(x.to("cpu"))) < 3, (
+            assert len(x_shape_from_simulation(x)) < 3, (
                 "NLE cannot handle multi-dimensional simulator output."
             )
             del theta, x

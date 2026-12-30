@@ -29,7 +29,11 @@ from sbi.sbi_types import Tracker
 from sbi.utils import check_estimator_arg, get_log_root
 from sbi.utils.pbar import end_progress_line, print_progress
 from sbi.utils.sbiutils import _split_train_validation, _stacklevel_to_caller
-from sbi.utils.torchutils import assert_all_finite, process_device
+from sbi.utils.torchutils import (
+    BatchedTensorDataset,
+    assert_all_finite,
+    process_device,
+)
 from sbi.utils.tracking import TensorBoardTracker
 from sbi.utils.typechecks import validate_positive_int
 
@@ -185,7 +189,11 @@ class MarginalTrainer:
         """Return training and validation dataloaders."""
 
         x = self.get_samples()
-        dataset = data.TensorDataset(x)
+        if "collate_fn" in (dataloader_kwargs or {}):
+            dataset = data.TensorDataset(x)  # A user's `collate_fn` expects rows.
+        else:
+            dataset = BatchedTensorDataset(x)
+            dataloader_kwargs = dict(dataloader_kwargs or {}, collate_fn=list)
 
         # Get total number of training examples.
         num_examples = x.size(0)

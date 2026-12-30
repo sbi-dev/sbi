@@ -793,7 +793,7 @@ class VectorFieldTrainer(
         # arguments, which will build the neural network.
         if self._neural_net is None or retrain_from_scratch:
             # Get theta,x to initialize NN
-            theta, x, _ = self.get_simulations(starting_round=start_idx)
+            theta, x, _ = self._training_simulations(start_idx)
             # Use only training data for building the neural net (z-scoring transforms)
 
             assert self._build_neural_net is not None
@@ -804,8 +804,8 @@ class VectorFieldTrainer(
 
             test_posterior_net_for_multi_d_x(
                 self._neural_net,
-                theta.to("cpu"),
-                x.to("cpu"),
+                theta[:2].to("cpu", copy=True),
+                x[:2].to("cpu", copy=True),
             )
 
             del theta, x
