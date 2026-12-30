@@ -701,6 +701,19 @@ class BoxUniform(Independent):
         self.low = torch.as_tensor(low, dtype=torch.float32, device=device)
         self.high = torch.as_tensor(high, dtype=torch.float32, device=device)
 
+        invalid = ~(self.low < self.high)
+        if invalid.any():
+            if invalid.ndim == 0:
+                raise ValueError(
+                    f"BoxUniform requires low < high, got low={self.low.item()} and "
+                    f"high={self.high.item()}."
+                )
+            bad_dims = invalid.nonzero(as_tuple=False).tolist()
+            raise ValueError(
+                "BoxUniform requires low < high elementwise, but low >= high (or NaN) "
+                f"at indices {bad_dims}."
+            )
+
         super().__init__(
             Uniform(
                 low=torch.as_tensor(

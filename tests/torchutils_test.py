@@ -355,6 +355,24 @@ def test_box_uniform_never_inherits_the_global_validation_default() -> None:
 
 
 @pytest.mark.parametrize(
+    ("low", "high", "match"),
+    (
+        (torch.ones(2), torch.zeros(2), r"\[0\], \[1\]"),
+        (torch.tensor([0.0, 2.0]), torch.tensor([1.0, 1.0]), r"\[1\]"),
+        (torch.zeros(2), torch.zeros(2), r"\[0\], \[1\]"),
+        (torch.tensor(1.0), torch.tensor(0.0), r"low=1\.0 and high=0\.0"),
+        (torch.tensor([0.0, float("nan")]), torch.ones(2), r"\[1\]"),
+    ),
+)
+def test_box_uniform_rejects_invalid_bounds(
+    low: torch.Tensor, high: torch.Tensor, match: str
+) -> None:
+    """BoxUniform must reject low >= high or NaN bounds at construction time."""
+    with pytest.raises(ValueError, match=match):
+        torchutils.BoxUniform(low, high)
+
+
+@pytest.mark.parametrize(
     "device_input, expected",
     (
         ("cpu", "cpu"),
