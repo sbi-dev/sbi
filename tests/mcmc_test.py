@@ -386,6 +386,30 @@ def test_direct_mcmc_unconditional():
 
 
 @pytest.mark.mcmc
+def test_build_from_potential_conditional_passes_kwargs():
+    """Conditional custom potentials forward MCMCPosterior options."""
+    prior = BoxUniform(low=-torch.ones(2), high=torch.ones(2))
+
+    def potential_fn(theta, x):
+        return -0.5 * ((theta - x) ** 2).sum(-1)
+
+    posterior = build_from_potential(
+        potential_fn,
+        prior,
+        x=torch.zeros(1, 2),
+        method="slice_np",
+        num_chains=4,
+        warmup_steps=7,
+        thin=3,
+    )
+
+    assert posterior.method == "slice_np"
+    assert posterior.num_chains == 4
+    assert posterior.warmup_steps == 7
+    assert posterior.thin == 3
+
+
+@pytest.mark.mcmc
 def test_direct_mcmc_conditional():
     "Test MCMCPosterior from user defined potential (conditional)"
     theta_dim = 2
