@@ -492,6 +492,35 @@ def test_smcabc_second_call_matches_a_fresh_instance(first_call_sass: bool):
     assert torch.equal(samples_reused, samples_fresh)
 
 
+@pytest.mark.parametrize("num_iid_samples", [1, 3, 10])
+def test_smcabc_respects_simulation_budget(num_iid_samples: int):
+    """The last batch must not run more simulations than are left in the budget."""
+    num_simulations = 12
+    num_calls = 0
+
+    def simulator(theta):
+        nonlocal num_calls
+        num_calls += theta.shape[0]
+        return theta + 0.1 * torch.randn_like(theta)
+
+    smcabc = SMCABC(
+        simulator,
+        BoxUniform(-ones(2), ones(2)),
+        distance="mmd" if num_iid_samples > 1 else "l2",
+        distance_kwargs={"scale": 1.0} if num_iid_samples > 1 else None,
+    )
+    smcabc(
+        zeros(num_iid_samples, 2),
+        num_particles=10,
+        num_initial_pop=10,
+        num_simulations=num_simulations,
+        epsilon_decay=0.5,
+        num_iid_samples=num_iid_samples,
+    )
+
+    assert num_calls == num_simulations * num_iid_samples
+
+
 @pytest.mark.parametrize(
     "distances, quantile, expected",
     [
