@@ -415,6 +415,33 @@ def test_fnpe_is_deprecated():
         score_fn.bind(torch.ones((1, 1)), x_is_iid=True, iid_method="fnpe")
 
 
+def test_gaussian_iid_methods_share_the_option_enable_lam_psd():
+    """All Gaussian iid methods take `enable_lam_psd`; the old name of `jac_gauss`
+    warns and does the same."""
+    # The score of a posterior wider than the prior makes the correction necessary.
+    estimator = _build_estimator("vp", torch.randn(100, 1), torch.randn(100, 1))
+    _use_exact_gaussian_score(estimator, posterior_var=3.0)
+    potential, _ = vector_field_estimator_based_potential(
+        estimator, MultivariateNormal(torch.zeros(1), torch.eye(1))
+    )
+    x_o, theta, time = torch.randn(3, 1), torch.randn(4, 1, 1), torch.tensor([0.4])
+
+    def score(iid_method, **iid_params):
+        bound = potential.bind(
+            x_o, x_is_iid=True, iid_method=iid_method, iid_params=iid_params
+        )
+        return bound.gradient(theta, time)
+
+    budget = {"precision_est_budget": 100, "precision_initial_sampler_steps": 5}
+    score("gauss", enable_lam_psd=False)
+    score("auto_gauss", enable_lam_psd=False, **budget)
+    disabled = score("jac_gauss", enable_lam_psd=False)
+    assert not torch.allclose(disabled, score("jac_gauss"))
+    with pytest.warns(FutureWarning, match="enable_lam_psd"):
+        deprecated = score("jac_gauss", ensure_lam_psd=False)
+    torch.testing.assert_close(deprecated, disabled)
+
+
 @pytest.mark.parametrize(
     "num_trials, magnitude, prior_scale",
     (
@@ -543,13 +570,15 @@ def test_ensure_lam_positive_definite_gradient(eigenvalue_floor):
 
 @pytest.mark.parametrize("sde_type", ["vp", "ve", "subvp"])
 @pytest.mark.parametrize("iid_method", ["gauss", "jac_gauss"])
-def test_iid_score_is_exact_for_linear_gaussian(sde_type, iid_method):
+@pytest.mark.parametrize("x_shape", [(2,), (2, 1)])
+def test_iid_score_is_exact_for_linear_gaussian(sde_type, iid_method, x_shape):
     """`gauss` and `jac_gauss` must reproduce the exact iid posterior score.
 
     With exact single-trial scores, a Gaussian prior and a Gaussian likelihood, both
     methods (`gauss` given the true posterior precision) must reproduce the score of
-    the diffused posterior given all trials, at every diffusion time. Runs in float64
-    so that the comparison is exact up to rounding on any CPU.
+    the diffused posterior given all trials, at every diffusion time, also for
+    matrix-shaped observations. Runs in float64 so that the comparison is exact up to
+    rounding on any CPU.
     """
     num_dim, num_trials = 2, 5
     dtype = torch.float64
@@ -573,10 +602,10 @@ def test_iid_score_is_exact_for_linear_gaussian(sde_type, iid_method):
 
     estimator = posterior_score_nn(
         sde_type=sde_type, model=_ZeroNet(), embedding_net=torch.nn.Identity()
-    )(prior.sample((100,)), torch.randn(100, num_dim, dtype=dtype)).to(dtype)
+    )(prior.sample((100,)), torch.randn(100, *x_shape, dtype=dtype)).to(dtype)
 
     def exact_single_trial_score(input: Tensor, condition: Tensor, t: Tensor):
-        mean = (condition - likelihood_shift) @ A.T + b
+        mean = (condition.flatten(1) - likelihood_shift) @ A.T + b
         m, s = estimator.mean_t_fn(t), estimator.std_fn(t)
         return diffused_gaussian_score(input, mean, posterior_cov, m, s)
 
@@ -602,7 +631,8 @@ def test_iid_score_is_exact_for_linear_gaussian(sde_type, iid_method):
         expected = diffused_gaussian_score(
             theta, posterior.mean, posterior.covariance_matrix, m, s
         )
-        assert torch.allclose(score_fn(theta, x_o, time), expected, rtol=1e-8), t
+        score = score_fn(theta, x_o.reshape(num_trials, *x_shape), time)
+        assert torch.allclose(score, expected, rtol=1e-8), t
 
 
 def test_jac_gauss_bounds_score_for_wrong_jacobian():
@@ -860,6 +890,37 @@ def test_sample_batched_raises_when_samples_diverge(monkeypatch, diverged, value
         posterior.sample_batched(
             (10,), x=torch.ones((3, 1)), steps=5, reject_outside_prior=False
         )
+
+
+def test_predictor_and_corrector_instances_sample_the_given_x():
+    """Instances built for one observation keep their settings but sample the `x`
+    passed to `sample()`, like their names do."""
+    estimator = _build_estimator("vp", torch.randn(100, 1), torch.randn(100, 1))
+    _use_exact_gaussian_score(estimator, posterior_var=0.5)
+    prior = MultivariateNormal(torch.zeros(1), torch.eye(1))
+    posterior = VectorFieldPosterior(estimator, prior)
+    other_x = posterior.potential_fn.bind(torch.full((1, 1), -2.0))
+    predictor = get_predictor("euler_maruyama", other_x, eta=0.5)
+    corrector = get_corrector("langevin", predictor, num_steps=2)
+
+    def sample(**kwargs):
+        torch.manual_seed(0)
+        return posterior.sample((10,), x=torch.full((1, 1), 2.0), steps=10, **kwargs)
+
+    by_instance = sample(predictor=predictor, corrector=corrector)
+    by_name = sample(
+        predictor="euler_maruyama",
+        predictor_params={"eta": 0.5},
+        corrector="langevin",
+        corrector_params={"num_steps": 2},
+    )
+    torch.testing.assert_close(by_instance, by_name)
+
+    # Both also share one bound predictor, and a corrector can bring its own.
+    diffuser = Diffuser(posterior.potential_fn, predictor, corrector)
+    assert diffuser.corrector.predictor is diffuser.predictor
+    diffuser = Diffuser(posterior.potential_fn, "heun", corrector)
+    assert diffuser.corrector.predictor.eta == 0.5
 
 
 def test_fnpe_uses_custom_prior_score_weight():

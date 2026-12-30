@@ -16,6 +16,17 @@ from zuko.transforms import FreeFormJacobianTransform
 from sbi.samplers.ode_solvers.base import NeuralODE, NeuralODEFunc
 
 
+class _ODEFlow(NormalizingFlow):
+    """Normalizing flow of an ODE whose density is NaN at non-finite inputs."""
+
+    def log_prob(self, x: Tensor) -> Tensor:
+        # The step size control of the solver never accepts a step with a NaN error,
+        # and one non-finite row makes the error of the whole batch NaN.
+        is_finite = x.isfinite().all(dim=-1)
+        log_probs = super().log_prob(x.masked_fill(~is_finite.unsqueeze(-1), 0.0))
+        return log_probs.masked_fill(~is_finite, float("nan"))
+
+
 class ZukoNeuralODE(NeuralODE):
     def __init__(
         self,
@@ -116,7 +127,7 @@ class ZukoNeuralODE(NeuralODE):
             **kwargs,
         )
 
-        return NormalizingFlow(
+        return _ODEFlow(
             transform=transform,
             base=DiagNormal(self.mean_base, self.std_base).expand(
                 condition.shape[: -len(self.condition_shape)]
