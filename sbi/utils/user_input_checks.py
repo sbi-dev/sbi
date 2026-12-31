@@ -702,7 +702,13 @@ def process_x(x: Array, x_event_shape: Optional[torch.Size] = None) -> Tensor:
             f"x must hold at least one observation, but its batch dimension is "
             f"empty: {input_shape}."
         )
-    return x
+    # A view of a larger tensor, e.g. `x[:1]`, keeps all of it in memory, and pickling
+    # a posterior that holds the view saves all of it.
+    try:
+        is_part_of_larger = x.untyped_storage().nbytes() > x.numel() * x.element_size()
+    except NotImplementedError:  # Tensors inside `torch.func` have no storage.
+        is_part_of_larger = False
+    return x.clone() if is_part_of_larger else x
 
 
 def check_sbi_inputs(simulator: Callable, prior: Distribution) -> None:

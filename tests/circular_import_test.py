@@ -6,6 +6,7 @@ import importlib
 import inspect
 import pkgutil
 import random
+import subprocess
 import sys
 from types import ModuleType
 
@@ -109,3 +110,16 @@ def test_for_circular_imports():
             errors.append(f"Error in {module_name}: {e}")
 
     assert len(errors) == 0, "\n".join(errors)
+
+
+def test_import_does_not_load_slow_packages():
+    """Functions that need these packages import them, so that `import sbi` is fast."""
+    code = (
+        "import sys, sbi.inference; "
+        "print({'sklearn', 'scipy.stats', 'pandas', 'tabpfn'} & set(sys.modules))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+
+    assert result.stdout.strip() == "set()"

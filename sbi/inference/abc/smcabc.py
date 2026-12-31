@@ -427,10 +427,11 @@ class SMCABC(ABCBASE):
         assert_all_finite(self.x_o, "Observed data x_o")
 
         distances = self.distance(self.x_o, x)
-        sortidx = torch.argsort(distances)
-        particles = theta[sortidx][:num_particles]
+        # Index with the accepted only: a slice of all sorted rows keeps them alive.
+        sortidx = torch.argsort(distances)[:num_particles]
+        particles = theta[sortidx]
         # Take last accepted distance as epsilon.
-        initial_epsilon = distances[sortidx][num_particles - 1].item()
+        initial_epsilon = distances[sortidx][-1].item()
 
         if not math.isfinite(initial_epsilon):
             initial_epsilon = 1e8
@@ -438,8 +439,8 @@ class SMCABC(ABCBASE):
         return (
             particles,
             initial_epsilon,
-            distances[sortidx][:num_particles],
-            x[sortidx][:num_particles],
+            distances[sortidx],
+            x[sortidx],
         )
 
     def _sample_next_population(
@@ -598,20 +599,17 @@ class SMCABC(ABCBASE):
             new_particles.shape[0]
         )
 
-        # Construct function to get kernel log prob for given old particle.
         # The kernel is centered on each old particle as in all three variants (A,B,C).
-        def kernel_log_prob(new_particle):
-            return self._get_new_kernel(old_particles).log_prob(new_particle)
+        kernel = self._get_new_kernel(old_particles)
 
-        # We still have to loop over particles here because
-        # the kernel log probs are already batched across old particles.
-        log_weighted_sum = torch.tensor(
-            [
-                torch.logsumexp(old_log_weights + kernel_log_prob(new_particle), dim=0)
-                for new_particle in new_particles
-            ],
-            dtype=torch.float32,
-        )
+        # Evaluate all pairs of new and old particles, in chunks to bound the memory.
+        chunk_size = max(1, 300_000 // old_particles.numel())
+        log_weighted_sum = torch.cat([
+            torch.logsumexp(
+                old_log_weights + kernel.log_prob(chunk.unsqueeze(1)), dim=1
+            )
+            for chunk in new_particles.split(chunk_size)
+        ]).to(torch.float32)
         # new weights are prior probs over weighted sum:
         return prior_log_probs - log_weighted_sum
 

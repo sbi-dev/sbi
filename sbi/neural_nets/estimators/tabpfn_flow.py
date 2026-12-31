@@ -10,14 +10,6 @@ from typing import Mapping, Optional, Sequence, Tuple, Union
 import torch
 from torch import Tensor, nn
 
-try:
-    from tabpfn import TabPFNClassifier, TabPFNRegressor
-    from tabpfn.model_loading import ModelSource, prepend_cache_path
-
-    _TABPFN_IMPORT_ERROR: Optional[ImportError] = None
-except ImportError as e:
-    _TABPFN_IMPORT_ERROR = e
-
 from sbi.neural_nets.estimators.base import ConditionalDensityEstimator
 from sbi.neural_nets.estimators.shape_handling import reshape_to_batch_event
 from sbi.sbi_types import Shape
@@ -67,11 +59,13 @@ class TabPFNFlow(ConditionalDensityEstimator):
                 `TabPFNClassifier`. By default, the classifier uses the same TabPFN
                 version and device as the regressor.
         """
-        if _TABPFN_IMPORT_ERROR is not None:
+        try:
+            from tabpfn import TabPFNClassifier, TabPFNRegressor  # slow to import
+        except ImportError as e:
             raise ImportError(
                 f"TabPFN is required for TabPFNFlow but could not be imported: "
-                f"{_TABPFN_IMPORT_ERROR}. Install it with: pip install 'sbi[tabpfn]'"
-            ) from _TABPFN_IMPORT_ERROR
+                f"{e}. Install it with: pip install 'sbi[tabpfn]'"
+            ) from e
         super().__init__(
             net=nn.Identity(),
             input_shape=input_shape,
@@ -585,6 +579,8 @@ class TabPFNFlow(ConditionalDensityEstimator):
         "v2.5"/"2.5", "v2.6"/"2.6". Bare checkpoint filenames are resolved into
         the platform cache directory. Absolute paths and "auto" pass through unchanged.
         """
+        from tabpfn.model_loading import prepend_cache_path
+
         _SHORTHANDS: dict[str, str] = {
             "v2": "tabpfn-v2-regressor.ckpt",
             "2": "tabpfn-v2-regressor.ckpt",
@@ -611,6 +607,8 @@ class TabPFNFlow(ConditionalDensityEstimator):
         checkpoints hold both heads, so the regressor's own file is reused. A
         regressor of unknown version (`"auto"`, a custom file) gets `"auto"`.
         """
+        from tabpfn.model_loading import ModelSource, prepend_cache_path
+
         name = Path(regressor_path).name
         for get_joint in ("get_v3_5", "get_v3_5_fast"):
             joint = getattr(ModelSource, get_joint, None)

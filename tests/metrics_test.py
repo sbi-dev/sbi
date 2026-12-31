@@ -17,6 +17,7 @@ from torch.distributions import MultivariateNormal as tmvn
 
 from sbi.utils.metrics import (
     Distance,
+    _pairwise_squared_distances,
     biased_mmd,
     biased_mmd_hypothesis_test,
     c2st,
@@ -480,6 +481,15 @@ def test_batched_distance_matches_unbatched(distance, x_o_shape, batch_size):
     actual = Distance(distance, batch_size=batch_size)(x_o, x)
 
     assert torch.allclose(actual, expected)
+
+
+def test_pairwise_squared_distances_in_chunks():
+    """The chunked distances must match those of `torch.cdist`."""
+    a, b = torch.randn(7, 3), torch.randn(11, 3)
+
+    distances = _pairwise_squared_distances(a, b, max_num_elements=50)
+
+    assert torch.allclose(distances, torch.cdist(b, a) ** 2, atol=1e-6)
 
 
 SAMPLE_METRICS = (

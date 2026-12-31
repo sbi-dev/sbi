@@ -31,6 +31,7 @@ from sbi.neural_nets.embedding_nets import (
     TransformerEmbedding,
 )
 from sbi.neural_nets.embedding_nets.lru import LRU, _SCAN_SUPPORTED, LRUBlock
+from sbi.neural_nets.embedding_nets.transformer import FullAttention
 from sbi.neural_nets.net_builders.mixed_nets import build_mnle
 from sbi.simulators.linear_gaussian import (
     linear_gaussian,
@@ -600,6 +601,25 @@ def test_transformer_embedding_attention_mask_cache():
         out = net(x, attention_mask=attention_mask)
         expected = net(x, attention_mask=attention_mask, cache_attention_mask=False)
         assert torch.allclose(out, expected)
+
+
+def test_transformer_fused_attention_matches_explicit_weights():
+    """Attention without stored weights must match the one that returns them."""
+    net = TransformerEmbedding(
+        feature_space_dim=16,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_hidden_layers=1,
+    ).eval()
+    attention = next(m for m in net.modules() if isinstance(m, FullAttention))
+    x = torch.randn(3, 6, 16)
+    causal_mask = torch.full((6, 6), float("-inf")).triu(1)[None, None]
+    position_ids = torch.arange(6)[None]
+
+    for mask in (None, causal_mask):
+        fused, _ = attention(x, mask, position_ids)
+        explicit, _ = attention(x, mask, position_ids, output_attentions=True)
+        assert torch.allclose(fused, explicit, atol=1e-6)
 
 
 def _train_and_infer_with_embedding(

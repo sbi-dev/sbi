@@ -466,6 +466,38 @@ def test_smcabc_resampling_keeps_particles_paired_with_simulations():
         assert torch.allclose(distances, smcabc.distance(zeros(1, 2), xs))
 
 
+def test_mcabc_summary_holds_only_accepted_simulations():
+    """The accepted simulations must not keep the rejected ones in memory."""
+    mcabc = MCABC(lambda theta: theta, BoxUniform(-ones(2), ones(2)))
+    _, summary = mcabc(
+        zeros(1, 2), num_simulations=1000, quantile=0.01, return_summary=True
+    )
+
+    x = summary["x"]
+    assert x.shape == (10, 2)
+    assert x.untyped_storage().nbytes() == x.numel() * x.element_size()
+
+
+@pytest.mark.parametrize("kernel", ["gaussian", "uniform"])
+def test_smcabc_weights_match_loop_over_particles(kernel: str):
+    """The weights are computed in chunks, which must not change them."""
+    prior = BoxUniform(-3 * ones(2), 3 * ones(2))
+    smcabc = SMCABC(lambda theta: theta, prior, kernel=kernel)
+    smcabc.kernel_variance = eye(2) if kernel == "gaussian" else 5 * ones(2)
+    # Chunks of 150 new particles.
+    old, new = prior.sample((1000,)), prior.sample((400,))
+    old_log_weights = torch.log_softmax(torch.randn(1000), dim=0)
+
+    log_weights = smcabc._calculate_new_log_weights(new, old, old_log_weights)
+
+    old_kernel = smcabc._get_new_kernel(old)
+    expected = prior.log_prob(new) - torch.stack([
+        torch.logsumexp(old_log_weights + old_kernel.log_prob(particle), dim=0)
+        for particle in new
+    ])
+    assert torch.allclose(log_weights, expected)
+
+
 @pytest.mark.parametrize("first_call_sass", [False, True])
 def test_smcabc_second_call_matches_a_fresh_instance(first_call_sass: bool):
     """A second call must not reuse the budget or the SASS simulator of the first."""

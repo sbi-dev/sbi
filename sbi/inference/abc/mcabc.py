@@ -202,10 +202,11 @@ class MCABC(ABCBASE):
         # Select based on quantile on sorted distances.
         elif quantile is not None:
             num_top_samples = int(num_simulations * quantile)
-            sort_idx = torch.argsort(distances)
-            theta_accepted = theta[sort_idx][:num_top_samples]
-            distances_accepted = distances[sort_idx][:num_top_samples]
-            x_accepted = x[sort_idx][:num_top_samples]
+            # Index with the accepted only: a slice of all sorted rows keeps them alive.
+            sort_idx = torch.argsort(distances)[:num_top_samples]
+            theta_accepted = theta[sort_idx]
+            distances_accepted = distances[sort_idx]
+            x_accepted = x[sort_idx]
 
         else:
             raise ValueError("One of epsilon or quantile has to be passed.")

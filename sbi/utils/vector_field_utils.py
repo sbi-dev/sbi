@@ -10,7 +10,6 @@ from typing import Optional, Tuple, Union
 import numpy as np
 import torch
 import torch.nn.functional as F
-from sklearn.mixture import GaussianMixture
 from torch import Tensor, nn
 from torch.distributions import (
     Categorical,
@@ -874,6 +873,8 @@ def fit_gmm(
     Returns:
         The fitted GMM as a MixtureSameFamily distribution.
     """
+    from sklearn.mixture import GaussianMixture  # slow to import
+
     # Sample particles from the distribution
     if num_samples is None:
         d = distribution.event_shape.numel()

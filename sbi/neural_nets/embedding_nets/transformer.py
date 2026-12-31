@@ -236,23 +236,39 @@ class FullAttention(nn.Module):
             dim=1, repeats=self.num_key_value_groups
         )
 
-        attn_weights = torch.matmul(
-            query_states, key_states.transpose(2, 3)
-        ) / math.sqrt(self.head_dim)
-
         if attention_mask is not None:
-            causal_mask = attention_mask[..., : key_states.shape[-2]]
-            attn_weights += causal_mask
+            attention_mask = attention_mask[..., : key_states.shape[-2]]
 
-        # upcast attention to fp32
-        attn_weights = nn.functional.softmax(attn_weights, dim=-1).to(
-            value_states.dtype
-        )
-        attn_weights = nn.functional.dropout(
-            attn_weights, p=self.attention_dropout, training=self.training
-        )
+        dropout_p = self.attention_dropout if self.training else 0.0
+        # The fused kernels do not store the weights, whose size is quadratic in the
+        # sequence length. The CPU has none with dropout. They lack forward-mode and
+        # second derivatives, which torch.nn.attention.sdpa_kernel(SDPBackend.MATH) has.
+        use_fused = hidden_states.device.type != "cpu" or dropout_p == 0.0
+        if output_attentions or not use_fused:
+            attn_weights = torch.matmul(
+                query_states, key_states.transpose(2, 3)
+            ) / math.sqrt(self.head_dim)
 
-        attn_output = torch.matmul(attn_weights, value_states)
+            if attention_mask is not None:
+                attn_weights += attention_mask
+
+            # upcast attention to fp32
+            attn_weights = nn.functional.softmax(attn_weights, dim=-1).to(
+                value_states.dtype
+            )
+            attn_weights = nn.functional.dropout(
+                attn_weights, p=dropout_p, training=self.training
+            )
+
+            attn_output = torch.matmul(attn_weights, value_states)
+        else:
+            attn_output = nn.functional.scaled_dot_product_attention(
+                query_states,
+                key_states,
+                value_states,
+                attn_mask=attention_mask,
+                dropout_p=dropout_p,
+            )
 
         if attn_output.size() != (bsz, self.num_heads, q_len, self.head_dim):
             raise ValueError(

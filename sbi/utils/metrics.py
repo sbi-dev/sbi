@@ -4,18 +4,17 @@
 import inspect
 import warnings
 from functools import partial
-from typing import Any, Callable, Dict, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
 import torch.nn as nn
-from sklearn.base import BaseEstimator, clone, is_classifier
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import KFold, cross_val_score
-from sklearn.neural_network import MLPClassifier
 from torch import Tensor
 
 from sbi.utils.sbiutils import _is_constant
+
+if TYPE_CHECKING:
+    from sklearn.base import BaseEstimator
 
 
 class MLPClassifierModule(nn.Module):
@@ -83,7 +82,7 @@ def c2st(
     seed: int = 1,
     n_folds: int = 5,
     metric: str = "accuracy",
-    classifier: Union[str, BaseEstimator, Callable] = "rf",
+    classifier: Union[str, "BaseEstimator", Callable] = "rf",
     classifier_kwargs: Optional[Dict[str, Any]] = None,
     z_score: bool = True,
     noise_scale: Optional[float] = None,
@@ -147,6 +146,12 @@ def c2st(
         https://scikit-learn.org/stable/modules/cross_validation.html [4]:
         https://github.com/psteinb/c2st/
     """
+    # Imported here, because importing sklearn is slow.
+    from sklearn.base import BaseEstimator, clone, is_classifier
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.model_selection import KFold, cross_val_score
+    from sklearn.neural_network import MLPClassifier
+
     X, Y = _as_2d_samples(X, Y)
     n = min(len(X), len(Y))
     if max(len(X), len(Y)) > 2 * n:
@@ -254,6 +259,21 @@ def _mmd_lengthscale(
     return scale
 
 
+def _pairwise_squared_distances(
+    a: Tensor, b: Tensor, max_num_elements: int = 1_000_000
+) -> Tensor:
+    """Return the squared distances between all rows, of shape (len(b), len(a)).
+
+    The differences per feature take `a.shape[1]` times the memory of the result, so
+    they are computed for a few rows of `b` at a time.
+    """
+    chunk_size = max(1, max_num_elements // max(1, a.numel()))
+    return torch.cat([
+        torch.sum((a[None, ...] - chunk[:, None, :]) ** 2, dim=-1)
+        for chunk in b.split(chunk_size)
+    ])
+
+
 def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
     """Unbiased approximation of the squared maximum-mean discrepancy (MMD) [1].
     The sample-based MMD relies on kernel evaluations between x_i and y_i. This
@@ -279,14 +299,13 @@ def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
     )
 
     def f(a, b, diag=False):
+        squared_distances = _pairwise_squared_distances(a, b)
         if diag:
-            return torch.sum((a[None, ...] - b[:, None, :]) ** 2, dim=-1).reshape(-1)
+            return squared_distances.reshape(-1)
         else:
             m, n = a.shape[0], b.shape[0]
             ix = torch.tril_indices(m, n, offset=-1)
-            return torch.sum(
-                (a[None, ...] - b[:, None, :]) ** 2, dim=-1, keepdim=False
-            )[ix[0, :], ix[1, :]].reshape(-1)
+            return squared_distances[ix[0, :], ix[1, :]].reshape(-1)
 
     xx = f(x, x)
     xy = f(x, y, diag=True)
@@ -330,7 +349,7 @@ def biased_mmd(x: Tensor, y: Tensor, scale: Optional[float] = None):
     nx, ny = x.shape[0], y.shape[0]
 
     def f(a, b):
-        return torch.sum((a[None, ...] - b[:, None, :]) ** 2, dim=-1).reshape(-1)
+        return _pairwise_squared_distances(a, b).reshape(-1)
 
     xx = f(x, x)
     xy = f(x, y)
@@ -799,7 +818,14 @@ def mmd_distance(x_o: Tensor, x: Tensor, scale: Optional[float] = None) -> Tenso
     """
 
     dist_fn = partial(unbiased_mmd_squared, scale=scale)
-    return torch.vmap(dist_fn, in_dims=(None, 0))(x_o, x)
+    # As many datasets at once as keep the largest tensor near 1e7 numbers: the
+    # differences to a dataset, or the distances within `x_o`, which only the median
+    # heuristic for the scale copies for each dataset.
+    num_per_dataset = max(x_o.shape[0], x.shape[1]) * x.shape[1:].numel()
+    if scale is None:
+        num_per_dataset = max(num_per_dataset, x_o.shape[0] ** 2)
+    chunk_size = max(1, 10_000_000 // max(1, num_per_dataset))
+    return torch.vmap(dist_fn, in_dims=(None, 0), chunk_size=chunk_size)(x_o, x)
 
 
 def wasserstein_distance(
