@@ -44,18 +44,6 @@ class KDEWrapper:
         return log_probs
 
 
-_KDE_KWARGS = dict(
-    kernel="gaussian",
-    algorithm="auto",
-    metric="euclidean",
-    atol=0,
-    rtol=0,
-    breadth_first=True,
-    leaf_size=40,
-    metric_params=None,
-)
-
-
 def _unique_samples(
     samples: np.ndarray, weights: Optional[np.ndarray]
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -88,18 +76,28 @@ def _cv_log_likelihoods(
     num_partitions: int,
 ) -> np.ndarray:
     """Return the weighted held-out log-likelihood per bandwidth, mean over folds."""
+    # Not with sklearn's `score_samples`, whose errors for outlying samples at small
+    # bandwidths can change the best bandwidth.
+    samples_ = torch.from_numpy(samples).to(torch.float64)
+    bandwidths_ = torch.from_numpy(bandwidths)
+    log_norms = 0.5 * samples.shape[1] * torch.log(2 * np.pi * bandwidths_**2)
     scores = np.zeros(len(bandwidths))
     for train, test in KFold(num_partitions).split(samples):
-        train_weights = None if weights is None else weights[train]
+        train_weights = np.ones(len(train)) if weights is None else weights[train]
         test_weights = np.ones(len(test)) if weights is None else weights[test]
         # Zero-weight samples can have log-density -inf, and 0 * -inf is nan.
         test, test_weights = test[test_weights > 0], test_weights[test_weights > 0]
         if len(test) == 0:
             continue
-        for i, bandwidth in enumerate(bandwidths):
-            kde = KernelDensity(bandwidth=bandwidth, **_KDE_KWARGS)
-            kde.fit(samples[train], sample_weight=train_weights)
-            scores[i] += np.sum(test_weights * kde.score_samples(samples[test]))
+        log_weights = torch.from_numpy(train_weights / train_weights.sum()).log()
+        # Without matrix multiplication, which loses digits for samples far from zero.
+        squared_distances = torch.cdist(
+            samples_[test], samples_[train], compute_mode="donot_use_mm_for_euclid_dist"
+        ).square()
+        for i, bandwidth in enumerate(bandwidths_):
+            log_kernels = -0.5 * squared_distances / bandwidth**2
+            log_probs = torch.logsumexp(log_kernels + log_weights, 1) - log_norms[i]
+            scores[i] += np.sum(test_weights * log_probs.numpy())
     return scores / num_partitions
 
 
@@ -274,7 +272,8 @@ def get_kde(
         raise ValueError("bandwidth must be positive, 'scott', 'silvermann' or 'cv'.")
 
     # Run final fit with selected bandwidth.
-    kde = KernelDensity(bandwidth=bandwidth_selected, **_KDE_KWARGS)
+    # A single leaf: with more, sklearn's log-densities far from the samples are wrong.
+    kde = KernelDensity(bandwidth=bandwidth_selected, leaf_size=num_samples)
     kde.fit(transformed_samples, sample_weight=sample_weights)
 
     return KDEWrapper(kde, transform_)
