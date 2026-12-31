@@ -27,6 +27,7 @@ import torch
 from torch import Tensor, float32
 from torch.distributions import Independent, Uniform, biject_to, constraints
 from torch.nn import Module
+from torch.optim import Optimizer
 from torch.utils.data import TensorDataset
 
 from sbi.sbi_types import Array, OneOrMore, Shape
@@ -511,6 +512,25 @@ def copy_state_dict(module: Module) -> Dict[str, Any]:
     for name, value in state.items():
         state[name] = value.clone()
     return state
+
+
+def disable_unsafe_fused_adam(optimizer: Optimizer) -> None:
+    """Return to PyTorch's default Adam where `fused` on CPU raises or is wrong.
+
+    It raises for complex parameters, and silently computes wrong updates for strided
+    parameters or gradients, e.g. in the `channels_last` memory format. Call it before
+    every step, as a user's network or hook can change these at any time.
+    """
+    for group in optimizer.param_groups:
+        if group.get("fused") and not all(
+            p.device.type == "cpu"
+            and p.is_floating_point()
+            and p.is_contiguous()
+            and p.grad.is_contiguous()
+            for p in group["params"]
+            if p.grad is not None
+        ):
+            group["fused"] = None
 
 
 def get_num_parameters(model: Module) -> int:

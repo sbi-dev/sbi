@@ -95,6 +95,7 @@ from sbi.utils.torchutils import (
     canonical_device,
     check_if_prior_on_device,
     copy_state_dict,
+    disable_unsafe_fused_adam,
     infer_module_device,
     process_device,
 )
@@ -1033,7 +1034,12 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
                     f"{type(self._neural_net).__name__}: it has no trainable "
                     "parameters."
                 )
-            self.optimizer = Adam(parameters, lr=train_config.learning_rate)
+            # On CPU, `fused` updates all parameters in one call instead of one by one.
+            self.optimizer = Adam(
+                parameters,
+                lr=train_config.learning_rate,
+                fused=True if self._device == "cpu" else None,
+            )
             self.epoch, self._val_loss = 0, float("Inf")
             self._best_val_loss = float("Inf")
             self._epochs_since_last_improvement = 0
@@ -1112,6 +1118,8 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
 
         assert self._neural_net is not None, "Initialize self._neural_net."
 
+        # Collecting the parameters takes time, so do it once and not for every batch.
+        parameters = list(self._neural_net.parameters())
         train_loss_sum = 0
         for batch in train_loader:
             self.optimizer.zero_grad()
@@ -1124,10 +1132,8 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
 
             train_loss.backward()
             if clip_max_norm is not None:
-                clip_grad_norm_(
-                    self._neural_net.parameters(),
-                    max_norm=clip_max_norm,
-                )
+                clip_grad_norm_(parameters, max_norm=clip_max_norm)
+            disable_unsafe_fused_adam(self.optimizer)
             self.optimizer.step()
 
         train_loss_average = train_loss_sum / (

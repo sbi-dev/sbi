@@ -413,3 +413,41 @@ def test_process_device_warns_on_mps_without_fallback(device_input, monkeypatch)
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         torchutils.process_device(device_input)
+
+
+@pytest.mark.parametrize(
+    "case, stays_fused",
+    [
+        ("contiguous", True),
+        ("strided_parameter", False),
+        ("strided_gradient", False),
+        ("channels_last_later", False),
+        ("complex", False),
+    ],
+)
+def test_fused_adam_updates_like_default_adam(case, stays_fused):
+    """Where fused Adam on CPU would raise or be wrong, the default Adam takes over."""
+
+    def train(fused):
+        torch.manual_seed(0)
+        dtype = torch.complex64 if case == "complex" else torch.float32
+        weights = torch.randn(4, 3, 2, 2, dtype=dtype)
+        if case == "strided_parameter":
+            weights = weights.transpose(0, 1)
+        parameter = torch.nn.Parameter(weights)
+        optimizer = torch.optim.Adam([parameter], lr=0.1, fused=fused)
+        for step in range(3):
+            if case == "channels_last_later" and step == 1:
+                parameter.data = parameter.data.to(memory_format=torch.channels_last)
+            gradient = torch.randn(parameter.shape, dtype=dtype)
+            if case == "strided_gradient":
+                shape = parameter.transpose(0, 1).shape
+                gradient = torch.randn(shape, dtype=dtype).transpose(0, 1)
+            parameter.grad = gradient
+            torchutils.disable_unsafe_fused_adam(optimizer)
+            optimizer.step()
+        return parameter.detach(), optimizer.param_groups[0]["fused"]
+
+    updated, fused = train(fused=True)
+    assert_close(updated, train(fused=None)[0])
+    assert bool(fused) == stays_fused
