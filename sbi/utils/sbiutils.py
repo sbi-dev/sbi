@@ -736,7 +736,7 @@ def standardizing_net(
     batch_t: Tensor,
     structured_dims: bool = False,
     min_std: Optional[float] = None,
-) -> nn.Module:
+) -> Standardize:
     """Builds standardizing network
 
     Args:
@@ -762,6 +762,41 @@ def standardizing_net(
                             over the real trials, or set z_score_x='none'."""
 
     return Standardize(t_mean, t_std)
+
+
+def _first_input_module(embedding_net: nn.Module) -> Optional[nn.Module]:
+    """Return the first non-`Standardize` module receiving raw input."""
+    if isinstance(embedding_net, nn.Sequential):
+        first = next((m for m in embedding_net if not isinstance(m, Standardize)), None)
+        return _first_input_module(first) if first is not None else None
+    return embedding_net
+
+
+def _is_spectral_conv_with_positions(batch: Tensor, embedding_net: nn.Module) -> bool:
+    """Return whether a `SpectralConvEmbedding` gets 4D `(signal, positions)`."""
+    from sbi.neural_nets.embedding_nets.SC_embedding import SpectralConvEmbedding
+
+    return (
+        isinstance(_first_input_module(embedding_net), SpectralConvEmbedding)
+        and batch.ndim == 4
+        and batch.shape[1] == 2
+    )
+
+
+def _spectral_signal_standardizing_net(
+    batch: Tensor, structured_dims: bool = False
+) -> Standardize:
+    """Build a z-scoring layer that standardizes signal and leaves positions raw."""
+    signal_net = standardizing_net(batch[:, :1], structured_dims)
+    t_mean, t_std = signal_net.mean, signal_net.std
+
+    if structured_dims:
+        full_mean = torch.stack([t_mean, torch.zeros_like(t_mean)]).reshape(2, 1, 1)
+        full_std = torch.stack([t_std, torch.ones_like(t_std)]).reshape(2, 1, 1)
+    else:
+        full_mean = torch.cat([t_mean, torch.zeros_like(t_mean)], dim=0)
+        full_std = torch.cat([t_std, torch.ones_like(t_std)], dim=0)
+    return Standardize(full_mean, full_std)
 
 
 def build_z_scored_embedding_net(
@@ -806,6 +841,8 @@ def build_z_scored_embedding_net(
     if z_score_bool:
         if _receives_trials(embedding_net):
             standardize = _trial_standardizing_net(batch, structured)
+        elif _is_spectral_conv_with_positions(batch, embedding_net):
+            standardize = _spectral_signal_standardizing_net(batch, structured)
         else:
             standardize = standardizing_net(batch, structured)
         embedding_net = nn.Sequential(standardize, embedding_net)

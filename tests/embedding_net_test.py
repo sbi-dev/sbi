@@ -464,6 +464,44 @@ def test_spectral_conv_embedding_on_gpu():
     assert torch.allclose(output.cpu(), expected, atol=1e-5)
 
 
+@pytest.mark.parametrize("z_score_x", ("independent", "structured"))
+@pytest.mark.parametrize("wrap_sequential", (False, True))
+def test_spectral_conv_embedding_preserves_grid_positions_under_z_scoring(
+    z_score_x, wrap_sequential
+):
+    """Non-equispaced grid positions in channel 1 stay unscaled under z-scoring."""
+    from sbi.utils.sbiutils import build_z_scored_embedding_net
+
+    torch.manual_seed(0)
+    n, n_points = 40, 16
+    positions = torch.sort(torch.rand(n_points))[0]
+    freq = torch.linspace(0.5, 3.0, n).unsqueeze(-1)
+    phase = torch.linspace(0.0, 2 * torch.pi, n).unsqueeze(-1)
+    x = torch.zeros(n, 2, 1, n_points)
+    x[:, 0, 0] = torch.sin(2 * torch.pi * freq * positions + phase)
+    x[:, 1, 0] = positions
+
+    raw_emb = SpectralConvEmbedding(
+        in_channels=1, modes=4, conv_channels=4, num_layers=2
+    )
+    emb: nn.Module = nn.Sequential(raw_emb) if wrap_sequential else raw_emb
+
+    z_scored_net = build_z_scored_embedding_net(x, z_score=z_score_x, embedding_net=emb)
+    out = z_scored_net[0](x)
+    assert torch.allclose(out[:, 1], x[:, 1])
+    if z_score_x == "independent":
+        assert torch.allclose(
+            out[:, 0].mean(dim=0), torch.zeros_like(out[0, 0]), atol=1e-5
+        )
+        assert torch.allclose(
+            out[:, 0].std(dim=0), torch.ones_like(out[0, 0]), atol=1e-5
+        )
+    else:
+        assert torch.allclose(out[:, 0].mean(), torch.tensor(0.0), atol=1e-5)
+        assert torch.allclose(out[:, 0].std(), torch.tensor(1.0), atol=1e-5)
+    assert z_scored_net(x).shape[0] == n
+
+
 BASE_CONFIG = {
     "pos_emb_base": 10e4,
     "rms_norm_eps": 1e-05,
