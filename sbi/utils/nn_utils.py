@@ -191,9 +191,13 @@ class TransformMADEWrapper(transform_made.MADE):
             for block in self.blocks
         ):
             return False
-        layers = [self, self.initial_layer, self.context_layer, self.final_layer]
-        layers += [block.linear for block in self.blocks]
-        return not any(m._forward_pre_hooks or m._forward_hooks for m in layers)
+        return not any(
+            m._forward_pre_hooks
+            or m._forward_hooks
+            or m._backward_pre_hooks
+            or m._backward_hooks
+            for m in self.modules()
+        )
 
     def forward(self, inputs: Tensor, context: Optional[Tensor] = None) -> Tensor:
         # The outputs of each feature sit next to each other, so the first k outputs

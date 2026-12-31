@@ -1348,7 +1348,8 @@ def _reorder_hidden_units(state_dict, order):
 
 @pytest.mark.parametrize("builder", [build_maf, build_maf_rqs])
 @pytest.mark.parametrize(
-    "case", ["plain", "large", "wide", "reordered", "batch_norm", "dropout", "pruned"]
+    "case",
+    ["plain", "large", "wide", "reordered", "batch_norm", "dropout", "pruned", "hook"],
 )
 def test_maf_agrees_with_nflows(builder, case, monkeypatch):
     """Samples and densities equal those of the nflows code that sbi shortcuts."""
@@ -1370,6 +1371,8 @@ def test_maf_agrees_with_nflows(builder, case, monkeypatch):
         if case == "pruned" and isinstance(module, MaskedLinear):
             prune.l1_unstructured(module, "weight", 0.3)
             module.weight_orig.data *= 2.0  # A hook updates `weight` at the next call.
+        if case == "hook" and isinstance(module, torch.nn.Dropout):
+            module.register_forward_hook(lambda module, args, output: 0.5 * output)
 
     @torch.no_grad()
     def evaluate():
