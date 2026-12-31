@@ -8,8 +8,6 @@ import warnings
 from typing import Callable, Dict, Optional, Union
 
 import torch
-from sklearn.linear_model import LinearRegression
-from sklearn.preprocessing import PolynomialFeatures
 from torch import Tensor
 
 from sbi.simulators.simutils import simulate_in_batches
@@ -102,6 +100,10 @@ class ABCBASE:
         and
         https://pythonhosted.org/abcpy/_modules/abcpy/summaryselections.html#Semiautomatic
         """
+        # Imported here, because importing sklearn is slow.
+        from sklearn.linear_model import LinearRegression
+        from sklearn.preprocessing import PolynomialFeatures
+
         expansion = PolynomialFeatures(degree=expansion_degree, include_bias=False)
         # Transform x, remove intercept.
         x_expanded = expansion.fit_transform(x.numpy())
@@ -135,6 +137,7 @@ class ABCBASE:
         Implementation as in Beaumont et al. 2002, Genetics 162(4), see Blum 2017 for
         an overview: https://arxiv.org/abs/1707.01254
         """
+        from sklearn.linear_model import LinearRegression  # slow to import
 
         # Fit a single multi-output regression model
         regression_model = LinearRegression(fit_intercept=True)

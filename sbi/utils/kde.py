@@ -6,8 +6,6 @@ from typing import Optional, Tuple, Union
 
 import numpy as np
 import torch
-from sklearn.model_selection import KFold
-from sklearn.neighbors import KernelDensity
 from torch import Tensor
 from torch.distributions.transforms import IndependentTransform, identity_transform
 
@@ -88,6 +86,9 @@ def _cv_log_likelihoods(
     num_partitions: int,
 ) -> np.ndarray:
     """Return the weighted held-out log-likelihood per bandwidth, mean over folds."""
+    from sklearn.model_selection import KFold  # slow to import
+    from sklearn.neighbors import KernelDensity
+
     scores = np.zeros(len(bandwidths))
     for train, test in KFold(num_partitions).split(samples):
         train_weights = None if weights is None else weights[train]
@@ -105,6 +106,8 @@ def _cv_log_likelihoods(
 
 def _weighted_cv_is_possible(weights: np.ndarray, num_partitions: int) -> bool:
     """Return whether a fold has positive weight in its training and held-out part."""
+    from sklearn.model_selection import KFold  # slow to import
+
     return any(
         weights[train].sum() > 0 and weights[test].sum() > 0
         for train, test in KFold(num_partitions).split(weights)
@@ -213,6 +216,8 @@ def get_kde(
     [1]: https://github.com/scikit-learn/scikit-learn/blob/
          0303fca35e32add9d7346dcb2e0e697d4e68706f/sklearn/neighbors/kde.py
     """
+    from sklearn.neighbors import KernelDensity  # slow to import
+
     transform_ = identity_transform if transform is None else transform
 
     # Make sure transform has event dimension and returns scalar log_prob.

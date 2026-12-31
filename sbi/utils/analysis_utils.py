@@ -6,7 +6,6 @@ from typing import Callable, List, Optional, Union
 import numpy as np
 import torch
 from joblib import Parallel, delayed
-from scipy.stats import gaussian_kde
 
 
 def get_1d_marginal_peaks_from_kde(
@@ -36,6 +35,8 @@ def get_1d_marginal_peaks_from_kde(
     Returns:
         peaks for each column in samples.
     """
+
+    from scipy.stats import gaussian_kde  # slow to import
 
     assert samples.ndim == 2, "samples must have shape (num_samples, num_dim)."
 

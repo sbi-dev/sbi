@@ -4,18 +4,17 @@
 import inspect
 import warnings
 from functools import partial
-from typing import Any, Callable, Dict, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
 import torch.nn as nn
-from sklearn.base import BaseEstimator, clone, is_classifier
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import KFold, cross_val_score
-from sklearn.neural_network import MLPClassifier
 from torch import Tensor
 
 from sbi.utils.sbiutils import _is_constant
+
+if TYPE_CHECKING:
+    from sklearn.base import BaseEstimator
 
 
 class MLPClassifierModule(nn.Module):
@@ -83,7 +82,7 @@ def c2st(
     seed: int = 1,
     n_folds: int = 5,
     metric: str = "accuracy",
-    classifier: Union[str, BaseEstimator, Callable] = "rf",
+    classifier: Union[str, "BaseEstimator", Callable] = "rf",
     classifier_kwargs: Optional[Dict[str, Any]] = None,
     z_score: bool = True,
     noise_scale: Optional[float] = None,
@@ -147,6 +146,12 @@ def c2st(
         https://scikit-learn.org/stable/modules/cross_validation.html [4]:
         https://github.com/psteinb/c2st/
     """
+    # Imported here, because importing sklearn is slow.
+    from sklearn.base import BaseEstimator, clone, is_classifier
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.model_selection import KFold, cross_val_score
+    from sklearn.neural_network import MLPClassifier
+
     X, Y = _as_2d_samples(X, Y)
     n = min(len(X), len(Y))
     if max(len(X), len(Y)) > 2 * n:
@@ -815,8 +820,7 @@ def mmd_distance(x_o: Tensor, x: Tensor, scale: Optional[float] = None) -> Tenso
     dist_fn = partial(unbiased_mmd_squared, scale=scale)
     # As many datasets at once as keep the pairwise differences below 1e7 numbers.
     largest = max(x_o.shape[0], x.shape[1])
-    limit = max(1, 10_000_000 // max(1, largest**2 * x_o.shape[-1]))
-    chunk_size = limit if x.shape[0] > limit else None
+    chunk_size = max(1, 10_000_000 // max(1, largest**2 * x_o.shape[-1]))
     return torch.vmap(dist_fn, in_dims=(None, 0), chunk_size=chunk_size)(x_o, x)
 
 

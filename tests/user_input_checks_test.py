@@ -417,6 +417,13 @@ def test_process_x(x, x_shape):
     process_x(x, x_shape)
 
 
+def test_process_x_does_not_keep_the_dataset_alive():
+    """An observation cut from the simulations must not hold all of them."""
+    x_o = process_x(torch.randn(1000, 3)[:1])
+
+    assert x_o.untyped_storage().nbytes() == x_o.numel() * x_o.element_size()
+
+
 @pytest.mark.parametrize("x_event_shape", (torch.Size([3]), None))
 def test_process_x_rejects_empty_batch(x_event_shape):
     with pytest.raises(ValueError, match="batch dimension is empty"):

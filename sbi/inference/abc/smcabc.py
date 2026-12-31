@@ -604,14 +604,12 @@ class SMCABC(ABCBASE):
 
         # Evaluate all pairs of new and old particles, in chunks to bound the memory.
         chunk_size = max(1, 300_000 // old_particles.numel())
-        with torch.no_grad():
-            log_weighted_sum = torch.cat([
-                torch.logsumexp(
-                    old_log_weights + kernel.log_prob(chunk.unsqueeze(1)), dim=1
-                )
-                for chunk in new_particles.split(chunk_size)
-            ])
-        log_weighted_sum = log_weighted_sum.to(torch.float32).detach()
+        log_weighted_sum = torch.cat([
+            torch.logsumexp(
+                old_log_weights + kernel.log_prob(chunk.unsqueeze(1)), dim=1
+            )
+            for chunk in new_particles.split(chunk_size)
+        ]).to(torch.float32)
         # new weights are prior probs over weighted sum:
         return prior_log_probs - log_weighted_sum
 
