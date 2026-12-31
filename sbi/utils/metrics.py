@@ -818,9 +818,10 @@ def mmd_distance(x_o: Tensor, x: Tensor, scale: Optional[float] = None) -> Tenso
     """
 
     dist_fn = partial(unbiased_mmd_squared, scale=scale)
-    # As many datasets at once as keep the pairwise differences below 1e7 numbers.
-    largest = max(x_o.shape[0], x.shape[1])
-    chunk_size = max(1, 10_000_000 // max(1, largest**2 * x_o.shape[-1]))
+    # As many datasets at once as keep the pairwise differences below 1e7 numbers. The
+    # distances within `x_o` do not count: each chunk computes them once.
+    num_x_o, (num_x, num_dims) = x_o.shape[0], x.shape[1:]
+    chunk_size = max(1, 10_000_000 // max(1, max(num_x_o, num_x) * num_x * num_dims))
     return torch.vmap(dist_fn, in_dims=(None, 0), chunk_size=chunk_size)(x_o, x)
 
 
