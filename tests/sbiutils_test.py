@@ -11,10 +11,17 @@ import pytest
 import torch
 from nflows.transforms import PointwiseAffineTransform
 from pyro.distributions import Empirical
-from sklearn.model_selection import GridSearchCV
+from sklearn.model_selection import GridSearchCV, cross_val_score
 from sklearn.neighbors import KernelDensity
 from torch import Tensor, ones, zeros
-from torch.distributions import AffineTransform, MultivariateNormal
+from torch.distributions import (
+    AffineTransform,
+    Categorical,
+    Independent,
+    MixtureSameFamily,
+    MultivariateNormal,
+    Normal,
+)
 from torch.distributions.transforms import IndependentTransform, identity_transform
 from zuko.flows import UnconditionalTransform
 
@@ -35,6 +42,7 @@ from sbi.neural_nets.net_builders.vector_field_nets import (
     _finite_z_score_stats,
 )
 from sbi.utils import BoxUniform, MultipleIndependent, RestrictedPrior, get_kde
+from sbi.utils.kde import _cv_log_likelihoods
 from sbi.utils.sbiutils import (
     ImproperEmpirical,
     Standardize,
@@ -490,6 +498,36 @@ def test_kde_cv_bandwidth_matches_fine_grid(cluster_offset, num_samples, num_dim
     ).fit(samples.numpy())
     ratio = kde.kde.bandwidth / reference.best_params_["bandwidth"]
     assert 0.8 < ratio < 1.25
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+def test_kde_is_exact_far_from_the_samples(weighted):
+    """sklearn's tree gives wrong log-densities there, off by more than 10."""
+    samples = torch.randn(1000, 5)
+    theta = 10 * torch.rand(1000, 5) - 5
+    weights = torch.rand(1000) if weighted else torch.ones(1000)
+
+    log_probs = get_kde(samples, 0.5, sample_weights=weights).log_prob(theta)
+
+    mixture = MixtureSameFamily(
+        Categorical(weights),
+        Independent(Normal(samples, 0.5), 1),
+    )
+    assert torch.allclose(log_probs, mixture.log_prob(theta), rtol=1e-4)
+
+
+def test_kde_cv_scores_are_exact_with_outliers():
+    samples = np.random.default_rng(0).standard_t(3, size=(500, 5))
+    bandwidths = np.array([0.1, 0.5])
+
+    scores = _cv_log_likelihoods(samples, np.ones(500), bandwidths, num_partitions=5)
+
+    # sklearn is exact with a single leaf.
+    reference = [
+        cross_val_score(KernelDensity(bandwidth=h, leaf_size=500), samples, cv=5).mean()
+        for h in bandwidths
+    ]
+    np.testing.assert_allclose(scores, reference)
 
 
 def test_kde_cv_bandwidth_invariant_to_offsets_between_dims():
