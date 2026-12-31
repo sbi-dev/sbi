@@ -20,7 +20,13 @@ from zuko.lazy import Flow, LazyDistribution
 from sbi.neural_nets.estimators import NFlowsFlow, ZukoFlow, ZukoUnconditionalFlow
 from sbi.neural_nets.estimators.tabpfn_flow import TabPFNFlow
 from sbi.sbi_types import TorchTransform
-from sbi.utils.nn_utils import MADEMoGWrapper, TransformMADEWrapper, get_numel
+from sbi.utils.nn_utils import (
+    AffineAutoregressiveTransform,
+    MADEMoGWrapper,
+    SplineAutoregressiveTransform,
+    TransformMADEWrapper,
+    get_numel,
+)
 from sbi.utils.sbiutils import (
     NFlowsTorchTransform,
     _apply_to_transform,
@@ -195,7 +201,7 @@ def build_maf(
     for _ in range(num_transforms):
         block = [
             _condition_every_feature(
-                transforms.MaskedAffineAutoregressiveTransform(**made_kwargs),
+                AffineAutoregressiveTransform(**made_kwargs),
                 made_kwargs,
             ),
             transforms.RandomPermutation(features=x_numel),
@@ -313,7 +319,7 @@ def build_maf_rqs(
     for _ in range(num_transforms):
         block = [
             _condition_every_feature(
-                transforms.MaskedPiecewiseRationalQuadraticAutoregressiveTransform(
+                SplineAutoregressiveTransform(
                     **made_kwargs,
                     num_bins=num_bins,
                     tails=tails,

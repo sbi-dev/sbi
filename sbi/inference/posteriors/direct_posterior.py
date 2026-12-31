@@ -195,11 +195,13 @@ class DirectPosterior(NeuralPosterior):
                 return_partial_on_timeout=return_partial_on_timeout,
             )[0]
         else:
-            # Bypass rejection sampling entirely.
-            samples = self.posterior_estimator.sample(
-                torch.Size([num_samples]),
-                condition=x,
-            )
+            # Bypass rejection sampling entirely. Track gradients only for an `x` that
+            # needs them: the graph of the network stays alive with the samples.
+            with torch.set_grad_enabled(torch.is_grad_enabled() and x.requires_grad):
+                samples = self.posterior_estimator.sample(
+                    torch.Size([num_samples]),
+                    condition=x,
+                )
             warn_if_outside_prior_support(self.prior, samples[:, 0])
 
         # Remove batch dimension.
@@ -302,11 +304,13 @@ class DirectPosterior(NeuralPosterior):
                 return_partial_on_timeout=return_partial_on_timeout,
             )[0]
         else:
-            # Bypass rejection sampling entirely.
-            samples = self.posterior_estimator.sample(
-                torch.Size([num_samples]),
-                condition=x,
-            )
+            # Bypass rejection sampling entirely. Track gradients only for an `x` that
+            # needs them: the graph of the network stays alive with the samples.
+            with torch.set_grad_enabled(torch.is_grad_enabled() and x.requires_grad):
+                samples = self.posterior_estimator.sample(
+                    torch.Size([num_samples]),
+                    condition=x,
+                )
             warn_if_outside_prior_support(self.prior, samples)
 
         return reshape_to_sample_shape(samples, sample_shape)
