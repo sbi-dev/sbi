@@ -108,6 +108,7 @@ class ActiveSubspace:
         self._emergent_property = None
         self._device = posterior._device
         self._validation_log_probs = []
+        self._eigen_vectors = None
 
     def add_property(
         self,
@@ -159,9 +160,6 @@ class ActiveSubspace:
             1,
         ), "The `emergent_property` must have shape (N, 1)."
 
-        self._theta = theta
-        self._emergent_property = emergent_property
-
         def build_resnet(theta):
             classifier = nets.ResidualNet(
                 in_features=theta.shape[1],
@@ -212,6 +210,15 @@ class ActiveSubspace:
                 raise NameError
         else:
             self._build_nn = model
+
+        self._theta = theta
+        self._emergent_property = emergent_property
+        # The regression net of a previous property was built and z-scored for that
+        # property, so `train()` must build a new one. The directions found with it
+        # describe the previous property as well.
+        self._regression_net = None
+        self._validation_log_probs = []
+        self._eigen_vectors = None
 
         return self
 
@@ -487,6 +494,12 @@ class ActiveSubspace:
         Returns:
             Projected parameters of shape `(theta.shape[0], num_dimensions)`.
         """
+        if self._eigen_vectors is None:
+            raise ValueError(
+                "There are no directions to project onto. Please call "
+                "`.find_directions()` first, and again after every `.add_property()`."
+            )
+
         theta = theta.to(self._device)
         if self._gradients_are_normed:
             theta = (theta - self._prior_mean) / self._prior_scale

@@ -265,6 +265,30 @@ def test_train_reuses_existing_net(toy_theta_property, posterior_stub) -> None:
     assert id(a._regression_net) == first_id  # net is reused, not rebuilt
 
 
+def test_add_property_discards_state_of_previous_property(
+    toy_theta_property, posterior_stub
+) -> None:
+    """A new property gets its own net and is not projected onto old directions."""
+    theta, y = toy_theta_property
+    a = ActiveSubspace(posterior_stub)
+    a.add_property(theta=theta, emergent_property=y, model="mlp", hidden_features=8)
+    a.train(training_batch_size=16, stop_after_epochs=1, max_num_epochs=2)
+    a.find_directions(num_monte_carlo_samples=16)
+
+    y_new = 1000.0 * y
+    a.add_property(theta=theta, emergent_property=y_new, model="mlp", hidden_features=4)
+    a.train(training_batch_size=16, stop_after_epochs=1, max_num_epochs=2)
+    assert a._regression_net[1][0].out_features == 4
+    destandardize = a._regression_net[-1]
+    assert isinstance(destandardize, Destandardize)
+    assert destandardize.std.item() > 100.0  # `y_new` has std ~1700, `y` ~1.7
+
+    with pytest.raises(ValueError, match="find_directions"):
+        a.project(theta, num_dimensions=1)
+    a.find_directions(num_monte_carlo_samples=16)
+    assert a.project(theta, num_dimensions=1).shape == (theta.shape[0], 1)
+
+
 @pytest.mark.parametrize("norm_gradients", [True, False])
 def test_find_directions_with_regression_net(
     norm_gradients, toy_theta_property, posterior_stub
