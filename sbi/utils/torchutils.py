@@ -494,7 +494,7 @@ class BatchedTensorDataset(TensorDataset):
     """
 
     def __getitems__(self, indices: Sequence[int]) -> Iterator[Tensor]:
-        rows = torch.as_tensor(indices, dtype=torch.long)
+        rows = torch.as_tensor(indices)
         # `index_select` returns the memory layout that stacking single rows gives.
         return (t.index_select(0, rows.to(t.device)) for t in self.tensors)
 
