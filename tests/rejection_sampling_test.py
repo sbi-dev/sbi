@@ -3,6 +3,7 @@
 
 import logging
 import warnings
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -385,6 +386,75 @@ def test_accept_reject_sample_stops_without_progress():
     assert error.value.acceptance_rate[1] == 0.0
     assert error.value.num_drawn >= 1_000_000
     assert error.value.num_samples == 1
+
+
+@pytest.mark.parametrize("num_batches", (None, 10))
+def test_accept_reject_sample_returns_first_accepted_draws(num_batches, monkeypatch):
+    """Each observation gets its first accepted draws in order, also when finished
+    observations are skipped and a timeout after `num_batches` cuts the result."""
+    rates = torch.tensor([0.9, 0.02, 0.5])
+    accepted = [[], [], []]
+    num_calls = 0
+    clock = SimpleNamespace(time=lambda: float(num_calls))
+    monkeypatch.setattr("sbi.samplers.rejection.rejection.time", clock)
+
+    def proposal(shape, condition):
+        # A draw is its observation and an id that no other draw has.
+        nonlocal num_calls
+        num_calls += 1
+        ids = 100_000 * num_calls + torch.arange(shape[0] * len(condition))
+        ids = ids.reshape(*shape, len(condition), 1).float()
+        return torch.cat([condition.expand(*shape, *condition.shape), ids], dim=-1)
+
+    def accept_reject_fn(theta):
+        are_accepted = torch.rand(theta.shape[:-1]) < rates[theta[..., 0].long()]
+        for column in range(theta.shape[1]):
+            kept = theta[are_accepted[:, column], column]
+            accepted[int(theta[0, column, 0])].append(kept)
+        return are_accepted
+
+    context = (
+        pytest.warns(UserWarning, match="partial") if num_batches else nullcontext()
+    )
+    with context:
+        samples, _ = accept_reject_sample(
+            proposal=proposal,
+            accept_reject_fn=accept_reject_fn,
+            num_samples=200,
+            max_sampling_batch_size=50,
+            proposal_sampling_kwargs={"condition": torch.arange(3.0)[:, None]},
+            max_sampling_time=num_batches,
+            return_partial_on_timeout=True,
+            skip_finished_xos=True,
+        )
+    assert len(accepted[0]) < len(accepted[1])  # The fast observation was skipped.
+    expected = [torch.cat(draws)[:200] for draws in accepted]
+    num_expected = min(len(draws) for draws in expected)
+    assert (num_expected < 200) == (num_batches is not None)
+    expected = torch.stack([draws[:num_expected] for draws in expected], dim=1)
+    assert torch.equal(samples, expected)
+
+
+def test_accept_reject_sample_skips_finished_observations():
+    """Draws no more for an observation that has its samples, and the error reports the
+    acceptance rate over its own draws."""
+    batches = []
+
+    def proposal(shape, condition):
+        batches.append(condition.flatten().tolist())
+        return condition.expand(*shape, *condition.shape)
+
+    with pytest.raises(LowAcceptanceError) as error:
+        accept_reject_sample(
+            proposal=proposal,
+            accept_reject_fn=lambda theta: theta[..., 0] == 0.0,
+            num_samples=5,
+            proposal_sampling_kwargs={"condition": torch.tensor([[0.0], [1.0]])},
+            skip_finished_xos=True,
+        )
+    assert batches[0] == [0.0, 1.0]
+    assert all(batch == [1.0] for batch in batches[1:])
+    assert error.value.acceptance_rate == [1.0, 0.0]
 
 
 def test_warn_if_outside_prior_support():

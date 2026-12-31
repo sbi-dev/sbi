@@ -29,7 +29,8 @@ class LowAcceptanceError(RuntimeError):
     Attributes:
         acceptance_rate: Share of accepted draws so far, one per observation.
         num_accepted: Number of accepted draws so far, one per observation.
-        num_drawn: Number of draws from the proposal so far, per observation.
+        num_drawn: Number of draws from the proposal so far, for each observation that
+            still needs samples.
         num_samples: Number of requested samples per observation.
         timed_out: Whether `max_sampling_time` ran out, rather than no draw being
             accepted for an observation.
@@ -228,6 +229,7 @@ def accept_reject_sample(
     return_partial_on_timeout: bool = False,
     low_acceptance_hint: Optional[str] = None,
     suggest_sampling_options: bool = True,
+    skip_finished_xos: bool = False,
     **kwargs,
 ) -> Tuple[Tensor, Tensor]:
     r"""Returns samples from a proposal according to an acceptance criterion.
@@ -276,6 +278,10 @@ def accept_reject_sample(
         suggest_sampling_options: Whether the low-acceptance warning and the timeout
             error suggest `max_sampling_time` and `reject_outside_prior=False`. Set it
             to False when the caller does not offer these options.
+        skip_finished_xos: Whether to draw only for the observations that still need
+            samples. `proposal` then gets only their rows of `condition`, which must be
+            in `proposal_sampling_kwargs`, and `accept_reject_fn` only their draws. A
+            batch has up to `max_sampling_batch_size * num_xos` draws in total.
         kwargs: Absorb additional unused arguments that can be passed to
             `rejection_sample()`. Warn if not empty.
 
@@ -321,7 +327,19 @@ def accept_reject_sample(
         desc=sampling_desc(num_samples, "rejection", num_xos=num_xos),
     )
 
-    accepted = [[] for _ in range(num_xos)]
+    # Accepted draws of all batches, and the slot of each in the flattened
+    # `(num_samples, num_xos)` output: every observation keeps its first ones.
+    accepted, slots = [], []
+
+    def collect(num_collected: int) -> Tensor:
+        draws, index = torch.cat(accepted), torch.cat(slots)
+        keep = index < num_collected * num_xos
+        samples = draws.new_empty((num_collected * num_xos, *draws.shape[1:]))
+        samples[index[keep]] = draws[keep]
+        return samples.reshape(num_collected, *draw_shape)
+
+    # Observations to draw for: all, or the unfinished ones with `skip_finished_xos`.
+    pending = torch.arange(num_xos)
     acceptance_rate = torch.full((num_xos,), float("Nan"))
     leakage_warning_raised = False
 
@@ -333,7 +351,7 @@ def accept_reject_sample(
     # many draws. The floor keeps the limit when callers cap the batch size.
     max_draws_without_acceptance = max(100 * max_sampling_batch_size, 1_000_000)
     # Shape of one draw without the sample dim: `(*event_shape)` for flat proposals,
-    # `(num_xos, *event_shape)` for batched ones. Set at each draw.
+    # `(num_xos, *event_shape)` for batched ones. Set at the first draw.
     draw_shape = torch.Size()
 
     start_time = time.time()
@@ -343,9 +361,7 @@ def accept_reject_sample(
             and (time.time() - start_time) > max_sampling_time
         ):
             # Check if we have any samples collected
-            num_collected = min(
-                sum(s.shape[0] for s in accepted[i]) for i in range(num_xos)
-            )
+            num_collected = num_samples - num_remaining
             pbar.close()
             if return_partial_on_timeout and num_collected > 0:
                 warnings.warn(
@@ -354,12 +370,7 @@ def accept_reject_sample(
                     stacklevel=2,
                 )
                 # Return partial samples with proper shape
-                samples = [
-                    torch.cat(accepted[i], dim=0)[:num_collected]
-                    for i in range(num_xos)
-                ]
-                samples = torch.stack(samples, dim=1)
-                samples = samples.reshape(num_collected, *draw_shape)
+                samples = collect(num_collected)
                 return samples, as_tensor(acceptance_rate, device=samples.device)
             msg = (
                 "Sampling aborted early because rejection sampling exceeded "
@@ -401,7 +412,7 @@ def accept_reject_sample(
                 + _low_acceptance_options(
                     suggest_sampling_options, alternative_method, low_acceptance_hint
                 ),
-                acceptance_rate=(num_sampled_total / num_samples_possible).tolist(),
+                acceptance_rate=acceptance_rate.tolist(),
                 num_accepted=num_sampled_total.tolist(),
                 num_drawn=num_samples_possible,
                 num_samples=num_samples,
@@ -409,35 +420,40 @@ def accept_reject_sample(
             )
 
         # Sample and reject.
-        with nested_pbar_context():
-            candidates = proposal(
-                torch.Size((sampling_batch_size,)),
+        if skip_finished_xos:
+            condition = proposal_sampling_kwargs["condition"]
+            batch_kwargs = {
                 **proposal_sampling_kwargs,
-            )
-        draw_shape = candidates.shape[1:]
+                "condition": condition[pending.to(condition.device)],
+            }
+        else:
+            batch_kwargs = proposal_sampling_kwargs
+        with nested_pbar_context():
+            candidates = proposal(torch.Size((sampling_batch_size,)), **batch_kwargs)
+        if not accepted:
+            draw_shape = candidates.shape[1:]
         # SNPE-style rejection-sampling when the proposal is the neural net.
         are_accepted = accept_reject_fn(candidates)
 
         # Reshape necessary in certain cases which do not follow the shape conventions
         # of the "DensityEstimator" class.
-        are_accepted = are_accepted.reshape(sampling_batch_size, num_xos)
+        are_accepted = are_accepted.reshape(sampling_batch_size, len(pending))
         candidates_to_reject = candidates.reshape(
-            sampling_batch_size, num_xos, *candidates.shape[candidates.ndim - 1 :]
+            sampling_batch_size, len(pending), *candidates.shape[candidates.ndim - 1 :]
         )
 
-        for i in range(num_xos):
-            num_missing = num_samples - int(num_sampled_total[i])
-            if num_missing > 0:
-                rows = are_accepted[:, i].nonzero()[:num_missing, 0]
-                if len(rows) > 0:
-                    accepted[i].append(candidates_to_reject[rows, i])
+        num_before = num_sampled_total[pending].to(are_accepted.device)
+        positions = num_before + are_accepted.cumsum(dim=0) - 1
+        keep = are_accepted & (positions < num_samples)
+        accepted.append(candidates_to_reject[keep])
+        slots.append((positions * num_xos + pending.to(positions.device))[keep])
 
         # Update.
         # Note: For any condition of shape (*batch_shape, *condition_shape), the
         # samples will be of shape(sampling_batch_size,*batch_shape, *event_shape)
         # and hence work in dim = 0.
-        num_accepted = are_accepted.sum(dim=0)
-        num_sampled_total += num_accepted.to(num_sampled_total.device)
+        num_accepted = are_accepted.sum(dim=0).to(num_sampled_total.device)
+        num_sampled_total[pending] += num_accepted
         num_samples_possible += sampling_batch_size
         num_collected = min(int(num_sampled_total.min()), num_samples)
         pbar.update(num_collected - (num_samples - num_remaining))
@@ -445,17 +461,34 @@ def accept_reject_sample(
 
         # To avoid endless sampling when leakage is high, we raise a warning if the
         # acceptance rate is too low after the first 1_000 samples.
-        acceptance_rate = num_sampled_total / num_samples_possible
+        acceptance_rate[pending] = num_sampled_total[pending] / num_samples_possible
         min_acceptance_rate = acceptance_rate.min().item()
 
-        # For remaining iterations (leakage or many samples) continue
-        # sampling with fixed batch size, reduced in cased the number
-        # of remaining samples is low. The `max(..., 1e-12)` is to avoid division
-        # by zero if acceptance rate is zero.
-        sampling_batch_size = min(
-            max_sampling_batch_size,
-            max(int(1.5 * num_remaining / max(min_acceptance_rate, 1e-12)), 100),
-        )
+        if skip_finished_xos and num_remaining > 0:
+            pending = (num_sampled_total < num_samples).nonzero()[:, 0]
+            # Aim at the draws that 90% of the pending observations need, so that a few
+            # slow ones do not make the others overdraw. Without an accepted draw, the
+            # rate is unknown: draw ten times as many as so far.
+            num_missing = num_samples - num_sampled_total[pending]
+            num_needed = torch.where(
+                num_sampled_total[pending] > 0,
+                1.5 * num_missing.double() / acceptance_rate[pending],
+                10.0 * num_samples_possible,
+            )
+            num_draws = num_needed.quantile(0.9, interpolation="higher")
+            sampling_batch_size = min(
+                max_sampling_batch_size * num_xos // len(pending),
+                max(int(num_draws), 100),
+            )
+        else:
+            # For remaining iterations (leakage or many samples) continue
+            # sampling with fixed batch size, reduced in cased the number
+            # of remaining samples is low. The `max(..., 1e-12)` is to avoid division
+            # by zero if acceptance rate is zero.
+            sampling_batch_size = min(
+                max_sampling_batch_size,
+                max(int(1.5 * num_remaining / max(min_acceptance_rate, 1e-12)), 100),
+            )
         if (
             num_samples_possible > (sampling_batch_size - 1)
             and min_acceptance_rate < warn_acceptance
@@ -487,14 +520,7 @@ def accept_reject_sample(
 
     pbar.close()
 
-    # When in case of leakage a batch size was used there could be too many samples.
-    samples = [torch.cat(accepted[i], dim=0)[:num_samples] for i in range(num_xos)]
-    samples = torch.stack(samples, dim=1)
-    samples = samples.reshape(num_samples, *draw_shape)
-    assert samples.shape[0] == num_samples, (
-        "Number of accepted samples must match required samples."
-    )
-
+    samples = collect(num_samples)
     return samples, as_tensor(acceptance_rate, device=samples.device)
 
 

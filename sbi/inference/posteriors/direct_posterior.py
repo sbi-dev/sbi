@@ -193,6 +193,7 @@ class DirectPosterior(NeuralPosterior):
                 low_acceptance_hint=_NPE_LEAKAGE_HINT,
                 max_sampling_time=max_sampling_time,
                 return_partial_on_timeout=return_partial_on_timeout,
+                skip_finished_xos=True,
             )[0]
         else:
             # Bypass rejection sampling entirely.
@@ -300,6 +301,7 @@ class DirectPosterior(NeuralPosterior):
                 low_acceptance_hint=_NPE_LEAKAGE_HINT,
                 max_sampling_time=max_sampling_time,
                 return_partial_on_timeout=return_partial_on_timeout,
+                skip_finished_xos=True,
             )[0]
         else:
             # Bypass rejection sampling entirely.
