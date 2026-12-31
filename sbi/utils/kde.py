@@ -85,13 +85,14 @@ def _cv_log_likelihoods(
     for train, test in KFold(num_partitions).split(samples):
         # Zero-weight samples can have log-density -inf, and 0 * -inf is nan.
         test = test[weights[test] > 0]
+        train_samples = samples_[train]
         log_train_weights = weights_[train].log().log_softmax(0)
         # Batches of held-out samples bound the size of the distance matrix.
         for rows in torch.from_numpy(test).split(max(1, 10_000_000 // len(train))):
             # Without matrix multiplication, which loses digits far from zero.
             squared_distances = torch.cdist(
                 samples_[rows],
-                samples_[train],
+                train_samples,
                 compute_mode="donot_use_mm_for_euclid_dist",
             ).square()
             for i, bandwidth in enumerate(bandwidths):
