@@ -317,6 +317,12 @@ def accept_reject_sample(
     if "condition" in proposal_sampling_kwargs:
         num_xos = proposal_sampling_kwargs["condition"].shape[0]
 
+    if max_sampling_batch_size < 1:
+        raise ValueError(
+            f"`max_sampling_batch_size` must be at least 1, got "
+            f"{max_sampling_batch_size}."
+        )
+
     if num_samples == 0:
         samples = proposal(torch.Size((1,)), **proposal_sampling_kwargs)[:0]
         return samples, torch.full((num_xos,), float("nan"), device=samples.device)
@@ -339,13 +345,13 @@ def accept_reject_sample(
         return samples.reshape(num_collected, *draw_shape)
 
     # Observations to draw for: all, or the unfinished ones with `skip_finished_xos`.
-    pending = torch.arange(num_xos)
-    acceptance_rate = torch.full((num_xos,), float("Nan"))
+    pending = torch.arange(num_xos, device="cpu")
+    acceptance_rate = torch.full((num_xos,), float("Nan"), device="cpu")
     leakage_warning_raised = False
 
     # To cover cases with few samples without leakage:
     sampling_batch_size = min(num_samples, max_sampling_batch_size)
-    num_sampled_total = torch.zeros(num_xos, dtype=torch.long)
+    num_sampled_total = torch.zeros(num_xos, dtype=torch.long, device="cpu")
     num_samples_possible = 0
     # Without a time limit, stop when an observation has no accepted draw after this
     # many draws. The floor keeps the limit when callers cap the batch size.
@@ -430,7 +436,7 @@ def accept_reject_sample(
             batch_kwargs = proposal_sampling_kwargs
         with nested_pbar_context():
             candidates = proposal(torch.Size((sampling_batch_size,)), **batch_kwargs)
-        if not accepted:
+        if num_samples_possible == 0:
             draw_shape = candidates.shape[1:]
         # SNPE-style rejection-sampling when the proposal is the neural net.
         are_accepted = accept_reject_fn(candidates)
@@ -445,14 +451,15 @@ def accept_reject_sample(
         num_before = num_sampled_total[pending].to(are_accepted.device)
         positions = num_before + are_accepted.cumsum(dim=0) - 1
         keep = are_accepted & (positions < num_samples)
-        accepted.append(candidates_to_reject[keep])
-        slots.append((positions * num_xos + pending.to(positions.device))[keep])
+        if keep.any():
+            accepted.append(candidates_to_reject[keep])
+            slots.append((positions * num_xos + pending.to(positions.device))[keep])
 
         # Update.
         # Note: For any condition of shape (*batch_shape, *condition_shape), the
         # samples will be of shape(sampling_batch_size,*batch_shape, *event_shape)
         # and hence work in dim = 0.
-        num_accepted = are_accepted.sum(dim=0).to(num_sampled_total.device)
+        num_accepted = are_accepted.sum(dim=0).cpu()
         num_sampled_total[pending] += num_accepted
         num_samples_possible += sampling_batch_size
         num_collected = min(int(num_sampled_total.min()), num_samples)
@@ -468,7 +475,7 @@ def accept_reject_sample(
             pending = (num_sampled_total < num_samples).nonzero()[:, 0]
             # Aim at the draws that 90% of the pending observations need, so that a few
             # slow ones do not make the others overdraw. Without an accepted draw, the
-            # rate is unknown: draw ten times as many as so far.
+            # rate is unknown: draw ten times as many as so far. At least 100 draws.
             num_missing = num_samples - num_sampled_total[pending]
             num_needed = torch.where(
                 num_sampled_total[pending] > 0,
