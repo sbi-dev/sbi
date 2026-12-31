@@ -818,7 +818,7 @@ def mmd_distance(x_o: Tensor, x: Tensor, scale: Optional[float] = None) -> Tenso
     """
 
     dist_fn = partial(unbiased_mmd_squared, scale=scale)
-    # As many datasets at once as keep the largest tensor below 1e7 numbers: the
+    # As many datasets at once as keep the largest tensor near 1e7 numbers: the
     # differences to a dataset, or the distances within `x_o`, which only the median
     # heuristic for the scale copies for each dataset.
     num_per_dataset = max(x_o.shape[0], x.shape[1]) * x.shape[1:].numel()
