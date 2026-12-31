@@ -520,7 +520,7 @@ def test_kde_cv_scores_are_exact_with_outliers():
     samples = np.random.default_rng(0).standard_t(3, size=(500, 5))
     bandwidths = np.array([0.1, 0.5])
 
-    scores = _cv_log_likelihoods(samples, None, bandwidths, num_partitions=5)
+    scores = _cv_log_likelihoods(samples, np.ones(500), bandwidths, num_partitions=5)
 
     # sklearn is exact with a single leaf.
     reference = [

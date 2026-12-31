@@ -62,7 +62,7 @@ def _unique_samples(
     return samples[first[order]], counts, totals
 
 
-def _scale(samples: np.ndarray, weights: Optional[np.ndarray]) -> float:
+def _scale(samples: np.ndarray, weights: np.ndarray) -> float:
     """Return the weighted standard deviation, averaged over dimensions."""
     mean = np.average(samples, axis=0, weights=weights)
     variance = np.average((samples - mean) ** 2, axis=0, weights=weights)
@@ -71,33 +71,33 @@ def _scale(samples: np.ndarray, weights: Optional[np.ndarray]) -> float:
 
 def _cv_log_likelihoods(
     samples: np.ndarray,
-    weights: Optional[np.ndarray],
+    weights: np.ndarray,
     bandwidths: np.ndarray,
     num_partitions: int,
 ) -> np.ndarray:
     """Return the weighted held-out log-likelihood per bandwidth, mean over folds."""
     # Not with sklearn's `score_samples`, whose errors for outlying samples at small
     # bandwidths can change the best bandwidth.
-    samples_ = torch.from_numpy(samples).to(torch.float64)
-    bandwidths_ = torch.from_numpy(bandwidths)
-    log_norms = 0.5 * samples.shape[1] * torch.log(2 * np.pi * bandwidths_**2)
+    samples_ = torch.from_numpy(samples)
+    weights_ = torch.from_numpy(weights)
+    log_norms = 0.5 * samples.shape[1] * np.log(2 * np.pi * bandwidths**2)
     scores = np.zeros(len(bandwidths))
     for train, test in KFold(num_partitions).split(samples):
-        train_weights = np.ones(len(train)) if weights is None else weights[train]
-        test_weights = np.ones(len(test)) if weights is None else weights[test]
         # Zero-weight samples can have log-density -inf, and 0 * -inf is nan.
-        test, test_weights = test[test_weights > 0], test_weights[test_weights > 0]
-        if len(test) == 0:
-            continue
-        log_weights = torch.from_numpy(train_weights / train_weights.sum()).log()
-        # Without matrix multiplication, which loses digits for samples far from zero.
-        squared_distances = torch.cdist(
-            samples_[test], samples_[train], compute_mode="donot_use_mm_for_euclid_dist"
-        ).square()
-        for i, bandwidth in enumerate(bandwidths_):
-            log_kernels = -0.5 * squared_distances / bandwidth**2
-            log_probs = torch.logsumexp(log_kernels + log_weights, 1) - log_norms[i]
-            scores[i] += np.sum(test_weights * log_probs.numpy())
+        test = test[weights[test] > 0]
+        log_train_weights = weights_[train].log().log_softmax(0)
+        # Batches of held-out samples bound the size of the distance matrix.
+        for rows in torch.from_numpy(test).split(max(1, 10_000_000 // len(train))):
+            # Without matrix multiplication, which loses digits far from zero.
+            squared_distances = torch.cdist(
+                samples_[rows],
+                samples_[train],
+                compute_mode="donot_use_mm_for_euclid_dist",
+            ).square()
+            for i, bandwidth in enumerate(bandwidths):
+                log_kernels = -0.5 * squared_distances / bandwidth**2
+                log_probs = torch.logsumexp(log_kernels + log_train_weights, 1)
+                scores[i] += (weights_[rows] @ (log_probs - log_norms[i])).item()
     return scores / num_partitions
 
 
@@ -126,6 +126,7 @@ def _cv_bandwidth(
         num_partitions: Number of cross-validation folds.
         num_repetitions: Maximal number of grids to search.
     """
+    samples = samples.astype(np.float64)
     num_samples = len(samples)
     if num_partitions > num_samples:
         warnings.warn(
@@ -144,10 +145,8 @@ def _cv_bandwidth(
         weights = counts
     # Mean 1, so that the CV scores have the same scale as without weights.
     weights = weights * num_samples / weights.sum()
-    # sklearn's weighted density evaluation is slower, so drop unit weights.
-    cv_weights = None if np.all(weights == 1) else weights
 
-    scale = _scale(samples, cv_weights)
+    scale = _scale(samples, weights)
     steps = 10
     lower, upper = 0.1 * scale, 0.5 * scale
     best_score = -np.inf
@@ -157,9 +156,7 @@ def _cv_bandwidth(
     # decrease.
     for _ in range(num_repetitions):
         bandwidth_range = np.linspace(lower, upper, steps)
-        scores = _cv_log_likelihoods(
-            samples, cv_weights, bandwidth_range, num_partitions
-        )
+        scores = _cv_log_likelihoods(samples, weights, bandwidth_range, num_partitions)
         best_index, second_best_index = np.argsort(-scores, kind="stable")[:2]
         best_bandwidth = bandwidth_range[best_index]
 
