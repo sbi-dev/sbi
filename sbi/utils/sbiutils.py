@@ -736,7 +736,7 @@ def standardizing_net(
     batch_t: Tensor,
     structured_dims: bool = False,
     min_std: Optional[float] = None,
-) -> nn.Module:
+) -> Standardize:
     """Builds standardizing network
 
     Args:
@@ -784,15 +784,11 @@ def _is_spectral_conv_with_positions(batch: Tensor, embedding_net: nn.Module) ->
 
 
 def _spectral_signal_standardizing_net(
-    batch: Tensor, structured_dims: bool = False, min_std: Optional[float] = None
+    batch: Tensor, structured_dims: bool = False
 ) -> Standardize:
     """Build a z-scoring layer that standardizes signal and leaves positions raw."""
-    t_mean, t_std = z_standardization(batch[:, :1], structured_dims, min_std)
-
-    nan_in_stats = torch.logical_or(torch.isnan(t_mean).any(), torch.isnan(t_std).any())
-    assert not nan_in_stats, (
-        "Training data mean or std for standardizing net must not contain NaNs."
-    )
+    signal_net = standardizing_net(batch[:, :1], structured_dims)
+    t_mean, t_std = signal_net.mean, signal_net.std
 
     if structured_dims:
         full_mean = torch.stack([t_mean, torch.zeros_like(t_mean)]).reshape(2, 1, 1)
