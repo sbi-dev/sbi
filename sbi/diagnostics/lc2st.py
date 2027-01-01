@@ -179,24 +179,9 @@ class LC2ST:
                 "null trials, the p-value is always 1."
             )
 
-        # Validate inputs before cleaning to avoid indexing errors
-        self._validate_inputs(prior_samples, xs, posterior_samples, num_folds, seed)
-
-        # Remove NaN/Inf values from all tensors (using mask from xs)
-        is_valid_x, num_nans, num_infs = handle_invalid_x(xs, exclude_invalid_x=True)
-        if num_nans > 0 or num_infs > 0:
-            warnings.warn(
-                f"Found {num_nans} NaNs and {num_infs} Infs in xs. "
-                f"These rows will be removed from all input tensors. "
-                f"Only {is_valid_x.sum()} / {len(xs)} samples remain.",
-                stacklevel=2,
-            )
-        prior_samples = prior_samples[is_valid_x]
-        xs = xs[is_valid_x]
-        posterior_samples = posterior_samples[is_valid_x]
-
-        # Validate tensor properties after cleaning
-        self._validate_inputs(prior_samples, xs, posterior_samples, num_folds, seed)
+        prior_samples, xs, posterior_samples = self._validate_and_clean_inputs(
+            prior_samples, xs, posterior_samples, num_folds, seed
+        )
 
         # Set observed data for classification (P = posterior, Q = prior)
         self.theta_p = posterior_samples
@@ -231,6 +216,32 @@ class LC2ST:
         self.permutation = permutation
         # Can be specified if known and independent of x (see LC2ST_NF)
         self.null_distribution: Optional[torch.distributions.Distribution] = None
+
+    def _validate_and_clean_inputs(
+        self,
+        prior_samples: Tensor,
+        xs: Tensor,
+        posterior_samples: Tensor,
+        num_folds: int,
+        seed: int,
+    ) -> Tuple[Tensor, Tensor, Tensor]:
+        """Validate inputs and remove rows where `xs` contains NaN or Inf values."""
+        self._validate_inputs(prior_samples, xs, posterior_samples, num_folds, seed)
+
+        is_valid_x, num_nans, num_infs = handle_invalid_x(xs, exclude_invalid_x=True)
+        if num_nans > 0 or num_infs > 0:
+            warnings.warn(
+                f"Found {num_nans} NaNs and {num_infs} Infs in xs. "
+                f"These rows will be removed from all input tensors. "
+                f"Only {is_valid_x.sum()} / {len(xs)} samples remain.",
+                stacklevel=3,
+            )
+        prior_samples = prior_samples[is_valid_x]
+        xs = xs[is_valid_x]
+        posterior_samples = posterior_samples[is_valid_x]
+
+        self._validate_inputs(prior_samples, xs, posterior_samples, num_folds, seed)
+        return prior_samples, xs, posterior_samples
 
     def _validate_inputs(
         self,
@@ -912,6 +923,13 @@ class LC2ST_NF(LC2ST):
             raise ValueError("flow_inverse_transform is required.")
         if flow_base_dist is None:
             raise ValueError("flow_base_dist is required.")
+
+        # Validate and remove NaN/Inf rows before applying the flow inverse transform
+        num_folds = kwargs.get("num_folds", 1)
+        seed = kwargs.get("seed", 1)
+        prior_samples, xs, posterior_samples = self._validate_and_clean_inputs(
+            prior_samples, xs, posterior_samples, num_folds, seed
+        )
 
         # Apply the inverse transform to the prior_samples and the posterior samples
         self.flow_inverse_transform = flow_inverse_transform
