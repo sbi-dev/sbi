@@ -44,7 +44,8 @@ def test_get_posterior_samples_leaves_vi_posterior_unchanged():
         likelihood = MultivariateNormal(theta, torch.eye(2))
         return likelihood.log_prob(x_o) + prior.log_prob(theta)
 
-    x_o = torch.ones(1, 2)
+    # Not a leaf tensor, which a plain deepcopy of the posterior refuses.
+    x_o = 1 * torch.ones(1, 2, requires_grad=True)
     posterior = VIPosterior(potential_fn, prior, q="gaussian_diag")
     posterior.set_default_x(x_o)
     posterior.train(max_num_iters=5, quality_control=False, show_progress_bar=False)
