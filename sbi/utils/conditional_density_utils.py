@@ -29,7 +29,10 @@ def compute_corrcoeff(probs: Tensor, limits: Tensor):
 
     Returns: Pearson correlation coefficient.
     """
-
+    # Center the integration limits to avoid catastrophic cancellation.
+    # Correlation is invariant under translations.
+    limits = limits - limits[:, :1]
+    limits = limits - limits[:, 1:] / 2
     normalized_probs = _normalize_probs(probs, limits)
     covariance = _compute_covariance(normalized_probs, limits)
 

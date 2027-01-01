@@ -292,6 +292,30 @@ def test_conditional_corrcoeff(corr):
     assert torch.abs(corr - estimated_corr) < 1e-3
 
 
+@pytest.mark.parametrize("offset", [0.0, 1e3, 1e4, 1e5])
+def test_conditional_corrcoeff_translation_invariance(offset):
+    """Conditional correlation should be invariant under translations."""
+    mean = torch.full((2,), offset, dtype=torch.float32)
+    cov = torch.tensor([[1.0, 0.8], [0.8, 1.0]], dtype=torch.float32)
+
+    density = MultivariateNormal(mean, covariance_matrix=cov)
+    limits = torch.stack([mean - 5, mean + 5], dim=1)
+
+    result = conditional_corrcoeff(
+        density=density,
+        condition=mean,
+        limits=limits,
+        resolution=51,
+    )
+
+    torch.testing.assert_close(
+        result[0, 1],
+        torch.tensor(0.8, dtype=torch.float32),
+        atol=1e-3,
+        rtol=0,
+    )
+
+
 def test_average_cond_coeff_matrix():
     d = MultivariateNormal(
         torch.tensor([10.0, 5, 1]),
