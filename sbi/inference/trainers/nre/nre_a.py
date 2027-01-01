@@ -3,7 +3,6 @@
 
 from typing import Dict, Optional, Union
 
-import torch
 from torch import Tensor, nn, ones
 from torch.distributions import Distribution
 
@@ -173,17 +172,16 @@ class NRE_A(RatioEstimatorTrainer):
         assert theta.shape[0] == x.shape[0], "Batch sizes for theta and x must match."
         batch_size = theta.shape[0]
 
-        logits = self._classifier_logits(theta, x, num_atoms)
-        likelihood = torch.sigmoid(logits).squeeze()
+        logits = self._classifier_logits(theta, x, num_atoms).reshape(-1)
 
         # Alternating pairs where there is one sampled from the joint and one
         # sampled from the marginals. The first element is sampled from the
         # joint p(theta, x) and is labelled 1. The second element is sampled
         # from the marginals p(theta)p(x) and is labelled 0. And so on.
-        labels = ones(2 * batch_size, device=self._device)  # two atoms
+        labels = ones(2 * batch_size, device=self._device, dtype=logits.dtype)
         labels[1::2] = 0.0
 
-        # Binary cross entropy to learn the likelihood (AALR-specific)
-        loss = nn.BCELoss()(likelihood, labels)
+        # Binary cross entropy in logit space for numerical stability (AALR-specific).
+        loss = nn.BCEWithLogitsLoss()(logits, labels)
         assert_all_finite(loss, "NRE-A loss")
         return loss

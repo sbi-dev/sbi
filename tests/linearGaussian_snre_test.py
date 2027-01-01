@@ -6,6 +6,7 @@ from __future__ import annotations
 from dataclasses import asdict
 
 import pytest
+import torch
 from torch import eye, ones, zeros
 from torch.distributions import MultivariateNormal
 
@@ -409,3 +410,55 @@ def test_api_sre_sampling_methods(
         posterior.train(max_num_iters=10)
 
     posterior.sample(sample_shape=(num_samples,), show_progress_bars=False)
+
+
+@pytest.mark.parametrize("nre_method", (NRE_A, BNRE))
+@pytest.mark.parametrize("extreme_logit", (-20.0, -50.0, -100.0))
+@pytest.mark.parametrize("dtype", (torch.float32, torch.float64))
+def test_nre_a_and_bnre_loss_stable_for_extreme_logits(
+    monkeypatch: pytest.MonkeyPatch,
+    nre_method: type[NRE_A],
+    extreme_logit: float,
+    dtype: torch.dtype,
+):
+    """Test NRE_A and BNRE BCE loss and gradients for large-magnitude logits."""
+    inference = nre_method(show_progress_bars=False)
+    logits = torch.tensor(
+        [extreme_logit, -extreme_logit], dtype=dtype, requires_grad=True
+    )
+    monkeypatch.setattr(inference, "_classifier_logits", lambda *_: logits)
+
+    theta = zeros((1, 2), dtype=dtype)
+    x = zeros((1, 2), dtype=dtype)
+    if isinstance(inference, BNRE):
+        loss = inference._loss(theta, x, num_atoms=2, regularization_strength=0.0)
+    else:
+        loss = inference._loss(theta, x, num_atoms=2)
+
+    assert torch.isfinite(loss)
+    assert torch.isclose(
+        loss,
+        torch.tensor(abs(extreme_logit), dtype=dtype),
+        atol=1e-4,
+    )
+
+    loss.backward()
+    assert logits.grad is not None
+    expected_grad = torch.tensor([-0.5, 0.5], dtype=dtype)
+    assert torch.allclose(logits.grad, expected_grad, atol=1e-4)
+
+
+def test_bnre_loss_regularizer_with_extreme_logits(monkeypatch: pytest.MonkeyPatch):
+    """Test BNRE keeps the balancing regularizer term with logit-space BCE."""
+    inference = BNRE(show_progress_bars=False)
+    # Both probabilities saturate near 0, so (0 + 0 - 1)^2 = 1.
+    logits = torch.tensor([-20.0, -20.0], requires_grad=True)
+    monkeypatch.setattr(inference, "_classifier_logits", lambda *_: logits)
+
+    theta = zeros((1, 2))
+    x = zeros((1, 2))
+    strength = 10.0
+    loss = inference._loss(theta, x, num_atoms=2, regularization_strength=strength)
+
+    # Mean BCE over (logit=-20, label=1) and (logit=-20, label=0) is ~10.0.
+    assert torch.isclose(loss, torch.tensor(10.0 + strength * 1.0), atol=1e-4)
