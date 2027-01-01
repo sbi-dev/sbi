@@ -503,3 +503,12 @@ def test_sample_metrics_read_1d_input_as_one_feature(metric):
 def test_sample_metrics_reject_different_numbers_of_features(metric):
     with pytest.raises(ValueError, match="same (number of features|shape per sample)"):
         metric(torch.randn(50), torch.randn(50, 3))
+
+
+@pytest.mark.parametrize("fn", [unbiased_mmd_squared, biased_mmd])
+@pytest.mark.parametrize("nx, ny", [(0, 5), (5, 0), (0, 0)])
+def test_mmd_empty_inputs_raise_value_error(fn, nx, ny):
+    x = torch.randn(nx, 2)
+    y = torch.randn(ny, 2)
+    with pytest.raises(ValueError, match="non-empty"):
+        fn(x, y)

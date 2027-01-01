@@ -273,6 +273,8 @@ def unbiased_mmd_squared(x: Tensor, y: Tensor, scale: Optional[float] = None):
     """
     x, y = _as_2d_samples(x, y)
     nx, ny = x.shape[0], y.shape[0]
+    if nx == 0 or ny == 0:
+        raise ValueError("x and y must be non-empty.")
     assert nx != 1 and ny != 1, (
         "The unbiased MMD estimator is not defined "
         "for empirical distributions of size 1."
@@ -328,6 +330,8 @@ def biased_mmd(x: Tensor, y: Tensor, scale: Optional[float] = None):
     """
     x, y = _as_2d_samples(x, y)
     nx, ny = x.shape[0], y.shape[0]
+    if nx == 0 or ny == 0:
+        raise ValueError("x and y must be non-empty.")
 
     def f(a, b):
         return torch.sum((a[None, ...] - b[:, None, :]) ** 2, dim=-1).reshape(-1)
