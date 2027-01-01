@@ -280,8 +280,9 @@ def accept_reject_sample(
             to False when the caller does not offer these options.
         skip_finished_xos: Whether to draw only for the observations that still need
             samples. `proposal` then gets only their rows of `condition`, which must be
-            in `proposal_sampling_kwargs`, and `accept_reject_fn` only their draws. A
-            batch has up to `max_sampling_batch_size * num_xos` draws in total.
+            in `proposal_sampling_kwargs`, and `accept_reject_fn` only their draws. The
+            draws for an observation must not depend on the other rows. A batch has up
+            to `max_sampling_batch_size * num_xos` draws in total.
         kwargs: Absorb additional unused arguments that can be passed to
             `rejection_sample()`. Warn if not empty.
 
@@ -338,10 +339,11 @@ def accept_reject_sample(
     accepted, slots = [], []
 
     def collect(num_collected: int) -> Tensor:
-        draws, index = torch.cat(accepted), torch.cat(slots)
-        keep = index < num_collected * num_xos
-        samples = draws.new_empty((num_collected * num_xos, *draws.shape[1:]))
-        samples[index[keep]] = draws[keep]
+        event_shape = accepted[0].shape[1:]
+        samples = accepted[0].new_empty((num_collected * num_xos, *event_shape))
+        for draws, index in zip(accepted, slots, strict=True):
+            keep = index < len(samples)
+            samples[index[keep]] = draws[keep]
         return samples.reshape(num_collected, *draw_shape)
 
     # Observations to draw for: all, or the unfinished ones with `skip_finished_xos`.
@@ -482,7 +484,7 @@ def accept_reject_sample(
                 1.5 * num_missing.double() / acceptance_rate[pending],
                 10.0 * num_samples_possible,
             )
-            num_draws = num_needed.quantile(0.9, interpolation="higher")
+            num_draws = num_needed.kthvalue(math.ceil(0.9 * len(pending))).values
             sampling_batch_size = min(
                 max_sampling_batch_size * num_xos // len(pending),
                 max(int(num_draws), 100),
