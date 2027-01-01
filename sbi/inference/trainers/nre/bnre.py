@@ -175,18 +175,17 @@ class BNRE(NRE_A):
         assert theta.shape[0] == x.shape[0], "Batch sizes for theta and x must match."
         batch_size = theta.shape[0]
 
-        logits = self._classifier_logits(theta, x, num_atoms)
-        likelihood = torch.sigmoid(logits).squeeze()
+        logits = self._classifier_logits(theta, x, num_atoms).reshape(-1)
 
         # Alternating pairs where there is one sampled from the joint and one
         # sampled from the marginals. The first element is sampled from the
         # joint p(theta, x) and is labelled 1. The second element is sampled
         # from the marginals p(theta)p(x) and is labelled 0. And so on.
-        labels = ones(2 * batch_size, device=self._device)  # two atoms
+        labels = ones(2 * batch_size, device=self._device, dtype=logits.dtype)
         labels[1::2] = 0.0
 
-        # Binary cross entropy to learn the likelihood (AALR-specific)
-        bce = nn.BCELoss()(likelihood, labels)
+        # Binary cross entropy in logit space for numerical stability (AALR-specific).
+        bce = nn.BCEWithLogitsLoss()(logits, labels)
 
         # Balancing regularizer
         regularizer = (
