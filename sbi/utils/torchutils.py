@@ -5,6 +5,7 @@
 
 import os
 import warnings
+from copy import deepcopy
 from itertools import chain
 from types import ModuleType
 from typing import (
@@ -16,6 +17,7 @@ from typing import (
     List,
     Optional,
     OrderedDict,
+    Sequence,
     Tuple,
     Union,
 )
@@ -25,6 +27,8 @@ import torch
 from torch import Tensor, float32
 from torch.distributions import Independent, Uniform, biject_to, constraints
 from torch.nn import Module
+from torch.optim import Optimizer
+from torch.utils.data import TensorDataset
 
 from sbi.sbi_types import Array, OneOrMore, Shape
 from sbi.utils.typechecks import is_nonnegative_int, is_positive_int
@@ -479,6 +483,54 @@ def random_orthogonal(size: int) -> Tensor:
     x = torch.randn(size, size)
     q, _ = torch.linalg.qr(x)
     return q
+
+
+class BatchedTensorDataset(TensorDataset):
+    """`TensorDataset` that a `DataLoader` reads in whole batches, not row by row.
+
+    The `DataLoader` needs `collate_fn=list`: `__getitems__` returns the tensors of the
+    finished batch. It returns an iterator, so that PyTorch's default `collate_fn`,
+    which stacks single rows, raises instead of stacking them.
+    """
+
+    def __getitems__(self, indices: Sequence[int]) -> Iterator[Tensor]:
+        rows = torch.as_tensor(indices)
+        # `index_select` returns the memory layout that stacking single rows gives.
+        return (t.index_select(0, rows.to(t.device)) for t in self.tensors)
+
+
+def copy_state_dict(module: Module) -> Dict[str, Any]:
+    """Return a copy of a module's state dict that training does not change.
+
+    Equal to `deepcopy(module.state_dict())`, but much faster for the many small
+    tensors of a flow.
+    """
+    state = module.state_dict()
+    # Lazy parameters without a shape, or extra state of any type.
+    if any(type(value) is not Tensor for value in state.values()):
+        return deepcopy(state)
+    for name, value in state.items():
+        state[name] = value.clone()
+    return state
+
+
+def disable_unsafe_fused_adam(optimizer: Optimizer) -> None:
+    """Return to PyTorch's default Adam where `fused` on CPU raises or is wrong.
+
+    It raises for complex parameters, and silently computes wrong updates for strided
+    parameters or gradients, e.g. in the `channels_last` memory format. Call it before
+    every step, as a user's network or hook can change these at any time.
+    """
+    for group in optimizer.param_groups:
+        if group.get("fused") and not all(
+            p.device.type == "cpu"
+            and p.is_floating_point()
+            and p.is_contiguous()
+            and p.grad.is_contiguous()
+            for p in group["params"]
+            if p.grad is not None
+        ):
+            group["fused"] = None
 
 
 def get_num_parameters(model: Module) -> int:

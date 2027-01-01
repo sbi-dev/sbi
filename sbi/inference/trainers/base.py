@@ -91,8 +91,11 @@ from sbi.utils.sbiutils import (
 )
 from sbi.utils.simulation_utils import simulate_for_sbi
 from sbi.utils.torchutils import (
+    BatchedTensorDataset,
     canonical_device,
     check_if_prior_on_device,
+    copy_state_dict,
+    disable_unsafe_fused_adam,
     infer_module_device,
     process_device,
 )
@@ -411,6 +414,13 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         # at the moment any child can return both
         ...
 
+    def _training_simulations(self, starting_round: int) -> Tuple[Tensor, ...]:
+        """Return `get_simulations(starting_round)` for reading only.
+
+        Subclasses can return the stored tensors, to not copy the dataset.
+        """
+        return self.get_simulations(starting_round)
+
     def get_dataloaders(
         self,
         starting_round: int = 0,
@@ -420,6 +430,9 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         dataloader_kwargs: Optional[dict] = None,
     ) -> Tuple[data.DataLoader, data.DataLoader]:
         r"""Return dataloaders for training and validation.
+
+        The loaders read whole batches of the stored simulations. Do not change their
+        `dataset` in place.
 
         Args:
             starting_round: The earliest round to return samples from (we start counting
@@ -439,10 +452,14 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
                 of the last call, or if the training or validation split is empty.
         """
 
-        #
-        simulation_data = self.get_simulations(starting_round)
-
-        dataset = data.TensorDataset(*simulation_data)
+        if "collate_fn" in (dataloader_kwargs or {}):
+            # A user's `collate_fn` expects rows, and can change them in place.
+            simulation_data = self.get_simulations(starting_round)
+            dataset = data.TensorDataset(*simulation_data)
+        else:
+            simulation_data = self._training_simulations(starting_round)
+            dataset = BatchedTensorDataset(*simulation_data)
+            dataloader_kwargs = dict(dataloader_kwargs or {}, collate_fn=list)
 
         # Get total number of training examples.
         num_examples = simulation_data[0].size(0)
@@ -1017,7 +1034,12 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
                     f"{type(self._neural_net).__name__}: it has no trainable "
                     "parameters."
                 )
-            self.optimizer = Adam(parameters, lr=train_config.learning_rate)
+            # On CPU, `fused` updates all parameters in one call instead of one by one.
+            self.optimizer = Adam(
+                parameters,
+                lr=train_config.learning_rate,
+                fused=True if self._device == "cpu" else None,
+            )
             self.epoch, self._val_loss = 0, float("Inf")
             self._best_val_loss = float("Inf")
             self._epochs_since_last_improvement = 0
@@ -1096,6 +1118,8 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
 
         assert self._neural_net is not None, "Initialize self._neural_net."
 
+        # Collecting the parameters takes time, so do it once and not for every batch.
+        parameters = list(self._neural_net.parameters())
         train_loss_sum = 0
         for batch in train_loader:
             self.optimizer.zero_grad()
@@ -1108,10 +1132,8 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
 
             train_loss.backward()
             if clip_max_norm is not None:
-                clip_grad_norm_(
-                    self._neural_net.parameters(),
-                    max_norm=clip_max_norm,
-                )
+                clip_grad_norm_(parameters, max_norm=clip_max_norm)
+            disable_unsafe_fused_adam(self.optimizer)
             self.optimizer.step()
 
         train_loss_average = train_loss_sum / (
@@ -1203,7 +1225,7 @@ class BaseNeuralInference(ABC, Generic[BaseConditionalEstimatorType]):
         if self._val_loss < self._best_val_loss:
             self._best_val_loss = self._val_loss
             self._epochs_since_last_improvement = 0
-            self._best_model_state_dict = deepcopy(neural_net.state_dict())
+            self._best_model_state_dict = copy_state_dict(neural_net)
         else:
             self._epochs_since_last_improvement += 1
 
@@ -1569,6 +1591,18 @@ class NeuralInference(
         )
 
         return theta, x, prior_masks
+
+    def _training_simulations(self, starting_round: int) -> Tuple[Tensor, ...]:
+        """Return `get_simulations(starting_round)` for reading only.
+
+        Returns the stored tensors without a copy if there is only one batch, unless a
+        subclass overrides `get_simulations()` to choose its training data.
+        """
+        overridden = type(self).get_simulations is not NeuralInference.get_simulations
+        rounds = self._data_round_index
+        if overridden or len(rounds) != 1 or rounds[0] < starting_round:
+            return self.get_simulations(starting_round)
+        return self._theta_roundwise[0], self._x_roundwise[0], self._prior_masks[0]
 
     def _set_improper_prior_from_simulations(self) -> None:
         """Use an improper prior built from all simulated parameters."""

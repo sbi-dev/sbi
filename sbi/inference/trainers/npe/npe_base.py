@@ -726,17 +726,17 @@ class PosteriorEstimatorTrainer(NeuralInference[ConditionalDensityEstimator], AB
         # can `sample()` and `log_prob()`. The network is accessible via `.net`.
         if self._neural_net is None or retrain_from_scratch:
             # Get theta,x to initialize NN
-            theta, x, _ = self.get_simulations(starting_round=start_idx)
+            theta, x, _ = self._training_simulations(start_idx)
             # Use only training data for building the neural net (z-scoring transforms)
 
             self._neural_net = self._build_neural_net(
                 theta[self.train_indices].to("cpu"),
                 x[self.train_indices].to("cpu"),
             )
-            theta = reshape_to_sample_batch_event(
-                theta.to("cpu"), self._neural_net.input_shape
-            )
-            x = reshape_to_batch_event(x.to("cpu"), self._neural_net.condition_shape)
+            # Copies of two rows, as an embedding net can change its input in place.
+            theta, x = theta[:2].to("cpu", copy=True), x[:2].to("cpu", copy=True)
+            theta = reshape_to_sample_batch_event(theta, self._neural_net.input_shape)
+            x = reshape_to_batch_event(x, self._neural_net.condition_shape)
             test_posterior_net_for_multi_d_x(self._neural_net, theta, x)
 
             del theta, x
