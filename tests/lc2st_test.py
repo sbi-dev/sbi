@@ -773,11 +773,11 @@ def test_lc2st_classifier_kwargs_override(cal_data):
 def test_lc2st_nf_validates_and_cleans_before_inverse_transform():
     """LC2ST_NF must validate inputs and drop NaN/Inf rows in xs before calling
     flow_inverse_transform, emitting the warning only once."""
-    seen_shapes = []
+    seen_calls = []
 
     def inverse_transform(theta: Tensor, x: Tensor) -> Tensor:
         assert torch.isfinite(x).all(), "inverse transform received NaN/Inf in xs"
-        seen_shapes.append((theta.shape, x.shape))
+        seen_calls.append((theta, x))
         return theta
 
     base_dist = torch.distributions.MultivariateNormal(torch.zeros(2), torch.eye(2))
@@ -797,10 +797,14 @@ def test_lc2st_nf_validates_and_cleans_before_inverse_transform():
             num_eval=10,
         )
     assert len([w for w in record if "NaNs and" in str(w.message)]) == 1
-    assert seen_shapes == [(torch.Size([8, 2]), torch.Size([8, 2]))] * 2
-    assert lc2st.theta_q.shape == torch.Size([8, 2])
-    assert lc2st.theta_p.shape == torch.Size([8, 2])
-    assert lc2st.x_p.shape == torch.Size([8, 2])
+    assert len(seen_calls) == 2
+    assert torch.equal(seen_calls[0][0], prior[2:])
+    assert torch.equal(seen_calls[0][1], xs[2:])
+    assert torch.equal(seen_calls[1][0], post[2:])
+    assert torch.equal(seen_calls[1][1], xs[2:])
+    assert torch.equal(lc2st.theta_q, prior[2:])
+    assert torch.equal(lc2st.theta_p, post[2:])
+    assert torch.equal(lc2st.x_p, xs[2:])
 
     # Mismatched shapes and all-NaN xs fail before flow_inverse_transform runs.
     def fail_if_called(theta: Tensor, x: Tensor) -> Tensor:
