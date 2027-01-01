@@ -316,6 +316,32 @@ def test_conditional_corrcoeff_translation_invariance(offset):
     )
 
 
+def test_conditional_corrcoeff_offcenter_density():
+    """Test correlation for a density far from the limits' midpoint."""
+    mean = torch.tensor([900.0, 900.0], dtype=torch.float32)
+    cov = torch.tensor([[1.0, 0.8], [0.8, 1.0]], dtype=torch.float32)
+    density = MultivariateNormal(mean, covariance_matrix=cov)
+
+    limits = torch.tensor(
+        [[-1000.0, 1000.0], [-1000.0, 1000.0]],
+        dtype=torch.float32,
+    )
+
+    result = conditional_corrcoeff(
+        density=density,
+        limits=limits,
+        condition=mean,
+        resolution=2001,
+    )
+
+    torch.testing.assert_close(
+        result[0, 1],
+        torch.tensor(0.8, dtype=torch.float32),
+        atol=5e-3,
+        rtol=0,
+    )
+
+
 def test_average_cond_coeff_matrix():
     d = MultivariateNormal(
         torch.tensor([10.0, 5, 1]),

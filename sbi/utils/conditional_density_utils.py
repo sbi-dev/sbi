@@ -33,10 +33,18 @@ def compute_corrcoeff(probs: Tensor, limits: Tensor):
     # Correlation is invariant under translations.
     limits = limits - limits[:, :1]
     limits = limits - limits[:, 1:] / 2
-    normalized_probs = _normalize_probs(probs, limits)
-    covariance = _compute_covariance(normalized_probs, limits)
 
+    normalized_probs = _normalize_probs(probs, limits)
     marginal_x, marginal_y = _calc_marginals(normalized_probs, limits)
+
+    # Center the grid on the marginal means for off-center densities.
+    means = torch.stack([
+        _expected_value_f_of_x(marginal.unsqueeze(0), lim.unsqueeze(0))
+        for marginal, lim in zip((marginal_x, marginal_y), limits, strict=True)
+    ])
+    limits = limits - means[:, None]
+
+    covariance = _compute_covariance(normalized_probs, limits)
     variance_x = _compute_covariance(marginal_x, limits[0], lambda x: x**2)
     variance_y = _compute_covariance(marginal_y, limits[1], lambda x: x**2)
 
