@@ -768,3 +768,60 @@ def test_lc2st_classifier_kwargs_override(cal_data):
         device="cpu",
     )
     assert lc2st_clean.clf_kwargs["max_iter"] == 1000
+
+
+def test_lc2st_nf_validates_and_cleans_before_inverse_transform():
+    """LC2ST_NF must validate inputs and drop NaN/Inf rows in xs before calling
+    flow_inverse_transform, emitting the warning only once."""
+    seen_shapes = []
+
+    def inverse_transform(theta: Tensor, x: Tensor) -> Tensor:
+        assert torch.isfinite(x).all(), "inverse transform received NaN/Inf in xs"
+        seen_shapes.append((theta.shape, x.shape))
+        return theta
+
+    base_dist = torch.distributions.MultivariateNormal(torch.zeros(2), torch.eye(2))
+    prior = torch.randn(10, 2)
+    post = torch.randn(10, 2)
+    xs = torch.randn(10, 2)
+    xs[0, 0] = float("nan")
+    xs[1, 1] = float("inf")
+
+    with pytest.warns(UserWarning, match="Found 1 NaNs and 1 Infs in xs") as record:
+        lc2st = LC2ST_NF(
+            prior_samples=prior,
+            xs=xs,
+            posterior_samples=post,
+            flow_inverse_transform=inverse_transform,
+            flow_base_dist=base_dist,
+            num_eval=10,
+        )
+    assert len([w for w in record if "NaNs and" in str(w.message)]) == 1
+    assert seen_shapes == [(torch.Size([8, 2]), torch.Size([8, 2]))] * 2
+    assert lc2st.theta_q.shape == torch.Size([8, 2])
+    assert lc2st.theta_p.shape == torch.Size([8, 2])
+    assert lc2st.x_p.shape == torch.Size([8, 2])
+
+    # Mismatched shapes and all-NaN xs fail before flow_inverse_transform runs.
+    def fail_if_called(theta: Tensor, x: Tensor) -> Tensor:
+        raise AssertionError("flow_inverse_transform should not be called")
+
+    with pytest.raises(ValueError, match="Sample size mismatch"):
+        LC2ST_NF(
+            prior_samples=torch.randn(10, 2),
+            xs=torch.randn(8, 2),
+            posterior_samples=torch.randn(10, 2),
+            flow_inverse_transform=fail_if_called,
+            flow_base_dist=base_dist,
+            num_eval=10,
+        )
+
+    with pytest.raises(ValueError, match="No valid data entries left"):
+        LC2ST_NF(
+            prior_samples=torch.randn(2, 2),
+            xs=torch.full((2, 2), float("nan")),
+            posterior_samples=torch.randn(2, 2),
+            flow_inverse_transform=fail_if_called,
+            flow_base_dist=base_dist,
+            num_eval=10,
+        )
