@@ -1122,3 +1122,19 @@ def test_nan_padded_set_of_trials_is_one_observation_for_vi_and_ensembles():
         trainer.build_posterior().set_default_x(x_o) for _ in range(2)
     ])
     assert ensemble.sample((3,), show_progress_bars=False).shape == (3, 2)
+
+
+def test_sir_preserves_multidim_event_shape():
+    """sampling_importance_resampling preserves multi-dimensional event shapes."""
+    from torch.distributions import Independent, Normal
+
+    from sbi.samplers.importance.sir import sampling_importance_resampling
+
+    proposal = Independent(Normal(torch.zeros(2, 3), torch.ones(2, 3)), 2)
+    samples = sampling_importance_resampling(
+        lambda t: proposal.log_prob(t),
+        proposal,
+        num_samples=4,
+        num_candidate_samples=5,
+    )
+    assert samples.shape == (4, 2, 3)

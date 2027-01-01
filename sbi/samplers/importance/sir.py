@@ -77,7 +77,9 @@ def sampling_importance_resampling(
             uniform_decision = torch.rand(batch_size, 1, device=log_weights.device)
             # Strict, so that a draw of 0 cannot select a zero-weight candidate.
             mask = torch.cumsum(weights > uniform_decision, -1) == 1
-            samples = thetas.reshape(batch_size, num_candidate_samples, -1)[mask]
+            samples = thetas.reshape(
+                batch_size, num_candidate_samples, *thetas.shape[1:]
+            )[mask]
             selected_samples.append(samples)
 
         num_remaining -= samples.shape[0]
