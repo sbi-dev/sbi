@@ -425,8 +425,8 @@ class SliceSamplerVectorized:
         assert num_samples >= 0
 
         rng = self.rng
-        x = np.array(self.x, dtype=float)  # current position of each chain
-        num_chains, self.n_dims = x.shape
+        num_chains, self.n_dims = self.num_chains, self.x.shape[1]
+        x = np.array(self.x[:num_chains], dtype=float)  # current position of each chain
         num_steps = int(num_samples) + self.tuning
 
         samples = np.empty((num_chains, int(num_samples), self.n_dims))
