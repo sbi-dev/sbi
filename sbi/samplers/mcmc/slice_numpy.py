@@ -454,7 +454,9 @@ class SliceSamplerVectorized:
 
         rows = np.arange(num_chains)
         while (stage != done).any():
-            log_probs = np.asarray(self._log_prob_fn(next_param)).reshape(num_chains)
+            log_probs = np.asarray(self._log_prob_fn(next_param.copy())).reshape(
+                num_chains
+            )
 
             dim = order[rows, i]  # dimension that each chain updates
             cxi, wi = x[rows, dim], width[rows, dim]
