@@ -387,6 +387,64 @@ def test_accept_reject_sample_stops_without_progress():
     assert error.value.num_samples == 1
 
 
+@pytest.mark.filterwarnings("ignore:Timeout exceeded")
+@pytest.mark.parametrize(
+    "periods, max_sampling_time, num_expected",
+    (([1.0, 50.0, 2.0], None, 200), ([1.0, 50.0, float("inf")], 0.1, 1)),
+    ids=("complete", "partial"),
+)
+def test_accept_reject_sample_returns_first_accepted_draws(
+    periods, max_sampling_time, num_expected
+):
+    """Observations that accept every n-th draw get their first accepted ones in order,
+    also when they finish at different times."""
+    periods = torch.tensor(periods)
+    num_drawn = 0
+
+    def proposal(shape, condition):
+        nonlocal num_drawn
+        draws = torch.arange(num_drawn, num_drawn + shape[0]).float()
+        num_drawn += shape[0]
+        return torch.cartesian_prod(draws, condition[:, 0]).reshape(*shape, -1, 2)
+
+    samples, _ = accept_reject_sample(
+        proposal=proposal,
+        accept_reject_fn=lambda theta: theta[..., 0] % theta[..., 1] == 0,
+        num_samples=200,
+        max_sampling_batch_size=50,
+        proposal_sampling_kwargs={"condition": periods[:, None]},
+        max_sampling_time=max_sampling_time,
+        return_partial_on_timeout=True,
+        skip_finished_xos=True,
+    )
+    steps = torch.arange(num_expected).float()
+    expected = steps[:, None] * periods.nan_to_num(posinf=0.0)
+    assert torch.equal(samples[..., 0], expected)
+    assert torch.equal(samples[..., 1], periods.expand(num_expected, -1))
+
+
+def test_accept_reject_sample_skips_finished_observations():
+    """Draws no more for an observation that has its samples, and the error reports the
+    acceptance rate over its own draws."""
+    batches = []
+
+    def proposal(shape, condition):
+        batches.append(condition.flatten().tolist())
+        return condition.expand(*shape, *condition.shape)
+
+    with pytest.raises(LowAcceptanceError) as error:
+        accept_reject_sample(
+            proposal=proposal,
+            accept_reject_fn=lambda theta: theta[..., 0] == 0.0,
+            num_samples=5,
+            proposal_sampling_kwargs={"condition": torch.tensor([[0.0], [1.0]])},
+            skip_finished_xos=True,
+        )
+    assert batches[0] == [0.0, 1.0]
+    assert all(batch == [1.0] for batch in batches[1:])
+    assert error.value.acceptance_rate == [1.0, 0.0]
+
+
 def test_warn_if_outside_prior_support():
     """Test the warning utility for samples outside prior support."""
     prior = Uniform(torch.zeros(2), torch.ones(2))

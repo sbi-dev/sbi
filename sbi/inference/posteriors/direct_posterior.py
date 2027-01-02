@@ -193,6 +193,7 @@ class DirectPosterior(NeuralPosterior):
                 low_acceptance_hint=_NPE_LEAKAGE_HINT,
                 max_sampling_time=max_sampling_time,
                 return_partial_on_timeout=return_partial_on_timeout,
+                skip_finished_xos=True,
             )[0]
         else:
             # Bypass rejection sampling entirely.
@@ -225,8 +226,9 @@ class DirectPosterior(NeuralPosterior):
                 given every observation.
             x: A batch of observations, of shape `(batch_dim, event_shape_x)`.
                 `batch_dim` corresponds to the number of observations to be drawn.
-            max_sampling_batch_size: Maximum batch size for rejection sampling.
-                If not provided, uses the value specified at initialization.
+            max_sampling_batch_size: Maximum batch size for rejection sampling, per
+                observation. Observations that have their samples leave their share to
+                the others. If not provided, uses the value specified at initialization.
             show_progress_bars: Whether to show sampling progress monitor.
             reject_outside_prior: If True (default), rejection sampling is used to
                 ensure samples lie within the prior support. If False, samples are drawn
@@ -300,6 +302,7 @@ class DirectPosterior(NeuralPosterior):
                 low_acceptance_hint=_NPE_LEAKAGE_HINT,
                 max_sampling_time=max_sampling_time,
                 return_partial_on_timeout=return_partial_on_timeout,
+                skip_finished_xos=True,
             )[0]
         else:
             # Bypass rejection sampling entirely.
@@ -479,11 +482,14 @@ class DirectPosterior(NeuralPosterior):
         Arguments:
             x: Observation at which to estimate the factor.
             num_rejection_samples: Number of draws inside the prior support after
-                which the estimate stops.
+                which the estimate stops. With `k` draws inside, the standard error of
+                the log factor, and so of `log_prob()`, is about
+                `sqrt((1 - factor) / k)` if `k` is large.
             force_update: Whether to re-estimate the factor even if it is saved.
             show_progress_bars: Whether to show a progress bar during sampling.
             rejection_sampling_batch_size: Maximum number of draws at once, over all
-                observations in `x`.
+                observations in `x`. On a GPU, 100,000 is about three times faster for
+                many observations.
             max_num_draws: Number of draws per observation after which the estimate
                 stops, whatever it found inside. Defaults to the larger of
                 `num_rejection_samples` and 1_000_000.
