@@ -3,7 +3,6 @@
 
 import logging
 import warnings
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -388,51 +387,40 @@ def test_accept_reject_sample_stops_without_progress():
     assert error.value.num_samples == 1
 
 
-@pytest.mark.parametrize("num_batches", (None, 10))
-def test_accept_reject_sample_returns_first_accepted_draws(num_batches, monkeypatch):
-    """Each observation gets its first accepted draws in order, also when finished
-    observations are skipped and a timeout after `num_batches` cuts the result."""
-    rates = torch.tensor([0.9, 0.02, 0.5])
-    accepted = [[], [], []]
-    num_calls = 0
-    clock = SimpleNamespace(time=lambda: float(num_calls))
-    monkeypatch.setattr("sbi.samplers.rejection.rejection.time", clock)
+@pytest.mark.filterwarnings("ignore:Timeout exceeded")
+@pytest.mark.parametrize(
+    "periods, max_sampling_time, num_expected",
+    (([1.0, 50.0, 2.0], None, 200), ([1.0, 50.0, float("inf")], 0.1, 1)),
+    ids=("complete", "partial"),
+)
+def test_accept_reject_sample_returns_first_accepted_draws(
+    periods, max_sampling_time, num_expected
+):
+    """Observations that accept every n-th draw get their first accepted ones in order,
+    also when they finish at different times."""
+    periods = torch.tensor(periods)
+    num_drawn = 0
 
     def proposal(shape, condition):
-        # A draw is its observation and an id that no other draw has.
-        nonlocal num_calls
-        num_calls += 1
-        ids = 100_000 * num_calls + torch.arange(shape[0] * len(condition))
-        ids = ids.reshape(*shape, len(condition), 1).float()
-        return torch.cat([condition.expand(*shape, *condition.shape), ids], dim=-1)
+        nonlocal num_drawn
+        draws = torch.arange(num_drawn, num_drawn + shape[0]).float()
+        num_drawn += shape[0]
+        return torch.cartesian_prod(draws, condition[:, 0]).reshape(*shape, -1, 2)
 
-    def accept_reject_fn(theta):
-        are_accepted = torch.rand(theta.shape[:-1]) < rates[theta[..., 0].long()]
-        for column in range(theta.shape[1]):
-            kept = theta[are_accepted[:, column], column]
-            accepted[int(theta[0, column, 0])].append(kept)
-        return are_accepted
-
-    context = (
-        pytest.warns(UserWarning, match="partial") if num_batches else nullcontext()
+    samples, _ = accept_reject_sample(
+        proposal=proposal,
+        accept_reject_fn=lambda theta: theta[..., 0] % theta[..., 1] == 0,
+        num_samples=200,
+        max_sampling_batch_size=50,
+        proposal_sampling_kwargs={"condition": periods[:, None]},
+        max_sampling_time=max_sampling_time,
+        return_partial_on_timeout=True,
+        skip_finished_xos=True,
     )
-    with context:
-        samples, _ = accept_reject_sample(
-            proposal=proposal,
-            accept_reject_fn=accept_reject_fn,
-            num_samples=200,
-            max_sampling_batch_size=50,
-            proposal_sampling_kwargs={"condition": torch.arange(3.0)[:, None]},
-            max_sampling_time=num_batches,
-            return_partial_on_timeout=True,
-            skip_finished_xos=True,
-        )
-    assert len(accepted[0]) < len(accepted[1])  # The fast observation was skipped.
-    expected = [torch.cat(draws)[:200] for draws in accepted]
-    num_expected = min(len(draws) for draws in expected)
-    assert (num_expected < 200) == (num_batches is not None)
-    expected = torch.stack([draws[:num_expected] for draws in expected], dim=1)
-    assert torch.equal(samples, expected)
+    steps = torch.arange(num_expected).float()
+    expected = steps[:, None] * periods.nan_to_num(posinf=0.0)
+    assert torch.equal(samples[..., 0], expected)
+    assert torch.equal(samples[..., 1], periods.expand(num_expected, -1))
 
 
 def test_accept_reject_sample_skips_finished_observations():

@@ -279,10 +279,10 @@ def accept_reject_sample(
             error suggest `max_sampling_time` and `reject_outside_prior=False`. Set it
             to False when the caller does not offer these options.
         skip_finished_xos: Whether to draw only for the observations that still need
-            samples. `proposal` then gets only their rows of `condition`, which must be
-            in `proposal_sampling_kwargs`, and `accept_reject_fn` only their draws. The
-            draws for an observation must not depend on the other rows. A batch has up
-            to `max_sampling_batch_size * num_xos` draws in total.
+            samples, by passing `proposal` only their rows of
+            `proposal_sampling_kwargs["condition"]`. The draws for an observation must
+            not depend on the other rows. A batch has up to
+            `max_sampling_batch_size * num_xos` draws in total.
         kwargs: Absorb additional unused arguments that can be passed to
             `rejection_sample()`. Warn if not empty.
 
@@ -334,8 +334,7 @@ def accept_reject_sample(
         desc=sampling_desc(num_samples, "rejection", num_xos=num_xos),
     )
 
-    # Accepted draws of all batches, and the slot of each in the flattened
-    # `(num_samples, num_xos)` output: every observation keeps its first ones.
+    # Accepted draws per batch, and their indices in the flattened output.
     accepted, slots = [], []
 
     def collect(num_collected: int) -> Tensor:
@@ -346,7 +345,7 @@ def accept_reject_sample(
             samples[index[keep]] = draws[keep]
         return samples.reshape(num_collected, *draw_shape)
 
-    # Observations to draw for: all, or the unfinished ones with `skip_finished_xos`.
+    # Observations to draw for.
     pending = torch.arange(num_xos, device="cpu")
     acceptance_rate = torch.full((num_xos,), float("Nan"), device="cpu")
     leakage_warning_raised = False
@@ -475,9 +474,9 @@ def accept_reject_sample(
 
         if skip_finished_xos and num_remaining > 0:
             pending = (num_sampled_total < num_samples).nonzero()[:, 0]
-            # Aim at the draws that 90% of the pending observations need, so that a few
-            # slow ones do not make the others overdraw. Without an accepted draw, the
-            # rate is unknown: draw ten times as many as so far. At least 100 draws.
+            # Enough draws for 90% of the pending observations, so that a few slow ones
+            # do not make the others overdraw. The rate is unknown without an accepted
+            # draw: take ten times the draws so far.
             num_missing = num_samples - num_sampled_total[pending]
             num_needed = torch.where(
                 num_sampled_total[pending] > 0,

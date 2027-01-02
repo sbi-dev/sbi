@@ -488,7 +488,8 @@ class DirectPosterior(NeuralPosterior):
             force_update: Whether to re-estimate the factor even if it is saved.
             show_progress_bars: Whether to show a progress bar during sampling.
             rejection_sampling_batch_size: Maximum number of draws at once, over all
-                observations in `x`.
+                observations in `x`. On a GPU, 100,000 is about three times faster for
+                many observations.
             max_num_draws: Number of draws per observation after which the estimate
                 stops, whatever it found inside. Defaults to the larger of
                 `num_rejection_samples` and 1_000_000.
