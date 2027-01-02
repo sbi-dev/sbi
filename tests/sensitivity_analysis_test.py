@@ -17,6 +17,7 @@ from sbi.analysis.sensitivity_analysis import (
     build_input_output_layer,
     destandardizing_net,
 )
+from sbi.neural_nets.embedding_nets import FCEmbedding
 
 # ------------------------
 # Fixtures and test helpers
@@ -348,3 +349,54 @@ def test_train_steps_with_fewer_rows_than_batch_size(posterior_stub, monkeypatch
     a.add_property(theta=torch.randn(20, 3), emergent_property=torch.randn(20, 1))
     a.train(training_batch_size=200, max_num_epochs=1)
     assert steps
+
+
+@pytest.mark.parametrize("model_name", ("resnet", "mlp"))
+@pytest.mark.parametrize("output_dim", (2, 8))
+def test_add_property_infers_in_features_from_embedding_net(
+    model_name, output_dim, toy_theta_property
+) -> None:
+    """Built-in regression nets infer `in_features` from `embedding_net` output size."""
+    theta, y = toy_theta_property
+    embedding_net = FCEmbedding(input_dim=theta.shape[1], output_dim=output_dim)
+    a = ActiveSubspace(_PosteriorStub(d=theta.shape[1]))
+    a.add_property(
+        theta=theta,
+        emergent_property=y,
+        model=model_name,
+        hidden_features=16,
+        num_blocks=1,
+        embedding_net=embedding_net,
+    )
+    net = a.train(training_batch_size=16, max_num_epochs=2)
+    assert net(theta[:4]).shape == (4, 1)
+
+    evals, evecs = a.find_directions(
+        posterior_log_prob_as_property=False, num_monte_carlo_samples=32
+    )
+    assert evals.shape == (theta.shape[1],)
+    assert evecs.shape == (theta.shape[1], theta.shape[1])
+
+
+@pytest.mark.parametrize("model_name", ("resnet", "mlp"))
+def test_add_property_probes_batchnorm_embedding_in_eval_mode(
+    model_name, toy_theta_property
+) -> None:
+    """Probing `embedding_net` during build does not fail on batch size 1 or update
+    BatchNorm running statistics."""
+    theta, y = toy_theta_property
+    bn = nn.BatchNorm1d(8)
+    embedding_net = nn.Sequential(nn.Linear(theta.shape[1], 8), bn, nn.ReLU())
+    a = ActiveSubspace(_PosteriorStub(d=theta.shape[1]))
+    a.add_property(
+        theta=theta,
+        emergent_property=y,
+        model=model_name,
+        hidden_features=16,
+        embedding_net=embedding_net,
+    )
+    net = a._build_nn(theta)
+
+    assert bn.training
+    assert int(bn.num_batches_tracked.item()) == 0
+    assert net(theta[:4]).shape == (4, 1)

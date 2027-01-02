@@ -18,6 +18,7 @@ from torch.utils import data
 from torch.utils.data.sampler import WeightedRandomSampler
 
 from sbi.sbi_types import Shape
+from sbi.utils.nn_utils import get_numel
 from sbi.utils.pbar import end_progress_line, print_progress
 from sbi.utils.sbiutils import (
     build_z_scored_embedding_net,
@@ -209,8 +210,10 @@ class RestrictionEstimator:
         self._first_round_validation_label: Optional[Tensor] = None
 
     def build_resnet(self, theta) -> nn.Module:
+        input_layer = build_input_layer(theta, self._z_score, self._embedding_net)
+        in_features = get_numel(theta, embedding_net=input_layer)
         classifier = nets.ResidualNet(
-            in_features=theta.shape[1],
+            in_features=in_features,
             out_features=2,
             hidden_features=self._hidden_features,
             context_features=None,
@@ -219,15 +222,14 @@ class RestrictionEstimator:
             dropout_probability=self._dropout_probability,
             use_batch_norm=True,
         )
-        z_score_theta = self._z_score
-        embedding_net_theta = self._embedding_net
-        input_layer = build_input_layer(theta, z_score_theta, embedding_net_theta)
         classifier = nn.Sequential(input_layer, classifier)
         return classifier
 
     def build_mlp(self, theta) -> nn.Module:
+        input_layer = build_input_layer(theta, self._z_score, self._embedding_net)
+        in_features = get_numel(theta, embedding_net=input_layer)
         classifier = nn.Sequential(
-            nn.Linear(theta.shape[1], self._hidden_features),
+            nn.Linear(in_features, self._hidden_features),
             nn.LayerNorm(self._hidden_features),
             nn.ReLU(),
             nn.Linear(self._hidden_features, self._hidden_features),
@@ -235,9 +237,6 @@ class RestrictionEstimator:
             nn.ReLU(),
             nn.Linear(self._hidden_features, 2),
         )
-        z_score_theta = self._z_score
-        embedding_net_theta = self._embedding_net
-        input_layer = build_input_layer(theta, z_score_theta, embedding_net_theta)
         classifier = nn.Sequential(input_layer, classifier)
         return classifier
 

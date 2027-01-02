@@ -24,6 +24,7 @@ from sbi.inference import (
     DirectPosterior,
     simulate_for_sbi,
 )
+from sbi.neural_nets.embedding_nets import FCEmbedding
 from sbi.simulators.linear_gaussian import (
     linear_gaussian,
     samples_true_posterior_linear_gaussian_uniform_prior,
@@ -696,3 +697,48 @@ def test_restriction_estimator_class_weights(loss_importance_weights, label, exp
     positive."""
     weights = _class_weights(torch.tensor(label), loss_importance_weights)
     assert weights.tolist() == expected
+
+
+@pytest.mark.parametrize("model", ("resnet", "mlp"))
+@pytest.mark.parametrize("output_dim", (2, 16))
+def test_restriction_estimator_with_embedding_net(model, output_dim):
+    """Built-in classifiers infer `in_features` from `embedding_net` output size."""
+    torch.manual_seed(0)
+    prior = utils.BoxUniform(-ones(5), ones(5))
+    theta = prior.sample((60,))
+    x = theta.clone()
+    x[theta[:, 0] > 0.0] = float("nan")
+
+    embedding_net = FCEmbedding(input_dim=5, output_dim=output_dim)
+    estimator = RestrictionEstimator(
+        prior=prior, model=model, embedding_net=embedding_net
+    )
+    estimator.append_simulations(theta, x)
+    classifier = estimator.train(training_batch_size=16, max_num_epochs=2)
+    assert classifier(theta[:4]).shape == (4, 2)
+
+    restricted_prior = estimator.restrict_prior()
+    samples = restricted_prior.sample((8,), print_rejected_frac=False)
+    assert samples.shape == (8, 5)
+    log_probs = restricted_prior.log_prob(samples, norm_restricted_prior=False)
+    assert log_probs.shape == (8,) and torch.isfinite(log_probs).all()
+
+
+@pytest.mark.parametrize("model", ("resnet", "mlp"))
+def test_restriction_estimator_probes_batchnorm_embedding_in_eval_mode(model):
+    """Probing `embedding_net` during build does not fail on batch size 1 or update
+    BatchNorm running statistics."""
+    prior = utils.BoxUniform(-ones(4), ones(4))
+    theta = prior.sample((20,))
+    bn = nn.BatchNorm1d(8)
+    embedding_net = nn.Sequential(nn.Linear(4, 8), bn, nn.ReLU())
+    estimator = RestrictionEstimator(
+        prior=prior, model=model, embedding_net=embedding_net
+    )
+
+    builder = estimator.build_resnet if model == "resnet" else estimator.build_mlp
+    classifier = builder(theta)
+
+    assert bn.training
+    assert int(bn.num_batches_tracked.item()) == 0
+    assert classifier(theta[:4]).shape == (4, 2)

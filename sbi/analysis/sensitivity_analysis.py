@@ -14,6 +14,7 @@ from torch.optim.adam import Adam
 from torch.utils import data
 from torch.utils.data.sampler import SubsetRandomSampler
 
+from sbi.utils.nn_utils import get_numel
 from sbi.utils.pbar import end_progress_line, print_progress
 from sbi.utils.sbiutils import (
     _MeanStdBuffers,
@@ -163,8 +164,16 @@ class ActiveSubspace:
         self._emergent_property = emergent_property
 
         def build_resnet(theta):
+            input_layer, output_layer = build_input_output_layer(
+                theta,
+                emergent_property,
+                z_score_theta,
+                z_score_property,
+                embedding_net,
+            )
+            in_features = get_numel(theta, embedding_net=input_layer)
             classifier = nets.ResidualNet(
-                in_features=theta.shape[1],
+                in_features=in_features,
                 out_features=1,
                 hidden_features=hidden_features,
                 context_features=None,
@@ -173,6 +182,10 @@ class ActiveSubspace:
                 dropout_probability=dropout_probability,
                 use_batch_norm=True,
             )
+            classifier = nn.Sequential(input_layer, classifier, output_layer)
+            return classifier
+
+        def build_mlp(theta):
             input_layer, output_layer = build_input_output_layer(
                 theta,
                 emergent_property,
@@ -180,25 +193,15 @@ class ActiveSubspace:
                 z_score_property,
                 embedding_net,
             )
-            classifier = nn.Sequential(input_layer, classifier, output_layer)
-            return classifier
-
-        def build_mlp(theta):
+            in_features = get_numel(theta, embedding_net=input_layer)
             classifier = nn.Sequential(
-                nn.Linear(theta.shape[1], hidden_features),
+                nn.Linear(in_features, hidden_features),
                 nn.LayerNorm(hidden_features),
                 nn.ReLU(),
                 nn.Linear(hidden_features, hidden_features),
                 nn.LayerNorm(hidden_features),
                 nn.ReLU(),
                 nn.Linear(hidden_features, 1),
-            )
-            input_layer, output_layer = build_input_output_layer(
-                theta,
-                emergent_property,
-                z_score_theta,
-                z_score_property,
-                embedding_net,
             )
             classifier = nn.Sequential(input_layer, classifier, output_layer)
             return classifier
