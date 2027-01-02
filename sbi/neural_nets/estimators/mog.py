@@ -176,7 +176,7 @@ class MoG:
         Returns:
             Tensor of shape (batch_size, num_components).
         """
-        return self.logits - torch.logsumexp(self.logits, dim=-1, keepdim=True)
+        return F.log_softmax(self.logits, dim=-1)
 
     def log_prob(self, inputs: Tensor) -> Tensor:
         """Evaluate log probability of inputs under the MoG.

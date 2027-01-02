@@ -10,6 +10,7 @@ import torch
 from torch.distributions import MultivariateNormal
 
 from sbi.neural_nets.estimators.mog import MoG
+from sbi.utils.sbiutils import mog_log_prob
 
 
 class TestMoGBasics:
@@ -509,3 +510,30 @@ class TestMoGNumericalStability:
         assert torch.all(torch.isfinite(conditioned_mog.logits))
         assert torch.all(torch.isfinite(conditioned_mog.means))
         assert torch.all(torch.isfinite(conditioned_mog.precisions))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("implementation", ["mog", "utility"])
+def test_log_prob_invariant_to_logit_shift(dtype, implementation):
+    means = torch.tensor([[[-2.0], [2.0]]], dtype=dtype)
+    precisions = torch.ones(1, 2, 1, 1, dtype=dtype)
+    theta = torch.tensor([[0.5]], dtype=dtype)
+
+    def evaluate(logits):
+        if implementation == "utility":
+            return mog_log_prob(theta, logits, means, precisions)
+
+        mog = MoG(
+            logits=logits,
+            means=means,
+            precisions=precisions,
+            precision_factors=precisions,
+        )
+        return mog.log_prob(theta)
+
+    logits = torch.zeros(1, 2, dtype=dtype)
+
+    torch.testing.assert_close(
+        evaluate(logits + 1e8),
+        evaluate(logits),
+    )

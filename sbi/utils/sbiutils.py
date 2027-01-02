@@ -1711,7 +1711,7 @@ def mog_log_prob(
     theta = theta.view(-1, 1, output_dim)
 
     # Split up evaluation into parts.
-    weights = logits_pp - torch.logsumexp(logits_pp, dim=-1, keepdim=True)
+    weights = torch.nn.functional.log_softmax(logits_pp, dim=-1)
     constant = -(output_dim / 2.0) * torch.log(
         torch.tensor([2 * pi], device=theta.device)
     )
