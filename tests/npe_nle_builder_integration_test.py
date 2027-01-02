@@ -5,10 +5,23 @@ import warnings
 
 import pytest
 import torch
+from nflows.transforms import (
+    MaskedAffineAutoregressiveTransform,
+    PiecewiseRationalQuadraticCouplingTransform,
+)
 from torch import eye, zeros
 from torch.distributions import MultivariateNormal
 
-from sbi.inference import MNLE, MNPE, NLE_A, NPE_A, NPE_C, NPE_PFN, DirectPosterior
+from sbi.inference import (
+    MNLE,
+    MNPE,
+    NLE_A,
+    NPE_A,
+    NPE_B,
+    NPE_C,
+    NPE_PFN,
+    DirectPosterior,
+)
 from sbi.inference.posteriors.filtered_direct_posterior import FilteredDirectPosterior
 from sbi.inference.posteriors.posterior_parameters import (
     DirectPosteriorParameters,
@@ -216,6 +229,38 @@ def test_mixed_dropout_reaches_the_categorical_net():
         m.p for m in estimator.discrete_net.modules() if isinstance(m, torch.nn.Dropout)
     ]
     assert dropout and set(dropout) == {0.4}
+
+
+def _spline_tail_bounds(estimator: ConditionalDensityEstimator) -> set:
+    return {
+        module.tail_bound
+        for module in estimator.modules()
+        if isinstance(module, PiecewiseRationalQuadraticCouplingTransform)
+    }
+
+
+@pytest.mark.parametrize("trainer_cls", [NPE_B, NPE_C])
+def test_npe_default_is_an_nsf_with_splines_on_ten_std(trainer_cls):
+    """NPE builds an NSF whose splines act on [-10, 10], not on NSFConfig's [-3, 3].
+
+    With the narrower domain, posterior mass beyond three prior std passes the
+    splines untransformed, which gave far outlier samples.
+    """
+    prior = MultivariateNormal(zeros(2), eye(2))
+    net = trainer_cls(prior)._build_neural_net(torch.randn(50, 2), torch.randn(50, 3))
+
+    assert _spline_tail_bounds(net) == {10.0}
+
+
+def test_nle_default_is_a_maf():
+    """NLE keeps MAF: it learns narrower likelihoods than NSF for low-noise
+    simulators, and MCMC with it is faster."""
+    prior = MultivariateNormal(zeros(2), eye(2))
+    net = NLE_A(prior)._build_neural_net(torch.randn(50, 2), torch.randn(50, 3))
+
+    modules = list(net.modules())
+    assert any(isinstance(m, MaskedAffineAutoregressiveTransform) for m in modules)
+    assert not _spline_tail_bounds(net)
 
 
 def test_mixed_default_keeps_the_previous_continuous_net():
