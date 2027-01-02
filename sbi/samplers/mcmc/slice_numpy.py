@@ -455,8 +455,10 @@ class SliceSamplerVectorized:
 
         rows = np.arange(num_chains)
         while (stage != done).any():
-            log_probs = torch.as_tensor(self._log_prob_fn(next_param.copy()))
-            log_probs = tensor2numpy(log_probs).reshape(num_chains)
+            log_probs = self._log_prob_fn(next_param.copy())
+            if isinstance(log_probs, torch.Tensor):
+                log_probs = tensor2numpy(log_probs)
+            log_probs = np.asarray(log_probs).reshape(num_chains)
 
             dim = order[rows, i]  # dimension that each chain updates
             cxi, wi = x[rows, dim], width[rows, dim]
