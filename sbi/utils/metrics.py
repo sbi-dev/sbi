@@ -638,8 +638,14 @@ def posterior_zscore(
         not isinstance(true_theta, (Tensor, np.ndarray, np.generic))
         and post_samples.is_floating_point()
     ):
-        true_theta = torch.as_tensor(
-            true_theta, dtype=post_samples.dtype, device=post_samples.device
+        inferred = torch.as_tensor(true_theta, device=post_samples.device)
+        target_dtype = torch.promote_types(inferred.dtype, post_samples.dtype)
+        true_theta = (
+            inferred
+            if inferred.dtype == target_dtype
+            else torch.as_tensor(
+                true_theta, dtype=target_dtype, device=post_samples.device
+            )
         )
     true_theta = torch.atleast_1d(
         torch.as_tensor(true_theta, device=post_samples.device)

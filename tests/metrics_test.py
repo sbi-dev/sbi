@@ -416,6 +416,31 @@ def test_posterior_metrics_upcast_float16_numpy_inputs():
     assert torch.isfinite(zscore).all()
     assert zscore.item() == pytest.approx(15000.0 / (30000.0 * math.sqrt(2.0)))
 
+    # Tensor float16 samples must not narrow a Python float true_theta to float16.
+    post_t16 = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float16)
+    z_t16 = posterior_zscore(2.0001, post_t16)
+    assert z_t16.dtype == torch.float32
+    assert z_t16.item() == pytest.approx(0.0001, rel=1e-2)
+
+
+def test_posterior_zscore_does_not_narrow_true_theta_precision():
+    # A list containing a NumPy float64 value keeps float64 precision even when
+    # post_samples is float32.
+    post = torch.tensor([99999992.0, 100000000.0, 100000008.0], dtype=torch.float32)
+    z_list = posterior_zscore([np.float64(100000002.0)], post)
+    assert z_list.dtype == torch.float64
+    assert z_list.item() == pytest.approx(0.25)
+
+    # Respect a float64 default dtype for Python float true_theta too.
+    prev = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        z_default = posterior_zscore(100000002.0, post)
+        assert z_default.dtype == torch.float64
+        assert z_default.item() == pytest.approx(0.25)
+    finally:
+        torch.set_default_dtype(prev)
+
 
 def test_posterior_zscore_keeps_torch_device():
     """posterior_zscore must not convert to numpy, which fails on a GPU.
