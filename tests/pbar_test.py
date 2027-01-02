@@ -258,7 +258,7 @@ def _gaussian_mcmc_posterior():
     prior = BoxUniform(-2 * torch.ones(2), 2 * torch.ones(2))
 
     def potential_fn(theta, x):
-        return -x * (theta**2).sum(axis=-1)
+        return -x.squeeze(-1) * (theta**2).sum(axis=-1)
 
     return build_from_potential(potential_fn, prior, x=torch.tensor([0.5]))
 
