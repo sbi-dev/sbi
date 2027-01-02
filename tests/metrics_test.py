@@ -381,6 +381,25 @@ def test_posterior_zscore(true_theta, post_samples, expected_zscore, raises_exce
         )
 
 
+@pytest.mark.parametrize("offset", (0.0, 1e8, 1e9))
+def test_posterior_metrics_preserve_numpy_float64_precision(offset):
+    prior = np.array([-8.0, -4.0, 4.0, 8.0], dtype=np.float64) + offset
+    post = np.array([-4.0, -2.0, 2.0, 4.0], dtype=np.float64) + offset
+    true_theta = np.array([offset + 2.0], dtype=np.float64)
+
+    shrinkage_np = posterior_shrinkage(prior, post)
+    shrinkage_pt = posterior_shrinkage(torch.from_numpy(prior), torch.from_numpy(post))
+    assert shrinkage_np.dtype == torch.float64
+    assert torch.allclose(shrinkage_np, shrinkage_pt)
+    assert shrinkage_np.item() == pytest.approx(0.75)
+
+    zscore_np = posterior_zscore(true_theta, post)
+    zscore_pt = posterior_zscore(torch.from_numpy(true_theta), torch.from_numpy(post))
+    assert zscore_np.dtype == torch.float64
+    assert torch.allclose(zscore_np, zscore_pt)
+    assert zscore_np.item() == pytest.approx(math.sqrt(0.3))
+
+
 def test_posterior_zscore_keeps_torch_device():
     """posterior_zscore must not convert to numpy, which fails on a GPU.
 
