@@ -127,6 +127,11 @@ def gpdfit(
         Tuple: Parameters of the Generalized Pareto Distribution.
 
     """
+    if x.ndim != 1 or x.numel() == 0:
+        raise ValueError(
+            "Input tensor `x` must be a non-empty 1D tensor, "
+            f"got shape {tuple(x.shape)}."
+        )
     if not sorted:
         x, _ = x.sort()
     N = len(x)
