@@ -15,6 +15,7 @@ from matplotlib.figure import FigureBase
 
 from sbi.simulators.simutils import tqdm_joblib
 from sbi.utils.pbar import tqdm, trange
+from sbi.utils.torchutils import tensor2numpy
 
 
 class MCMCSampler:
@@ -454,9 +455,8 @@ class SliceSamplerVectorized:
 
         rows = np.arange(num_chains)
         while (stage != done).any():
-            log_probs = np.asarray(self._log_prob_fn(next_param.copy())).reshape(
-                num_chains
-            )
+            log_probs = torch.as_tensor(self._log_prob_fn(next_param.copy()))
+            log_probs = tensor2numpy(log_probs).reshape(num_chains)
 
             dim = order[rows, i]  # dimension that each chain updates
             cxi, wi = x[rows, dim], width[rows, dim]
