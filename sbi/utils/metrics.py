@@ -551,6 +551,16 @@ def regularized_ot_dual(
     return coupling
 
 
+def _as_float_tensor(samples: Union[Tensor, np.ndarray]) -> Tensor:
+    """Convert non-tensor samples to a tensor, upcasting narrow dtypes to float32."""
+    if isinstance(samples, torch.Tensor):
+        return samples
+    tensor = torch.tensor(samples)
+    if not tensor.is_floating_point() or tensor.element_size() < 4:
+        return tensor.to(torch.float32)
+    return tensor
+
+
 def posterior_shrinkage(
     prior_samples: Union[Tensor, np.ndarray], post_samples: Union[Tensor, np.ndarray]
 ) -> Tensor:
@@ -577,10 +587,8 @@ def posterior_shrinkage(
     if len(prior_samples) == 0 or len(post_samples) == 0:
         raise ValueError("Input samples are empty")
 
-    if not isinstance(prior_samples, torch.Tensor):
-        prior_samples = torch.tensor(prior_samples, dtype=torch.float32)
-    if not isinstance(post_samples, torch.Tensor):
-        post_samples = torch.tensor(post_samples, dtype=torch.float32)
+    prior_samples = _as_float_tensor(prior_samples)
+    post_samples = _as_float_tensor(post_samples)
 
     if prior_samples.ndim == 1:
         prior_samples = prior_samples[:, None]
@@ -623,10 +631,22 @@ def posterior_zscore(
     if len(post_samples) == 0:
         raise ValueError("Input samples are empty")
 
-    if not isinstance(post_samples, torch.Tensor):
-        post_samples = torch.tensor(post_samples, dtype=torch.float32)
+    post_samples = _as_float_tensor(post_samples)
     # Keep `true_theta` in torch and on the device of the samples: converting it
     # to numpy fails for tensors on a GPU or tensors that require grad.
+    if (
+        not isinstance(true_theta, (Tensor, np.ndarray, np.generic))
+        and post_samples.is_floating_point()
+    ):
+        inferred = torch.as_tensor(true_theta, device=post_samples.device)
+        target_dtype = torch.promote_types(inferred.dtype, post_samples.dtype)
+        true_theta = (
+            inferred
+            if inferred.dtype == target_dtype
+            else torch.as_tensor(
+                true_theta, dtype=target_dtype, device=post_samples.device
+            )
+        )
     true_theta = torch.atleast_1d(
         torch.as_tensor(true_theta, device=post_samples.device)
     )
