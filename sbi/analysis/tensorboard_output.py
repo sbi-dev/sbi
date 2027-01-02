@@ -265,13 +265,23 @@ def _get_event_data_from_log_dir(
     for tag_type, list_of_tags in event_acc.Tags().items():
         all_event_data[tag_type] = {}
 
+        # These tag types do not hold a list of events per tag.
+        if tag_type in ("graph", "meta_graph", "run_metadata"):
+            continue
+
         if list_of_tags:
             for tag in list_of_tags:
                 all_event_data[tag_type][tag] = {}
 
                 # to retrieve the data from the EventAccumulator as in
                 # event_acc.Scalars('epochs_trained')
-                _getter_fn = getattr(event_acc, tag_type.capitalize())
+                # The getter of 'distributions' is called `CompressedHistograms`.
+                getter_name = (
+                    "CompressedHistograms"
+                    if tag_type == "distributions"
+                    else tag_type.capitalize()
+                )
+                _getter_fn = getattr(event_acc, getter_name)
                 data = _getter_fn(tag)
 
                 # ScalarEvent has three attributes, wall_time, step, and value
