@@ -270,6 +270,22 @@ def test_plot_summary(method, tmp_path):
     close()
 
 
+@pytest.mark.parametrize("extra", ("histogram", "graph"))
+def test_plot_summary_with_other_events_in_log_dir(extra, tmp_path):
+    """Histograms or a graph in the same log dir do not break the scalar plot."""
+    writer = SummaryWriter(tmp_path)
+    writer.add_scalar("validation_loss", 0.5, 0)
+    if extra == "histogram":
+        writer.add_histogram("weights", torch.arange(10.0), 0)
+    else:
+        writer.add_graph(torch.nn.Linear(2, 1), torch.zeros(1, 2))
+    writer.close()
+
+    _, axes = plot_summary(tmp_path, verbose=False)
+    assert axes[0].get_lines()[0].get_ydata() == pytest.approx([0.5])
+    close()
+
+
 @pytest.fixture
 def mock_inference(mocker, tmp_path):
     """Patch event-data loading so unit tests don't need real tensorboard logs."""
