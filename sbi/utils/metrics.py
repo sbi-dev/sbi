@@ -552,11 +552,13 @@ def regularized_ot_dual(
 
 
 def _as_float_tensor(samples: Union[Tensor, np.ndarray]) -> Tensor:
-    """Convert non-tensor samples to a tensor, preserving floating-point dtype."""
+    """Convert non-tensor samples to a tensor, upcasting narrow dtypes to float32."""
     if isinstance(samples, torch.Tensor):
         return samples
     tensor = torch.tensor(samples)
-    return tensor if tensor.is_floating_point() else tensor.to(torch.float32)
+    if not tensor.is_floating_point() or tensor.element_size() < 4:
+        return tensor.to(torch.float32)
+    return tensor
 
 
 def posterior_shrinkage(
@@ -632,6 +634,13 @@ def posterior_zscore(
     post_samples = _as_float_tensor(post_samples)
     # Keep `true_theta` in torch and on the device of the samples: converting it
     # to numpy fails for tensors on a GPU or tensors that require grad.
+    if (
+        not isinstance(true_theta, (Tensor, np.ndarray, np.generic))
+        and post_samples.is_floating_point()
+    ):
+        true_theta = torch.as_tensor(
+            true_theta, dtype=post_samples.dtype, device=post_samples.device
+        )
     true_theta = torch.atleast_1d(
         torch.as_tensor(true_theta, device=post_samples.device)
     )

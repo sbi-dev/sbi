@@ -399,6 +399,23 @@ def test_posterior_metrics_preserve_numpy_float64_precision(offset):
     assert torch.allclose(zscore_np, zscore_pt)
     assert zscore_np.item() == pytest.approx(math.sqrt(0.3))
 
+    zscore_py = posterior_zscore(float(offset + 2.0), post)
+    assert zscore_py.dtype == torch.float64
+    assert zscore_py.item() == pytest.approx(math.sqrt(0.3))
+
+
+def test_posterior_metrics_upcast_float16_numpy_inputs():
+    prior = np.array([-60000.0, 60000.0], dtype=np.float16)
+    post = np.array([-30000.0, 30000.0], dtype=np.float16)
+    shrinkage = posterior_shrinkage(prior, post)
+    assert shrinkage.dtype == torch.float32
+    assert shrinkage.item() == pytest.approx(0.75)
+
+    zscore = posterior_zscore(15000.0, post)
+    assert zscore.dtype == torch.float32
+    assert torch.isfinite(zscore).all()
+    assert zscore.item() == pytest.approx(15000.0 / (30000.0 * math.sqrt(2.0)))
+
 
 def test_posterior_zscore_keeps_torch_device():
     """posterior_zscore must not convert to numpy, which fails on a GPU.
